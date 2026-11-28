@@ -291,6 +291,107 @@
           (qa-err (key-binding "z") 'circular-list))
       (fset 'current-active-maps saved))))
 
+;; Enumeration returns each stored menu binding, including duplicate keys
+;; in parents. Looking up the command for a key is what runs its filter.
+(qa-lex (let* ((calls 0) all own
+               (item (list 'menu-item "Label" 'child :filter
+                           (lambda (command) (setq calls (1+ calls)) command)))
+               (parent (list 'keymap (cons 'entry 'parent)))
+               (map (cons 'keymap (cons (cons 'entry item) parent)))
+               (tail (map-keymap-internal
+                      (lambda (key def) (push (list key (eq def item)) own)) map)))
+          (map-keymap (lambda (key def) (push (list key (if (eq def item) 'raw def)) all)) map)
+          (list (eq tail parent) own (nreverse all) calls))
+        '(t ((entry t)) ((entry raw) (entry parent)) 0))
+(qa-lex (let* ((later (cons 'later 'old))
+               (map (list 'keymap (cons 'now 'first) later (cons 'gone 'last)))
+               seen)
+          (map-keymap (lambda (key definition)
+                        (push (list key definition) seen)
+                        (when (eq key 'now)
+                          (setcdr later 'updated)
+                          (setcdr (cddr map) nil)))
+                      map)
+          (nreverse seen))
+        '((now first) (later updated)))
+(qa-lex (let ((table (make-char-table 'keymap)) seen)
+          (set-char-table-range table '(2 . 4) 'first)
+          (set-char-table-range table '(8 . 9) t)
+          (map-keymap (lambda (key def) (push (cons key def) seen)) (list 'keymap table))
+          (nreverse seen))
+        '(((2 . 4) . first) ((8 . 9))))
+
+;; Symbolic parents resolve through aliases. Adding or removing one only
+;; mutates the last cdr, even when the caller retains a binding spine.
+(qa-lex (let* ((child (list 'keymap (cons 'first 'one) (cons 'second 'two)))
+               (spine (cdr child))
+               (last-cell (cdr spine))
+               (parent (list 'keymap (cons 'inherited 'three)))
+               (name (make-symbol "parent"))
+               (alias (make-symbol "parent-alias"))
+               (child-name (make-symbol "child")))
+          (fset name parent)
+          (fset alias name)
+          (fset child-name child)
+          (list (keymapp alias)
+                (eq (set-keymap-parent child-name alias) parent)
+                (eq (keymap-parent child-name) parent)
+                (eq (cdr child) spine)
+                (eq (cdr last-cell) parent)
+                (set-keymap-parent child-name nil)
+                (eq (cdr child) spine)
+                (cdr last-cell)))
+        '(t t t t t nil t nil))
+
+;; Selecting an input map does not assign the Lisp variable global-map.
+(qa-lex (let* ((old (current-global-map))
+               (default global-map)
+               (map (make-sparse-keymap "埋め込み"))
+               (alias (make-symbol "selected-map")))
+          (fset alias map)
+          (define-key map [qa-selected] 'ignore)
+          (unwind-protect
+              (progn
+                (use-global-map alias)
+                (list (eq global-map default)
+                      (let ((global-map (make-sparse-keymap)))
+                        (list (eq (current-global-map) map)
+                              (key-binding [qa-selected])
+                              (eq (car (last (current-active-maps))) map)))
+                      (with-temp-buffer (use-local-map alias) (eq (current-local-map) map))
+                      (keymap-prompt alias)
+                      (keymap-prompt (list 'keymap alias "outer"))))
+            (use-global-map old)))
+        '(t (t ignore t) t "埋め込み" "埋め込み"))
+
+;; Local enumeration stops at an embedded autoload. Only the recursive
+;; traversal loads it, including through an alias, then resumes the spine.
+(qa-lex (let* ((file (make-temp-file "qa-keymap-parent-" nil ".el"))
+               (alias (make-symbol "parent-alias"))
+               (tail (list alias (cons 'last 'three)))
+               (map (cons 'keymap (cons (cons 'first 'one) tail)))
+               visited)
+          (unwind-protect
+              (progn
+                (with-temp-file file
+                  (insert ";;; -*- lexical-binding: t; -*-\n"
+                          "(fset 'qa-keymap-lazy-parent '(keymap (middle . two)))\n"))
+                (autoload 'qa-keymap-lazy-parent file nil nil 'keymap)
+                (fset alias 'qa-keymap-lazy-parent)
+                (list (keymapp alias)
+                      (eq (map-keymap-internal (lambda (k _v) (push k visited)) map) tail)
+                      (nreverse visited)
+                      (condition-case e (set-keymap-parent (make-sparse-keymap) alias)
+                        (wrong-type-argument (eq (nth 2 e) alias)))
+                      (autoloadp (symbol-function 'qa-keymap-lazy-parent))
+                      (progn (setq visited nil)
+                             (map-keymap (lambda (k v) (push (cons k v) visited)) map)
+                             (nreverse visited))
+                      (autoloadp (symbol-function 'qa-keymap-lazy-parent))))
+            (fmakunbound 'qa-keymap-lazy-parent)
+            (delete-file file)))
+        '(t t (first) t t ((first . one) (middle . two) (last . three)) nil))
+
 ;; Autoload keymaps retain their function marker after unintern.
 (qa (let* ((autoload-symbol 'autoload)
            (keymap-symbol 'keymap)

@@ -111,6 +111,8 @@ pub(super) fn f_cl_type_of(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             "record"
         }
         Value::Hash(_) => "hash-table",
+        Value::ModuleFunction(_) => "module-function",
+        Value::UserPtr(_) => "user-ptr",
         Value::Subr(s) => {
             if matches!(s.arity, Arity::Unevalled) {
                 "special-form"
@@ -272,6 +274,7 @@ pub(super) fn value_order_kind(i: &Interp, value: &Value) -> Option<ValueOrderKi
             Some(RecordKind::Obarray) => K::Obarray,
             Some(RecordKind::FontSpec) => K::Font,
             Some(RecordKind::SymbolWithPos) => K::SymbolWithPos,
+            Some(RecordKind::Xwidget | RecordKind::XwidgetView) => return None,
             None => K::Record,
         },
         Value::Hash(_) => K::Hash,
@@ -284,6 +287,8 @@ pub(super) fn value_order_kind(i: &Interp, value: &Value) -> Option<ValueOrderKi
         Value::Mutex(_) => K::Mutex,
         Value::CondVar(_) => K::CondVar,
         Value::Finalizer(_) => K::Finalizer,
+        Value::UserPtr(_) => K::UserPtr,
+        Value::ModuleFunction(_) => K::ModuleFunction,
         Value::Subr(_) => K::Subr,
         Value::Lambda(function) if function.is_native_compiled() && !function.is_macro => K::Subr,
         Value::Lambda(_) => K::Closure,
@@ -536,7 +541,7 @@ pub(super) fn f_profiler_memory_running_p(i: &mut Interp, _a: crate::lisp::Argv)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ValueOrderKind {
+pub(super) enum ValueOrderKind {
     Vector,
     Record,
     BoolVector,
@@ -555,6 +560,8 @@ enum ValueOrderKind {
     Mutex,
     CondVar,
     Finalizer,
+    UserPtr,
+    ModuleFunction,
     Subr,
     Closure,
     BigInt,

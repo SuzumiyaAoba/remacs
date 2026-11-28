@@ -1,12 +1,95 @@
 //! Evaluate dynamic mode-line constructs before the read-only grid renderer.
 use super::render::{
-    ModeLineContext, format_mode_line_value, mode_line_minor_values, mode_line_variable,
+    ModeLineContext, format_mode_line_value, lisp_mode_line_variable, mode_line_minor_values,
+    mode_line_variable,
 };
 use crate::{
     editor::{WindowRef, frame_of_window, sel_window},
     lisp::{Flow, Interp, Value},
 };
-use std::{collections::HashSet, rc::Rc};
+use std::{collections::HashSet, ops::Range, rc::Rc};
+
+pub(crate) struct FormattedLineGlyph {
+    pub(crate) pixels: Range<usize>,
+    pub(crate) source: Option<(crate::lisp::value::StrRef, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct FormattedLine {
+    pub(crate) plain: Option<crate::lisp::value::StrRef>,
+    pub(crate) glyphs: Vec<FormattedLineGlyph>,
+}
+
+#[derive(Default)]
+pub(crate) struct FormattedWindowLines {
+    pub(crate) mode: FormattedLine,
+    pub(crate) header: FormattedLine,
+    pub(crate) tab: FormattedLine,
+}
+
+impl FormattedWindowLines {
+    pub(crate) fn source_strings(&self) -> impl Iterator<Item = &crate::lisp::value::StrRef> {
+        [&self.mode, &self.header, &self.tab]
+            .into_iter()
+            .flat_map(|line| {
+                line.plain.iter().chain(
+                    line.glyphs.iter().filter_map(|glyph| glyph.source.as_ref().map(|(string, _)| string)),
+                )
+            })
+    }
+}
+
+pub(crate) fn format_for_lisp(i: &mut Interp, args: crate::lisp::Argv) -> crate::lisp::EvalResult {
+    use crate::lisp::builtins::arg;
+
+    let selected = sel_window(i);
+    let window = match arg(&args, 2) {
+        Value::Nil => selected.clone(),
+        Value::Window(window) => Some(window),
+        other => return Err(i.wrong_type_mut("windowp", &other)),
+    };
+    let buffer = match arg(&args, 3) {
+        Value::Nil => {
+            let Some(window) = &window else {
+                return Ok(i.empty_string(false));
+            };
+            let window = window.borrow();
+            if let Some(child) = window.children.first() {
+                return Err(i.wrong_type_mut("bufferp", &Value::Window(child.clone())));
+            }
+            window.buffer
+        }
+        value @ Value::Buffer(_) => i
+            .buffer_id_of(&value)
+            .ok_or_else(|| i.error("Attempt to format a mode line for a dead buffer"))?,
+        other => return Err(i.wrong_type_mut("bufferp", &other)),
+    };
+    if !i.buffer_live(buffer) {
+        return Err(i.error("Attempt to format a mode line for a dead buffer"));
+    }
+    if args[0].is_nil() || i.noninteractive {
+        return Ok(i.empty_string(false));
+    }
+    let Some(window) = window else {
+        return Ok(i.empty_string(false));
+    };
+    let face = arg(&args, 1);
+    let no_properties = face.integerp();
+    let default_face = i.q("default");
+    let face = if no_properties || i.sym_is(&face, default_face) {
+        Value::Nil
+    } else if i.sym_is(&face, crate::lisp::sym::T) {
+        let active = selected.is_some_and(|selected| Rc::ptr_eq(&selected, &window));
+        Value::Sym(i.q(if active { "mode-line-active" } else { "mode-line-inactive" }))
+    } else {
+        face
+    };
+    with_window(i, &window, |i| {
+        i.set_current_buffer(buffer);
+        let prepared = prepare_value(i, buffer, &args[0], 0, false, &mut false, ModeLineTarget::Lisp)?;
+        super::render::format_lisp_mode_line(i, buffer, &window, &prepared, face, no_properties)
+    })
+}
 
 const FORMATS: [&str; 3] = ["mode-line-format", "header-line-format", "tab-line-format"];
 const CACHE: &str = "remacs--mode-line-formats";
@@ -204,6 +287,12 @@ fn evaluate_with_quit(i: &mut Interp, form: &Value, inhibit_quit: bool) -> Resul
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+enum ModeLineTarget {
+    Lisp,
+    Redisplay,
+}
+
 fn prepare_value(
     i: &mut Interp,
     buffer: usize,
@@ -211,17 +300,24 @@ fn prepare_value(
     depth: usize,
     unsafe_value: bool,
     fill: &mut bool,
+    target: ModeLineTarget,
 ) -> Result<Value, Flow> {
     if depth > 32 || *fill {
         return Ok(Value::Nil);
     }
+    let lisp = matches!(target, ModeLineTarget::Lisp);
+    let variable = match target {
+        ModeLineTarget::Lisp => lisp_mode_line_variable,
+        ModeLineTarget::Redisplay => mode_line_variable,
+    };
     match value {
+        Value::Nil => Ok(Value::Nil),
         Value::Sym(symbol) => {
             let name = i.symbol_name(*symbol);
             let risky = i.q("risky-local-variable");
             let unsafe_value = unsafe_value || !i.get_prop(*symbol, risky).truthy();
             if name == "mode-line-minor-modes" {
-                let values = mode_line_minor_values(i, buffer);
+                let values = mode_line_minor_values(i, buffer, variable);
                 let mut result = Vec::new();
                 for value in values {
                     result.push(prepare_value(
@@ -231,27 +327,48 @@ fn prepare_value(
                         depth + 1,
                         unsafe_value,
                         fill,
+                        target,
                     )?);
                 }
                 return Ok(Value::list(result));
             }
-            let Some(next) = mode_line_variable(i, buffer, &name) else {
+            let Some(next) = variable(i, buffer, &name) else {
                 return Ok(Value::Nil);
             };
             if crate::lisp::eq_values(value, &next) {
                 return Ok(Value::Nil);
             }
-            prepare_value(i, buffer, &next, depth + 1, unsafe_value, fill)
+            if let Value::Str(string) = &next {
+                return Ok(literal_mode_line_string(i, string, !unsafe_value));
+            }
+            prepare_value(i, buffer, &next, depth + 1, unsafe_value, fill, target)
         }
-        Value::Cons(_) => {
-            let Ok(mut parts) = value.list_to_vec() else {
-                return Ok(Value::Nil);
+        Value::Cons(cons) => {
+            if lisp {
+                let bounds = {
+                    let pair = cons.borrow();
+                    pair.car.fixnump().then(|| (pair.car.clone(), pair.cdr.clone()))
+                };
+                if let Some((width, rest)) = bounds {
+                    let body = prepare_value(i, buffer, &rest, depth + 1, unsafe_value, fill, target)?;
+                    return Ok(Value::list(vec![width, body]));
+                }
+            }
+            let (mut parts, dotted) = match value.list_to_vec() {
+                Ok(parts) => (parts, false),
+                Err(crate::lisp::value::ListError::Dotted(_)) if lisp => {
+                    let mut parts = Vec::new();
+                    value.each_car(|part| parts.push(part.clone()));
+                    (parts, true)
+                }
+                Err(_) => return Ok(Value::Nil),
             };
             if parts.is_empty() {
                 return Ok(Value::Nil);
             }
-            if let Value::Sym(head) = parts[0] {
-                match i.symbol_name(head).as_str() {
+            let condition = if let Value::Sym(head) = parts[0] {
+                let name = i.symbol_name(head);
+                match name.as_str() {
                     ":eval" => {
                         if unsafe_value {
                             return Ok(Value::Nil);
@@ -260,42 +377,50 @@ fn prepare_value(
                             return Ok(Value::Nil);
                         };
                         let next = evaluate(i, form)?;
-                        return prepare_value(i, buffer, &next, depth + 1, false, fill);
+                        return prepare_value(i, buffer, &next, depth + 1, false, fill, target);
                     }
                     ":propertize" => {
                         if unsafe_value {
                             return Ok(Value::Nil);
                         }
                         if let Some(body) = parts.get(1).cloned() {
-                            parts[1] = prepare_value(i, buffer, &body, depth + 1, false, fill)?;
+                            parts[1] =
+                                prepare_value(i, buffer, &body, depth + 1, false, fill, target)?;
                         }
                         return Ok(Value::list(parts));
                     }
                     _ => {}
                 }
-                if parts.len() > 1 {
-                    let condition = mode_line_variable(i, buffer, &i.symbol_name(head))
-                        .unwrap_or(Value::Nil)
-                        .truthy();
-                    return match parts.get(if condition { 1 } else { 2 }) {
-                        Some(branch) => {
-                            prepare_value(i, buffer, branch, depth + 1, unsafe_value, fill)
-                        }
-                        None => Ok(Value::Nil),
-                    };
-                }
+                (parts.len() > 1 || lisp)
+                    .then(|| variable(i, buffer, &name).is_some_and(|value| value.truthy()))
+            } else {
+                (lisp && parts[0].is_nil()).then_some(false)
+            };
+            if let Some(condition) = condition {
+                return match parts.get(if condition { 1 } else { 2 }) {
+                    Some(branch) => {
+                        prepare_value(i, buffer, branch, depth + 1, unsafe_value, fill, target)
+                    }
+                    None if lisp && (parts.len() == 1 || dotted) => {
+                        Ok(Value::string("*invalid*"))
+                    }
+                    None => Ok(Value::Nil),
+                };
+            }
+            if lisp && !matches!(&parts[0], Value::Str(_) | Value::Cons(_)) {
+                return Ok(Value::Nil);
             }
             let mut result = Vec::new();
             for (index, part) in parts.iter().enumerate() {
                 result.push(if index == 0 && matches!(part, Value::Int(_)) {
                     part.clone()
                 } else {
-                    prepare_value(i, buffer, part, depth + 1, unsafe_value, fill)?
+                    prepare_value(i, buffer, part, depth + 1, unsafe_value, fill, target)?
                 });
             }
             Ok(Value::list(result))
         }
-        Value::Vec(values) => {
+        Value::Vec(values) if !lisp => {
             let values = values.borrow().clone();
             let mut result = Vec::new();
             for value in values {
@@ -306,15 +431,148 @@ fn prepare_value(
                     depth + 1,
                     unsafe_value,
                     fill,
+                    target,
                 )?);
             }
             Ok(Value::vector(result))
         }
+        Value::Str(string) => prepare_string(i, buffer, string, depth, unsafe_value, fill, target),
+        _ if lisp => Ok(Value::string("*invalid*")),
         _ => {
             let _ = format_mode_line_value(i, buffer, value, &ModeLineContext::default(), 0, fill);
             Ok(value.clone())
         }
     }
+}
+
+fn prepare_string(
+    i: &mut Interp,
+    buffer: usize,
+    string: &crate::lisp::value::StrRef,
+    depth: usize,
+    unsafe_value: bool,
+    fill: &mut bool,
+    target: ModeLineTarget,
+) -> Result<Value, Flow> {
+    let source = Value::Str(string.clone());
+    let redisplay = matches!(target, ModeLineTarget::Redisplay);
+    let (length, expansions) = {
+        let text = string.borrow();
+        let mut characters = text.chars().enumerate().peekable();
+        let mut expansions = Vec::new();
+        while let Some((start, character)) = characters.next() {
+            if character.unicode() != Some('%') {
+                continue;
+            }
+            let mut width = 0i128;
+            while let Some(digit) = characters
+                .peek()
+                .and_then(|(_, character)| character.unicode()?.to_digit(10))
+            {
+                width = (width * 10 + i128::from(digit)).min(i128::from(i32::MAX));
+                characters.next();
+            }
+            if let Some((end, character)) = characters.next()
+                && character.unicode() == Some('M')
+            {
+                expansions.push((start, end + 1, width));
+            }
+        }
+        (text.len(), expansions)
+    };
+    let slice = |i: &mut Interp, start: usize, end: usize| -> Result<Value, Flow> {
+        let slice = crate::lisp::builtins::strfn::f_substring(
+            i,
+            vec![source.clone(), Value::Int(start as i128), Value::Int(end as i128)].into(),
+        )?;
+        if unsafe_value && let Value::Str(string) = &slice {
+            i.clear_str_props(string);
+        }
+        Ok(slice)
+    };
+    if expansions.is_empty() {
+        let prepared = if unsafe_value && i.has_str_props(string) {
+            slice(i, 0, length)?
+        } else {
+            source
+        };
+        if redisplay {
+            let _ = format_mode_line_value(i, buffer, &prepared, &ModeLineContext::default(), 0, fill);
+        }
+        return Ok(prepared);
+    }
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    for (start, end, width) in expansions {
+        if cursor < start {
+            parts.push(slice(i, cursor, start)?);
+        }
+        let global = lisp_mode_line_variable(i, buffer, "global-mode-string").unwrap_or(Value::Nil);
+        let body = prepare_value(i, buffer, &global, depth + 1, unsafe_value, fill, target)?;
+        parts.push(if width > 0 {
+            Value::list(vec![Value::Int(width), body])
+        } else {
+            body
+        });
+        cursor = end;
+        if *fill {
+            return Ok(Value::list(parts));
+        }
+    }
+    if cursor < length {
+        let suffix = slice(i, cursor, length)?;
+        if redisplay {
+            let _ = format_mode_line_value(i, buffer, &suffix, &ModeLineContext::default(), 0, fill);
+        }
+        parts.push(suffix);
+    }
+    Ok(Value::list(parts))
+}
+
+fn literal_mode_line_string(
+    i: &mut Interp,
+    original: &crate::lisp::value::StrRef,
+    preserve_properties: bool,
+) -> Value {
+    let text = original.borrow();
+    let has_percent = text.chars().any(|character| character.unicode() == Some('%'));
+    if !has_percent && (preserve_properties || i.str_props(original).is_empty()) {
+        return Value::Str(original.clone());
+    }
+    // The renderer treats a direct string as a format. Escape percent
+    // characters to retain the literal value captured from a symbol.
+    let mut escaped = crate::lisp::text::EmacsText::new();
+    let mut positions = Vec::with_capacity(text.len() + 1);
+    for character in text.chars() {
+        positions.push(escaped.len());
+        if character.unicode() == Some('%') {
+            escaped.push(character);
+        }
+        escaped.push(character);
+    }
+    positions.push(escaped.len());
+    drop(text);
+    let result = Value::string(escaped);
+    if let Value::Str(string) = &result {
+        if i.is_unibyte_str(original) {
+            i.mark_unibyte(string);
+        } else {
+            i.mark_multibyte(string);
+        }
+        if preserve_properties {
+            let intervals = i
+                .str_props(original)
+                .iter()
+                .filter_map(|(from, to, properties)| {
+                    Some((*positions.get(*from)?, *positions.get(*to)?, properties.clone()))
+                })
+                .collect::<Vec<_>>();
+            if !intervals.is_empty() {
+                i.set_str_props(string, intervals);
+            }
+        }
+    }
+    result
 }
 
 pub(super) fn prepare(i: &mut Interp, windows: &[WindowRef]) -> Result<(), Flow> {
@@ -340,7 +598,7 @@ pub(super) fn prepare(i: &mut Interp, windows: &[WindowRef]) -> Result<(), Flow>
         for name in FORMATS {
             let original = mode_line_variable(i, buffer, name).unwrap_or(Value::Nil);
             let prepared = with_window(i, window, |i| {
-                prepare_value(i, buffer, &original, 0, false, &mut false)
+                prepare_value(i, buffer, &original, 0, false, &mut false, ModeLineTarget::Redisplay)
             })?;
             if window.borrow().dead || frame_of_window(i, window).is_none() {
                 break;

@@ -28,8 +28,10 @@ prunes dead string metadata, updates `gcs-done`/`gc-elapsed`, and runs
 `post-gc-hook`. Ordinary payloads are dropped by reference counting.
 Cons children are drained through a per-thread worklist when a cons reaches
 zero references, so dropping long or deeply nested cons graphs does not recurse
-on the Rust stack. Cycles still follow the Rc allocator's documented retention
-behavior. `value::tests::dropping_deep_cons_nesting_does_not_recurse_on_the_rust_stack`
+on the Rust stack. The active worklist lives on the stack so it can also drain
+Lisp values held by other thread-local caches during teardown. Cycles still
+follow the Rc allocator's documented retention behavior.
+`value::tests::dropping_deep_cons_nesting_does_not_recurse_on_the_rust_stack`
 and `qa_assoc_default_long_cycle` cover the large-spine case.
 `FREE` describes reusable capacity, not cumulative drops: conses, floats,
 and string objects have no free pool; symbol/interval/vector storage can
@@ -270,8 +272,8 @@ observable behavior. `qa_shorthand_characters` covers surrogate, Mule and
 byte8 replacement prefixes in string/buffer/public-intern paths.
 
 CLI `--eval` retains the argument's Lisp string kind, including arguments
-inserted into command-line-args-left and inline `--eval=...` operands. Pass
-the actual string to eval_first_object instead of flattening it to Rust text.
+inserted into command-line-args-left and inline `--eval=...` operands.
+GNU's `command-line-1` passes the Lisp string to `read-from-string`.
 `--funcall` uses the normal native-call interning protocol, so dynamic obarrays,
 symbol shorthands and enabled intern trampolines are observed. Regression:
 `tests/cli_symbol_names.rs`.
@@ -479,9 +481,9 @@ explicit `eval`/source loads/raw lambdas reset that provenance.
 
 `mapbacktrace`, `backtrace-frame--internal`, and signal-time snapshots share
 this representation. Offer fresh signals before their live call/expression
-scope unwinds so handlers can inspect the signaling frame. Host CLI actions
-record their actual `normal-top-level`/`command-line`/`command-line-1` scopes;
-source loads record `load-with-code-conversion`, `--eval` records each `eval`,
+scope unwinds so handlers can inspect the signaling frame. The launcher enters
+`normal-top-level` and `command-line` frames, then invokes the Lisp `command-line-1`.
+Source loads record `load-with-code-conversion`, `--eval` records each `eval`,
 and `-f` directly invokes its function. `--script` runs the real GNU
 `command-line--load-script` callback path. Batch error output prints the
 captured frames, without appending a second fabricated CLI tail. Frame counts
@@ -490,7 +492,14 @@ never satisfy a count mismatch by padding to a constant.
 
 Regression suites: `tests/qa_backtrace_frames.el`, `tests/backtrace_cli.rs`.
 
-CLI `--eval`/`--execute` use `eval_first_form`: read and evaluate one object,
+In a dumped function standing in for GNU native code, a literal `load` or
+`funcall` operator uses the native primitive entry and its installed
+trampoline. The bytecode stack tracks the literal's slot until it is popped
+or replaced. A computed function and a call from ordinary user bytecode use
+the Lisp dispatch path. The CLI regression covers replacing `load` with
+native subr trampolines enabled and disabled.
+
+CLI `--eval`/`--execute` read and evaluate one object,
 ignoring the remaining characters (including another form or invalid trailing
 syntax), as verified against the reference GNU 31.1 executable. Empty,
 comment-only, or malformed first input signals its read error and aborts later
@@ -515,11 +524,11 @@ from the standalone `--` separator. Regressions:
 `tests/cli_argument_queue.rs`, `tests/cli_separator.rs`, nativecomp CLI tests.
 
 CLI `-L`/`--directory` (also `--directory=DIR`) update `load-path` after
-bootstrap, in argument order. `load::CommandLineLoadPath` implements GNU's
-cons splice cursor, including the head reset after a colon-prefixed append;
-retain duplicates and resolve relative directories against the current
+bootstrap, in argument order. The Lisp action loop owns the cons splice cursor,
+including the head reset after a colon-prefixed append.
+Retain duplicates and resolve relative directories against the current
 buffer. Call the real filename normalizer/expander, preserving empty-input
-errors. GUI startup shares the same helper and interleaves directory options
+errors. GUI startup shares the same Lisp function and interleaves directory options
 with file visits. Regressions: `tests/cli_load_path.rs` and the headless GUI
 logic-thread directory test.
 
@@ -527,8 +536,9 @@ logic-thread directory test.
 supported GNU spellings (single-hyphen long aliases and double-hyphen
 `=VALUE`). Keep raw argv tokens and indices intact; normalize only when
 scanning or executing options, never operands or filenames after `--`.
-The startup scans, live Lisp queue, GUI startup, and dump parsing share
-this view. Empty inline values are present operands. Regressions:
+The initial argv scan groups options with their operands before sorting.
+The Lisp action loop completes switches and looks up user handlers.
+Empty inline values are present operands. Regressions:
 `tests/cli_option_forms.rs` and parser unit cases.
 
 Startup `--help`/`-help` prints Remacs usage without Lisp boot when no image
@@ -548,6 +558,8 @@ twin. The format is Remacs-specific, with a version, executable SHA-256
 fingerprint, compressed JSON object graph, payload length/checksum, and an
 incomplete-file marker committed only after writing succeeds. GNU's binary
 `.pdmp` files are not interchangeable with these images.
+On macOS the fingerprint of a Universal executable includes the active
+target triple. Each slice restores images from its own build.
 
 The flat graph stores object ids rather than process pointers. It preserves
 cycles, cons/string/vector/record/float identities, shared lexical frames,

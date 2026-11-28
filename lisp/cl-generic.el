@@ -926,22 +926,24 @@ for all those different tags in the method-cache.")
   ;; `cl--generic-combined-method-memoization' hash-table won't work
   ;; right, because the hashes will change!  It's not terribly serious,
   ;; but reduces the effectiveness of the table.
-  (let ((key (cons generic methods)))
-    (pcase (gethash key cl--generic-combined-method-memoization)
-      (:cl--generic--under-construction
+  (let* ((key (cons generic methods))
+         (cached (gethash key cl--generic-combined-method-memoization)))
+    ;; Startup restores the pcase autoload after interpreting this library.
+    (cond
+      ((eq cached :cl--generic--under-construction)
        ;; Fallback to the standard method combination.
        ;; Remacs: cl-generic.el is interpreted during bootstrap; avoid
        ;; autoloading gv just to expand this cache update.
        (puthash key (cl--generic-standard-method-combination generic methods)
                 cl--generic-combined-method-memoization))
-      ('nil
+      ((null cached)
        (puthash key :cl--generic--under-construction
                 cl--generic-combined-method-memoization)
        (let ((f nil))
          (unwind-protect
              (setq f (cl-generic-combine-methods generic methods))
            (puthash key f cl--generic-combined-method-memoization))))
-      (f f))))
+      (t cached))))
 
 (oclosure-define cl--generic-nnm
   "Special type for `call-next-method's that just call `no-next-method'.")
@@ -950,17 +952,18 @@ for all those different tags in the method-cache.")
   "Return a function that calls METHOD.
 FUN is the function that should be called when METHOD calls
 `call-next-method'."
-  (let ((met-fun (cl--generic-method-function method)))
-    (pcase (cl--generic-method-call-con method)
-      ('nil met-fun)
-      ('curried
+  (let ((met-fun (cl--generic-method-function method))
+        (calling-convention (cl--generic-method-call-con method)))
+    (cond
+      ((null calling-convention) met-fun)
+      ((eq calling-convention 'curried)
        (funcall met-fun (or fun
                             (oclosure-lambda (cl--generic-nnm) (&rest args)
                               (apply #'cl-no-next-method generic method
                                      args)))))
       ;; FIXME: backward compatibility with old convention for `.elc' files
       ;; compiled before the `curried' convention.
-      (_
+      (t
        (lambda (&rest args)
          (apply met-fun
                 (if fun
@@ -987,7 +990,10 @@ FUN is the function that should be called when METHOD calls
         (unless (member qualifiers '(() (:after) (:before) (:around)))
           (error "Unsupported qualifiers in function %S: %S"
                  (cl--generic-name generic) qualifiers))
-        (push method (alist-get (car qualifiers) mets-by-qual))))
+        (let ((bucket (assq (car qualifiers) mets-by-qual)))
+          (if bucket
+              (setcdr bucket (cons method (cdr bucket)))
+            (push (list (car qualifiers) method) mets-by-qual)))))
     (cond
      ((null mets-by-qual)
       (lambda (&rest args)

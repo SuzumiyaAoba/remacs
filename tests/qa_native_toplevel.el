@@ -34,7 +34,7 @@
       (qa (list qa186-loaded (fboundp 'qa186-file-function)
                 (featurep 'qa186-file-feature)) '(nil nil nil))
       (setq qa186-loaded nil)
-      (native-elisp-load qa186-output)
+      (qa (eq (native-elisp-load qa186-output) (symbol-function 'qa186-file-function)) t)
       (qa (list qa186-loaded (featurep 'qa186-file-feature)
                 (qa186-file-function)) '(42 t 7))
       (qa (native-comp-function-p (symbol-function 'qa186-file-function)) t)
@@ -64,7 +64,7 @@
             (qa186-compile "initializers"
              "(setq qa186-counter (1+ qa186-counter))\n(setq qa186-data '(alpha [1 \"日本語\\ntext\"] (a . b)))\n(let ((x 7)) (setq qa186-closure (lambda () (setq x (1+ x)))))\n"))
       (qa qa186-counter 0)
-      (native-elisp-load qa186-output)
+      (qa (native-elisp-load qa186-output) nil)
       (qa qa186-counter 1)
       (qa qa186-data '(alpha [1 "日本語\ntext"] (a . b)))
       (qa (list (funcall qa186-closure) (funcall qa186-closure)) '(8 9))
@@ -175,10 +175,17 @@
       (setq qa186-output
             (qa186-compile "outer"
              "(defun qa186-outer-before () 37)\n(native-elisp-load qa186-inner)\n(defun qa186-outer-after () 41)\n"))
-      (native-elisp-load qa186-output)
+      (qa (eq (native-elisp-load qa186-output) (symbol-function 'qa186-outer-after)) t)
       (qa (list (qa186-outer-before) (qa186-inner-function) (qa186-outer-after)) '(37 31 41))
       (qa (equal (native-comp-unit-file (subr-native-comp-unit (symbol-function 'qa186-outer-before))) qa186-output) t)
       (qa (equal (native-comp-unit-file (subr-native-comp-unit (symbol-function 'qa186-outer-after))) qa186-output) t)
-      (qa (equal (native-comp-unit-file (subr-native-comp-unit (symbol-function 'qa186-inner-function))) qa186-inner) t))
+      (qa (equal (native-comp-unit-file (subr-native-comp-unit (symbol-function 'qa186-inner-function))) qa186-inner) t)
+
+      (let ((native-comp-speed -1))
+        (setq qa186-output
+              (qa186-compile "whole-file-bytecode" "(defun qa186-bytecode-default () 43)\n")))
+      (qa (equal (native-comp-unit-file (native-elisp-load qa186-output)) qa186-output) t)
+      (qa (list (byte-code-function-p (symbol-function 'qa186-bytecode-default))
+                (qa186-bytecode-default)) '(t 43)))
   (delete-directory qa186-directory t))
 (princ (qa--done)) (terpri)

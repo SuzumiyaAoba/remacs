@@ -42,7 +42,7 @@ impl Interp {
     /// and symbols whose function cell holds a non-macro definition.
     pub fn function_p(&self, v: &Value) -> bool {
         match v {
-            Value::Subr(_) | Value::Lambda(_) => true,
+            Value::Subr(_) | Value::Lambda(_) | Value::ModuleFunction(_) => true,
             Value::Cons(c) => c
                 .try_borrow()
                 .is_ok_and(|cell| self.sym_is(&cell.car, sym::LAMBDA)),
@@ -67,13 +67,13 @@ impl Interp {
                         .and_then(|x| crate::lisp::special::special_form(x))
                         .is_none(),
                     Value::Lambda(l) => !l.is_macro,
+                    Value::ModuleFunction(_) => true,
                     Value::Cons(c) => c
                         .try_borrow()
                         .is_ok_and(|cell| self.sym_is(&cell.car, sym::LAMBDA)),
                     _ => false,
                 }
             }
-            _ => false,
         }
     }
 
@@ -387,6 +387,12 @@ impl Interp {
             self.record_function_history(id)?;
         }
         self.name_compiled_lambda(id, &def);
+        let setter = self.q("defalias-fset-function");
+        let setter = self.get_prop(id, setter);
+        if setter.truthy() {
+            self.apply(&setter, vec![reported_symbol.clone(), def])?;
+            return Ok(());
+        }
         if self.advice_bases.iter().any(|(s, _)| *s == id) {
             if let Some(pos) = self.advice_bases.iter().position(|(s, _)| *s == id) {
                 self.advice_bases[pos].1 = def;

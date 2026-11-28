@@ -4856,6 +4856,7 @@ name = "remacs-cli"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "libc",
  "remacs-runtime",
 ]
 
@@ -4873,6 +4874,7 @@ dependencies = [
  "remacs-cli",
  "remacs-runtime",
  "smol",
+ "ttf-parser 0.25.1",
  "unicode-width",
  "windows-registry 0.5.3",
  "xcb",
@@ -4912,6 +4914,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-language",
  "unicode-bidi",
+ "unicode-bidi-mirroring 0.4.0",
  "unicode-width",
  "unicode_names2",
 ]

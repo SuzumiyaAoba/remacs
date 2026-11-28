@@ -560,7 +560,7 @@ fn long_display_replacement_wraps_across_continuation_rows() {
     let grid = render_grid(&i, 8, 6);
     for row in 0..4 {
         assert!(
-            grid.rows[row].starts_with("yyyyyyyy"),
+            grid.rows[row].starts_with("yyyyyyy\\"),
             "display replacement continuation row {row}: {:?}",
             grid.rows[row]
         );
@@ -582,8 +582,92 @@ fn horizontal_scroll_with_truncate_lines_nil_disables_wrapping() {
 
     let grid = render_grid(&i, 10, 4);
     assert_eq!(window.borrow().hscroll, 23);
-    assert_eq!(grid.rows[0], "3456789012");
+    assert_eq!(grid.rows[0], "$45678901$");
     assert!(grid.rows[1].trim().is_empty());
+
+    i.eval_str("(goto-char (point-max)) (insert \"\\n\\n\") (goto-char (point-min))")
+        .unwrap();
+    let grid = render_grid(&i, 10, 5);
+    assert_eq!(grid.rows[1].trim_end(), "$");
+}
+
+#[test]
+fn terminal_split_reserves_distinct_border_and_wrap_columns() {
+    let mut i = interp_with_frame("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    i.eval_str(
+        r#"(progn
+          (setq-local truncate-lines nil truncate-partial-width-windows nil)
+          (let ((right (split-window (selected-window) nil 'right))
+                (buffer (get-buffer-create " *right-side*")))
+            (with-current-buffer buffer (insert "R"))
+            (set-window-buffer right buffer)))"#,
+    )
+    .unwrap();
+
+    let grid = render_grid(&i, 20, 6);
+    assert!(grid.rows[0].starts_with("ABCDEFGH\\|R"), "{:?}", grid.rows[0]);
+}
+
+#[test]
+fn terminal_frame_resize_retains_logical_geometry_until_physical_resize() {
+    let mut i = interp_with_frame("");
+    crate::editor::initialize_local_terminal_frame(&mut i, 16, 12);
+    i.eval_str("(set-frame-size nil 13 7) (set-frame-width nil 10 t)")
+        .unwrap();
+
+    let frame = i.selected_frame.as_ref().unwrap().clone();
+    crate::editor::tty_layout::sync_physical_size(&frame, (16, 12));
+    let sizes = "(list (frame-width) (frame-height) (frame-total-lines)
+                       (window-total-width (frame-root-window))
+                       (window-total-height (frame-root-window))
+                       (window-total-width (minibuffer-window))
+                       (display-pixel-width) (tty-display-pixel-height))";
+    let current = i.eval_str(sizes).unwrap();
+    assert_eq!(i.prin1_to_string(&current), "(10 7 8 10 6 10 13 8)");
+
+    crate::editor::tty_layout::sync_physical_size(&frame, (24, 16));
+    let current = i.eval_str(sizes).unwrap();
+    assert_eq!(i.prin1_to_string(&current), "(24 15 16 24 14 24 24 16)");
+}
+
+#[test]
+fn terminal_bidi_reorders_wrapped_rows_and_prefixes() {
+    let mut i = interp_with_frame("ABCDEF אבגדה xy 123 uvw זחטיכ tail\nEND");
+    i.eval_str(
+        "(setq-local bidi-paragraph-direction 'right-to-left\n\
+                     truncate-lines nil truncate-partial-width-windows nil wrap-prefix \">>\")",
+    )
+    .unwrap();
+
+    let grid = render_grid(&i, 16, 8);
+    assert_eq!(&grid.rows[..4], [
+        "/vw הדגבא ABCDEF",
+        "/יטחז xy 123 u<<",
+        "        tail כ<<",
+        "             END",
+    ]);
+}
+
+#[test]
+fn terminal_bidi_motion_counts_truncated_boundaries() {
+    for (direction, next, last_start, expected) in [
+        ("right-to-left", "NEXT", 26, "((0 1) (1 24) (0 1) (0 16) (-1 21))"),
+        ("left-to-right", "אבג", 25, "((0 1) (1 23) (0 1) (0 4) (-1 21))"),
+    ] {
+        let mut i = interp_with_frame(&format!("abcdefghijklmnopqrs\n{next}\nlast"));
+        crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+        let result = i.eval_str(&format!(
+            r#"(progn
+                 (setq-local bidi-paragraph-direction '{direction} truncate-lines t)
+                 (set-window-hscroll nil 3)
+                 (mapcar (lambda (target)
+                           (goto-char (car target))
+                           (list (vertical-motion (cdr target)) (point)))
+                         '((21 . 0) (21 . 1) (22 . -1) (22 0 . -1) ({last_start} . -1))))"#,
+        ))
+        .unwrap();
+        assert_eq!(i.prin1_to_string(&result), expected, "{direction}");
+    }
 }
 
 #[test]
@@ -699,16 +783,17 @@ fn wrapped_continuations_render_string_and_space_wrap_prefixes() {
         .unwrap()
         .borrow_mut()
         .insert(&"0123456789".repeat(10));
+    i.eval_str("(goto-char (point-min))").unwrap();
 
     let string_prefix = render_grid(&i, 8, 6);
-    assert_eq!(string_prefix.rows[0], "01234567");
-    assert_eq!(string_prefix.rows[1], "  890123");
+    assert_eq!(string_prefix.rows[0], "0123456\\");
+    assert_eq!(string_prefix.rows[1], "  78901\\");
 
     i.eval_str("(setq-local wrap-prefix '(space :width 2))")
         .unwrap();
     let display_prefix = render_grid(&i, 8, 6);
-    assert_eq!(display_prefix.rows[0], "01234567");
-    assert_eq!(display_prefix.rows[1], "  890123");
+    assert_eq!(display_prefix.rows[0], "0123456\\");
+    assert_eq!(display_prefix.rows[1], "  78901\\");
 }
 
 #[test]
@@ -720,19 +805,20 @@ fn visual_line_mode_wraps_at_word_boundaries() {
         .unwrap()
         .borrow_mut()
         .insert("one two three four five");
+    i.eval_str("(goto-char (point-min))").unwrap();
 
     let grid = render_grid(&i, 10, 6);
     assert_eq!(grid.rows[0].trim_end(), "one two");
-    assert_eq!(grid.rows[1].trim(), "three four");
-    assert_eq!(grid.rows[2].trim(), "five");
+    assert_eq!(grid.rows[1].trim(), "three");
+    assert_eq!(grid.rows[2].trim(), "four five");
 }
 
 #[test]
 fn visual_line_numbers_count_continuation_rows_only_in_visual_mode() {
     let mut i = interp_with_frame("");
     i.eval_str(
-        "(setq-local truncate-lines nil\
-                     display-line-numbers 'visual\
+        "(setq-local truncate-lines nil
+                     display-line-numbers 'visual
                      display-line-numbers-width 2)",
     )
     .unwrap();
@@ -740,18 +826,19 @@ fn visual_line_numbers_count_continuation_rows_only_in_visual_mode() {
         .unwrap()
         .borrow_mut()
         .insert(&"x".repeat(200));
+    i.eval_str("(goto-char (point-min))").unwrap();
 
     let visual = render_grid(&i, 20, 6);
-    assert_eq!(visual.rows[0].chars().take(3).collect::<String>(), " 1 ");
-    assert_eq!(visual.rows[1].chars().take(3).collect::<String>(), " 1 ");
-    assert_eq!(visual.rows[2].chars().take(3).collect::<String>(), " 2 ");
+    assert_eq!(visual.rows[0].chars().take(4).collect::<String>(), "  1 ");
+    assert_eq!(visual.rows[1].chars().take(4).collect::<String>(), "  1 ");
+    assert_eq!(visual.rows[2].chars().take(4).collect::<String>(), "  2 ");
 
     i.eval_str("(setq-local display-line-numbers t)").unwrap();
     let window = i.selected_frame.as_ref().unwrap().borrow().selected.clone();
-    window.borrow_mut().start = 17;
-    i.current_buffer_ref().unwrap().borrow_mut().set_point(17);
+    window.borrow_mut().start = 15;
+    i.current_buffer_ref().unwrap().borrow_mut().set_point(15);
     let absolute = render_grid(&i, 20, 6);
-    assert_eq!(absolute.rows[0].chars().take(3).collect::<String>(), "   ");
+    assert_eq!(absolute.rows[0].chars().take(4).collect::<String>(), "    ");
 }
 
 #[test]
@@ -814,8 +901,102 @@ fn vertical_motion_moves_through_wrapped_visual_rows() {
         .borrow_mut()
         .insert(&"x".repeat(200));
 
+    i.eval_str("(goto-char (point-min))").unwrap();
     i.eval_str("(vertical-motion 1)").unwrap();
-    assert_eq!(point(&i), 80);
+    assert_eq!(point(&i), 79);
+}
+
+#[test]
+fn terminal_vertical_motion_uses_the_supplied_current_column() {
+    let mut i = interp_with_frame("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\nshort\nEND");
+    crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+    let result = i.eval_str(
+        r#"(progn
+             (setq-local truncate-lines nil truncate-partial-width-windows nil)
+             (list (progn (goto-char 1) (list (vertical-motion 1 nil 2) (point)))
+                   (progn (goto-char 4) (list (vertical-motion '(5 . 0) nil 0) (point)))
+                   (progn (goto-char 1) (list (vertical-motion 1 nil 15) (point)))
+                   (progn (goto-char 1) (list (vertical-motion 1 nil -5) (point)))
+                   (progn (goto-char 4) (list (vertical-motion 0 nil -2) (point)))
+                   (progn (set-window-hscroll nil 3)
+                          (goto-char 4)
+                          (list (vertical-motion '(0 . 0) nil 0) (point)))
+                   (progn (goto-char 1)
+                          (list (vertical-motion '(20 . 0) nil 0) (point)))))"#,
+    )
+    .unwrap();
+    assert_eq!(i.prin1_to_string(&result), "((1 14) (0 9) (1 16) (1 20) (0 4) (0 7) (0 19))");
+}
+
+#[test]
+fn terminal_bidirectional_motion_starts_at_the_supplied_column() {
+    let mut i = interp_with_frame("ABCDEFGHIJKLMNO אבגדה xyz uvw זחטיכ tail\nEND");
+    crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+    let result = i.eval_str(
+        r#"(progn
+             (setq-local bidi-paragraph-direction 'right-to-left
+                         truncate-lines nil truncate-partial-width-windows nil)
+             (list (progn (goto-char 1) (list (vertical-motion 1 nil 2) (point)))
+                   (progn (goto-char 1) (list (vertical-motion '(10 . 0) nil 5) (point)))
+                   (progn (goto-char 1) (list (vertical-motion 1 nil 1.25) (point)))
+                   (progn (goto-char 4) (list (vertical-motion '(0 . 0) nil 0) (point)))))"#,
+    )
+    .unwrap();
+    assert_eq!(i.prin1_to_string(&result), "((1 2) (0 10) (1 30) (0 4))");
+}
+
+#[test]
+fn terminal_motion_preserves_tabs_that_cross_a_visual_row() {
+    let mut i = interp_with_frame("ABCDEFG\tHIJKLMN XYZ abcdefghij 123456789\nEND");
+    crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+    let result = i.eval_str(
+        r#"(progn
+             (setq-local truncate-lines nil truncate-partial-width-windows nil)
+             (mapcar (lambda (reorder)
+                       (setq-local bidi-display-reordering reorder)
+                       (list (progn (goto-char 1) (list (vertical-motion '(3 . 1) nil 2) (point)))
+                             (progn (goto-char 8) (list (vertical-motion 1 nil 10) (point)))))
+                     '(t nil)))"#,
+    )
+    .unwrap();
+    assert_eq!(i.prin1_to_string(&result), "(((1 11) (1 23)) ((1 11) (1 23)))");
+}
+
+#[test]
+fn terminal_hinted_word_motion_wraps_at_the_last_separator() {
+    let mut i = interp_with_frame("ABCDEFG HIJKLM NOPQRST UVWXYZ abcdefghi jklm\nEND");
+    crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+    let result = i.eval_str(
+        r#"(progn
+             (setq-local word-wrap t wrap-prefix ">>"
+                         truncate-lines nil truncate-partial-width-windows nil)
+             (list (progn (goto-char 8) (list (vertical-motion '(10 . 0) nil 0) (point)))
+                   (progn (goto-char 8) (list (vertical-motion 1 nil 0) (point)))))"#,
+    )
+    .unwrap();
+    assert_eq!(i.prin1_to_string(&result), "((0 15) (1 16))");
+}
+
+#[test]
+fn vertical_motion_wraps_the_current_buffer_in_another_windows_geometry() {
+    let mut i = interp_with_frame("shown");
+    crate::editor::reflow_frame_windows(i.selected_frame.as_ref().unwrap(), 16, 25);
+    let result = i.eval_str(
+        r#"(let ((window (selected-window))
+                 (shown (current-buffer))
+                 (hidden (get-buffer-create " *motion-test*")))
+             (with-current-buffer hidden
+               (setq-local truncate-lines nil truncate-partial-width-windows nil
+                           wrap-prefix ">>")
+               (insert "ABCDEFGHIJKLMNOabcdefghijklmnopqrstuv\nEND")
+               (goto-char (point-min))
+               (list (save-excursion (list (vertical-motion 2 window) (point)))
+                     (list (vertical-motion '(3 . 1) window) (point))
+                     (eq (current-buffer) hidden)
+                     (eq (window-buffer window) shown))))"#,
+    )
+    .unwrap();
+    assert_eq!(i.prin1_to_string(&result), "((2 29) (1 17) t t)");
 }
 
 #[test]
@@ -1081,6 +1262,8 @@ fn isearch_lazy_count_formats_prefix_suffix_and_binds_counts() {
 fn isearch_lazy_highlight_uses_configured_match_limit() {
     let text = vec!["x ".repeat(10); 21].join("\n");
     let mut i = interp_with_frame(&text);
+    i.eval_str("(setq lazy-highlight-initial-delay 0 lazy-highlight-interval 0 lazy-highlight-max-at-a-time nil)")
+        .unwrap();
     let mut st = Isearch::new(&mut i, false, false);
     st.step(&mut i, 'x' as i128);
     st.refresh_overlays(&mut i);
@@ -1295,6 +1478,7 @@ fn mouse_click_moves_point_to_hit_tested_position() {
     dispatch_test_mouse(
         &mut i,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 1,
             modifiers: 0,
@@ -1315,6 +1499,7 @@ fn double_and_triple_mouse_clicks_select_word_and_line() {
     dispatch_test_mouse(
         &mut double,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 2,
             modifiers: 0,
@@ -1335,6 +1520,7 @@ fn double_and_triple_mouse_clicks_select_word_and_line() {
     dispatch_test_mouse(
         &mut triple,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 3,
             modifiers: 0,
@@ -1359,6 +1545,7 @@ fn double_and_triple_mouse_clicks_select_word_and_line() {
     dispatch_test_mouse(
         &mut drag,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 1,
             modifiers: 0,
@@ -1395,6 +1582,7 @@ fn mouse_1_link_click_translates_to_mouse_2_at_the_same_position() {
     dispatch_mouse_down(
         &mut i,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 1,
             modifiers: 0,
@@ -1408,6 +1596,7 @@ fn mouse_1_link_click_translates_to_mouse_2_at_the_same_position() {
     dispatch_test_mouse(
         &mut i,
         MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 1,
             modifiers: 0,
@@ -1649,13 +1838,31 @@ fn isearch_cs_repeats_and_del_unwinds() {
     let mut i = isearch_interp("aa aa\n");
     let mut st = Isearch::new(&mut i, false, false);
     st.step(&mut i, 'a' as i128);
-    let first = point(&i);
-    st.step(&mut i, 19); // C-s → next match
-    assert!(point(&i) > first);
-    st.step(&mut i, 19); // no third match → failing
+    assert_eq!(point(&i), 1);
+    for end in [2, 4, 5] {
+        st.step(&mut i, 19);
+        assert_eq!(point(&i), end);
+        assert!(!st.failing);
+    }
+    st.step(&mut i, 19);
     assert!(st.failing);
-    st.step(&mut i, 127); // DEL unwinds
-    assert_eq!(point(&i), first);
+    for end in [5, 4, 2, 1] {
+        st.step(&mut i, 127);
+        assert_eq!(point(&i), end);
+        assert!(!st.failing);
+    }
+}
+
+#[test]
+fn isearch_repeat_advances_after_an_empty_match() {
+    let mut i = isearch_interp("x\ny");
+    let mut st = Isearch::new(&mut i, false, true);
+    st.step(&mut i, '^' as i128);
+    assert_eq!(point(&i), 0);
+    st.step(&mut i, 19);
+    assert_eq!(point(&i), 2);
+    st.step(&mut i, 19);
+    assert!(st.failing);
 }
 
 #[test]
@@ -1777,9 +1984,10 @@ fn isearch_other_key_redispatches() {
     let mut i = isearch_interp("text\n");
     let mut st = Isearch::new(&mut i, false, false);
     st.step(&mut i, 'x' as i128);
-    match st.step(&mut i, 24) {
-        IsearchAction::ReDispatch(k) => assert_eq!(k, 24),
-        _ => panic!("C-x should re-dispatch"),
+    assert!(matches!(st.step(&mut i, 24), IsearchAction::Continue));
+    match st.step(&mut i, 19) {
+        IsearchAction::ReDispatch(keys) => assert_eq!(keys, [24, 19]),
+        _ => panic!("C-x C-s should re-dispatch as a complete sequence"),
     }
 }
 
@@ -2123,6 +2331,25 @@ fn isearch_loop_end_to_end() {
     isearch_loop(&term, &mut i, false, false).unwrap();
     let b = i.current_buffer_ref().unwrap();
     assert_eq!(b.borrow().point(), 4); // after the first "y" match
+
+    let stored = i
+        .eval_str(
+            r#"(let ((entry (car search-ring)))
+                 (and (equal entry "y")
+                      (eq (get-text-property 0 'isearch-case-fold-search entry) t)
+                      (plist-member (text-properties-at 0 entry) 'isearch-regexp-function)))"#,
+        )
+        .unwrap();
+    assert!(stored.truthy());
+
+    i.eval_str("(progn (goto-char (point-max)) (setq case-fold-search nil isearch-last-case-fold-search nil))")
+        .unwrap();
+    for key in [CHAR_META | 'p' as i128, 13] {
+        term.borrow_mut().unread(key);
+    }
+    term.borrow_mut().pending.reverse();
+    isearch_loop(&term, &mut i, false, false).unwrap();
+    assert!(i.eval_str("(eq isearch-last-case-fold-search t)").unwrap().truthy());
 }
 
 #[test]
@@ -2299,6 +2526,7 @@ fn mouse_click_in_shared_buffer_targets_the_clicked_window() {
             dispatch_test_mouse(
                 &mut i,
                 MouseInput {
+                    dragged: false,
                     button: MouseButton::Left,
                     click_count: 1,
                     modifiers: 0,

@@ -700,6 +700,31 @@ impl SharedText {
         self.inner.borrow().char_at(i)
     }
 
+    pub(super) fn byte_offset(&self, position: usize) -> usize {
+        let buffer = self.inner.borrow();
+        let position = position.min(buffer.len());
+        if !buffer.multibyte {
+            return position;
+        }
+        (0..position).map(|index| storage_bytes(buffer.char_at(index), true)).sum()
+    }
+
+    pub(super) fn char_at_byte(&self, mut byte: usize) -> Option<(usize, EmacsChar, usize)> {
+        let buffer = self.inner.borrow();
+        if !buffer.multibyte {
+            return (byte < buffer.len()).then(|| (byte, buffer.char_at(byte), 0));
+        }
+        for index in 0..buffer.len() {
+            let character = buffer.char_at(index);
+            let width = storage_bytes(character, true);
+            if byte < width {
+                return Some((index, character, byte));
+            }
+            byte -= width;
+        }
+        None
+    }
+
     /// The logical text as one contiguous slice (see `GapBuffer::as_slice`).
     /// Returns a mapped mutable borrow; do not touch this `SharedText`
     /// again while the result is alive.

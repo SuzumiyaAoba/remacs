@@ -62,6 +62,11 @@ fn explicit_titles_override_formats_and_clearing_them_restores_formatting() {
     i.eval_str(r#"(set-frame-parameter qa-pinned-a 'name "Friendly name")"#)
         .unwrap();
     check(&i, [&a, &b], ["Pinned A", "Pinned %b %%e 名"]);
+    i.eval_str("(set-frame-parameter qa-pinned-a 'title nil)")
+        .unwrap();
+    check(&i, [&a, &b], ["Friendly name", "Pinned %b %%e 名"]);
+    i.eval_str(r#"(set-frame-parameter qa-pinned-a 'title "Pinned A")"#)
+        .unwrap();
     i.eval_str("(set-frame-parameter qa-pinned-a 'name nil)")
         .unwrap();
     i.eval_str(r#"(set-frame-parameter qa-pinned-a 'title "")"#)

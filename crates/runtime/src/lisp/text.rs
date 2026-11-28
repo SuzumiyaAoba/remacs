@@ -1148,9 +1148,3 @@ impl<const N: usize> TextPattern for [char; N] {
         self.iter().copied().map(EmacsChar::from).collect()
     }
 }
-
-impl EmacsStr {
-    pub(crate) fn as_ptr(&self) -> *const EmacsChar {
-        self.0.as_ptr()
-    }
-}

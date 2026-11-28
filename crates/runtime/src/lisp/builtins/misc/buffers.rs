@@ -32,8 +32,18 @@ pub(super) fn f_newline_cache_check(i: &mut Interp, a: crate::lisp::Argv) -> Eva
 }
 
 pub(super) fn f_get_truename_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: nil for any arg (truename cache unused in batch).
-    let _ = (i, &a[0]);
+    let slot = i.q("buffer-file-truename");
+    for id in i.buffers.list() {
+        let Some(buffer) = i.buffers.get(id) else { continue };
+        let name = buffer.borrow().locals.get(&slot).cloned();
+        if let Some(name @ Value::Str(_)) = name
+            && crate::lisp::builtins::call_canonical_builtin(
+                i, "string-equal", vec![name, a[0].clone()],
+            )?.truthy()
+        {
+            return Ok(Value::Buffer(buffer));
+        }
+    }
     Ok(Value::Nil)
 }
 
@@ -79,6 +89,13 @@ pub(super) fn f_buffer_text_pixel_size(i: &mut Interp, a: crate::lisp::Argv) -> 
         }
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
+    if let Some(buffer) = &buf
+        && let Some((width, height)) = crate::frontend::graphical_buffer_pixel_size(
+            i, &w, buffer, &arg(&a, 2), &arg(&a, 3),
+        )?
+    {
+        return Ok(Value::cons(Value::Int(width), Value::Int(height as i128)));
+    }
     // GNU window_text_pixel_size on the batch tty (a column and a line
     // are one pixel each): an X-LIMIT fixnum in [0, INT_MAX] wraps
     // screen lines at that column, any other non-nil X-LIMIT means no

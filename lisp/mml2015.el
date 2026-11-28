@@ -166,7 +166,7 @@ If set, it overrides the setting of `mml2015-sign-with-sender'."
       (goto-char (point-min))
       (while (re-search-forward "^- " nil t)
         (replace-match "" t t)
-        (forward-line 1))))
+        (forward-line 1)))))
 
 ;;; mailcrypt wrapper
 

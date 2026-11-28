@@ -178,6 +178,7 @@ fn split_window_hit_test_maps_to_the_nonselected_buffer_and_window_inner() {
         timestamp: 0,
     };
     let mouse = MouseInput {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,
@@ -285,6 +286,7 @@ fn same_buffer_hit_test_identifies_the_selected_split_window() {
     let frontend = DropFrontend {
         events: VecDeque::from([
             InputEvent::Mouse(MouseInput {
+                dragged: false,
                 button: MouseButton::Left,
                 click_count: 1,
                 modifiers: 0,

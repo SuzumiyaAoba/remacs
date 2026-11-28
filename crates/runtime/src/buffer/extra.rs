@@ -8,6 +8,7 @@ use crate::lisp::error::{EvalResult, Flow};
 use crate::lisp::obarray::sym;
 use crate::lisp::text::{EmacsChar, EmacsStr, EmacsText};
 use crate::lisp::value::{Subr, Value};
+use num_traits::ToPrimitive;
 use unicode_bidi::{BidiInfo, Level};
 
 pub(crate) static SUBRS: &[Subr] = &[
@@ -652,7 +653,6 @@ fn f_combine_after_change_execute(i: &mut Interp, _a: crate::lisp::Argv) -> Eval
 /// `translate-region-internal': TABLE is a string or a char-table of
 /// `translation-table' purpose; returns the number of chars changed.
 fn f_translate_region_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    check_writable(i)?;
     // GNU: `translate-region-internal' runs `validate_region' (swap
     // reversed pair, signal args-out-of-range out of bounds).
     let (begv, zv) = {
@@ -904,10 +904,10 @@ fn skip_while(i: &mut Interp, fwd: bool, f: impl Fn(EmacsChar) -> bool) {
 }
 
 fn is_blank(c: EmacsChar) -> bool {
-    (c == ' ' || c == '\t')
+    c == ' ' || c == '\t'
 }
 fn not_blank_nl(c: EmacsChar) -> bool {
-    (c != ' ' && c != '\t' && c != '\n')
+    c != ' ' && c != '\t' && c != '\n'
 }
 
 /// Run `f` with the current buffer narrowed to [s,e) and point at `s`,
@@ -2457,16 +2457,7 @@ fn f_subst_char_in_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 continue;
             }
             if !no_undo {
-                let properties = b.borrow().text.props.borrow().slice(pos, pos + 1);
-                let undo = b.borrow_mut().record_change(pos, &fc.to_string(), 1);
-                if let Some(undo) = undo {
-                    i.set_str_props(&undo, properties);
-                    if multibyte {
-                        i.mark_multibyte(&undo);
-                    } else {
-                        i.mark_unibyte(&undo);
-                    }
-                }
+                record_char_change(i, &mut b.borrow_mut(), pos, fc, multibyte);
             }
             b.borrow().text.set_char_at(pos, tc);
             changed.get_or_insert(pos);
@@ -2489,183 +2480,200 @@ fn f_subst_char_in_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// GNU `check_translation': VAL is an alist (([FROM-CHAR ...] . TO)
 /// ...) — find the entry whose FROM sequence matches the text at
 /// POS, returning (FROM-LEN . TO).
-fn check_translation(chars: &[EmacsChar], pos: usize, val: &Value) -> Option<(usize, Value)> {
-    let mut cur = val.clone();
-    while let Value::Cons(c) = cur {
-        let (elt, next) = {
-            let b = c.borrow();
-            (b.car.clone(), b.cdr.clone())
+fn check_translation(
+    chars: &[EmacsChar],
+    mut entries: Value,
+    multibyte: bool,
+) -> Option<(usize, Value)> {
+    while let Value::Cons(cell) = entries {
+        let (entry, tail) = {
+            let cell = cell.borrow();
+            (cell.car.clone(), cell.cdr.clone())
         };
-        cur = next;
-        let (from, to) = match &elt {
-            Value::Cons(e) => {
-                let b = e.borrow();
-                (b.car.clone(), b.cdr.clone())
-            }
-            _ => continue,
-        };
-        let seq = match &from {
-            Value::Vec(v) => v.borrow().clone(),
-            _ => continue,
-        };
-        if seq.len() > chars.len() - pos {
+        entries = tail;
+        let Value::Cons(entry) = entry else { continue };
+        let entry = entry.borrow();
+        let Value::Vec(from) = &entry.car else {
             continue;
-        }
-        let matches = seq.iter().enumerate().all(|(k, v)| {
-            matches!(v, Value::Int(n) if crate::lisp::value::lisp_char(*n as u32) == Some(chars[pos + k]))
-        });
-        if matches {
-            return Some((seq.len(), to));
+        };
+        let from = from.borrow();
+        if !from.is_empty()
+            && from.len() <= chars.len()
+            && from.iter().zip(chars).all(|(expected, ch)| {
+                let code = if multibyte {
+                    ch.code()
+                } else {
+                    u32::from(ch.code() as u8)
+                };
+                matches!(expected, Value::Int(n) if *n == i128::from(code))
+            })
+        {
+            return Some((from.len(), entry.cdr.clone()));
         }
     }
     None
 }
 
-/// Core of GNU `translate-region-internal': map chars in S..E
-/// through TABLE (a string or a `translation-table' char-table),
-/// returning the number of characters changed.
-fn translate_region_core(i: &mut Interp, s: usize, e: usize, table: &Value) -> Result<i128, Flow> {
-    // TABLE: string of 256 chars mapping byte->char, or char-table
-    // with `translation-table' purpose (GNU signals otherwise).
-    let strtab: Option<Vec<EmacsChar>> = match table {
-        Value::Str(t) => Some(t.borrow().chars().collect()),
-        _ => None,
-    };
-    if strtab.is_none() {
-        let is_tt = crate::lisp::builtins::misc::is_char_table(i, table)
-            && matches!(table, Value::Record(r)
-                if matches!(r.borrow().get(1), Some(Value::Sym(s)) if i.symbol_name(*s) == "translation-table"));
-        if !is_tt {
-            return Err(i.error("Not a translation table"));
-        }
-    }
-    let b = cur(i);
-    let bb = b.borrow_mut();
-    let region: Vec<crate::lisp::value::EmacsChar> = bb.text.substring(s, e).chars().collect();
-    let ii: &Interp = i;
-    // GNU `translate-region-internal': per char, the table's value is
-    // a fixnum char (1:1), a [TO-CHAR ...] vector, or a CONS alist of
-    // (([FROM-CHAR ...] . TO) ...) checked against the text at point.
-    let mut out = EmacsText::new();
-    let mut pos = 0usize;
-    let mut changed = 0usize;
-    while pos < region.len() {
-        let oc = region[pos];
-        let val = if let Some(t) = &strtab {
-            match t.get((oc).code() as usize) {
-                Some(&nc) if nc != '\0' => Value::Int(nc.code() as i128),
-                _ => Value::Nil,
-            }
+fn record_char_change(
+    i: &mut Interp,
+    buffer: &mut super::Buffer,
+    pos: usize,
+    old: EmacsChar,
+    multibyte: bool,
+) {
+    if let Some(undo) = buffer.record_change(pos, &old.to_string(), 1) {
+        i.set_str_props(&undo, buffer.text.props.borrow().slice(pos, pos + 1));
+        if multibyte {
+            i.mark_multibyte(&undo);
         } else {
-            crate::lisp::builtins::misc::char_table_ref(ii, table, (oc).code() as usize)
-        };
-        match val {
-            Value::Int(n) => {
-                if let Some(nc) = char::from_u32(n as u32) {
-                    out.push(nc);
-                    if nc != oc {
-                        changed += 1;
-                    }
-                } else {
-                    out.push(oc);
-                }
-                pos += 1;
-            }
-            Value::Vec(v) => {
-                let start = out.len();
-                for ch in v.borrow().iter() {
-                    if let Value::Int(c) = ch {
-                        if let Some(c) = char::from_u32(*c as u32) {
-                            out.push(c);
-                        }
-                    }
-                }
-                changed += out[start..].chars().count();
-                pos += 1;
-            }
-            Value::Cons(_) => match check_translation(&region, pos, &val) {
-                Some((len, to)) => {
-                    let start = out.len();
-                    match to {
-                        Value::Int(c) => {
-                            if let Some(c) = char::from_u32(c as u32) {
-                                out.push(c);
-                            }
-                        }
-                        Value::Vec(v) => {
-                            for ch in v.borrow().iter() {
-                                if let Value::Int(c) = ch {
-                                    if let Some(c) = char::from_u32(*c as u32) {
-                                        out.push(c);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            for c in &region[pos..pos + len] {
-                                out.push(*c);
-                            }
-                        }
-                    }
-                    changed += out[start..].chars().count();
-                    pos += len;
-                }
-                None => {
-                    out.push(oc);
-                    pos += 1;
-                }
-            },
-            _ => {
-                out.push(oc);
-                pos += 1;
-            }
+            i.mark_unibyte(&undo);
         }
     }
-    drop(bb);
-    crate::buffer::primitives::chg_delete(i, s, e)?;
-    crate::buffer::primitives::chg_insert(i, s, &out)?;
-    Ok(changed as i128)
+}
+
+/// GNU editfns.c prepares the entire region once, then reports individual
+/// translations. Unmapped characters keep their properties and marker positions.
+fn translate_region_core(
+    i: &mut Interp,
+    start: usize,
+    mut end: usize,
+    table: &Value,
+) -> Result<i128, Flow> {
+    use crate::lisp::builtins::evalfn::{signal_after_change, signal_before_change};
+    use crate::lisp::builtins::strfn::{concat_seq, f_string_make_unibyte, string_multibyte_p};
+
+    let tag = i.q("translation-table");
+    let valid_table = match table {
+        Value::Str(_) => true,
+        Value::Record(r) if crate::lisp::builtins::misc::is_char_table(i, table) => {
+            matches!(r.borrow().get(1), Some(Value::Sym(id)) if *id == tag)
+        }
+        _ => false,
+    };
+    if !valid_table {
+        return Err(i.error("Not a translation table"));
+    }
+    let buffer = cur(i);
+    let multi = i.q("enable-multibyte-characters");
+    let multibyte = i.symbol_value(multi).truthy();
+    let unibyte_table;
+    let table = if !multibyte && matches!(table, Value::Str(_)) {
+        unibyte_table = f_string_make_unibyte(i, vec![table.clone()].into())?;
+        &unibyte_table
+    } else {
+        table
+    };
+    let multibyte_table = string_multibyte_p(i, table);
+    super::primitives::check_writable_at(i, start)?;
+    super::primitives::barf_if_file_locked(i)?;
+    signal_before_change(i, start + 1, end + 1)?;
+    if !buffer.borrow().live {
+        return Err(i.error("Marker does not point anywhere"));
+    }
+    buffer
+        .borrow_mut()
+        .prepare_inplace_change(end - start, false);
+    let mut pos = start;
+    let mut changed = 0;
+    while pos < end && pos < buffer.borrow().zv {
+        let old = buffer.borrow().text.char_at(pos);
+        let code = if multibyte {
+            old.code()
+        } else {
+            u32::from(old.code() as u8)
+        };
+        let value = match table {
+            Value::Str(string) => string.borrow().get(code as usize).map_or(Value::Nil, |ch| {
+                let target = if multibyte_table {
+                    ch.code()
+                } else {
+                    let byte = u32::from(ch.code() as u8);
+                    if multibyte && byte >= 128 {
+                        0x3fff00 | byte
+                    } else {
+                        byte
+                    }
+                };
+                Value::Int(i128::from(target))
+            }),
+            _ => crate::lisp::builtins::misc::char_table_ref(i, table, code as usize),
+        };
+        // A scalar of the same encoded width is overwritten in place. A
+        // vector, even one with a single element, goes through replace_range.
+        let (consumed, replacement) = match value {
+            Value::Int(n)
+                if (0..=i128::from(EmacsChar::MAX)).contains(&n) && n != i128::from(code) =>
+            {
+                let ch = EmacsChar::new(n as u32).unwrap();
+                let width = if !multibyte && matches!(table, Value::Str(_)) {
+                    1
+                } else {
+                    ch.storage_len()
+                };
+                if width == super::gapbuf::storage_bytes(old, multibyte) {
+                    record_char_change(i, &mut buffer.borrow_mut(), pos, old, multibyte);
+                    buffer.borrow().text.set_char_at(pos, ch);
+                    signal_after_change(i, pos + 1, pos + 2, 1)?;
+                    changed += 1;
+                    pos += 1;
+                    continue;
+                }
+                (1, ch.to_string())
+            }
+            Value::Vec(_) | Value::Cons(_) => {
+                let (length, target) = if matches!(value, Value::Cons(_)) {
+                    let b = buffer.borrow();
+                    let limit = end.min(b.zv);
+                    let chars = b.text.as_slice();
+                    let Some(pair) = check_translation(&chars[pos..limit], value, multibyte) else {
+                        pos += 1;
+                        continue;
+                    };
+                    pair
+                } else {
+                    (1, value)
+                };
+                let text = match target {
+                    Value::Vec(_) => {
+                        let mut text = EmacsText::new();
+                        concat_seq(i, &target, &mut text)?;
+                        text
+                    }
+                    Value::Int(n) if (0..=i128::from(EmacsChar::MAX)).contains(&n) => {
+                        EmacsChar::new(n as u32).unwrap().to_string()
+                    }
+                    other => return Err(i.wrong_type_mut("characterp", &other)),
+                };
+                (length, text)
+            }
+            _ => {
+                pos += 1;
+                continue;
+            }
+        };
+        let inserted = replacement.len();
+        super::primitives::chg_replace_contents(i, pos, pos + consumed, &replacement, &[], false)?;
+        end = end - consumed + inserted;
+        pos += inserted;
+        changed += inserted as i128;
+    }
+    Ok(changed)
 }
 
 fn f_translate_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    check_writable(i)?;
-    // GNU mule `translate-region': same `validate_region' pattern —
-    // swap START/END when reversed, signal args-out-of-range when a
-    // bound escapes [BEGV, ZV] (no clamping like `beg_end').
-    let (begv, zv) = {
-        let b = cur(i);
-        let bb = b.borrow();
-        (bb.begv as i128, bb.zv as i128)
-    };
-    let (s, e) = {
-        let x = crate::lisp::builtins::want_int_or_mark(i, &a[0])?;
-        let y = crate::lisp::builtins::want_int_or_mark(i, &a[1])?;
-        let (s, e) = if x > y { (y, x) } else { (x, y) };
-        if s < begv + 1 || e > zv + 1 {
-            return Err(err_sym(
-                i,
-                "args-out-of-range",
-                vec![Value::Buffer(cur(i)), Value::Int(s), Value::Int(e)],
-            ));
+    // mule.el resolves named translation tables before validating the region.
+    if let Some(symbol) = i.sym_id(&a[2]) {
+        let property = i.q("translation-table");
+        let table = i.get_prop(symbol, property);
+        if !crate::lisp::builtins::misc::is_char_table(i, &table) {
+            return Err(i.error(format!(
+                "Invalid translation table name: {}",
+                i.symbol_name(symbol)
+            )));
         }
-        (s as usize - 1, e as usize - 1)
-    };
-    // GNU's Lisp `translate-region' resolves a SYMBOL table through
-    // its `translation-table' property, then delegates to
-    // `translate-region-internal'.
-    let mut table = a[2].clone();
-    if let Value::Sym(sid) = &table {
-        let tpid = i.q("translation-table");
-        let p = i.get_prop(*sid, tpid);
-        // GNU: (or (char-table-p val) (error "Invalid translation table
-        // name: %s" table)).
-        if !crate::lisp::builtins::misc::is_char_table(i, &p) {
-            let name = i.symbol_name(*sid).to_string();
-            return Err(i.error(&format!("Invalid translation table name: {}", name)));
-        }
-        table = p;
+        return f_translate_region_internal(i, vec![a[0].clone(), a[1].clone(), table].into());
     }
-    Ok(Value::Int(translate_region_core(i, s, e, &table)?))
+    f_translate_region_internal(i, a)
 }
 
 /// GNU mule.el `make-translation-table-from-alist': builds a forward
@@ -3438,129 +3446,92 @@ fn f_marker_last_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- motion ----------
 
-fn f_compute_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // (compute-motion FROM FROMVCONS TO TOVCONS WIDTH OFFSETS WINDOW)
-    // GNU indent.c Fcompute_motion arg checks, in order:
-    // CHECK_FIXNUM_COERCE_MARKER(FROM), CHECK_CONS(FROMPOS) +
-    // fixnum car/cdr, CHECK_FIXNUM_COERCE_MARKER(TO), TOPOS nil|cons of
-    // fixnums, CHECK_FIXNUM(WIDTH), OFFSETS nil|cons of fixnums,
-    // decode_live_window(WINDOW).
-    match &a[0] {
-        Value::Int(_) => {}
-        Value::Marker(_) => {}
-        other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
-    }
-    let mut pair = |v: &Value| -> Result<(), Flow> {
-        match v {
-            Value::Nil => Ok(()),
-            Value::Cons(c) => {
-                let cc = c.borrow();
-                match &cc.car {
-                    Value::Int(_) => {}
-                    other => return Err(i.wrong_type_mut("fixnump", other)),
-                }
-                match &cc.cdr {
-                    Value::Int(_) => {}
-                    other => return Err(i.wrong_type_mut("fixnump", other)),
-                }
-                Ok(())
-            }
-            other => Err(i.wrong_type_mut("consp", other)),
-        }
+fn compute_motion_coordinates(i: &mut Interp, value: &Value) -> Result<super::motion::Coordinates, Flow> {
+    let Value::Cons(pair) = value else {
+        return Err(i.wrong_type_mut("consp", value));
     };
-    match &a[1] {
-        Value::Cons(c) => {
-            let cc = c.borrow();
-            match &cc.car {
-                Value::Int(_) => {}
-                other => return Err(i.wrong_type_mut("fixnump", other)),
-            }
-            match &cc.cdr {
-                Value::Int(_) => {}
-                other => return Err(i.wrong_type_mut("fixnump", other)),
-            }
-        }
-        other => return Err(i.wrong_type_mut("consp", other)),
-    }
-    match &a[2] {
-        Value::Int(_) | Value::Marker(_) => {}
-        other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
-    }
-    pair(&a[3])?;
-    match &a[4] {
-        Value::Int(_) => {}
-        other => return Err(i.wrong_type_mut("fixnump", other)),
-    }
-    pair(&a[5])?;
-    let _w = crate::editor::win_live(i, &a[6])?;
-    let to = a.get(2).and_then(|v| v.int()).unwrap_or(1);
-    let b = cur(i);
-    let bb = b.borrow();
-    let len = bb.text_len();
-    let target = pos_idx(len, to);
-    let mut col = 0i128;
-    let mut vpos = 0i128;
-    let mut p = bb.begv;
-    let mut last_bol = 0i128;
-    while p < target {
-        match bb.text.char_at(p) {
-            c if c == '\n' => {
-                vpos += 1;
-                col = 0;
-                last_bol = col;
-            }
-            c if c == '\t' => {
-                last_bol = col;
-                col += 8 - (col % 8);
-            }
-            c => {
-                last_bol = col;
-                col += crate::buffer::primitives::char_width(c);
-            }
-        }
-        p += 1;
-    }
-    Ok(Value::list(vec![
-        Value::Int(target as i128 + 1),
-        Value::Int(col),
-        Value::Int(vpos),
-        Value::Int(last_bol),
-        Value::Nil,
-    ]))
+    let pair = pair.borrow();
+    let Value::Int(column) = &pair.car else {
+        return Err(i.wrong_type_mut("fixnump", &pair.car));
+    };
+    let Value::Int(row) = &pair.cdr else {
+        return Err(i.wrong_type_mut("fixnump", &pair.cdr));
+    };
+    Ok(super::motion::Coordinates { column: *column, row: *row })
 }
 
-fn vertical_motion_column(
-    line: &EmacsText,
-    range: &std::ops::Range<usize>,
-    offset: usize,
-    tab_width: usize,
-    ctl_arrow: bool,
-) -> usize {
-    let mut column = 0usize;
-    for character in line
-        .chars()
-        .skip(range.start)
-        .take(offset.min(range.end).saturating_sub(range.start))
-    {
-        let columns = if character.unicode() == Some('\t') {
-            tab_width.max(1) - column % tab_width.max(1)
-        } else {
-            crate::buffer::primitives::char_width_with_ctl(character, ctl_arrow).max(0) as usize
-        };
-        column = column.saturating_add(columns);
+fn compute_motion_buffer_position(i: &mut Interp, value: &Value) -> Result<i128, Flow> {
+    match value {
+        Value::Int(position) => Ok(*position),
+        Value::Marker(marker) => {
+            let marker = marker.borrow();
+            marker.buffer.map(|_| marker.position as i128 + 1)
+                .ok_or_else(|| i.error("Marker does not point anywhere"))
+        }
+        _ => Err(i.wrong_type_mut("integer-or-marker-p", value)),
     }
-    column
+}
+
+fn f_compute_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let from = compute_motion_buffer_position(i, &a[0])?;
+    let initial = compute_motion_coordinates(i, &a[1])?;
+    let to = compute_motion_buffer_position(i, &a[2])?;
+    let target = if a[3].is_nil() { None } else { Some(compute_motion_coordinates(i, &a[3])?) };
+    let width = match &a[4] {
+        Value::Nil => None,
+        Value::Int(width) => Some(*width),
+        value => return Err(i.wrong_type_mut("fixnump", value)),
+    };
+    let offsets = if a[5].is_nil() { super::motion::Coordinates::default() } else {
+        let offsets = compute_motion_coordinates(i, &a[5])?;
+        if !(0..=isize::MAX as i128).contains(&offsets.column)
+            || !(0..=i32::MAX as i128).contains(&offsets.row)
+        {
+            return Err(err_sym(i, "args-out-of-range", vec![Value::Int(offsets.column), Value::Int(offsets.row)]));
+        }
+        offsets
+    };
+    let window = crate::editor::win_live(i, &a[6])?;
+    let buffer = cur(i);
+    let (begv, zv) = {
+        let buffer = buffer.borrow();
+        (buffer.begv as i128 + 1, buffer.zv as i128 + 1)
+    };
+    for position in [from, to] {
+        if !(begv..=zv).contains(&position) {
+            return Err(err_sym(i, "args-out-of-range", vec![Value::Int(position), Value::Int(begv), Value::Int(zv)]));
+        }
+    }
+    let internal_height = if target.is_none() {
+        let header = crate::editor::winxtra::window_format_line_height(i, &window, "header-line-format")?;
+        let tab = crate::editor::winxtra::window_format_line_height(i, &window, "tab-line-format")?;
+        let mode = crate::editor::winxtra::window_mode_line_height(i, &window)?;
+        window.borrow().height.saturating_sub(header + mode + tab) as i128
+    } else {
+        0
+    };
+    let mut motion = super::motion::LegacyMotion::new(i, &buffer, &window, width, offsets.column)?;
+    let goal = target.unwrap_or(super::motion::Coordinates { column: motion.text_width, row: internal_height });
+    let result = motion.scan((from - 1) as usize, initial, (to - 1) as usize, goal, offsets.row, false)?;
+    Ok(Value::list(vec![
+        Value::Int(result.offset as i128 + 1),
+        Value::Int(result.coordinates.column),
+        Value::Int(result.coordinates.row),
+        Value::Int(result.previous_column),
+        Value::from_bool(result.continued),
+    ]))
 }
 
 fn vertical_motion_position_for_column(
     line: &EmacsText,
     range: &std::ops::Range<usize>,
     line_start: usize,
-    goal_column: usize,
+    initial_column: i128,
+    goal_column: i128,
     tab_width: usize,
     ctl_arrow: bool,
 ) -> usize {
-    let mut column = 0usize;
+    let mut column = initial_column;
     for (offset, character) in line
         .chars()
         .enumerate()
@@ -3570,78 +3541,234 @@ fn vertical_motion_position_for_column(
         if column >= goal_column {
             return line_start.saturating_add(offset);
         }
-        let columns = if character.unicode() == Some('\t') {
-            tab_width.max(1) - column % tab_width.max(1)
-        } else {
-            crate::buffer::primitives::char_width_with_ctl(character, ctl_arrow).max(0) as usize
-        };
-        if column.saturating_add(columns) > goal_column {
+        let columns = motion_character_advance(character, column, tab_width, ctl_arrow);
+        if column + columns > goal_column {
             return line_start.saturating_add(offset);
         }
-        column = column.saturating_add(columns);
+        column += columns;
     }
     line_start.saturating_add(range.end)
+}
+
+fn motion_character_advance(
+    character: crate::lisp::text::EmacsChar,
+    column: i128,
+    tab_width: usize,
+    ctl_arrow: bool,
+) -> i128 {
+    if character.unicode() == Some('\t') {
+        let tab_width = tab_width.max(1) as i128;
+        tab_width - column.rem_euclid(tab_width)
+    } else {
+        crate::buffer::primitives::char_width_with_ctl(character, ctl_arrow).max(0)
+    }
 }
 
 fn visual_vertical_motion(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
     window: &crate::editor::WindowRef,
+    point: usize,
     lines: i128,
     explicit_column: Option<f64>,
+    current_column: Option<i32>,
 ) -> Option<(usize, i128)> {
-    let point = buffer.point().clamp(buffer.begv, buffer.zv);
-    let line_number = buffer.text.line_of_pos(point);
-    let mut line_start = buffer.text.line_start(line_number).max(buffer.begv);
-    let mut line_end = buffer.text.line_end(line_start).min(buffer.zv);
+    let point = point.clamp(buffer.begv, buffer.zv);
+    if lines == 0 && explicit_column.is_none() && current_column.is_some_and(|column| column < 0) {
+        return Some((point, 0));
+    }
+    let frame = crate::editor::frame_of_window(i, window);
+    let native = frame.as_ref().is_some_and(crate::editor::ns_frame::has_native_layout);
+    let terminal = frame.as_ref().is_some_and(|frame| !crate::editor::frame_is_graphical(i, frame));
+    let use_tab_rows = native && (current_column.is_none()
+        || explicit_column.is_none() && lines <= 0 && current_column.is_some_and(|column| column >= 0));
+    let line_bounds = |position| {
+        if native {
+            crate::frontend::composed_display_line_bounds(i, &buffer.text, buffer.begv..buffer.zv, position)
+        } else {
+            let start = buffer.text.line_start(buffer.text.line_of_pos(position)).max(buffer.begv);
+            start..buffer.text.line_end(start).min(buffer.zv)
+        }
+    };
+    let rows_for_line = |line: &EmacsText, start| {
+        if use_tab_rows
+            && let Some(rows) = crate::frontend::native_tab_motion_line_rows(i, buffer.id, window, line, start, start, 0)
+        {
+            return rows;
+        }
+        crate::frontend::motion_line_rows_for_window(i, buffer.id, window, line, start, start)
+            .unwrap_or_else(|| crate::frontend::WindowLineRows::unwrapped(line.chars().count()))
+    };
+    let bounds = line_bounds(point);
+    let mut line_start = bounds.start;
+    let mut line_end = bounds.end;
+    if lines == 0 && explicit_column.is_none() && line_start < point
+        && buffer.text.char_at(point - 1) == '\n'
+    {
+        return Some((point, 0));
+    }
     let mut line = buffer.text.substring(line_start, line_end);
-    let mut ranges =
-        crate::frontend::visual_line_ranges_for_window(i, buffer.id, window, &line, line_start)?;
-    if ranges.is_empty() {
+    let cell_width = frame.as_ref().map_or(1, |frame| crate::editor::frame_char_width(i, frame).max(1));
+    let hinted_rows = current_column
+        .filter(|&column| {
+            lines > 0
+                || lines == 0 && explicit_column.is_some_and(|goal| {
+                    (goal * cell_width as f64 + 0.5).trunc() >= column as f64
+                })
+                || lines < 0 && point == buffer.begv && explicit_column.is_some()
+        })
+        .and_then(|column| {
+            if native {
+                return crate::frontend::native_motion_rows_from_column(
+                    i, buffer.id, window, &line, line_start, point, column,
+                );
+            }
+            let suffix = buffer.text.substring(point, line_end);
+            let (rows, whole_line) = crate::frontend::terminal_motion_rows_from_column(
+                i, buffer, window, &line, line_start, point, &suffix, column,
+            )?;
+            if !whole_line {
+                line_start = point;
+                line = suffix;
+            }
+            Some(rows)
+        });
+    let starts_at_hint = hinted_rows.is_some();
+    let mut rows = hinted_rows.unwrap_or_else(|| {
+        if use_tab_rows
+            && let Some(rows) = crate::frontend::native_tab_motion_line_rows(
+                i, buffer.id, window, &line, line_start, point, lines.signum() as i8,
+            )
+        {
+            return rows;
+        }
+        crate::frontend::motion_line_rows_for_window(i, buffer.id, window, &line, line_start, point)
+            .unwrap_or_else(|| crate::frontend::WindowLineRows::unwrapped(line.chars().count()))
+    });
+    if rows.is_empty() {
         return None;
     }
-    let tab_width = crate::frontend::buffer_setting(i, "tab-width", buffer.id)
-        .int()
-        .and_then(|width| usize::try_from(width).ok())
-        .filter(|width| *width > 0)
-        .unwrap_or(8);
+    let mut moved = 0i128;
+    if !starts_at_hint
+        && line_start > buffer.begv
+        && (lines < 0 || point == line_start)
+        && rows.starts_with_reordered_terminal_run()
+    {
+        let previous = line_bounds(line_start - 1);
+        let previous_line = buffer.text.substring(previous.start, previous.end);
+        if let Some(previous_rows) = crate::frontend::truncated_terminal_line_rows_for_motion(
+            i, buffer.id, window, &previous_line, previous.start,
+        ) {
+            // Reseating after truncation can land past this line's logical
+            // start before the display iterator counts that row boundary.
+            if lines < 0 {
+                moved = 1;
+            } else {
+                line_start = previous.start;
+                line_end = previous.end;
+                line = previous_line;
+                rows = previous_rows;
+            }
+        }
+    }
+    let tab_width = crate::frontend::buffer_tab_width(i, buffer.id);
     let ctl_arrow = crate::frontend::buffer_setting(i, "ctl-arrow", buffer.id).truthy();
     let point_offset = point.saturating_sub(line_start);
-    let mut row = ranges
-        .iter()
-        .position(|range| {
-            point_offset >= range.start
-                && (point_offset < range.end
-                    || (point_offset == range.end && range.end == line.chars().count()))
-        })
-        .unwrap_or_else(|| ranges.len().saturating_sub(1));
-    let current_column =
-        vertical_motion_column(&line, &ranges[row], point_offset, tab_width, ctl_arrow);
-    let goal_column = if lines == 0 {
-        explicit_column.unwrap_or(0.0)
+    let mut row = if starts_at_hint {
+        0
     } else {
-        explicit_column.unwrap_or(current_column as f64)
-    }
-    .round()
-    .max(0.0) as usize;
-    let direction = lines.signum();
+        rows.tab_motion.map(|motion| motion.row).or_else(|| rows.row_at_source(point_offset))
+            .unwrap_or_else(|| rows.len().saturating_sub(1))
+    };
     let mut remaining = lines.unsigned_abs();
-    let mut moved = 0i128;
-    while remaining > 0 {
-        if direction > 0 {
-            if row + 1 < ranges.len() {
+    if use_tab_rows && lines <= 0 && point == line_start && line_start > buffer.begv {
+        // Reseating at a logical line start can count a split tab on the
+        // previous line before replaying that line's screen rows.
+        let previous = line_bounds(line_start - 1);
+        let previous_line = buffer.text.substring(previous.start, previous.end);
+        let mut skipped = crate::frontend::native_tab_motion_line_rows(
+            i, buffer.id, window, &previous_line, previous.start, previous.start, 0,
+        )
+        .map_or(0, |rows| rows.tab_motion.map_or(0, |motion| motion.painted_count.saturating_sub(rows.len())));
+        while skipped > 0 {
+            if row + 1 < rows.len() {
                 row += 1;
             } else {
                 if line_end >= buffer.zv {
+                    moved = -(skipped as i128);
+                    if remaining <= skipped as u128 {
+                        return Some((buffer.zv, moved));
+                    }
+                    remaining = remaining.saturating_sub(skipped as u128 + 1);
                     break;
                 }
-                line_start = line_end.saturating_add(1);
-                line_end = buffer.text.line_end(line_start).min(buffer.zv);
+                let bounds = line_bounds(line_end.saturating_add(1));
+                line_start = bounds.start;
+                line_end = bounds.end;
                 line = buffer.text.substring(line_start, line_end);
-                ranges = crate::frontend::visual_line_ranges_for_window(
-                    i, buffer.id, window, &line, line_start,
-                )?;
-                if ranges.is_empty() {
+                rows = rows_for_line(&line, line_start);
+                row = 0;
+            }
+            skipped -= 1;
+        }
+    }
+    let mut tab_replay_origin = rows.tab_motion.filter(|_| lines < 0).map(|motion| {
+        let count = if motion.crossed_line { motion.painted_count } else { motion.row };
+        (line_start, count)
+    });
+    if let Some(motion) = rows.tab_motion && motion.crossed_line && row == rows.len() {
+        if line_end >= buffer.zv {
+            return Some((buffer.zv, 0));
+        }
+        let bounds = line_bounds(line_end.saturating_add(1));
+        line_start = bounds.start;
+        line_end = bounds.end;
+        line = buffer.text.substring(line_start, line_end);
+        rows = rows_for_line(&line, line_start);
+        row = 0;
+    }
+    if starts_at_hint && lines > 0 {
+        // Wrapping can leave the iterator at the starting source
+        // position. Count the first transition that advances point.
+        while rows.row_start(row + 1) == Some(point_offset) {
+            row += 1;
+        }
+    }
+    let hscroll = window.borrow().hscroll;
+    let mut goal_column = explicit_column.map_or(0.0, |column| {
+        hscroll as f64 + if terminal { (column + 0.5).trunc() } else { column }
+    });
+    let direction = lines.signum();
+    let mut replayed_visual_row = false;
+    let count_to_backward_limit = if direction < 0 && native
+        && rows.uses_visual_row_start_for_backward_motion()
+        && let Some(frame) = &frame
+    {
+        let (left, right) = crate::editor::native_window_text_edges(i, frame, window);
+        let columns = (right - left).max(0) as usize / cell_width;
+        let distance = usize::try_from(remaining).unwrap_or(usize::MAX).saturating_mul(columns);
+        let start = line_start.saturating_add(rows.row_start(row).unwrap_or(0));
+        columns != 0 && start.saturating_sub(distance) > buffer.begv
+    } else {
+        false
+    };
+    while remaining > 0 {
+        if direction > 0 {
+            if row + 1 < rows.len() {
+                row += 1;
+            } else {
+                if line_end >= buffer.zv {
+                    if rows.native_truncates_last_row() {
+                        moved = moved.saturating_add(1);
+                    }
+                    return Some((buffer.zv, moved));
+                }
+                let bounds = line_bounds(line_end.saturating_add(1));
+                line_start = bounds.start;
+                line_end = bounds.end;
+                line = buffer.text.substring(line_start, line_end);
+                rows = rows_for_line(&line, line_start);
+                if rows.is_empty() {
                     break;
                 }
                 row = 0;
@@ -3652,53 +3779,184 @@ fn visual_vertical_motion(
             moved = moved.saturating_sub(1);
         } else {
             if line_start <= buffer.begv {
+                // GNU's backward scan can exhaust its character limit
+                // before it has replayed the requested display rows.
+                if count_to_backward_limit {
+                    moved = lines;
+                }
                 break;
             }
             let previous_position = line_start.saturating_sub(1);
-            line_start = buffer.text.line_start(previous_position).max(buffer.begv);
-            line_end = buffer.text.line_end(line_start).min(buffer.zv);
-            line = buffer.text.substring(line_start, line_end);
-            ranges = crate::frontend::visual_line_ranges_for_window(
-                i, buffer.id, window, &line, line_start,
-            )?;
-            if ranges.is_empty() {
+            let bounds = line_bounds(previous_position);
+            let previous_line = buffer.text.substring(bounds.start, bounds.end);
+            let previous_rows = rows_for_line(&previous_line, bounds.start);
+            let extra = previous_rows.tab_motion
+                .map_or(0, |motion| motion.painted_count.saturating_sub(previous_rows.len())) as u128;
+            if remaining <= extra {
+                row = usize::try_from(extra - remaining).unwrap_or(usize::MAX).min(rows.len() - 1);
+                moved = moved.saturating_sub(remaining as i128);
+                replayed_visual_row = true;
+                tab_replay_origin = previous_rows.tab_motion.map(|motion| (bounds.start, motion.painted_count));
                 break;
             }
-            row = ranges.len() - 1;
+            moved = moved.saturating_sub(extra as i128);
+            remaining -= extra;
+            line_start = bounds.start;
+            line_end = bounds.end;
+            line = previous_line;
+            rows = previous_rows;
+            if rows.is_empty() {
+                break;
+            }
+            row = rows.len() - 1;
             moved = moved.saturating_sub(1);
         }
         remaining -= 1;
     }
-    Some((
-        vertical_motion_position_for_column(
-            &line,
-            &ranges[row],
-            line_start,
-            goal_column,
-            tab_width,
-            ctl_arrow,
-        ),
-        moved,
-    ))
+    if let Some((start, count)) = tab_replay_origin && moved < 0 {
+        let replayed = if replayed_visual_row {
+            rows.source_at_visual_column(row, 0.0, false)
+        } else {
+            rows.row_start(row)
+        };
+        if replayed.is_some_and(|offset| line_start + offset == point) {
+            moved = -(count as i128);
+            if explicit_column.is_none() {
+                return Some((start, moved));
+            }
+            let bounds = line_bounds(start);
+            line_start = bounds.start;
+            line_end = bounds.end;
+            line = buffer.text.substring(line_start, line_end);
+            rows = rows_for_line(&line, line_start);
+            row = 0;
+            replayed_visual_row = false;
+        }
+    }
+    if explicit_column.is_some()
+        && let Some(right_edge) = rows.terminal_right_edge
+    {
+        let initial_column = rows.column_before_text(row);
+        let edge = if starts_at_hint && moved == 0 && initial_column >= right_edge as i128
+            && goal_column > initial_column as f64
+        {
+            let source = rows.source_at_visual_column(row, f64::NEG_INFINITY, false)
+                .unwrap_or(rows.ranges[row].start);
+            let advance = line.chars().nth(source).map_or(0, |character| {
+                motion_character_advance(character, initial_column, tab_width, ctl_arrow)
+            });
+            initial_column + advance
+        } else {
+            right_edge as i128
+        };
+        goal_column = goal_column.min(edge as f64);
+    }
+    let logical_margin = native && lines == 0 && moved == 0 && point == line_start && line_start > buffer.begv
+        && row == 0 && goal_column == 0.0 && current_column.is_none();
+    let visual_offset = if !replayed_visual_row && rows.uses_visual_row_start_for_backward_motion()
+        && (explicit_column.is_none() && lines <= 0 || logical_margin)
+    {
+        rows.row_start(row)
+    } else {
+        let anchor_prefix = explicit_column.is_some() && (moved == 0 || native && row == 0);
+        rows.source_at_visual_column(row, goal_column, anchor_prefix)
+    };
+    if let Some(offset) = visual_offset {
+        return Some((line_start + offset, moved));
+    }
+    let range = &rows.ranges[row];
+    if (moved > 0 || explicit_column.is_some())
+        && let Some(offset) = crate::frontend::rtl_vertical_motion_offset(
+            i, window, buffer, &line, line_start, range, goal_column,
+            lines == 0 && point == line_start,
+        )
+    {
+        return Some((line_start + offset, moved));
+    }
+    let goal_column = frame.filter(crate::editor::ns_frame::has_native_layout)
+        .map_or_else(|| goal_column.round() as i128, |frame| {
+            let width = crate::editor::frame_char_width(i, &frame).max(1);
+            (goal_column * width as f64).round().max(0.0) as i128 / width as i128
+        });
+    let mut position = vertical_motion_position_for_column(
+        &line,
+        range,
+        line_start,
+        rows.column_before_text(row),
+        goal_column,
+        tab_width,
+        ctl_arrow,
+    );
+    if terminal && rows.word_wrap && explicit_column.is_some() && !range.is_empty()
+        && range.end < line.chars().len() && position == line_start + range.end
+    {
+        position -= 1;
+    }
+    Some((position, moved))
+}
+
+pub(crate) fn window_start_after_expansion(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    offset: usize,
+) -> Option<usize> {
+    let (buffer, start) = {
+        let window = window.borrow();
+        (window.buffer, window.start)
+    };
+    let buffer = i.buffers.get(buffer)?;
+    let buffer = buffer.borrow();
+    if !(buffer.begv..=buffer.zv).contains(&start) {
+        return None;
+    }
+    if offset == 0 {
+        return Some(start);
+    }
+    if !i.noninteractive
+        && let Some((position, _)) =
+            visual_vertical_motion(i, &buffer, window, start, -(offset as i128), None, None)
+    {
+        return Some(position);
+    }
+    let line = buffer.text.line_of_pos(start).saturating_sub(offset);
+    Some(buffer.text.line_start(line).max(buffer.begv))
+}
+
+fn motion_column_number(i: &mut Interp, value: &Value) -> Result<f64, Flow> {
+    match value {
+        Value::Int(number) => Ok(*number as f64),
+        Value::Float(number) => Ok(**number),
+        Value::BigInt(number) => Ok(number.to_f64().unwrap_or(f64::INFINITY)),
+        other => Err(i.wrong_type_mut("numberp", other)),
+    }
+}
+
+fn motion_column_pixels(
+    i: &mut Interp,
+    window: Value,
+    value: &Value,
+    column: f64,
+    cell_width: usize,
+) -> Result<i32, Flow> {
+    let pixels = column * cell_width as f64 + 0.5;
+    if (i32::MIN as f64..=i32::MAX as f64).contains(&pixels) {
+        Ok(pixels as i32)
+    } else {
+        let symbol = i.q("args-out-of-range");
+        Err(i.signal_data(symbol, vec![window, value.clone()]))
+    }
 }
 
 fn f_vertical_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (vertical-motion LINES &optional WINDOW CUR-COL).  LINES may be a
-    // cons (COLS . LINES); without a real display matrix (batch) GNU
-    // moves LINES lines and lands at the beginning of the line, and the
-    // return value is the signed number of lines actually moved.
-    // GNU Fvertical_motion checks LINES first: a cons means
-    // (numberp CAR — floats allowed) for the columns and fixnump CDR
-    // for the lines; a bare LINES must be a fixnum.  Then the optional
-    // WINDOW decodes via `window-live-p'.
+    // cons (COLS . LINES). Batch motion uses character widths and
+    // ignores the horizontal goal and initial display column.
+    // GNU checks the goal column, line count and window before choosing
+    // between display motion and batch motion.
     let (lines, lines_column) = match &a[0] {
         Value::Cons(c) => {
             let cc = c.borrow();
-            let column = match &cc.car {
-                Value::Int(value) => *value as f64,
-                Value::Float(value) => **value,
-                other => return Err(i.wrong_type_mut("numberp", other)),
-            };
+            let column = motion_column_number(i, &cc.car)?;
             let lines = match &cc.cdr {
                 Value::Int(n) => *n,
                 other => return Err(i.wrong_type_mut("fixnump", other)),
@@ -3713,23 +3971,40 @@ fn f_vertical_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     } else {
         crate::editor::sel_window(i)
     };
-    let explicit_column = match a.get(2) {
-        None | Some(Value::Nil) => lines_column,
-        Some(Value::Int(value)) => Some(*value as f64),
-        Some(Value::Float(value)) => Some(**value),
-        Some(other) => return Err(i.wrong_type_mut("numberp", other)),
-    };
     let b = cur(i);
-    let visual_motion = if i.noninteractive {
-        None
+    let computed_motion = if i.noninteractive {
+        window.as_ref().map(|window| {
+            let point = b.borrow().point();
+            let hscroll = window.borrow().hscroll as i128;
+            let mut motion = super::motion::LegacyMotion::new(i, &b, window, None, hscroll)?;
+            motion.vertical(point, lines)
+        }).transpose()?
     } else {
+        let cell_width = window.as_ref().and_then(|w| crate::editor::frame_of_window(i, w))
+            .map_or(1, |frame| crate::editor::frame_char_width(i, &frame).max(1));
+        let current_column = if let Some(value) = a.get(2).filter(|value| !value.is_nil()) {
+            let column = motion_column_number(i, value)?;
+            Some(motion_column_pixels(i, arg(&a, 1), value, column, cell_width)?)
+        } else {
+            None
+        };
+        if let (Value::Cons(pair), Some(column)) = (&a[0], lines_column) {
+            motion_column_pixels(i, arg(&a, 1), &pair.borrow().car, column, cell_width)?;
+        }
+        let (buffer_id, point) = {
+            let buffer = b.borrow();
+            (buffer.id, buffer.point())
+        };
+        let _automatic_compositions = window.as_ref().map(|window| {
+            crate::frontend::prepare_motion_automatic_compositions(i, window, buffer_id, point, lines)
+        }).transpose()?.flatten();
         window.as_ref().and_then(|window| {
             let buffer = b.borrow();
-            visual_vertical_motion(i, &buffer, window, lines, explicit_column)
+            visual_vertical_motion(i, &buffer, window, point, lines, lines_column, current_column)
         })
     };
-    let (p, moved) = if let Some(visual_motion) = visual_motion {
-        visual_motion
+    let (p, moved) = if let Some(computed_motion) = computed_motion {
+        computed_motion
     } else {
         let bb = b.borrow();
         let len = bb.text_len();
@@ -3786,19 +4061,24 @@ fn f_win_line_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU Fwindow_line_height decodes
     // the optional WINDOW via `window-live-p' first; then returns
     // (HEIGHT VPOS YPOS OFFY) or nil — always nil in batch (no glyphs).
-    let _ = crate::editor::win_err_live(i, a.get(1).unwrap_or(&Value::Nil))?;
+    let w = crate::editor::win_err_live(i, a.get(1).unwrap_or(&Value::Nil))?;
     if i.noninteractive {
         return Ok(Value::Nil);
     }
-    // GPUI and TTY rows each use the frame's default line height. VPOS
-    // remains a cell-row index while YPOS is a pixel offset in WINDOW.
-    let w = crate::editor::sel_window(i).ok_or_else(|| i.error("No window"))?;
     let frame = crate::editor::frame_of_window(i, &w).ok_or_else(|| i.error("No frame"))?;
+    if crate::editor::ns_frame::has_native_layout(&frame) {
+        return crate::editor::winxtra::native_window_line_height(
+            i,
+            &frame,
+            &w,
+            a.first().unwrap_or(&Value::Nil),
+        );
+    }
     let line_height = crate::editor::frame_char_height(i, &frame).max(1);
     let height = w.borrow().height;
     let line = a.get(0).and_then(|v| v.int()).unwrap_or(0);
     let vpos = if line < 0 {
-        height - 1
+        height.saturating_sub(1)
     } else {
         (line as usize).min(height.saturating_sub(1))
     };
@@ -3813,6 +4093,14 @@ fn f_win_line_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_line_pixel_height(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let window = crate::editor::sel_window(i).ok_or_else(|| i.error("No window"))?;
+    if !i.noninteractive
+        && let Some(frame) = crate::editor::frame_of_window(i, &window)
+        && crate::editor::ns_frame::has_native_layout(&frame)
+        && let Some(height) =
+            crate::editor::winxtra::native_point_line_pixel_height(i, &frame, &window)
+    {
+        return Ok(Value::Int(height as i128));
+    }
     let line_height = i.q("window-default-line-height");
     i.apply(&Value::Sym(line_height), vec![Value::Window(window)])
 }

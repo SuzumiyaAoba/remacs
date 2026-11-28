@@ -1837,7 +1837,6 @@ fn f_file_locked_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// A foreign live lock goes through ask-user-about-lock (signals
 /// `file-locked' in batch); ours or stale is replaced quietly.
 fn f_lock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file_arg = a[0].clone();
     let file = want_string(i, &a[0])?;
     if let Some(id) = i.q_soft("create-lockfiles") {
         if !i.symbol_value(id).truthy() {
@@ -2555,26 +2554,9 @@ fn chg_delete_inner(
     }
     // GNU prepare_to_modify_buffer checks the first changed position,
     // which need not be point (e.g. delete-region).
-    let target = cur(i);
     check_writable_at(i, s0)?;
     text_ro_range(i, s0, e0)?;
-    // GNU del_range_1 preserves the start in a non-advancing marker,
-    // then keeps the original length and clamps the end after hooks.
-    let Value::Marker(start_marker) = new_marker_at(i, i.current_buffer, s0) else {
-        unreachable!()
-    };
-    let prepared = signal_before_change(i, s0 + 1, e0 + 1);
-    let start = {
-        let mut marker = start_marker.borrow_mut();
-        marker.buffer = None;
-        marker.position
-    };
-    prepared?;
-    // GNU's preserved deletion marker becomes detached when its buffer
-    // dies in a hook. Do not delete text in the newly selected buffer.
-    if !target.borrow().live {
-        return Err(i.error("Marker does not point anywhere"));
-    }
+    let start = signal_before_change_preserving_start(i, s0, e0)?;
     let buffer = cur(i);
     let end = start.saturating_add(e0 - s0).min(buffer.borrow().zv);
     // Snapshot the actual range after before hooks, before deletion or
@@ -2595,6 +2577,36 @@ fn chg_delete_inner(
         properties,
         multibyte,
     })
+}
+
+/// Both del_range_1 and replace_range keep FROM in a non-advancing
+/// marker while modification hooks can move or remove the original text.
+fn signal_before_change_preserving_start(
+    i: &mut Interp,
+    s0: usize,
+    e0: usize,
+) -> Result<usize, Flow> {
+    let target = cur(i);
+    let Value::Marker(start_marker) = new_marker_at(i, i.current_buffer, s0) else {
+        unreachable!()
+    };
+    let prepared = signal_before_change(i, s0 + 1, e0 + 1);
+    let start = {
+        let mut marker = start_marker.borrow_mut();
+        marker.buffer = None;
+        marker.position
+    };
+    target
+        .borrow_mut()
+        .markers
+        .retain(|marker| marker.as_ptr() != Rc::as_ptr(&start_marker));
+    prepared?;
+    // GNU's preserved deletion marker becomes detached when its buffer
+    // dies in a hook. Do not delete text in the newly selected buffer.
+    if !target.borrow().live {
+        return Err(i.error("Marker does not point anywhere"));
+    }
+    Ok(start)
 }
 
 /// GNU `replace_range': ONE before/after pair and one MODIFF bump of
@@ -2648,13 +2660,14 @@ pub(crate) fn chg_replace_contents<T: TextSource + ?Sized>(
         if start == end && text.is_empty() {
             return Ok(Value::Nil);
         }
-        check_writable(i)?;
+        check_writable_at(i, start)?;
         barf_if_file_locked(i)?;
-        text_ro_range(i, start, end)?;
-        text_ro_insert(i, start)?;
-        signal_before_change(i, start + 1, end + 1)?;
+        let length = end.saturating_sub(start);
+        let from = signal_before_change_preserving_start(i, start, end)?;
         let buffer = cur(i);
         let mut buffer = buffer.borrow_mut();
+        let start = from.clamp(buffer.begv, buffer.zv);
+        let end = from.saturating_add(length).clamp(start, buffer.zv);
         let old_properties = buf_props_as_ivs(&buffer.text.props.borrow(), start, end);
         let multibyte = i.q("enable-multibyte-characters");
         let multibyte = buffer.locals.get(&multibyte).is_none_or(Value::truthy);
@@ -3577,6 +3590,7 @@ fn kill_buffer_teardown(i: &mut Interp, id: usize) -> bool {
     if !killed {
         return false;
     }
+    crate::lisp::builtins::xwidget::drop_buffer(i, id);
     crate::editor::forget_buffer_history(i, id);
     // After unlinking, the emergency fallback is predicate-free (GNU's
     // other_buffer_safely).  No callback sees a window referring to a dead id.
@@ -4496,7 +4510,7 @@ fn f_buffer_local_value(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Ok(v.clone());
         }
     }
-    let v = i.obarray.symbol(sid).value.clone();
+    let v = i.default_symbol_value(sid).clone();
     if matches!(v, Value::Sym(s) if s == sym::UNBOUND) {
         return Err(i.signal_data(sym::VOID_VARIABLE, vec![a[0].clone()]));
     }
@@ -4520,7 +4534,7 @@ fn f_buffer_local_boundp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         .locals
         .get(&sid)
         .cloned()
-        .unwrap_or_else(|| i.obarray.symbol(sid).value.clone());
+        .unwrap_or_else(|| i.default_symbol_value(sid).clone());
     let bound = !matches!(v, Value::Sym(s) if s == sym::UNBOUND);
     Ok(Value::from_bool(bound))
 }
@@ -4530,6 +4544,9 @@ fn f_make_local_variable(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let sid = i.var_alias_target(sid);
     if i.obarray.symbol(sid).constant {
         return Err(i.signal_data(sym::SETTING_CONSTANT, vec![a[0].clone()]));
+    }
+    if crate::editor::attached_tty::is_keymap_variable(i, sid) {
+        return Err(i.error(format!("Symbol {} may not be buffer-local", i.symbol_name(sid))));
     }
     let per_buffer = i.obarray.symbol(sid).always_local
         || (i.obarray.symbol(sid).forwarded_variable && i.obarray.symbol(sid).make_local_if_set);
@@ -4568,6 +4585,9 @@ fn f_make_variable_buffer_local(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
     let sid = i.var_alias_target(sid);
     if i.obarray.symbol(sid).constant {
         return Err(i.signal_data(sym::SETTING_CONSTANT, vec![a[0].clone()]));
+    }
+    if crate::editor::attached_tty::is_keymap_variable(i, sid) {
+        return Err(i.error(format!("Symbol {} may not be buffer-local", i.symbol_name(sid))));
     }
     if !i.obarray.symbol(sid).always_local && !i.obarray.symbol(sid).make_local_if_set {
         i.obarray.symbol_mut(sid).forwarded_variable = false;
@@ -4749,17 +4769,23 @@ fn f_default_value(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let sid = i.var_alias_target(sid);
     // GNU's `default-value' signals void-variable for a var without a
     // default binding — the internal UNBOUND marker must not escape.
-    match i.obarray.symbol(sid).value {
-        Value::Sym(s) if s == sym::UNBOUND => {
+    match i.default_symbol_value(sid) {
+        Value::Sym(s) if *s == sym::UNBOUND => {
             Err(i.signal_data(sym::VOID_VARIABLE, vec![a[0].clone()]))
         }
-        ref v => Ok(v.clone()),
+        v => Ok(v.clone()),
     }
 }
 
 fn f_set_default_toplevel(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU's data.c `Fset_default_toplevel_value' sets the default but
     // returns nil, unlike `set-default' which returns the value.
+    let sid = want_sym(i, &a[0])?;
+    if crate::editor::attached_tty::is_keymap_variable(i, i.var_alias_target(sid))
+        && i.set_specbind_outermost_old(sid, a[1].clone())
+    {
+        return Ok(Value::Nil);
+    }
     f_set_default(i, a)?;
     Ok(Value::Nil)
 }
@@ -4775,8 +4801,8 @@ fn f_default_boundp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let sid = want_sym(i, &a[0])?;
     let sid = i.var_alias_target(sid);
     Ok(Value::from_bool(!matches!(
-        i.obarray.symbol(sid).value,
-        Value::Sym(s) if s == sym::UNBOUND
+        i.default_symbol_value(sid),
+        Value::Sym(s) if *s == sym::UNBOUND
     )))
 }
 
@@ -5359,59 +5385,68 @@ fn f_point_max_marker(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(new_marker_at(i, id, pos))
 }
 
-fn f_char_after(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let b = cur(i);
-    let bb = b.borrow();
-    // GNU uses the RAW position (1-based int arg, 0-based marker pos,
-    // current point): out-of-range answers nil, never a clamp.
-    let p: i128 = match a.get(0) {
-        Some(Value::Marker(m)) => {
-            let marker = m.borrow();
-            if marker.buffer.is_none() {
-                return Err(i.error("Marker does not point anywhere"));
-            }
-            marker.position as i128
-        }
-        Some(Value::Nil) | None => bb.point() as i128,
-        Some(v) => want_int(i, v)? - 1,
-    };
-    // nil outside the accessible portion (GNU checks BEGV <= p < ZV).
-    if p < bb.begv as i128 || p >= bb.zv as i128 {
-        return Ok(Value::Nil);
+pub(crate) fn fix_buffer_position(i: &mut Interp, position: &Value) -> Result<i128, Flow> {
+    if let Value::BigInt(value) = position {
+        return Ok(if value.sign() == num_bigint::Sign::Minus {
+            -(1i128 << 61)
+        } else {
+            (1i128 << 61) - 1
+        });
     }
-    let p = p as usize;
-    if p >= bb.text.len() {
-        return Ok(Value::Nil);
-    }
-    Ok(Value::Int(crate::lisp::value::lisp_char_code(
-        bb.text.char_at(p),
-    )))
+    want_int_or_mark(i, position)
+}
+
+pub(crate) fn f_char_after(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    adjacent_buffer_character(i, a.first().unwrap_or(&Value::Nil), false)
 }
 
 fn f_char_before(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let b = cur(i);
-    let bb = b.borrow();
-    let p: i128 = match a.get(0) {
-        Some(Value::Marker(m)) => {
-            let marker = m.borrow();
-            if marker.buffer.is_none() {
+    adjacent_buffer_character(i, a.first().unwrap_or(&Value::Nil), true)
+}
+
+fn adjacent_buffer_character(i: &mut Interp, position: &Value, before: bool) -> EvalResult {
+    let buffer = cur(i);
+    let buffer = buffer.borrow();
+    let offset = match position {
+        Value::Marker(marker) => {
+            let marker = marker.borrow();
+            let Some(source) = marker.buffer else {
                 return Err(i.error("Marker does not point anywhere"));
+            };
+            if source != buffer.id {
+                // GNU reads a marker's byte position in the current
+                // buffer, even when its source buffer uses a different
+                // number of bytes for the preceding characters.
+                let code = foreign_marker_character(i, &buffer, source, marker.position, before);
+                return Ok(code.map_or(Value::Nil, Value::Int));
             }
             marker.position as i128
         }
-        Some(Value::Nil) | None => bb.point() as i128,
-        Some(v) => want_int(i, v)? - 1,
+        Value::Nil => buffer.point() as i128,
+        _ => fix_buffer_position(i, position)?.saturating_sub(1),
     };
-    if p <= bb.begv as i128 || p > bb.zv as i128 {
+    let offset = offset.saturating_sub(i128::from(before));
+    if offset < buffer.begv as i128 || offset >= buffer.zv.min(buffer.text.len()) as i128 {
         return Ok(Value::Nil);
     }
-    let p = (p - 1) as usize;
-    if p >= bb.text.len() {
-        return Ok(Value::Nil);
+    Ok(Value::Int(crate::lisp::value::lisp_char_code(buffer.text.char_at(offset as usize))))
+}
+
+fn foreign_marker_character(
+    i: &Interp, buffer: &Buffer, source: usize, position: usize, before: bool,
+) -> Option<i128> {
+    let source = i.buffers.get(source)?;
+    let byte = source.borrow().text.byte_offset(position).checked_sub(usize::from(before))?;
+    let (index, character, offset) = buffer.text.char_at_byte(byte)?;
+    if !(buffer.begv..buffer.zv).contains(&index) {
+        return None;
     }
-    Ok(Value::Int(crate::lisp::value::lisp_char_code(
-        bb.text.char_at(p),
-    )))
+    if before || offset == 0 {
+        return Some(crate::lisp::value::lisp_char_code(character));
+    }
+    let mut encoded = Vec::with_capacity(character.storage_len());
+    character.encode_internal(&mut encoded);
+    encoded.get(offset).copied().map(i128::from)
 }
 fn f_following_char(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let b = cur(i);

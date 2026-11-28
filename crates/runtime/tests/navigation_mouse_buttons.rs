@@ -86,6 +86,7 @@ fn navigation_buttons_run_lisp_bindings_with_click_drag_and_modifier_data() {
         (MouseButton::Forward, 3, 0),
     ] {
         let mouse = MouseInput {
+            dragged: false,
             button,
             click_count,
             modifiers,
@@ -96,6 +97,7 @@ fn navigation_buttons_run_lisp_bindings_with_click_drag_and_modifier_data() {
         events.push_back(InputEvent::Mouse(mouse));
     }
     let drag = MouseInput {
+        dragged: false,
         button: MouseButton::Forward,
         click_count: 1,
         modifiers: 0,

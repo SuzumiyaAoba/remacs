@@ -213,7 +213,7 @@ from; the default is `load-path'."
                 (cdr-safe
                  (assoc (file-name-nondirectory
                          (directory-file-name d))
-                        finder--builtins-alist)))))
+                        finder--builtins-alist))))))
         (progress-reporter-update progress (setq file-count (1+ file-count)))
         (unless (or (string-match finder-no-scan-regexp f)
 		    (null (setq base-name

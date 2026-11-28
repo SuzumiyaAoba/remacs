@@ -1146,7 +1146,10 @@ fn sf_defun(i: &mut Interp, args: Value) -> EvalResult {
             _ => true,
         };
         if malformed {
-            return Err(i.error(format!("Malformed arglist: {}", i.princ_to_string(&params))));
+            let mut message = crate::lisp::text::EmacsText::from("Malformed arglist: ");
+            message.push_str(&i.princ_to_string_cb(&params)?.to_text(true));
+            i.maybe_quit()?;
+            return Err(i.error(message));
         }
     }
     let body_v = cdr(i, &cdr(i, &args)?)?;
@@ -1757,6 +1760,33 @@ mod circular_condition_case_tests {
 mod circular_defun_tests {
     use super::*;
     use crate::lisp::obarray::Obarray;
+
+    #[test]
+    fn long_defun_parameter_validation_polls_before_an_invalid_tail() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut i = Interp::new();
+                let name = i.intern("qa-long-defun-parameter-validation");
+                let parameter = Value::Sym(i.intern("qa-long-defun-parameter"));
+                let mut params = Value::Int(5);
+                for _ in 0..8192 {
+                    params = Value::cons(parameter.clone(), params);
+                }
+                let form = Value::list(vec![Value::Sym(name), params, Value::Nil]);
+                let request = std::sync::Arc::new(crate::frontend::QuitRequest::default());
+                i.set_quit_request(Some(request.clone()));
+                std::thread::scope(|threads| { threads.spawn(|| request.request()); });
+                // Bypass eval's entry poll and exercise the argument walk.
+                let result = sf_defun(&mut i, form);
+                assert!(matches!(result, Err(Flow::Signal(ref s)) if s.is_symbol(sym::QUIT)));
+                assert!(request.discard_queued_key());
+                assert!(!i.fbound_p(name));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn circular_defun_arglist_signals_circular_list() {

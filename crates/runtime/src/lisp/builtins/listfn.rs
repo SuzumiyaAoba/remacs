@@ -8,7 +8,7 @@ use crate::lisp::Interp;
 use crate::lisp::error::{EvalResult, Flow};
 use crate::lisp::obarray::sym;
 use crate::lisp::value::{Subr, Value};
-use num_traits::{ToPrimitive, Zero};
+use num_traits::ToPrimitive;
 use std::rc::Rc;
 
 pub(crate) static SUBRS: &[Subr] = &[
@@ -370,10 +370,7 @@ fn f_length(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     }
     match &args[0] {
         Value::Nil => Ok(Value::Int(0)),
-        Value::Cons(_) => {
-            let v = want_list(i, &args[0])?;
-            Ok(Value::Int(v.len() as i128))
-        }
+        Value::Cons(_) => i.proper_list_length(&args[0]).map(Value::Int),
         Value::Str(s) => Ok(Value::Int(
             s.try_borrow()
                 .map_err(|_| i.error("Cannot inspect a mutably borrowed string"))?
@@ -953,7 +950,7 @@ impl ListCycle {
             q: 2,
         }
     }
-    fn advance(&mut self, i: &mut Interp, tail: &Value) -> Result<bool, Flow> {
+    pub(super) fn advance(&mut self, i: &mut Interp, tail: &Value) -> Result<bool, Flow> {
         self.q = self.q.wrapping_sub(1);
         if self.q == 0 {
             // GNU checks for quit whenever the low counter expires.
@@ -1038,7 +1035,7 @@ fn member_impl(
     }
 }
 
-fn f_member(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_member(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     member_impl(i, &args[0], &args[1], |ii, a, b| equal_values(ii, a, b))
 }
 fn f_memq(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -1467,12 +1464,9 @@ fn f_delete(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         }
         Value::Vec(v) => {
             let mut kept = Vec::new();
-            let mut changed = false;
             for x in v.borrow().iter() {
                 if !equal_values(i, x, &args[0])? {
                     kept.push(x.clone());
-                } else {
-                    changed = true;
                 }
             }
             if kept.len() == v.borrow().len() {
@@ -1626,35 +1620,6 @@ cxr_fn!(f_cdddar, "ddda");
 cxr_fn!(f_cddddr, "dddd");
 
 // ---------- plists ----------
-
-/// `plist-get` core with a caller-supplied predicate.
-struct PlistCycleDetector {
-    tortoise: Value,
-    power: usize,
-    steps: usize,
-}
-impl PlistCycleDetector {
-    fn new(plist: &Value) -> Self {
-        Self {
-            tortoise: plist.clone(),
-            power: 1,
-            steps: 0,
-        }
-    }
-
-    fn advance(&mut self, tail: &Value) -> bool {
-        self.steps = self.steps.saturating_add(1);
-        if eq_values(tail, &self.tortoise) {
-            return true;
-        }
-        if self.steps == self.power {
-            self.tortoise = tail.clone();
-            self.power = self.power.saturating_mul(2);
-            self.steps = 0;
-        }
-        false
-    }
-}
 
 fn plist_scan(
     i: &mut Interp,

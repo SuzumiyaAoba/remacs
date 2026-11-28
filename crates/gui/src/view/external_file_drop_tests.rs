@@ -1,4 +1,5 @@
-use super::*;
+use super::external_file_drop_action;
+use gpui::ExternalDragOperation;
 
 #[test]
 fn maps_external_file_drop_operations_to_lisp_actions() {

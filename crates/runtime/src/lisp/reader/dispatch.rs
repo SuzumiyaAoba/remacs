@@ -144,23 +144,32 @@ impl Reader<'_> {
                         break;
                     }
                 }
-                // GNU unreadchar returns the first non-digit when the count
-                // is zero; function streams expose that callback even though
-                // the character is immediately consumed again by the scan.
                 if n == 0 {
+                    // Functional readers expose the unread of the separator.
                     self.unread_from(self.pos)?;
+                } else {
+                    // GNU counts the first non-digit, normally a space, as
+                    // one byte before skipping the rest of the payload.
+                    self.next()?;
+                    n -= 1;
                 }
-                // Skip N characters first, even when the count consumes a
-                // separator. Then skip through the next separator before
-                // reading the following form.
-                for _ in 0..n {
-                    if self.next()?.is_none() {
-                        return Err(eof_err(self.interp));
+                if let Some(widths) = self.file_layout.as_ref().map(|layout| layout.byte_widths.clone()) {
+                    // File byte counts include the payload's final unit
+                    // separator and use the original encoded widths.
+                    while n > 0 {
+                        let Some(width) = widths.get(self.pos) else {
+                            break;
+                        };
+                        n = n.saturating_sub(usize::from(*width));
+                        self.next()?;
                     }
-                }
-                while let Some(c) = self.next()? {
-                    if c == '\u{1f}' {
-                        break;
+                } else {
+                    // Bytes no longer correspond to the input's encoding
+                    // after conversion to a buffer, string or callback.
+                    while let Some(c) = self.next()? {
+                        if c == '\u{1f}' {
+                            break;
+                        }
                     }
                 }
                 match self.read_inner()? {
@@ -279,6 +288,7 @@ impl Reader<'_> {
                 //   (CONS code && (CONS||NIL) constants) — interpreted.
                 self.pos += 2;
                 let mut items = self.read_seq_unannotated(']')?;
+                self.resolve_file_bytecode(&mut items)?;
                 let size = items.len();
                 let arglist = items.first().cloned().unwrap_or(Value::Nil);
                 let arglist_ok =

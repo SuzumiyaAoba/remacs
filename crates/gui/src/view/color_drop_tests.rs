@@ -13,6 +13,7 @@ fn color_drop_can_resolve_a_mode_line_without_buffer_text() {
         left: 0,
         width: 80,
         buffer_name_range: None,
+        native_window_edges: None,
     });
     let point = point(px(40.0), px(LINE_HEIGHT * 20.0 + 1.0));
 

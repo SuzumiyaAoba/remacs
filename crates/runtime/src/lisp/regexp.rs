@@ -252,7 +252,7 @@ pub(crate) fn class_matches(
         "lower" => lower,
         "blank" => {
             if c.is_ascii() {
-                (c == ' ' || c == '\t')
+                c == ' ' || c == '\t'
             } else {
                 category == Some(23)
             }

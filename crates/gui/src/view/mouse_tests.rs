@@ -44,7 +44,7 @@ fn mouse_drag_events_keep_current_modifiers() {
         },
     );
 
-    let events: Vec<_> = rx.try_iter().collect();
+    let events: Vec<_> = rx.try_iter().filter_map(GuiEvent::resolve_mouse_move).collect();
     assert!(events.iter().any(|event| matches!(
         event,
         GuiEvent::MouseMove {
@@ -299,9 +299,7 @@ fn trackpad_touch_end_reaches_the_lisp_keymap() {
         .unwrap();
     app.run_until_parked();
     let cell_width = handle
-        .update(&mut app, |view, _, _| {
-            view.geometry.as_ref().unwrap().char_width as f32
-        })
+        .update(&mut app, |view, _, _| f32::from(view.cell_width))
         .unwrap();
     rx.try_iter().for_each(drop);
 
@@ -455,9 +453,7 @@ fn navigation_buttons_reach_the_gui_channel_with_position_and_modifiers() {
         .unwrap();
     app.run_until_parked();
     let width = handle
-        .update(&mut app, |view, _, _| {
-            view.geometry.as_ref().unwrap().char_width as f32
-        })
+        .update(&mut app, |view, _, _| f32::from(view.cell_width))
         .unwrap();
     let point = point(px(width * 2.0), px(5.0));
     let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
@@ -509,6 +505,7 @@ fn navigation_buttons_reach_the_gui_channel_with_position_and_modifiers() {
         let GuiEvent::MouseUp {
             button,
             click_count,
+            dragged,
             modifiers,
             position: end,
         } = &pair[1]
@@ -518,7 +515,15 @@ fn navigation_buttons_reach_the_gui_channel_with_position_and_modifiers() {
         assert_eq!(*button, expected);
         assert_eq!(*click_count, 1);
         assert_eq!(*modifiers, 0);
-        assert_eq!(end, position);
+        assert!(!dragged);
+        assert!(end.timestamp >= position.timestamp);
+        assert_eq!(
+            *end,
+            remacs_runtime::frontend::MousePosition {
+                timestamp: end.timestamp,
+                ..*position
+            }
+        );
     }
 
     let (bridge_tx, bridge_rx) = mpsc::channel();
@@ -577,10 +582,7 @@ fn mode_line_middle_clicks_send_mode_line_mouse_events() {
         .unwrap();
     app.run_until_parked();
     let (cell_width, cell_height) = handle
-        .update(&mut app, |view, _, _| {
-            let geometry = view.geometry.as_ref().unwrap();
-            (geometry.char_width as f32, geometry.char_height as f32)
-        })
+        .update(&mut app, |view, _, _| (f32::from(view.cell_width), f32::from(view.line_height)))
         .unwrap();
     let column = mode_line.left + 1;
     let row_top = super::grid_row_top(&grid, mode_line.row, px(cell_height));

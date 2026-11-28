@@ -7,21 +7,21 @@
 (qa (compilation--unquote-shell-double-quoted-path "sub/~/child")
     "sub/~/child")
 
-(let ((command (concat "cd " (string 34) "sub" (string 34) "/child; pwd")))
-  (qa (compilation--unquote-shell-word
-       (compilation--leading-cd-path command))
-      "sub/child"))
+(qa (compilation--unquote-shell-word
+     (compilation--leading-cd-path
+      (concat "cd " (string 34) "sub" (string 34) "/child; pwd")))
+    "sub/child")
 
-(let ((command (concat "cd " (string 34) "foo" (string 92) (string 10)
-                       "bar" (string 34) "; pwd")))
-  (qa (compilation--unquote-shell-word
-       (compilation--leading-cd-path command))
-      "foobar"))
+(qa (compilation--unquote-shell-word
+     (compilation--leading-cd-path
+      (concat "cd " (string 34) "foo" (string 92) (string 10)
+              "bar" (string 34) "; pwd")))
+    "foobar")
 
-(let ((command (concat "cd " (string 34) "~/child" (string 34) "; pwd")))
-  (qa (compilation--unquote-shell-word
-       (compilation--leading-cd-path command))
-      "./~/child"))
+(qa (compilation--unquote-shell-word
+     (compilation--leading-cd-path
+      (concat "cd " (string 34) "~/child" (string 34) "; pwd")))
+    "./~/child")
 
 (qa (and (string-match-p "[\"'\\\\]" "\"sub\"/child") t) t)
 (qa (not (string-match-p "[\"'\\\\]" "sub/child")) t)
@@ -54,18 +54,19 @@
             t))
     (delete-directory root t)))
 
-(let* ((root (make-temp-file "compilation-concatenated-quote-" t))
-       (child (expand-file-name "sub/child" root))
-       (command (concat "cd " (string 34) "sub" (string 34)
-                        "/child; pwd")))
-  (unwind-protect
-      (progn
-        (make-directory child t)
-        (with-temp-buffer
-          (setq default-directory (file-name-as-directory root))
-          (cd (compilation--unquote-shell-word
-               (compilation--leading-cd-path command)))
-          (qa (file-equal-p default-directory child) t)))
-    (delete-directory root t)))
+(qa (let* ((root (make-temp-file "compilation-concatenated-quote-" t))
+           (child (expand-file-name "sub/child" root))
+           (command (concat "cd " (string 34) "sub" (string 34)
+                            "/child; pwd")))
+      (unwind-protect
+          (progn
+            (make-directory child t)
+            (with-temp-buffer
+              (setq default-directory (file-name-as-directory root))
+              (cd (compilation--unquote-shell-word
+                   (compilation--leading-cd-path command)))
+              (file-equal-p default-directory child)))
+        (delete-directory root t)))
+    t)
 
 (princ (qa--done))

@@ -4,6 +4,7 @@
 
 mod base64_data;
 pub mod extra;
+mod motion;
 mod gapbuf;
 pub mod primitives;
 mod replace;

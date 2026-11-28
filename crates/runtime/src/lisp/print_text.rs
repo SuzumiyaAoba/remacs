@@ -82,12 +82,6 @@ impl PrintText {
             .find(|event| event.entry_key.as_ref() == Some(key))
             .map(|event| event.number)
     }
-    pub(crate) fn slice_tokens(&self, range: Range<usize>) -> Self {
-        Self {
-            tokens: self.tokens[range].to_vec(),
-            number_events: Vec::new(),
-        }
-    }
     pub fn push(&mut self, c: impl Into<EmacsChar>) {
         self.tokens.push(OutputToken::Character(c.into()));
     }

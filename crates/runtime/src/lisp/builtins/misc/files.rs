@@ -347,14 +347,20 @@ pub(super) fn f_set_file_times(i: &mut Interp, args: crate::lisp::Argv) -> EvalR
 }
 
 pub(super) fn f_get_file_buffer(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    find_file_buffer(i, args, false)
+}
+
+pub(super) fn f_find_buffer_visiting(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    find_file_buffer(i, args, true)
+}
+
+fn find_file_buffer(i: &mut Interp, args: crate::lisp::Argv, aliases: bool) -> EvalResult {
     let name = want_string(i, &args[0])?;
     let predicate = args.get(1).cloned();
-    // GNU files.el `find-buffer-visiting' (our find-buffer-visiting
-    // shares this entry point): get-file-buffer first, then the
-    // truename lookup — a buffer is eligible only when PREDICATE (if
-    // any) passes on it.
+    // Look up the requested name first. `find-buffer-visiting' can then
+    // consider buffers visiting the same truename under a different name.
     let canonical = crate::editor::expand_file_name_str(i, &name);
-    let mut check = |i: &mut Interp, id: usize| -> EvalResult {
+    let check = |i: &mut Interp, id: usize| -> EvalResult {
         match &predicate {
             None | Some(Value::Nil) => Ok(i.buffer_value(id).unwrap_or(Value::Nil)),
             Some(p) => {
@@ -381,20 +387,19 @@ pub(super) fn f_get_file_buffer(i: &mut Interp, args: crate::lisp::Argv) -> Eval
             }
         }
     }
-    if predicate.is_none() {
+    if !aliases {
         return Ok(Value::Nil);
     }
-    // (get-truename-buffer truename): buffer-file-truename equal.
     let truename = crate::buffer::file_truename(&canonical);
-    let bft = i.q_soft("buffer-file-truename").unwrap_or(u32::MAX);
+    let abbreviated = crate::editor::abbreviate_visited_name(i, &truename)?;
+    let bft = i.q("buffer-file-truename");
     for id in i.buffers.list() {
         if let Some(b) = i.buffers.get(id) {
             let matches = {
                 let bb = b.borrow();
-                match bb.locals.get(&bft) {
-                    Some(Value::Str(t)) => *t.borrow() == truename,
-                    _ => false,
-                }
+                bb.file_name.is_some()
+                    && matches!(bb.locals.get(&bft), Some(Value::Str(t))
+                        if *t.borrow() == truename || *t.borrow() == abbreviated)
             };
             if matches {
                 let r = check(i, id)?;

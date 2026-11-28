@@ -1,24 +1,25 @@
 //! File byte decoding, gzip expansion, and GNU compiled-header classification.
 
-use super::source::eval_src_kind_with_codes;
+use super::source::eval_src_kind_with_layout;
 use crate::lisp::{Interp, error::EvalResult, value::Value};
 
 struct DecodedLoad {
     text: crate::lisp::text::EmacsText,
-    oversized_codes: Option<crate::lisp::reader::OversizedCodes>,
+    file_layout: Option<crate::lisp::reader::FileReadLayout>,
 }
 
 /// Decode GNU utf-8-emacs without collapsing extended characters or raw octets.
-fn decode_load_bytes(bytes: &[u8], compiled: bool) -> DecodedLoad {
+fn decode_load_bytes(bytes: Vec<u8>, compiled: bool) -> DecodedLoad {
     if !compiled {
         return DecodedLoad {
-            text: crate::lisp::builtins::coding_legacy::internal_decode(bytes),
-            oversized_codes: None,
+            text: crate::lisp::builtins::coding_legacy::internal_decode(&bytes),
+            file_layout: None,
         };
     }
     // Direct compiled streams use Emacs's internal encoding: unlike source
     // conversion, this accepts surrogate codes and C0/C1 byte8 sequences.
     let mut text = crate::lisp::text::EmacsText::new();
+    let mut byte_widths = Vec::new();
     let mut oversized_codes = rustc_hash::FxHashMap::default();
     let mut position = 0;
     while position < bytes.len() {
@@ -57,12 +58,107 @@ fn decode_load_bytes(bytes: &[u8], compiled: bool) -> DecodedLoad {
         }
         let character = crate::lisp::text::EmacsChar::new(code & 0x3fffff).unwrap();
         text.push(character);
+        byte_widths.push(width as u8);
         position += width;
     }
     DecodedLoad {
         text,
-        oversized_codes: (!oversized_codes.is_empty()).then(|| std::rc::Rc::new(oversized_codes)),
+        file_layout: Some(crate::lisp::reader::FileReadLayout {
+            bytes: std::rc::Rc::new(bytes),
+            byte_widths: byte_widths.into(),
+            oversized_codes: (!oversized_codes.is_empty()).then(|| std::rc::Rc::new(oversized_codes)),
+        }),
     }
+}
+
+/// Read a lazy string from a compiled file by its byte offset.
+pub(crate) fn compiled_dynamic_string_bytes(
+    i: &mut Interp,
+    bytes: &[u8],
+    offset: usize,
+) -> Result<Option<Vec<u8>>, crate::lisp::Flow> {
+    if offset == 0 || offset > bytes.len() {
+        return Ok(None);
+    }
+    if bytes[offset - 1] != 31 {
+        if bytes[offset - 1] != b' ' {
+            return Ok(None);
+        }
+        let mut at = offset - 1;
+        while at > 0 && bytes[at - 1].is_ascii_digit() {
+            at -= 1;
+        }
+        if at < 2 || &bytes[at - 2..at] != b"#@" {
+            return Ok(None);
+        }
+    }
+    let end = bytes[offset..]
+        .iter()
+        .position(|b| *b == 31)
+        .map(|n| offset + n)
+        .unwrap_or(bytes.len());
+    let mut decoded = Vec::new();
+    let mut at = offset;
+    while at < end {
+        let byte = bytes[at];
+        at += 1;
+        if byte != 1 {
+            decoded.push(byte);
+            continue;
+        }
+        let escape = if at < end { bytes[at] } else { 0 };
+        at += 1;
+        decoded.push(match escape {
+            1 => 1,
+            b'0' => 0,
+            b'_' => 31,
+            value => {
+                return Err(i.error(format!(
+                    "Invalid data in documentation file -- \u{1} followed by code {:03o}",
+                    value
+                )));
+            }
+        });
+    }
+    Ok(Some(decoded))
+}
+
+/// Evaluate bytecode stored in a native unit using the enclosing load's
+/// filename, history, and after-load handling.
+pub(crate) fn eval_native_bytecode(i: &mut Interp, bytes: &[u8]) -> EvalResult {
+    use std::{cell::RefCell, rc::Rc};
+
+    let decoded = decode_load_bytes(bytes.to_vec(), true);
+    let name = i.q("load-file-name");
+    let file = match i.symbol_value(name) {
+        Value::Str(file) => file.borrow().clone(),
+        _ => crate::lisp::text::EmacsText::new(),
+    };
+    let mark = i.specbind_depth();
+    let stream_symbol = i.q("get-file-char");
+    let previous = i.load_stream.replace(Rc::new(RefCell::new(super::LoadStream {
+        chars: Rc::new(decoded.text.chars().collect()),
+        file_layout: decoded.file_layout,
+        position: 0,
+    })));
+    let previous_symbol = i.load_stream_symbol.replace(stream_symbol);
+    let was_elc = std::mem::replace(&mut i.reading_elc, true);
+    let result = (|| {
+        for (name, value) in [
+            ("standard-input", Value::Sym(stream_symbol)),
+            ("read-symbol-shorthands", Value::Nil),
+            ("load-read-function", Value::Nil),
+        ] {
+            let variable = i.q(name);
+            i.specbind(variable, value)?;
+        }
+        super::eager::eval_str_for_load(i, &file, &decoded.text, None, true)
+    })();
+    let result = i.offer_flow(result);
+    i.reading_elc = was_elc;
+    i.load_stream = previous;
+    i.load_stream_symbol = previous_symbol;
+    i.unbind_to(mark).and(result)
 }
 
 /// Read the file at PATH and evaluate all forms in it.
@@ -89,7 +185,55 @@ fn eval_file_lex<P: crate::lisp::text::TextSource + ?Sized>(
     path: &P,
     force_lex: bool,
 ) -> EvalResult {
-    eval_file_lex_dumped(i, path, force_lex, false)
+    eval_file_lex_dumped(i, path, force_lex, false, None)
+}
+
+/// Fload reports an outdated, valid byte-code file even on a quiet load.
+/// An epoch timestamp marks compiler bootstrap files exempt from that warning.
+fn announce_bytecode(
+    i: &mut Interp,
+    file: &crate::lisp::text::EmacsStr,
+    requested: &crate::lisp::text::EmacsStr,
+    quiet: bool,
+) -> Option<crate::lisp::text::EmacsText> {
+    let source = &file[..file.len() - 1];
+    let modified = |path| {
+        crate::editor::native_path(i, path)
+            .ok()?
+            .metadata()
+            .ok()?
+            .modified()
+            .ok()
+    };
+    let prefer_newer = i
+        .q_soft("load-prefer-newer")
+        .is_some_and(|id| i.symbol_value(id).truthy());
+    let stale = if prefer_newer {
+        None
+    } else {
+        modified(file)
+            .zip(modified(source))
+            .filter(|(bytecode, source)| bytecode < source)
+    };
+    if quiet {
+        if stale.is_some_and(|(bytecode, _)| bytecode != std::time::UNIX_EPOCH) {
+            let message = i.quoted_message_text(
+                "Source file `%s' newer than byte-compiled file; using older file",
+                &[source.to_owned()],
+            );
+            i.message_with_string(&message);
+        }
+        return None;
+    }
+    let mut message = crate::lisp::text::EmacsText::from("Loading ");
+    message.push_str(requested);
+    message.push_str(if stale.is_some() {
+        " (compiled; note, source file is newer)..."
+    } else {
+        "..."
+    });
+    i.message_with_string(&message);
+    (!i.noninteractive).then_some(message)
 }
 
 pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
@@ -97,6 +241,7 @@ pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
     path: &P,
     force_lex: bool,
     dumped_like: bool,
+    notice: Option<(&crate::lisp::text::EmacsStr, bool)>,
 ) -> EvalResult {
     let path = path.with_text(|text| text.to_owned());
     let native = crate::editor::native_path(i, &path)?;
@@ -150,19 +295,29 @@ pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
         return Err(i.error_q_text("File `%s' was not compiled in Emacs", &[path.clone()]));
     }
     let compiled = !force_lex && (elc || version > 1);
-    let src = decode_load_bytes(&bytes, compiled);
+    let message = notice
+        .filter(|_| elc && !i.boot_loading)
+        .and_then(|(requested, quiet)| announce_bytecode(i, &path, requested, quiet));
+    let src = decode_load_bytes(bytes, compiled);
     // Track load-file-name / load-in-progress like Emacs does.  GNU
     // binds `load-file-name' to the filename `openp' located — the
     // tried path itself, not its truename.
-    eval_src_kind_with_codes(
+    let result = eval_src_kind_with_layout(
         i,
         &path,
         &src.text,
         force_lex,
         dumped_like,
         compiled,
-        src.oversized_codes.as_ref(),
-    )
+        src.file_layout.as_ref(),
+    );
+    if result.is_ok()
+        && let Some(mut message) = message
+    {
+        message.push_str("done");
+        i.message_with_string(&message);
+    }
+    result
 }
 
 /// GNU safe_to_load_version: inspect at most 512 raw bytes, searching

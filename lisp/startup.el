@@ -2723,6 +2723,9 @@ A fancy display is used on graphic displays, normal otherwise."
 
 (defun command-line-1 (args-left)
   "A subroutine of `command-line'."
+  ;; The byte compiler retains the file's special declaration for argi.
+  ;; Interpreted command-line hooks need the same dynamic binding.
+  (defvar argi)
   (display-startup-echo-area-message)
 
   ;; `displayable-buffers' is a list of buffers that may be displayed,

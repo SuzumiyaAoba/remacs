@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::lisp::{Interp, value::SymId};
+use crate::lisp::{Interp, Value, value::SymId};
 
 /// Clipboard metadata exposed to Lisp selection queries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +97,7 @@ pub enum DialogItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupMenuAnchor {
     Frame,
+    TerminalMenuBar,
     Window(usize),
     TextArea(usize),
 }
@@ -216,6 +217,33 @@ pub struct FontAtStyle {
     pub italic: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FontsetCandidate {
+    pub family: Option<String>,
+    pub languages: Vec<String>,
+    pub sample: String,
+    pub match_any_sample: bool,
+}
+
+pub struct OpenedFont {
+    pub face: NativeFontFace,
+    pub info: FontInfo,
+    pub fallback_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OpenedFontsetCandidate {
+    pub character: char,
+    pub index: usize,
+    pub name: String,
+}
+
+pub(crate) struct FontAtPosition {
+    pub(crate) style: FontAtStyle,
+    pub(crate) character: Option<char>,
+    pub(crate) explicit_height: bool,
+}
+
 /// The graphical width of one character under a resolved face style.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FontGlyphKey {
@@ -235,21 +263,74 @@ pub struct FrameFontMetrics {
     pub default_cell_width_64: u32,
     /// Widths known to the front-end. Missing glyphs fall back to Unicode cell widths.
     pub glyph_widths_64: HashMap<FontGlyphKey, u32>,
+    /// Ascent and descent in pixels for glyphs with native baseline metrics.
+    pub glyph_line_metrics: HashMap<FontGlyphKey, (usize, usize)>,
+    pub fontset_revision: u64,
+    pub opened_fontset_candidates: Vec<OpenedFontsetCandidate>,
 }
 
-/// Replace the cached graphical font metrics for FRAME.
+/// Record the graphical font metrics published by the frontend for FRAME.
 pub fn update_frame_font_metrics(
     interp: &mut Interp,
     frame_id: usize,
-    metrics: FrameFontMetrics,
+    mut metrics: FrameFontMetrics,
 ) {
-    interp.frame_font_metrics.insert(frame_id, metrics);
+    if metrics.fontset_revision != crate::editor::fontsets::revision(interp) {
+        return;
+    }
+    let opened = std::mem::take(&mut metrics.opened_fontset_candidates);
+    crate::editor::fontsets::remember_frame_openings(interp, frame_id, opened);
+    if let Some(previous) = interp.frame_font_metrics.get_mut(&frame_id)
+        && previous.signature == metrics.signature
+    {
+        previous.default_cell_width_64 = metrics.default_cell_width_64;
+        previous.glyph_widths_64.extend(metrics.glyph_widths_64);
+        previous.glyph_line_metrics.extend(metrics.glyph_line_metrics);
+    } else {
+        interp.frame_font_metrics.insert(frame_id, metrics);
+    }
 }
 
 /// Font-family names available to a graphical front-end. Implementations
 /// may query the native text system on its owning UI thread.
 pub trait FontFamilyListBackend {
     fn list_families(&self, frame_id: usize) -> Result<Vec<String>, String>;
+
+    /// The platform's default fixed-pitch family and point size.
+    fn default_fixed_pitch_font(&self) -> Result<Option<(String, f64)>, String> {
+        Ok(None)
+    }
+
+    /// Enumerate the actual styles installed for a family, or all families.
+    fn font_faces(&self, _family: Option<&str>) -> Result<Option<Vec<NativeFontFace>>, String> {
+        Ok(None)
+    }
+
+    fn font_has_char(&self, _name: &str, _character: char) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+
+    fn font_glyphs(
+        &self,
+        _name: &str,
+        _size: f64,
+        _characters: &[u32],
+    ) -> Result<Option<Vec<Option<FontGlyph>>>, String> {
+        Ok(None)
+    }
+
+    fn font_variation_glyphs(&self, _name: &str, _character: char) -> Result<Vec<(u32, u16)>, String> {
+        Ok(Vec::new())
+    }
+
+    fn shape_font_glyphs(
+        &self,
+        _name: &str,
+        _size: f64,
+        _characters: &[u32],
+    ) -> Result<Option<Vec<ShapedFontGlyph>>, String> {
+        Ok(None)
+    }
 
     /// Resolve a rendered face to the font actually opened by the host text
     /// system. A missing result means no usable font is available.
@@ -258,6 +339,28 @@ pub trait FontFamilyListBackend {
         _frame_id: usize,
         _style: &FontAtStyle,
     ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Measure glyph advances in 1/64 pixels, including glyphs outside the current grid.
+    fn glyph_advances(
+        &self,
+        _frame_id: usize,
+        _glyphs: &[FontGlyphKey],
+        _family_alternatives: &[Vec<String>],
+        _fontset_fallbacks: &HashMap<char, Vec<FontsetCandidate>>,
+    ) -> Result<Vec<Option<u32>>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Return the native font used for a character and its opened metrics.
+    fn native_font_at(
+        &self,
+        _frame_id: usize,
+        _style: &FontAtStyle,
+        _character: Option<char>,
+        _fallbacks: &[FontsetCandidate],
+    ) -> Result<Option<OpenedFont>, String> {
         Ok(None)
     }
 
@@ -272,6 +375,103 @@ pub trait FontFamilyListBackend {
     fn reconsider_frame_fonts(&self, _frame_id: usize) -> Result<(), String> {
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeFontFace {
+    pub family: String,
+    pub postscript_name: String,
+    pub weight: String,
+    pub slant: String,
+    pub width: String,
+    pub fixed_pitch: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontGlyph {
+    pub code: u16,
+    pub width: i64,
+    pub left_bearing: i64,
+    pub right_bearing: i64,
+    pub ascent: i64,
+    pub descent: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShapedFontGlyph {
+    /// Inclusive character indices of the cluster this glyph belongs to.
+    pub from: usize,
+    pub to: usize,
+    pub character: u32,
+    pub metrics: FontGlyph,
+    /// Horizontal offset, vertical offset and replacement advance in pixels.
+    pub adjustment: Option<[i64; 3]>,
+}
+
+/// The fourteen fields after an XLFD name's leading separator.
+pub fn xlfd_fields(name: &str) -> Option<[&str; 14]> {
+    name.strip_prefix('-')?
+        .split('-')
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+}
+
+/// Parse the family and size of the font names used by the frontend.
+pub fn font_family_and_size(name: &str) -> (String, Option<f64>) {
+    let positive_size = |value: &str| {
+        value.parse::<f64>().ok().filter(|size| size.is_finite() && *size > 0.0)
+    };
+    if let Some(fields) = xlfd_fields(name) {
+        let family = fields[1].replace('$', "-").replace('_', " ");
+        let size = positive_size(fields[6]).or_else(|| positive_size(fields[7]).map(|size| size / 10.0));
+        (family, size)
+    } else if let Some((family, attributes)) = name.split_once(':') {
+        let size = attributes.split(':').find_map(|attribute| {
+            positive_size(attribute.strip_prefix("pixelsize=")?)
+        });
+        (family.to_owned(), size)
+    } else if let Some((family, size)) = name.rsplit_once('-')
+        && !family.is_empty()
+        && let Some(size) = positive_size(size)
+    {
+        (family.to_owned(), Some(size))
+    } else {
+        (name.to_owned(), None)
+    }
+}
+
+/// The weight, slant, and width explicitly named by a font specification.
+pub fn font_name_style(name: &str) -> [Option<&str>; 3] {
+    if let Some(fields) = xlfd_fields(name) {
+        return [fields[2], fields[3], fields[4]].map(|field| {
+            (!field.is_empty() && !field.contains(['*', '?'])).then_some(field)
+        });
+    }
+    let Some((_, attributes)) = name.split_once(':') else {
+        return [None; 3];
+    };
+    ["weight=", "slant=", "width="].map(|prefix| {
+        attributes.split(':').find_map(|attribute| attribute.strip_prefix(prefix))
+    })
+}
+
+pub fn format_font_xlfd(
+    family: &str,
+    [weight, slant, width]: [&str; 3],
+    pixel_size: Option<i64>,
+    point_size: Option<i64>,
+    fixed_pitch: bool,
+) -> String {
+    let family = family.replace('-', "$").replace(' ', "_");
+    let field = |size: Option<i64>| size.map_or_else(|| "*".to_owned(), |size| size.to_string());
+    let pixels = field(pixel_size);
+    let points = field(point_size);
+    let spacing = if fixed_pitch { 'm' } else { 'p' };
+    let weight = weight.replace('-', "");
+    let slant = slant.replace('-', "");
+    let width = width.replace('-', "");
+    format!("-*-{family}-{weight}-{slant}-{width}-*-{pixels}-{points}-*-*-{spacing}-0-iso10646-1")
 }
 
 /// Font metrics exposed to Lisp by `font-info`.
@@ -336,8 +536,66 @@ pub enum FrameVisibility {
     Iconified,
 }
 
+/// Host devices used by text frames attached to a running daemon.
+pub trait AttachedTerminalBackend {
+    fn open(&self, name: &str, terminal_type: &str) -> io::Result<AttachedTerminalInfo>;
+    fn close(&self, name: &str);
+    fn set_frame(&self, name: &str, frame_id: Option<usize>);
+    fn size(&self, name: &str) -> Option<(usize, usize)>;
+    fn set_suspended(&self, name: &str, suspended: bool) -> io::Result<()>;
+    fn set_mode_sequence(&self, name: &str, reset: bool, bytes: Vec<u8>);
+    fn set_coding(&self, _name: &str, _coding: TerminalCoding) {}
+    /// Consume a quit event while Lisp owns the selected terminal.
+    fn take_quit(&self, name: &str) -> bool;
+    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
+}
+
+pub struct AttachedTerminalInfo {
+    pub size: (usize, usize),
+    pub color_cells: usize,
+    /// The terminal's raw key sequences and corresponding Emacs key names.
+    pub key_bindings: Vec<(Vec<u8>, String)>,
+}
+
+mod terminal_coding;
+pub use terminal_coding::{TerminalCharset, TerminalCoding, TerminalDecoder, TerminalDesignation, TerminalEncoder};
+pub(crate) use terminal_coding::{Iso2022Jp, TerminalLeadByte};
+
+/// The host terminal used by a foreground text session.
+pub struct LocalTerminal {
+    pub kind: String,
+    pub color_cells: usize,
+    pub size: Box<dyn Fn() -> (usize, usize)>,
+    pub suspend: std::rc::Rc<dyn Fn() -> std::io::Result<Option<u8>>>,
+    pub take_quit: Box<dyn Fn() -> bool>,
+    pub write: Option<Box<dyn Fn(&[u8]) -> std::io::Result<()>>>,
+    pub set_mode_sequence: Option<Box<dyn Fn(bool, Vec<u8>)>>,
+    pub set_coding: Option<std::rc::Rc<dyn Fn(TerminalCoding)>>,
+}
+
 /// Host native window bridge used by GUI frame primitives.
 pub trait FrameWindowBackend {
+    /// Initialize the platform display even before its first frame is made.
+    fn open_display(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn display_metrics(&self) -> Result<Option<DisplayMetrics>, String> {
+        Ok(None)
+    }
+
+    fn display_monitors(&self) -> Result<Option<DisplayMonitors>, String> {
+        Ok(None)
+    }
+
+    fn frame_geometry(
+        &self,
+        _interp: &Interp,
+        _frame_id: usize,
+    ) -> Result<Option<NativeFrameGeometry>, String> {
+        Ok(None)
+    }
+
     /// Make FRAME available to a synchronous native operation. A GUI can
     /// publish its current frame state and wait until the window is created.
     fn prepare_frame(&self, _interp: &Interp, _frame_id: usize) -> Result<(), String> {
@@ -380,6 +638,93 @@ pub trait FrameWindowBackend {
         _frame_id: usize,
     ) -> Result<Option<(i128, i128)>, String> {
         Ok(None)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayMetrics {
+    pub pixel_width: i128,
+    pub pixel_height: i128,
+    pub mm_width: Option<i128>,
+    pub mm_height: Option<i128>,
+    pub planes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeFrameGeometry {
+    pub outer_position: (i128, i128),
+    pub outer_size: (i128, i128),
+    pub viewport_size: (i128, i128),
+    pub title_bar_height: i128,
+    pub tool_bar_height: i128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorGeometry {
+    pub display_id: u32,
+    pub name: String,
+    pub geometry: [i128; 4],
+    pub workarea: [i128; 4],
+    pub mm_size: [Option<i128>; 2],
+    /// AppKit screen origin used to translate GPUI window bounds.
+    pub native_origin: [i128; 2],
+}
+
+#[derive(Debug)]
+pub struct DisplayMonitors {
+    pub monitors: Vec<MonitorGeometry>,
+    pub frames: Vec<(usize, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct MonitorAttributeSymbols {
+    pub name: SymId,
+    pub geometry: SymId,
+    pub workarea: SymId,
+    pub mm_size: SymId,
+    pub frames: SymId,
+    pub source: SymId,
+}
+
+impl MonitorAttributeSymbols {
+    pub fn intern(i: &mut Interp) -> Self {
+        Self {
+            name: i.intern("name"),
+            geometry: i.intern("geometry"),
+            workarea: i.intern("workarea"),
+            mm_size: i.intern("mm-size"),
+            frames: i.intern("frames"),
+            source: i.intern("source"),
+        }
+    }
+
+    pub fn record(
+        &self,
+        monitor: &MonitorGeometry,
+        frames: Value,
+        source: Option<&str>,
+    ) -> Value {
+        let rectangle = |key, values: [i128; 4]| {
+            let mut fields = Vec::with_capacity(5);
+            fields.push(Value::Sym(key));
+            fields.extend(values.into_iter().map(Value::Int));
+            Value::list(fields)
+        };
+        let mut fields = vec![
+            Value::cons(Value::Sym(self.name), Value::string(&monitor.name)),
+            rectangle(self.geometry, monitor.geometry),
+            rectangle(self.workarea, monitor.workarea),
+            Value::list(vec![
+                Value::Sym(self.mm_size),
+                monitor.mm_size[0].map_or(Value::Nil, Value::Int),
+                monitor.mm_size[1].map_or(Value::Nil, Value::Int),
+            ]),
+            Value::cons(Value::Sym(self.frames), frames),
+        ];
+        if let Some(source) = source {
+            fields.push(Value::cons(Value::Sym(self.source), Value::string(source)));
+        }
+        Value::list(fields)
     }
 }
 
@@ -579,10 +924,14 @@ pub enum MouseWheelDirection {
 pub enum InputEvent {
     Key(i128),
     Text(String),
+    /// One bracketed paste, retained as bytes until the frame's keyboard
+    /// coding system is known.
+    TerminalPaste { frame_id: Option<usize>, bytes: Vec<u8> },
     /// Execute a command selected from a native GUI menu.
     Command(String),
     /// Execute the command object retained by a native menu snapshot.
     NativeMenuCommand(NativeMenuCommandId),
+    NativeToolBarCommand { command: NativeMenuCommandId, modifiers: i128 },
     /// A choice or dismissal of a specific popup, never a command dispatch.
     PopupMenuSelection { menu_id: usize, index: Option<usize> },
     /// Scroll a specific popup without dispatching a buffer wheel command.
@@ -603,6 +952,7 @@ pub enum InputEvent {
     OpenFiles(Vec<(String, Option<usize>)>),
     /// A request from a native macOS Services provider.
     NativeService { name: String, argument: String },
+    Xwidget(xwidget::XwidgetNotice),
     /// A native system sleep or wake event.
     SystemSleep { sleeping: bool },
     /// Apply a color dragged from the native color panel to the face under the pointer.
@@ -708,9 +1058,34 @@ pub enum MouseArea {
     RightMargin,
     LeftFringe,
     RightFringe,
+    RightDivider,
+    BottomDivider,
+    VerticalLine,
     VerticalScrollBar,
     HorizontalScrollBar,
     ImageMap(SymId),
+}
+
+impl MouseArea {
+    pub(crate) fn symbol(self, i: &mut Interp) -> Value {
+        let name = match self {
+            Self::ModeLine => "mode-line",
+            Self::HeaderLine => "header-line",
+            Self::TabBar => "tab-bar",
+            Self::TabLine => "tab-line",
+            Self::LeftMargin => "left-margin",
+            Self::RightMargin => "right-margin",
+            Self::LeftFringe => "left-fringe",
+            Self::RightFringe => "right-fringe",
+            Self::RightDivider => "right-divider",
+            Self::BottomDivider => "bottom-divider",
+            Self::VerticalLine => "vertical-line",
+            Self::VerticalScrollBar => "vertical-scroll-bar",
+            Self::HorizontalScrollBar => "horizontal-scroll-bar",
+            Self::ImageMap(id) => return Value::Sym(id),
+        };
+        Value::Sym(i.q(name))
+    }
 }
 
 /// Identifies the Lisp value rendered as a mouse event object. These are
@@ -789,10 +1164,17 @@ pub fn frame_relative_mouse_position(
 pub struct MouseInput {
     pub button: MouseButton,
     pub click_count: usize,
+    /// The front end observed movement between the press and release.
+    pub dragged: bool,
     /// Emacs keyboard modifier bits for the event.
     pub modifiers: i128,
     pub start: MousePosition,
     pub end: MousePosition,
+}
+
+pub(crate) enum RedisplayRequest {
+    Explicit,
+    ProcessOutput,
 }
 
 /// Frontend-agnostic key/render interface used by the command loop
@@ -831,7 +1213,10 @@ pub trait KeyIo {
         i: &mut Interp,
         windows: Vec<crate::editor::WindowRef>,
     ) -> Result<(), crate::lisp::error::Flow> {
+        crate::lisp::builtins::xwidget::prune_views(i);
         crate::editor::winxtra::run_pre_redisplay_function(i, windows.clone())?;
+        crate::editor::winxtra::apply_window_start_requests(i, &windows)?;
+        crate::editor::winxtra::reveal_clipped_cursor_lines(i, &windows);
         mode_line::prepare(i, &windows)?;
         render::prepare_mode_line_remote(i, windows)
     }
@@ -874,8 +1259,10 @@ pub trait KeyIo {
     /// Repaint with mutable runtime access for redisplay forms that evaluate Lisp.
     /// Existing front-ends keep the read-only renderer unless they override this.
     fn render_mut(&mut self, i: &mut Interp) -> io::Result<()> {
+        render::update_tty_echo_area(i);
         let targets = self.dynamic_help_echo_positions(i);
-        let _render_cache = render::prepare_frontend_render_cache(i, &targets);
+        let _render_cache = render::prepare_frontend_render_cache(i, &targets)
+            .map_err(|flow| io::Error::other(format!("redisplay: {flow:?}")))?;
         self.render(i)?;
         if self
             .update_hover_help(i)
@@ -883,6 +1270,10 @@ pub trait KeyIo {
         {
             self.render(i)?;
         }
+        Ok(())
+    }
+    /// Finish sending queued output for a synchronous redisplay request.
+    fn finish_redisplay(&mut self) -> io::Result<()> {
         Ok(())
     }
     /// Most recently observed native pointer position, in the display-relative
@@ -959,22 +1350,33 @@ pub trait KeyIo {
 }
 
 mod bitmap;
+pub mod xwidget;
 mod fringe;
 mod mode_line;
+pub(crate) use mode_line::{FormattedLine, FormattedLineGlyph, FormattedWindowLines};
+pub(crate) use mode_line::format_for_lisp as format_mode_line;
 mod command;
 mod render;
+pub(crate) use render::update_tty_echo_area;
 mod popup;
 mod menus;
 mod menu_commands;
-pub use menu_commands::{NativeMenuCommandId, WeakNativeMenuCommandId};
+pub use menu_commands::{NativeMenuCommandId, PreparedToolBarItem, WeakNativeMenuCommandId};
 pub(crate) use menu_commands::NativeMenuCommands;
 pub use menus::prepare_native_menus;
+
+pub fn prepared_tool_bar(i: &crate::lisp::Interp, frame_id: usize) -> &[PreparedToolBarItem] {
+    i.native_menu_commands.tool_bar(frame_id).unwrap_or_default()
+}
 pub use popup::{PopupMenu, PopupMenuEntry, PopupMenuNavigation};
-pub(crate) use popup::show_popup_menu;
-pub(crate) use command::minibuf_dispatch_key;
+pub(crate) use popup::{PopupSelection, show_popup_menu};
+pub(crate) use command::{
+    KeyTranslation, key_event_lisp_value, minibuf_dispatch_key, queue_tool_bar_event,
+    translate_command_sequence,
+};
 pub use command::{
     batch_command_error, dispatch_key_core, install_minibuf_reader, nonblocking_sleep,
-    replay_macro_events, run_batch_editor, run_editor_with, run_editor_with_shared,
+    replay_macro_events, run_batch_editor, run_daemon_editor, run_editor_with, run_editor_with_shared,
 };
 pub use render::{
     BoxStyle, BoxStyleKind, CellColor, CellStyle, Grid, GridBottomDivider, GridCursor,
@@ -985,37 +1387,58 @@ pub use render::{
     GridImageSlice, GridImageSlicePart, GridImageSlicePixels, GridImageSource, GridInput,
     GridInputPosition,
     GridInputRow,
-    GridBidiDirection, GridBidiDisabledRange, GridBidiParagraphRange, GridComposition,
-    GridInputSelection, GridMenu, GridPixelwiseSegment, GridStipple, GridPointerShape,
+    GridBidiDirection, GridBidiDisabledRange, GridBidiGlyphRow, GridBidiParagraphRange, GridComposition,
+    GridCompositionComponent, GridCompositionGlyph, GridCompositionGlyphRun, GridCompositionLayout,
+    GridInputSelection, GridMenu, GridPixelwiseSegment, GridStipple, GridStretchGlyph, GridTextOffset, GridPointerShape,
     GridPointerRegion,
     GridTooltipPosition,
     GridTooltip, GridTooltipRun,
-    GridModeLine, GridHeaderLine, GridTabLine, GridVScroll, GridWindowRowHeights,
-    GridWindowTextArea,
-    GridMenuItem, GridPopupMenuItem, GridScrollBar, GridScrollBarOrientation, GridTabBarItem,
-    GridToolBarItem, fit_text_to_cells, fit_text_to_cells_with_tab_width,
+    GridModeLine, GridHeaderLine, GridTabLine, GridVScroll, GridVerticalLine, GridWindowRowHeights,
+    GridWindowTextArea, GridWindowTextPixels,
+    GridMenuItem, GridPopupMenuItem, GridRightDivider, GridScrollBar, GridScrollBarOrientation, GridTabBarItem,
+    GridTabBarRow,
+    GridToolBarItem, character_uses_rtl_metrics, fit_text_to_cells, fit_text_to_cells_with_tab_width,
     dispatch_hover_help,
     render_frame_grid_with_input_cached, render_frame_grid_with_mouse_position_cached,
     render_frame_grid_with_mouse_position_cached_mut,
-    render_grid, render_grid_mut, render_grid_with_input_cached,
+    render_grid, render_grid_mut, render_grid_with_input_cached, render_terminal_frame,
     render_grid_with_mouse_position_cached, render_grid_with_mouse_position_cached_mut,
 };
 pub(crate) use render::{position_at_display_cell, position_display_cell};
+pub(crate) use render::composed_display_line_bounds;
+pub(crate) use render::{
+    invisibly_displayed,
+    motion_line_rows_for_window, native_motion_rows_from_column, native_tab_motion_line_rows,
+    terminal_motion_rows_from_column,
+    truncated_terminal_line_rows_for_motion, window_display_tables,
+};
 pub(crate) use render::position_at_vertical_scrollbar_row;
 pub(crate) use render::{ImageSpecInfo, image_spec_info};
+pub(crate) use render::{graphical_buffer_pixel_size, graphical_window_pixel_size};
 pub(crate) use render::grid_tooltip_from_string;
-pub(crate) use render::default_face_font_styles_for_window;
+pub(crate) use render::{
+    default_face_font_style, default_face_font_styles_for_window, future_default_face_font_style,
+};
 pub(crate) use render::{frame_chrome_layout, frame_chrome_rows};
+pub(crate) use menus::native_tab_bar_height;
 pub(crate) use render::{tool_bar_pixel_height_for_frame, tool_bar_rows_for_frame};
 pub(crate) use render::frame_fringe_pixels;
-pub(crate) use render::window_text_pixel_rows;
+pub(crate) use render::{window_rendered_row_metrics, window_text_geometry, window_text_pixel_rows};
 pub(crate) use render::window_text_display_pixel_size;
 pub(crate) use render::{
     font_at_style_for_buffer_position, font_at_style_for_string_position,
 };
 pub(crate) use render::visual_line_ranges_for_window;
-pub(crate) use render::{buffer_setting, line_number_display_settings};
+pub(crate) use render::{
+    WindowLineRows, normalize_visual_window_start, rtl_vertical_motion_offset, visual_line_rows_for_window,
+};
+pub(crate) use render::{buffer_setting, buffer_tab_width, line_number_display_settings};
+pub(crate) use render::line_face_style;
 pub(crate) use render::visible_fontification_range;
+pub(crate) use render::automatic_composition::{
+    prepare_motion as prepare_motion_automatic_compositions,
+    prepare_window as prepare_window_automatic_compositions,
+};
 
 pub(crate) fn gui_face_attributes_supported(
     i: &Interp,

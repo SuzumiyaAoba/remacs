@@ -120,6 +120,9 @@
 '((ok (b)) nil (error end-of-file nil) nil)
 )
 
+(qa (qa261-two "#@999 ignored\037 (b)")
+    '((ok (b)) nil (error end-of-file nil) nil))
+
 (qa
 (qa261-two "?\\x41 (b)")
 '((ok 65) (32 40 98 41) (ok (b)) nil)

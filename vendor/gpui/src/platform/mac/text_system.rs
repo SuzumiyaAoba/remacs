@@ -152,6 +152,18 @@ impl PlatformTextSystem for MacTextSystem {
         }
     }
 
+    fn font_id_for_postscript_name(&self, name: &str) -> Option<FontId> {
+        let lock = self.0.upgradable_read();
+        if let Some(font_id) = lock.font_ids_by_postscript_name.get(name) {
+            return Some(*font_id);
+        }
+        let handle = lock.memory_source.select_by_postscript_name(name)
+            .or_else(|_| lock.system_source.select_by_postscript_name(name)).ok()?;
+        let font = handle.load().ok()?;
+        let mut lock = RwLockUpgradableReadGuard::upgrade(lock);
+        Some(lock.register_native_font(name.to_owned(), font))
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         self.0.read().fonts[font_id.0].metrics().into()
     }
@@ -320,17 +332,19 @@ impl MacTextSystemState {
         if let Some(font_id) = self.font_ids_by_postscript_name.get(&postscript_name) {
             *font_id
         } else {
-            let font_id = FontId(self.fonts.len());
-            self.font_ids_by_postscript_name
-                .insert(postscript_name.clone(), font_id);
-            self.postscript_names_by_font_id
-                .insert(font_id, postscript_name);
-            self.fonts
-                .push(font_kit::font::Font::from_core_graphics_font(
-                    requested_font.copy_to_CGFont(),
-                ));
-            font_id
+            self.register_native_font(
+                postscript_name,
+                FontKitFont::from_core_graphics_font(requested_font.copy_to_CGFont()),
+            )
         }
+    }
+
+    fn register_native_font(&mut self, postscript_name: String, font: FontKitFont) -> FontId {
+        let font_id = FontId(self.fonts.len());
+        self.font_ids_by_postscript_name.insert(postscript_name.clone(), font_id);
+        self.postscript_names_by_font_id.insert(font_id, postscript_name);
+        self.fonts.push(font);
+        font_id
     }
 
     fn is_emoji(&self, font_id: FontId) -> bool {

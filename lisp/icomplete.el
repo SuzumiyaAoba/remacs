@@ -270,7 +270,7 @@ Used to implement the option `icomplete-show-matches-on-no-input'.")
          (not (memq last-command
                     '(icomplete-forward-completions
                       icomplete-backward-completions)))
-         (not (completion--selected-candidate))))
+         (not (completion--selected-candidate)))))
 
 (defun icomplete--check-ambiguous-default ()
   "Signal an error if RET would choose an ambiguous minibuffer default."

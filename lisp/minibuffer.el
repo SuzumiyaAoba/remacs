@@ -1428,12 +1428,22 @@ overrides the default specified in `completion-category-defaults'."
                    (push (car binding) symbols)
                    (push (cadr binding) values))
                  (setq style (car style)))
-               (cl-progv symbols values
-                 (let ((probe (funcall
-                               (or (nth n (assq style completion-styles-alist))
-                                   (error "Invalid completion style %s" style))
-                               string table pred point)))
-                   (and probe (cons probe style))))))
+               (let ((probe-style
+                      (lambda ()
+                        (let ((probe (funcall
+                                      (or (nth n (assq style completion-styles-alist))
+                                          (error "Invalid completion style %s" style))
+                                      string table pred point)))
+                          (and probe (cons probe style))))))
+                 ;; The dumped function uses dynamic style bindings even
+                 ;; when loaded as source before cl-lib is available.
+                 (if symbols
+                     (eval (list 'let
+                                 (mapcar (lambda (symbol)
+                                           (list symbol (list 'quote (pop values))))
+                                         symbols)
+                                 (list 'funcall (list 'quote probe-style))))
+                   (funcall probe-style)))))
            (completion--styles md)))
          (adjust-fn (get (cdr result-and-style) 'completion--adjust-metadata))
          (adjusted (completion-metadata-get

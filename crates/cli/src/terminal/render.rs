@@ -46,7 +46,11 @@ fn emit_style(out: &mut dyn io::Write, st: CellStyle) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn draw_grid(out: &mut impl Write, grid: &Grid) -> io::Result<()> {
+pub(super) fn draw_grid(
+    out: &mut impl Write,
+    grid: &Grid,
+    (physical_width, physical_height): (usize, usize),
+) -> io::Result<()> {
     queue!(out, cursor::MoveTo(0, 0))?;
     let default = CellStyle::default();
     for (y, row) in grid.rows.iter().enumerate() {
@@ -79,8 +83,20 @@ pub(super) fn draw_grid(out: &mut impl Write, grid: &Grid) -> io::Result<()> {
         }
         // Reset trailing state so nothing leaks past the row.
         queue!(out, SetAttribute(Attribute::Reset))?;
+        if cells.len() < physical_width {
+            queue!(out, terminal::Clear(terminal::ClearType::UntilNewLine))?;
+        }
     }
-    if let Some((x, y)) = grid.cursor {
+    if grid.rows.len() < physical_height {
+        queue!(
+            out,
+            cursor::MoveTo(0, grid.rows.len() as u16),
+            terminal::Clear(terminal::ClearType::FromCursorDown)
+        )?;
+    }
+    if !grid.popup_menu_items.is_empty() {
+        queue!(out, cursor::Hide)?;
+    } else if let Some((x, y)) = grid.cursor {
         queue!(out, cursor::MoveTo(x as u16, y as u16), cursor::Show)?;
     }
     out.flush()

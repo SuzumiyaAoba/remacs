@@ -68,6 +68,14 @@
 ;;; Code:
 
 (require 'bytecomp)
+
+;; The source optimizer itself uses pcase on these structural predicates.
+;; Declare their optimizer properties before expanding any of those forms.
+(eval-and-compile
+  (dolist (predicate '(consp integerp listp null symbolp))
+    (put predicate 'pure t)
+    (put predicate 'side-effect-free 'error-free)))
+
 (eval-when-compile (require 'cl-lib))
 (require 'macroexp)
 (eval-when-compile (require 'subr-x))
@@ -1856,12 +1864,12 @@ See Info node `(elisp) Integer Basics'."
          arrayp atom bare-symbol-p bool-vector-p bufferp byte-code-function-p
          interpreted-function-p closurep
          byteorder car-safe cdr-safe char-or-string-p char-table-p
-         condition-variable-p consp eq floatp indirect-function
-         integer-or-marker-p integerp keywordp listp markerp
+         condition-variable-p eq floatp indirect-function
+         integer-or-marker-p keywordp markerp
          module-function-p multibyte-string-p mutexp native-comp-function-p
-         natnump nlistp null
+         natnump nlistp
          number-or-marker-p numberp recordp remove-pos-from-symbol
-         sequencep stringp subrp symbol-with-pos-p symbolp
+         sequencep stringp subrp symbol-with-pos-p
          threadp type-of user-ptrp vector-or-char-table-p vectorp
          ;; editfns.c
          bobp bolp buffer-size buffer-string current-message emacs-pid
@@ -1945,11 +1953,11 @@ See Info node `(elisp) Integer Basics'."
          bool-vector-count-consecutive bool-vector-count-population
          bool-vector-p bool-vector-subsetp
          bufferp car car-safe cdr cdr-safe char-or-string-p char-table-p
-         condition-variable-p consp eq floatp integer-or-marker-p integerp
-         keywordp listp logand logcount logior lognot logxor markerp max min
-         mod multibyte-string-p mutexp natnump nlistp null number-or-marker-p
+         condition-variable-p eq floatp integer-or-marker-p
+         keywordp logand logcount logior lognot logxor markerp max min
+         mod multibyte-string-p mutexp natnump nlistp number-or-marker-p
          numberp recordp remove-pos-from-symbol sequencep stringp symbol-name
-         symbolp threadp type-of vector-or-char-table-p vectorp
+         threadp type-of vector-or-char-table-p vectorp
          ;; editfns.c
          string-to-char
          ;; floatfns.c

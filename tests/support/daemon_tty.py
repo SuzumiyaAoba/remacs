@@ -1,0 +1,365 @@
+"""Edit and save through two real emacsclient connections on macOS PTYs."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+
+from daemon_server import evaluate, wait_for
+
+TERMINAL_REPLIES = {
+    b"\x1b[>0c": b"\x1b[>0;390;0c",
+    b"\x1b[c": b"\x1b[?1;2c",
+    b"\x1b[>0q": b"\x1bP>|XTerm(390)\x1b\\",
+    b"\x1b]10;?\x1b\\": b"\x1b]10;rgb:eeee/eeee/eeee\x1b\\",
+    b"\x1b]11;?\x1b\\": b"\x1b]11;rgb:1111/1111/1111\x1b\\",
+}
+TERMINAL_QUERY = re.compile(b"|".join(map(re.escape, TERMINAL_REPLIES)))
+QUERY_OVERLAP = max(map(len, TERMINAL_REPLIES)) - 1
+
+
+def answer_terminal_queries(master, tail, chunk, active):
+    data = tail + chunk
+    last_end = 0
+    for query in TERMINAL_QUERY.finditer(data):
+        if active:
+            os.write(master, TERMINAL_REPLIES[query[0]])
+        last_end = query.end()
+    return data[max(last_end, len(data) - QUERY_OVERLAP):]
+
+
+def controlling_terminal():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+class Client:
+    def __init__(self, cleanup, command, root, env, number, rows, cols):
+        self.file = root / f"tty-{number}.txt"
+        self.initial = f"terminal-{number}\n"
+        self.file.write_text(self.initial)
+        self.master, self.slave = pty.openpty()
+        cleanup.callback(os.close, self.slave)
+        cleanup.callback(os.close, self.master)
+        self.resize(rows, cols)
+        self.original_termios = termios.tcgetattr(self.slave)
+        self.capture = bytearray()
+        self.query_tail = b""
+        self.proc = subprocess.Popen(
+            [*command, "--tty", self.file],
+            cwd=root, env=env, stdin=self.slave, stdout=self.slave, stderr=self.slave,
+            preexec_fn=controlling_terminal,
+        )
+        cleanup.callback(stop, self.proc)
+
+    def resize(self, rows, cols):
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    def drain(self):
+        while select.select([self.master], [], [], 0)[0]:
+            try:
+                chunk = os.read(self.master, 8192)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            self.capture.extend(chunk)
+            self.answer_queries(chunk)
+            if len(self.capture) > 128 * 1024:
+                del self.capture[:-64 * 1024]
+
+    def answer_queries(self, chunk):
+        self.query_tail = answer_terminal_queries(
+            self.master, self.query_tail, chunk, self.proc.poll() is None
+        )
+
+    def ready(self):
+        assert self.proc.poll() is None, self.proc.returncode
+        return self.initial.strip().encode() in self.capture
+
+    def finished(self):
+        return self.proc.poll() is not None
+
+    def check_restored(self):
+        assert self.proc.returncode == 0
+        self.drain()
+        assert b"\x1b[?1049l" in self.capture
+        if b"\x1b[?2004h" in self.capture:
+            assert b"\x1b[?2004l" in self.capture
+        try:
+            restored = termios.tcgetattr(self.slave)
+        except termios.error as exc:
+            # Darwin can revoke a controlling slave when its session exits.
+            assert exc.args[0] == errno.ENOTTY, exc
+        else:
+            assert restored == self.original_termios
+
+    @property
+    def frame(self):
+        return f'(qa-tty-frame "{self.file.name}")'
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
+def check_keymaps(query, first, second):
+    assert query(fr'''(let* ((a {first.frame}) (b {second.frame})
+                (input-a (with-selected-frame a input-decode-map))
+                (input-b (with-selected-frame b input-decode-map))
+                (local-a (with-selected-frame a local-function-key-map))
+                (local-b (with-selected-frame b local-function-key-map))
+                (override (make-sparse-keymap))
+                (temporary (make-sparse-keymap))
+                (sequence "\e[A"))
+           (and (not (eq input-a input-b))
+                (not (eq local-a local-b))
+                (with-selected-frame a
+                  (define-key input-decode-map sequence [f9])
+                  (define-key input-decode-map "\e[61~" [f9])
+                  (let ((original overriding-terminal-local-map))
+                    (unwind-protect
+                        (progn
+                          (set-default 'overriding-terminal-local-map override)
+                          (and (eq overriding-terminal-local-map override)
+                               (with-selected-frame b
+                                 (not (eq overriding-terminal-local-map override)))))
+                      (setq overriding-terminal-local-map original))))
+                (with-selected-frame a
+                  (let ((input-decode-map temporary))
+                    (set-default-toplevel-value 'input-decode-map input-a)
+                    (and (eq (default-value 'input-decode-map) temporary)
+                         (eq (default-toplevel-value 'input-decode-map) input-a)
+                         (progn (select-frame b)
+                                (eq (default-value 'input-decode-map) input-b)))))
+                (with-selected-frame a
+                  (and (eq input-decode-map input-a)
+                       (equal (lookup-key input-decode-map sequence) [f9])))
+                (with-selected-frame b
+                  (and (eq input-decode-map input-b)
+                       (not (equal (lookup-key input-decode-map sequence) [f9]))
+                       (not (lookup-key input-decode-map "\e[61~"))))))''') == "t"
+
+    for client, sequence, command in (
+        (first, b"\x1b[A", "decoded"),
+        (first, b"\x1b[61~", "decoded"),
+        (second, b"\x1bOA", "arrow"),
+    ):
+        query("(setq qa-tty-commands nil)")
+        os.write(client.master, sequence)
+        name = os.ttyname(client.slave)
+        wait_for(lambda: query(f'''(equal qa-tty-commands '(({command} "{name}" nil)))''') == "t",
+                 f"terminal-local escape sequence {sequence!r}")
+
+
+def check_bracketed_paste(query, clients):
+    text = "日本語\nsecond line"
+    previous = "prior kill"
+    for client, store in zip(clients, (True, False), strict=True):
+        setting = "t" if store else "nil"
+        assert query(f'''(with-selected-frame {client.frame}
+                          (setq xterm-store-paste-on-kill-ring {setting}
+                                kill-ring (list "{previous}")
+                                kill-ring-yank-pointer kill-ring)
+                          (goto-char (point-max))
+                          'ready)''') == "ready"
+        os.write(client.master, b"\x1b[200~" + text.replace("\n", "\r").encode() + b"\x1b[201~")
+        expected = json.dumps(client.initial + text, ensure_ascii=False)
+        expected_kill = json.dumps(text if store else previous, ensure_ascii=False)
+        wait_for(lambda: query(f'''(with-current-buffer "{client.file.name}"
+                          (and (equal (buffer-string) {expected})
+                               (equal (car kill-ring) {expected_kill})))''') == "t",
+                 "bracketed paste and kill ring")
+        initial = json.dumps(client.initial)
+        query(f'''(with-current-buffer "{client.file.name}"
+                   (erase-buffer) (insert {initial}) (set-buffer-modified-p nil))''')
+
+
+def check(binary, emacsclient):
+    with tempfile.TemporaryDirectory(prefix="remacs-daemon-tty-", dir="/tmp") as scratch:
+        root = Path(scratch)
+        address = root / "tty-qa"
+        env = {**os.environ, "HOME": scratch, "TERM": "xterm-256color", "LC_ALL": "en_US.UTF-8"}
+        with (root / "startup.log").open("w+b") as log, ExitStack() as cleanup:
+            server = subprocess.Popen(
+                [binary, "-Q", "--fg-daemon=tty-qa", "--init-directory", scratch, "--eval",
+                 "(progn (setq server-socket-dir user-emacs-directory server-use-tcp nil "
+                 "make-backup-files nil) "
+                 "(defvar qa-tty-commands nil) "
+                 "(defun qa-tty-command (action) "
+                 "(push (list action (terminal-name) current-prefix-arg) qa-tty-commands)) "
+                 "(global-set-key (kbd \"C-c v\") "
+                 "(lambda () (interactive) (qa-tty-command 'sequence))) "
+                 "(global-set-key (kbd \"b\") "
+                 "(lambda () (interactive) (qa-tty-command 'standalone))) "
+                 "(global-set-key [f9] (lambda () (interactive) (qa-tty-command 'decoded))) "
+                 "(global-set-key [up] (lambda () (interactive) (qa-tty-command 'arrow))) "
+                 "(defun qa-tty-frame (name) "
+                 "(car (filtered-frame-list (lambda (f) "
+                 "(equal name (buffer-name (window-buffer (frame-selected-window f)))))))))"],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )
+            cleanup.callback(stop, server)
+            clients = []
+
+            def wait_with_pty_output(predicate, description, timeout=8):
+                def ready():
+                    for client in clients:
+                        client.drain()
+                    return predicate()
+                wait_for(ready, description, timeout)
+
+            def while_draining(operation, *args):
+                # GNU can wait for a PTY's output queue before servicing
+                # the Unix socket. Keep draining all displays meanwhile.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    result = executor.submit(operation, *args)
+                    wait_with_pty_output(result.done, "daemon evaluation")
+                    return result.result()
+
+            def query(expression):
+                return while_draining(evaluate, address, expression)
+
+            try:
+                wait_for(lambda: address.is_socket() or server.poll() is not None, "daemon socket", 28)
+                assert server.poll() is None, server.returncode
+                architecture = os.environ.get("REMACS_DAEMON_TEST_ARCH")
+                if architecture:
+                    assert query(f'(string-prefix-p "{architecture}-" system-configuration)') == "t"
+                for n, (rows, cols) in enumerate(((21, 73), (29, 91)), 1):
+                    client = Client(cleanup, [emacsclient, "-s", address], root, env, n, rows, cols)
+                    clients.append(client)
+                    wait_with_pty_output(client.ready, f"terminal {n} to display its file", 20)
+                    assert not termios.tcgetattr(client.slave)[3] & (termios.ICANON | termios.ECHO)
+                    info = query(f'''(let* ((f {client.frame}) (tty (frame-terminal f)))
+                              (list (terminal-name tty) (tty-type tty) (terminal-live-p tty)
+                                    (eq (tty-top-frame tty) f)
+                                    (eq tty (frame-terminal terminal-frame))
+                                    (frame-total-lines f) (frame-total-cols f)))''')
+                    expected = f'("{os.ttyname(client.slave)}" "xterm-256color" t t nil {rows} {cols})'
+                    assert info == expected, (info, expected)
+                first, second = clients
+                gui = os.environ.get("REMACS_DAEMON_TEST_MIXED") == "1"
+                if gui:
+                    from daemon_gui import native_windows, open_frame
+
+                    assert native_windows(server.pid) == 0
+                    while_draining(open_frame, address, "QA mixed")
+                    wait_with_pty_output(lambda: native_windows(server.pid) == 1, "AppKit window")
+                assert query(f'''(let ((one (frame-terminal {first.frame}))
+                                                   (two (frame-terminal {second.frame})))
+                                             (set-terminal-parameter one 'qa-client 'one)
+                                             (list (terminal-parameter one 'qa-client)
+                                                   (terminal-parameter two 'qa-client)))''') == "(one nil)"
+                assert query(f'''(let ((first {first.frame}) (second {second.frame}))
+                                  (with-selected-frame first
+                                    (list (equal (mapcar #'window-frame (window-list-1 nil 'nomini 'visible))
+                                                 (list first))
+                                          (not (null (memq second
+                                                          (mapcar #'window-frame
+                                                                  (window-list-1 nil 'nomini t))))))))''') == "(t t)"
+                first.resize(25, 82)
+                wait_for(lambda: query(f'''(let ((f {first.frame}))
+                         (list (frame-total-lines f) (frame-total-cols f)))''') == "(25 82)", "PTY resize")
+
+                check_keymaps(query, first, second)
+                check_bracketed_paste(query, clients)
+                def focus_states():
+                    return query(f'''(mapcar (lambda (frame)
+                                      (list (eq (tty-top-frame frame) frame)
+                                            (terminal-parameter frame 'tty-focus-state)
+                                            (frame-focus-state frame)))
+                                    (list {first.frame} {second.frame}))''')
+
+                for client, notification, expected in (
+                    (first, b"\x1b[I", "((t focused t) (t nil unknown))"),
+                    (second, b"\x1b[I", "((t focused t) (t focused t))"),
+                    (first, b"\x1b[O", "((t defocused nil) (t focused t))"),
+                ):
+                    os.write(client.master, notification)
+                    wait_with_pty_output(lambda: focus_states() == expected, "independent terminal focus")
+
+                first_name, second_name = [os.ttyname(client.slave) for client in clients]
+
+                def wait_for_key(code):
+                    expression = "(let ((keys (recent-keys))) (and (> (length keys) 0) (aref keys (1- (length keys)))))"
+                    wait_for(lambda: query(expression) == str(code), f"input key {code}")
+
+                for prefix, code, key, action, second_arg in (
+                    (b"\x03", 3, b"v", "sequence", "nil"),
+                    (b"\x15", 21, b"b", "standalone", "(4)"),
+                ):
+                    query("(setq qa-tty-commands nil)")
+                    os.write(first.master, prefix)
+                    wait_for_key(code)
+                    os.write(second.master, b"b")
+                    separate = f'(standalone "{second_name}" {second_arg})'
+                    wait_for(lambda: query("qa-tty-commands") == f"({separate})", "second terminal command")
+                    os.write(first.master, key)
+                    resumed = f'({action} "{first_name}" nil)'
+                    wait_for(lambda: query("qa-tty-commands") == f"({resumed} {separate})", "first terminal command")
+
+                additions = ((first, "あい!", "iso-2022-jp", "iso2022_jp"),
+                             (second, "入力-2", "utf-8", "utf-8"))
+                for client, _, coding, _ in additions:
+                    assert query(f'''(with-selected-frame {client.frame}
+                                      (set-keyboard-coding-system '{coding})
+                                      (set-terminal-coding-system '{coding})
+                                      (with-current-buffer (window-buffer (selected-window))
+                                        (goto-char (point-max)))
+                                      'ready)''') == "ready"
+                for n, (client, addition, _, encoding) in enumerate(additions, 1):
+                    os.write(client.master, addition.encode(encoding))
+                    expected = json.dumps(addition, ensure_ascii=False)
+                    wait_for(lambda: query(f'''(with-current-buffer
+                                 (window-buffer (frame-selected-window {client.frame}))
+                               (string-suffix-p {expected} (buffer-string)))''') == "t",
+                             f"terminal {n} keyboard coding")
+                    wait_with_pty_output(lambda: addition.encode(encoding) in client.capture,
+                                         f"terminal {n} display coding")
+                for n, (client, addition, _, _) in enumerate(additions, 1):
+                    os.write(client.master, b"\x18\x13\x18#")
+                    wait_with_pty_output(client.finished, f"terminal {n} to save and finish", 10)
+                    assert client.file.read_text() == client.initial + addition + "\n"
+                    client.check_restored()
+                    assert query(f"(null {client.frame})") == "t"
+
+                if gui:
+                    assert query("(mapcar #'window-system (frame-list))") == "(ns nil)"
+                    assert native_windows(server.pid) == 1
+                    query("(delete-frame (car (filtered-frame-list #'display-graphic-p)))")
+                    wait_with_pty_output(lambda: native_windows(server.pid) == 0, "AppKit close")
+                assert query("(eq terminal-frame (car (frame-list)))") == "t"
+                assert query("(length (frame-list))") == "1"
+                query("(kill-emacs 0)")
+                assert server.wait(timeout=6) == 0 and not address.exists()
+            except BaseException:
+                log.seek(0)
+                sys.stderr.write(log.read(16384).decode(errors="replace"))
+                for client in clients:
+                    client.drain()
+                    print(f"{client.file.name}: {bytes(client.capture[-600:])!r}", file=sys.stderr)
+                raise
+
+
+if __name__ == "__main__":
+    client = sys.argv[2] if len(sys.argv) > 2 else shutil.which("emacsclient")
+    if not client:
+        raise SystemExit("Set REMACS_EMACSCLIENT or add GNU emacsclient to PATH")
+    check(str(Path(sys.argv[1]).resolve()), client)

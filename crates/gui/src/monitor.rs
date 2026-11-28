@@ -3,24 +3,84 @@
 use super::logic::MonitorGeometry;
 use gpui::{App, Window};
 
+#[cfg(not(target_os = "macos"))]
 fn monitor_name(display_id: u32) -> String {
     format!("display-{display_id}")
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn display_metrics() -> Option<remacs_runtime::frontend::DisplayMetrics> {
+    use cocoa::appkit::NSScreen;
+    use cocoa::base::nil;
+    use cocoa::foundation::{NSArray, NSInteger};
+    use core_graphics::display::{CGDisplayBounds, CGDisplayScreenSize, CGMainDisplayID};
+    use objc::{msg_send, sel, sel_impl};
+    use remacs_runtime::frontend::DisplayMetrics;
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        fn NSBitsPerPixelFromDepth(depth: i32) -> NSInteger;
+    }
+
+    unsafe {
+        let screens = NSScreen::screens(nil);
+        let count = NSArray::count(screens);
+        if count == 0 {
+            return None;
+        }
+        let primary = NSArray::objectAtIndex(screens, 0);
+        let first = NSScreen::frame(primary);
+        let (mut left, mut bottom) = (first.origin.x, first.origin.y);
+        let (mut right, mut top) = (left + first.size.width, bottom + first.size.height);
+        for index in 1..count {
+            let frame = NSScreen::frame(NSArray::objectAtIndex(screens, index));
+            left = left.min(frame.origin.x);
+            bottom = bottom.min(frame.origin.y);
+            right = right.max(frame.origin.x + frame.size.width);
+            top = top.max(frame.origin.y + frame.size.height);
+        }
+        let width = right - left;
+        let height = top - bottom;
+        let primary_id = CGMainDisplayID();
+        let real_size = CGDisplayScreenSize(primary_id);
+        let primary_bounds = CGDisplayBounds(primary_id);
+        let depth: i32 = msg_send![primary, depth];
+        Some(DisplayMetrics {
+            pixel_width: width as i128,
+            pixel_height: height as i128,
+            mm_width: (primary_bounds.size.width > 0.0)
+                .then(|| (width * (real_size.width / primary_bounds.size.width)) as i128),
+            mm_height: (primary_bounds.size.height > 0.0)
+                .then(|| (height * (real_size.height / primary_bounds.size.height)) as i128),
+            planes: NSBitsPerPixelFromDepth(depth).max(0) as usize,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn monitor_geometry(_window: &Window, _cx: &App) -> Vec<MonitorGeometry> {
+    appkit_monitor_geometry()
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn appkit_monitor_geometry() -> Vec<MonitorGeometry> {
     use cocoa::{
         appkit::NSScreen,
         base::{id, nil},
         foundation::{NSArray, NSDictionary, NSString},
     };
-    use core_graphics::display::{CGDirectDisplayID, CGDisplayBounds, CGDisplayScreenSize};
+    use core_graphics::display::{CGDirectDisplayID, CGDisplayScreenSize};
     use objc::{msg_send, sel, sel_impl};
 
     unsafe {
         let screens = NSScreen::screens(nil);
         let count = NSArray::count(screens) as usize;
         let mut monitors = Vec::with_capacity(count);
+        if count == 0 {
+            return monitors;
+        }
+        let primary = NSArray::objectAtIndex(screens, 0);
+        let primary_height = NSScreen::frame(primary).size.height;
         for index in 0..count {
             let screen = NSArray::objectAtIndex(screens, index as u64);
             let frame = NSScreen::frame(screen);
@@ -34,28 +94,37 @@ pub(super) fn monitor_geometry(_window: &Window, _cx: &App) -> Vec<MonitorGeomet
             }
             let display: CGDirectDisplayID = msg_send![number, unsignedIntValue];
             let display_id = display;
-            let bounds = CGDisplayBounds(display);
             let physical_size = CGDisplayScreenSize(display);
-            let work_top =
-                frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
+            let workarea = [
+                visible.origin.x as i128,
+                (primary_height - visible.origin.y - visible.size.height) as i128,
+                visible.size.width as i128,
+                visible.size.height as i128,
+            ];
+            let localized: objc::runtime::BOOL =
+                msg_send![screen, respondsToSelector: sel!(localizedName)];
+            let name = if localized == cocoa::base::NO {
+                None
+            } else {
+                super::appkit_string(msg_send![screen, localizedName])
+            };
+            let name = name.unwrap_or_else(|| {
+                let [x, y, width, height] = workarea;
+                format!("{width}x{height}@{x},{y}")
+            });
             monitors.push(MonitorGeometry {
                 display_id,
-                name: monitor_name(display_id),
+                name,
                 geometry: [
-                    bounds.origin.x.round() as i128,
-                    bounds.origin.y.round() as i128,
-                    bounds.size.width.round() as i128,
-                    bounds.size.height.round() as i128,
+                    frame.origin.x as i128,
+                    (primary_height - frame.origin.y - frame.size.height) as i128,
+                    frame.size.width as i128,
+                    frame.size.height as i128,
                 ],
-                workarea: [
-                    (bounds.origin.x + visible.origin.x - frame.origin.x).round() as i128,
-                    (bounds.origin.y + work_top).round() as i128,
-                    visible.size.width.round() as i128,
-                    visible.size.height.round() as i128,
-                ],
+                workarea,
                 mm_size: [
-                    Some(physical_size.width.round() as i128),
-                    Some(physical_size.height.round() as i128),
+                    Some(physical_size.width as i128),
+                    Some(physical_size.height as i128),
                 ],
                 native_origin: [
                     frame.origin.x.round() as i128,

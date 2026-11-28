@@ -61,6 +61,7 @@ impl TextProperties {
 
     /// Property-change readers ordinarily skip boundaries with equivalent
     /// plists. GNU's LIMIT=t variant instead exposes every interval cut.
+    #[cfg(test)]
     pub(crate) fn change_points(&self, raw_intervals: bool) -> impl Iterator<Item = usize> + '_ {
         self.intervals
             .windows(2)

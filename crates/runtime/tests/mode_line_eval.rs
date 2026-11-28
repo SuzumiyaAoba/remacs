@@ -89,6 +89,45 @@ fn dynamic_formats_evaluate_once_in_their_windows_and_preserve_the_caller() {
 
     eval(
         &mut i,
+        r#"(setq-local mode-line-format
+                     '("A" (:propertize "XY" display (space :width (3))) "B"))"#,
+    );
+    let grid = redraw(&mut i, &mut frontend);
+    assert_eq!(mode_line(&grid, window), "A B");
+    let row = grid
+        .mode_lines
+        .iter()
+        .find(|line| line.window_id == window)
+        .unwrap()
+        .row;
+    let mut stretches = grid.stretch_glyphs.iter().filter(|glyph| glyph.row == row);
+    assert_eq!(stretches.next().map(|glyph| glyph.width), Some(3));
+    assert!(stretches.next().is_none());
+
+    eval(&mut i, "(set-window-margins nil 2 3)");
+    let cell_width = eval(&mut i, "(frame-char-width)").int().unwrap() as usize;
+    for (outside, difference) in [("nil", 10), ("t", 3 * cell_width)] {
+        eval(&mut i, &format!("(set-window-fringes nil 8 10 {outside})"));
+        let mut widths = Vec::new();
+        for edge in ["right-fringe", "right-margin"] {
+            eval(
+                &mut i,
+                &format!(
+                    "(setq-local mode-line-format \
+                     '(\"A\" (:propertize \" \" display (space :align-to (- {edge} (2)))) \"B\"))"
+                ),
+            );
+            let grid = redraw(&mut i, &mut frontend);
+            let row = grid.mode_lines.iter().find(|line| line.window_id == window).unwrap().row;
+            widths.push(grid.stretch_glyphs.iter().find(|glyph| glyph.row == row).unwrap().width);
+        }
+        assert_eq!(widths[0].abs_diff(widths[1]), difference);
+        assert_eq!(widths[0] > widths[1], outside == "t");
+    }
+    eval(&mut i, "(set-window-fringes nil 0 0) (set-window-margins nil 0 0)");
+
+    eval(
+        &mut i,
         r#"(progn (setq remacs-eval-count 0)
       (setq-local mode-line-format '(:eval (format "count %s" (setq remacs-eval-count (1+ remacs-eval-count))))))"#,
     );

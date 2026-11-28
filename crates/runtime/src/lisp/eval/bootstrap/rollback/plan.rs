@@ -7,9 +7,10 @@ use crate::lisp::{
 };
 use rustc_hash::FxHashSet as HashSet;
 
-// Roll back compiler-only helpers, never subr-x: its folded definitions
-// belong to the dump even though its own feature is absent at -Q. Restore
-// gv's autoloads and remove its expander properties so first use loads it.
+// Roll back compiler-only helpers, including GNU's real subr-x source
+// loaded for boot-time expansion. Keep the separate subr-x amalgam:
+// its folded definitions belong to the dump. Restore deferred autoloads
+// and remove compiler-only properties so first use loads the real source.
 pub(super) const ROLLED_LIBS: &[&str] = &[
     "rect",
     "send-to",
@@ -21,6 +22,7 @@ pub(super) const ROLLED_LIBS: &[&str] = &[
     "gv",
     "help-macro",
     "remacs-compat",
+    "emacs-lisp-subr-x",
     "inline",
 ];
 

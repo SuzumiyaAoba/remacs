@@ -1,6 +1,7 @@
 //! Load-path search, source identity, and embedded-source publication.
 
 use crate::lisp::{Interp, value::Value};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn unicode_name<T: crate::lisp::text::TextSource + ?Sized>(name: &T) -> Option<String> {
@@ -31,47 +32,80 @@ pub(crate) fn filename_text(
     ))
 }
 
-/// Candidate paths GNU's `openp' would try for NAME in DIR.
-/// NOSUFFIX opens NAME literally; MUST-SUFFIX requires NAME to carry
-/// a recognized `.el'/`.elc' suffix already.
+fn explicit_suffix(name: &crate::lisp::text::EmacsStr) -> bool {
+    name.ends_with(".el")
+        || name.ends_with(".elc")
+        || name.ends_with(".eln")
+        || crate::lisp::module::is_module_file(name)
+}
+
+fn suffix_variable(
+    i: &mut Interp,
+    name: &str,
+    initial: &[&str],
+) -> Result<Vec<Value>, crate::lisp::Flow> {
+    let Some(id) = i.q_soft(name).filter(|&id| i.bound_p(id)) else {
+        return Ok(initial.iter().map(|s| Value::string(*s)).collect());
+    };
+    crate::lisp::builtins::want_list(i, &i.symbol_value(id))
+}
+
+/// GNU combines each library suffix with each file representation, except
+/// compression extensions on a native module. A separate representation-only
+/// tail admits bare filenames when requested by the caller.
+pub(crate) fn load_suffixes(
+    i: &mut Interp,
+    required: bool,
+    bare: bool,
+) -> Result<Vec<Value>, crate::lisp::Flow> {
+    let reps = suffix_variable(i, "load-file-rep-suffixes", &[""])?;
+    let mut result = Vec::new();
+    if required {
+        let compressed = Value::list(suffix_variable(i, "jka-compr-load-suffixes", &[".gz"])?);
+        for suffix in suffix_variable(i, "load-suffixes", crate::lisp::module::LOAD_SUFFIXES)? {
+            let name = crate::lisp::builtins::want_string(i, &suffix)?;
+            let module = crate::lisp::module::is_module_file(&name);
+            for rep in &reps {
+                if module
+                    && !crate::lisp::builtins::want_string(i, rep)?.is_empty()
+                    && crate::lisp::builtins::listfn::f_member(
+                        i,
+                        vec![rep.clone(), compressed.clone()].into(),
+                    )?
+                    .truthy()
+                {
+                    continue;
+                }
+                result.push(crate::lisp::builtins::strfn::f_concat(
+                    i,
+                    vec![suffix.clone(), rep.clone()].into(),
+                )?);
+            }
+        }
+    }
+    if bare {
+        result.extend(reps);
+    }
+    Ok(result)
+}
+
 fn candidates(
     dir: &Path,
     name: &crate::lisp::text::EmacsStr,
-    nosuffix: bool,
-    mustsuffix: bool,
+    suffixes: &[OsString],
 ) -> Vec<PathBuf> {
-    let mut v = Vec::new();
     let Ok(native_name) = name.to_os_string() else {
-        return v;
+        return Vec::new();
     };
-    let base = dir.join(&native_name);
-    // GNU Fload: MUST-SUFFIX falls away when NAME has a directory part
-    // or already ends in .el/.elc/.eln — then suffixes are tried and
-    // the bare name is a valid hit too (via the "" rep suffix).
-    let bare_ok = nosuffix
-        || !mustsuffix
-        || name.contains('/')
-        || name.ends_with(".el")
-        || name.ends_with(".elc")
-        || name.ends_with(".eln");
-    if nosuffix {
-        v.push(base);
-    } else {
-        // get-load-suffixes order (no native comp: .elc/.el first,
-        // then .gz reps via load-file-rep-suffixes), bare name last
-        // when MUST-SUFFIX doesn't bar it.
-        if name.ends_with(".el") || name.ends_with(".elc") || name.ends_with(".eln") {
-            v.push(base);
-        } else {
-            v.push(base.with_extension("eln"));
-            v.push(base.with_extension("elc"));
-            v.push(base.with_extension("el"));
-        }
-        if bare_ok {
-            v.push(dir.join(&native_name));
-        }
-    }
-    v
+    let base = dir.join(native_name);
+    suffixes
+        .iter()
+        .map(|suffix| {
+            let mut candidate = base.as_os_str().to_owned();
+            candidate.push(suffix);
+            PathBuf::from(candidate)
+        })
+        .collect()
 }
 
 /// Find library file NAME on load-path (or as an absolute/relative path).
@@ -148,15 +182,32 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
         return Ok(None);
     };
     let p = Path::new(&native_name);
-    let source_suffixes =
-        if nosuffix || name.ends_with(".el") || name.ends_with(".elc") || name.ends_with(".eln") {
-            vec![String::new()]
-        } else {
-            vec![".el".to_string()]
-        };
+    let explicit = nosuffix || explicit_suffix(&name);
+    let bare = explicit || !mustsuffix || name.contains('/');
+    let mut suffixes = Vec::new();
+    for value in load_suffixes(i, !explicit, bare)? {
+        if let Some(suffix) = filename_text(i, &value)?.and_then(|s| s.to_os_string().ok()) {
+            suffixes.push(suffix);
+        }
+    }
+    // Remacs can load an executable-side native compilation unit directly.
+    let no_native = i.q("load-no-native");
+    if !explicit && !i.symbol_value(no_native).truthy()
+        && !suffixes.iter().any(|s| s == OsStr::new(".eln")) {
+        if let Some(pos) = suffixes.iter().position(|s| s == OsStr::new(".elc") || s == OsStr::new(".el")) {
+            suffixes.insert(pos, ".eln".into());
+        }
+    }
+    let source_suffixes = if explicit && suffixes.iter().any(|s| s.is_empty()) {
+        vec![String::new()]
+    } else if suffixes.iter().any(|s| s == OsStr::new(".el")) {
+        vec![".el".to_owned()]
+    } else {
+        Vec::new()
+    };
     if p.is_absolute() || name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
         if let Some(hit) = pick_existing(
-            candidates(Path::new(""), &name, nosuffix, mustsuffix),
+            candidates(Path::new(""), &name, &suffixes),
             prefer_newer,
         ) {
             return Ok(Some(hit));
@@ -170,7 +221,7 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
         // same against every search dir.
         for dir in search_dirs(i)? {
             if let Some(hit) =
-                pick_existing(candidates(&dir, &name, nosuffix, mustsuffix), prefer_newer)
+                pick_existing(candidates(&dir, &name, &suffixes), prefer_newer)
             {
                 return Ok(Some(hit));
             }
@@ -187,7 +238,7 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
             let dir = PathBuf::from(dir_s);
             for n in [&flat, base] {
                 if let Some(hit) =
-                    pick_existing(candidates(&dir, n, nosuffix, mustsuffix), prefer_newer)
+                    pick_existing(candidates(&dir, n, &suffixes), prefer_newer)
                 {
                     return Ok(Some(hit));
                 }
@@ -198,7 +249,7 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
     // Search load-path (a list of strings).
     for dir in search_dirs(i)? {
         if let Some(hit) =
-            pick_existing(candidates(&dir, &name, nosuffix, mustsuffix), prefer_newer)
+            pick_existing(candidates(&dir, &name, &suffixes), prefer_newer)
         {
             return Ok(Some(hit));
         }
@@ -231,11 +282,14 @@ pub(super) fn search_dirs(i: &mut Interp) -> Result<Vec<PathBuf>, crate::lisp::e
 /// dirs, the development cwd's lisp/, and an already-created source cache.
 /// Return absolute paths so Lisp default-directory cannot reinterpret hits.
 pub(crate) fn builtin_dirs() -> Vec<PathBuf> {
-    let mut v = std::env::current_dir()
-        .ok()
-        .map(|cwd| vec![cwd.join("lisp")])
-        .unwrap_or_default();
-    v.extend(installed_library_dirs());
+    let mut v = installed_library_dirs();
+    if let Ok(cwd) = std::env::current_dir() {
+        if bundle_resources().is_some() {
+            v.push(cwd.join("lisp"));
+        } else {
+            v.insert(0, cwd.join("lisp"));
+        }
+    }
     v
 }
 
@@ -311,9 +365,35 @@ pub(crate) fn finish_load_path(i: &mut Interp) {
     }
 }
 
+/// Resources move with a self-contained macOS application, including when
+/// its executable is invoked from a terminal or through a symlink.
+pub(crate) fn bundle_resources() -> Option<&'static Path> {
+    static RESOURCES: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    RESOURCES
+        .get_or_init(|| {
+            if !cfg!(target_os = "macos") {
+                return None;
+            }
+            let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let macos = executable.parent()?;
+            let contents = macos.parent()?;
+            if !macos.ends_with("Contents/MacOS")
+                || !contents.parent()?.extension()?.eq_ignore_ascii_case("app")
+            {
+                return None;
+            }
+            let directory = contents.join("Resources");
+            directory.is_dir().then_some(directory)
+        })
+        .as_deref()
+}
+
 /// Runtime source locations whose contents belong to the executable.
 fn installed_library_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
+    if let Some(resources) = bundle_resources() {
+        v.push(resources.join("lisp"));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exedir) = exe.parent() {
             v.push(exedir.join("../lisp"));
@@ -337,15 +417,17 @@ pub(super) fn path_is_bundled_source<T: crate::lisp::text::TextSource + ?Sized>(
         else {
             return false;
         };
-        let mut roots = installed_library_dirs();
-        // Classify an explicitly referenced development source tree without
-        // making installed executables depend on that tree for searching.
-        roots.push(Path::new(env!("REMACS_SOURCE_ROOT")).join("lisp"));
-        roots.iter().any(|d| {
-            std::fs::canonicalize(d)
-                .map(|cd| p.starts_with(&cd))
-                .unwrap_or(false)
-        })
+        bundled_relative_path(&p).is_some()
+    })
+}
+
+/// The source path within the installed (or development) Lisp tree.
+/// The caller supplies a canonical path, including resolved symlinks.
+pub(crate) fn bundled_relative_path(canonical: &Path) -> Option<&Path> {
+    let mut roots = installed_library_dirs();
+    roots.push(Path::new(env!("REMACS_SOURCE_ROOT")).join("lisp"));
+    roots.iter().find_map(|root| {
+        canonical.strip_prefix(std::fs::canonicalize(root).ok()?).ok()
     })
 }
 
@@ -545,7 +627,9 @@ pub(crate) fn dump_source_identity<T: crate::lisp::text::TextSource + ?Sized>(
             env!("REMACS_SOURCE_ROOT"),
             "/crates/runtime/src/lisp/prelude.el"
         );
-        let (key, source) = if file == prelude {
+        let (key, source) = if file == prelude
+            || (path.ends_with("remacs-prelude.el") && path_is_bundled_source(file))
+        {
             ("remacs-prelude", crate::lisp::prelude::PRELUDE)
         } else {
             if !path_is_bundled_source(file) {

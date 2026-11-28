@@ -20,6 +20,7 @@ thread_local! {
 }
 
 const MAX_PRINT_NESTING: usize = 200;
+const QUIT_INTERVAL: usize = 4096;
 
 struct CallbackPrintBuffer {
     output: PrintText,
@@ -80,6 +81,7 @@ enum InterpRef<'a> {
 /// callbacks can run at their position in the object traversal.
 pub(super) struct Printer<'a> {
     interp: InterpRef<'a>,
+    until_quit: usize,
     /// `print_prepare' saves the caller's current buffer and makes it current
     /// again before each unreadable-object callback.
     callback_buffer: Option<usize>,
@@ -95,6 +97,7 @@ impl<'a> Printer<'a> {
     fn shared(interp: &'a Interp) -> Self {
         Self {
             interp: InterpRef::Shared(interp),
+            until_quit: QUIT_INTERVAL,
             callback_buffer: None,
             output_stream: None,
             defer_number_table_events: true,
@@ -108,6 +111,7 @@ impl<'a> Printer<'a> {
     ) -> Self {
         Self {
             interp: InterpRef::Mutable(interp),
+            until_quit: QUIT_INTERVAL,
             callback_buffer: Some(callback_buffer),
             output_stream,
             defer_number_table_events: false,
@@ -153,6 +157,13 @@ impl<'a> Printer<'a> {
         out: &mut PrintText,
         token: OutputToken,
     ) -> Result<(), Flow> {
+        self.until_quit -= 1;
+        if self.until_quit == 0 {
+            self.until_quit = QUIT_INTERVAL;
+            if let Some(i) = self.interp_mut() {
+                i.maybe_quit()?;
+            }
+        }
         out.push_token(token);
         if let Some(stream) = self.output_stream.clone()
             && let Some(interp) = self.interp_mut()
@@ -446,15 +457,24 @@ impl Printer<'_> {
         let result = (|| {
             // GNU suppresses recursive use of the same unreadable printer.
             interp.specbind(variable, Value::Nil)?;
-            if let Some(buffer) = callback_buffer {
-                if interp.current_buffer != buffer && interp.buffers.get(buffer).is_some() {
-                    interp.set_current_buffer(buffer);
-                }
+            let render_buffer = interp.current_buffer;
+            let caller = callback_buffer.filter(|buffer| interp.buffers.get(*buffer).is_some());
+            if let Some(buffer) = caller
+                && buffer != render_buffer
+            {
+                interp.set_current_buffer(buffer);
             }
-            interp.apply(
+            let value = interp.apply(
                 &callback,
                 vec![value.clone(), Value::from_bool(mode.escaped())],
-            )
+            );
+            if caller.is_some()
+                && interp.current_buffer != render_buffer
+                && interp.buffers.get(render_buffer).is_some()
+            {
+                interp.set_current_buffer(render_buffer);
+            }
+            value
         })();
         interp.unbind_to(mark)?;
         *out = buffer_scope.finish();
@@ -476,6 +496,8 @@ impl Printer<'_> {
             // #<buffer ...> form and princ's live buffer name.
             Value::Buffer(_) => true,
             Value::Subr(_)
+            | Value::ModuleFunction(_)
+            | Value::UserPtr(_)
             | Value::Marker(_)
             | Value::Window(_)
             | Value::Frame(_)
@@ -625,11 +647,11 @@ impl Interp {
         requested_buffer: Option<usize>,
     ) -> Result<PrintText, Flow> {
         let original_buffer = self.current_buffer;
-        let callback_buffer = requested_buffer
-            .filter(|buffer| self.buffers.get(*buffer).is_some())
-            .unwrap_or(original_buffer);
-        if self.current_buffer != callback_buffer {
-            self.set_current_buffer(callback_buffer);
+        if let Some(destination) = requested_buffer
+            && destination != original_buffer
+            && self.buffers.get(destination).is_some()
+        {
+            self.set_current_buffer(destination);
         }
         let result = (|| {
             self.reset_print_numbering();
@@ -639,7 +661,7 @@ impl Interp {
                 None
             };
             let mut text = PrintText::new();
-            let mut printer = Printer::mutable(self, callback_buffer, output_stream);
+            let mut printer = Printer::mutable(self, original_buffer, output_stream);
             let scope = PrintScope::enter(printer.interp(), value, prepared);
             let rendered = mode.render(&mut printer, value, &mut text, 0, false);
             drop(scope);

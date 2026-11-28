@@ -42,10 +42,9 @@
 ;;   bytes: in a multibyte buffer they appear as chars
 ;;   4194287/4194235/4194239 (eight-bit range); the non-literal insert
 ;;   strips the signature and yields "x".
-;; - `find-file-visit-truename' is inert for find-file-noselect:
-;;   buffer-file-name keeps the symlink path either way.  But
-;;   visiting a symlink whose truename target is already visited
-;;   returns the SAME buffer (alias detection).
+;; - find-file-visit-truename chooses the resolved name for a new visit.
+;;   The default keeps the symlink name and can reuse another buffer
+;;   visiting the same file.
 
 ;; Silence "Wrote ..."/auto-save message noise.
 (setq inhibit-message t)
@@ -278,7 +277,8 @@
     ;; same file -> same buffer (idempotent)
     (qa-same (find-file-noselect qabf-f1) b)
     ;; buffer-file-truename resolves the /var -> /private/var symlink
-    (qa (buffer-local-value 'buffer-file-truename b) (file-truename qabf-f1))
+    (qa (buffer-local-value 'buffer-file-truename b)
+        (abbreviate-file-name (file-truename qabf-f1)))
     ;; buffer-file-name is also a FUNCTION of one buffer arg
     (qa (buffer-file-name b) qabf-f1)
     (kill-buffer b))
@@ -353,14 +353,14 @@
   (let ((b (find-file-noselect qabf-link)))
     (qa (buffer-file-name b) qabf-link)
     ;; buffer-file-truename always resolves the link
-    (qa (buffer-local-value 'buffer-file-truename b) (file-truename qabf-real))
+    (qa (buffer-local-value 'buffer-file-truename b)
+        (abbreviate-file-name (file-truename qabf-real)))
     (kill-buffer b))
-  ;; find-file-visit-truename is inert for find-file-noselect:
-  ;; buffer-file-name still keeps the symlink path
-  (let ((find-file-visit-truename t)
-        (b (find-file-noselect qabf-link)))
-    (qa (buffer-file-name b) qabf-link)
-    (qa (buffer-local-value 'buffer-file-truename b) (file-truename qabf-real))
+  (let* ((find-file-visit-truename t)
+         (b (find-file-noselect qabf-link)))
+    (qa (buffer-file-name b) (file-truename qabf-real))
+    (qa (buffer-local-value 'buffer-file-truename b)
+        (abbreviate-file-name (file-truename qabf-real)))
     (kill-buffer b))
   ;; but if the truename target is already visited, find-file-noselect
   ;; detects the alias and returns the SAME buffer
@@ -368,6 +368,39 @@
     (qa-same (find-file-noselect qabf-link) br)
     (kill-buffer br))
   (delete-directory qabf-dir t))
+
+;; Files under HOME use abbreviated truenames while lookup still follows links.
+(let* ((home (directory-file-name (file-truename (make-temp-file "qa-file-home-" t))))
+       (process-environment (cons (concat "HOME=" home) process-environment))
+       (saved-home (get 'abbreviated-home-dir 'home))
+       (abbreviated-home-dir nil)
+       (file (expand-file-name "target.txt" home))
+       (first (expand-file-name "first.txt" home))
+       (second (expand-file-name "second.txt" home))
+       primary alternate)
+  (unwind-protect
+      (progn
+        (qa (abbreviate-file-name (concat home "-sibling/target.txt"))
+            (concat home "-sibling/target.txt"))
+        (write-region "sample" nil file nil 'quiet)
+        (make-symbolic-link file first)
+        (make-symbolic-link file second)
+        (setq primary (find-file-noselect first t))
+        (qa (buffer-local-value 'buffer-file-truename primary) "~/target.txt")
+        (qa-same (find-buffer-visiting second) primary)
+        (qa-same (get-truename-buffer "~/target.txt") primary)
+        (qa (get-truename-buffer file) nil)
+        (let ((find-file-existing-other-name nil))
+          (setq alternate (find-file-noselect second t)))
+        (qa (eq primary alternate) nil)
+        (kill-buffer alternate)
+        (delete-file first)
+        (setq alternate (find-file-noselect second t))
+        (qa (eq primary alternate) nil))
+    (put 'abbreviated-home-dir 'home saved-home)
+    (dolist (buffer (list primary alternate))
+      (when (buffer-live-p buffer) (kill-buffer buffer)))
+    (delete-directory home t)))
 
 ;; == modified flags / save-buffer / save-some-buffers ==
 (let* ((qabf-dir (make-temp-file "qabf-save" t))
@@ -452,7 +485,7 @@
       (qa buffer-file-name qabf-f)
       (qa (buffer-name) "v.txt")
       (qa (buffer-modified-p) t)
-      (qa buffer-file-truename (file-truename qabf-f)))
+      (qa buffer-file-truename (abbreviate-file-name (file-truename qabf-f))))
     (kill-buffer b))
   ;; nil clears the visited name
   (let ((b (find-file-noselect qabf-f)))

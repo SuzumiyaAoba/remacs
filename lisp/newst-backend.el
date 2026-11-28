@@ -1148,7 +1148,7 @@ Return (TOKEN . EMPTY-STRING) pairs for restoring parsed values."
                ((= char 62)
                 (setq finished t)))
               (unless finished
-                (forward-char)))))))
+                (forward-char))))))))
     (nreverse replacements)))
 
 (defun newsticker--xml-restore-empty-attribute-values (object replacements)

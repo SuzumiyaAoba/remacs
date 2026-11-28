@@ -73,9 +73,11 @@ impl Interp {
         }
         let ptr = Rc::as_ptr(l);
         let names = self.compiled_fn_names.borrow();
-        names.iter().find_map(|(w, n)| {
-            (w.upgrade().is_some_and(|r| Rc::as_ptr(&r) == ptr)).then(|| n.clone())
-        })
+        // A Weak keeps its allocation address reserved. A matching address
+        // therefore belongs to this live Rc, even after other names expire.
+        names
+            .iter()
+            .find_map(|(weak, name)| (weak.as_ptr() == ptr).then(|| name.clone()))
     }
 
     /// Call an interpreted lambda with evaluated args.  `shown' is what
@@ -506,7 +508,7 @@ impl Interp {
                 // During macro expansion, compiled-equivalent expanders
                 // retain the packed descriptor; direct nativecomp calls use
                 // the function object expected by the subr surface.
-                let named = self.lambda_name(l).is_some() || (l.compiled && !is_bytecode);
+                let named = self.lambda_name(l).is_some();
                 let funv = Value::Lambda(l.clone());
                 let argdesc = items.first().cloned();
                 let list_argdesc = matches!(&argdesc, Some(Value::Nil | Value::Cons(_)));
@@ -528,32 +530,13 @@ impl Interp {
                 return crate::lisp::bytecode::exec(self, l, argv, who, named);
             }
         }
-        // GNU's non-byte-code `funcall_lambda' path reports the function
-        // object. Named bundled nativecomp closures use their subr-shaped
-        // function object; byte-code objects are handled above.
-        let fun = if self.lambda_name(l).is_some() || (l.compiled && !is_bytecode) {
-            Value::Lambda(l.clone())
-        } else {
-            match &items {
-                Some(items) if is_bytecode => match items.first() {
-                    Some(Value::Int(desc)) => {
-                        let parsed = crate::lisp::bytecode::parse_argdesc(self, &Value::Int(*desc));
-                        Value::cons(
-                            Value::Int(parsed.req as i128),
-                            Value::Int(parsed.reported_max),
-                        )
-                    }
-                    _ => Value::Lambda(l.clone()),
-                },
-                _ => Value::Lambda(l.clone()),
-            }
-        };
+        // GNU's interpreted funcall_lambda reports the function object.
+        // Byte-code functions have already entered the VM above.
+        let fun = Value::Lambda(l.clone());
         // Interpreted `#[...]' closures retain their raw slots as the
         // authoritative function object. Reader circle fixups can replace
         // a top-level slot while the parsed Lambda fields remain stale.
-        let interpreted_items = items
-            .as_ref()
-            .filter(|items| items.len() >= 3 && !is_bytecode);
+        let interpreted_items = items.as_ref().filter(|items| items.len() >= 3);
         let arglist = interpreted_items
             .and_then(|items| items.first().cloned())
             .or_else(|| items.as_ref().and_then(|items| items.first().cloned()))

@@ -399,6 +399,8 @@ fn f_equal(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
 fn equalp_values(i: &Interp, down: &Value, a: &Value, b: &Value) -> Result<bool, Flow> {
     if crate::editor::window_configuration_object(a)
         || crate::editor::window_configuration_object(b)
+        || super::xwidget::is_xwidget_object(a)
+        || super::xwidget::is_xwidget_object(b)
     {
         return equal_values(i, a, b);
     }
@@ -559,6 +561,7 @@ pub(crate) fn functionp_checked(i: &mut Interp, arg: &Value) -> Result<bool, Flo
     }
     match &value {
         Value::Subr(s) => Ok(!matches!(s.arity, crate::lisp::Arity::Unevalled)),
+        Value::ModuleFunction(_) => Ok(true),
         Value::Lambda(l) => Ok(!l.is_macro),
         Value::Cons(c) => {
             let head = c
@@ -759,7 +762,7 @@ fn f_special_form_p(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         Value::Subr(s) if matches!(s.arity, crate::lisp::Arity::Unevalled)
     )))
 }
-fn f_type_of(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_type_of(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let name = match &args[0] {
         Value::Nil => "symbol",
         Value::Int(_) | Value::BigInt(_) => "integer",
@@ -832,6 +835,8 @@ fn f_type_of(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         Value::Mutex(_) => "mutex",
         Value::CondVar(_) => "condition-variable",
         Value::Finalizer(_) => "finalizer",
+        Value::ModuleFunction(_) => "module-function",
+        Value::UserPtr(_) => "user-ptr",
     };
     Ok(Value::Sym(i.q(name)))
 }
@@ -983,7 +988,8 @@ pub(crate) fn f_defalias(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult 
         i,
         Value::cons(i.sym(defun_id), args[0].clone()),
     );
-    i.fset_defalias_as(id, def, &args[0])?;
+    i.fset_defalias_as(id, def.clone(), &args[0])?;
+    super::comp::maybe_defer_native_compilation(i, &args[0], &def)?;
     // GNU: a non-nil DOCSTRING goes on SYMBOL's `function-documentation'
     // property — what `documentation' reads through the alias.
     if let Some(doc) = args.get(2) {
@@ -1221,9 +1227,10 @@ fn f_set_buffer_local_toplevel_value(i: &mut Interp, args: crate::lisp::Argv) ->
 }
 
 fn f_internal_subr_documentation(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    // GNU doc.c: SUBRP returns the subr's DOC index (a fixnum);
-    // everything else — including SYMBOLS (no indirection there) —
-    // returns t.
+    // GNU doc.c reads the object itself, without following a symbol.
+    if let Value::ModuleFunction(function) = &args[0] {
+        return Ok(function.documentation.clone());
+    }
     if let Value::Subr(s) = &args[0] {
         if let Some(off) = crate::lisp::builtins::misc::doc_offset(i, &format!("F{}", s.name)) {
             return Ok(Value::Int(off as i128));
@@ -2049,12 +2056,13 @@ pub(crate) fn f_interactive_form(i: &mut Interp, args: crate::lisp::Argv) -> Eva
         return f_interactive_form(i, vec![loaded].into());
     }
     match &f {
+        Value::ModuleFunction(f) => Ok(f.interactive.borrow().clone()),
         Value::Subr(s) => {
             // GNU returns `(interactive SPEC)' for primitives whose
             // intspec is non-nil.  Specs beginning with `(' are forms
             // read from the string rather than callint letter codes.
             match crate::lisp::eval::subr_interactive_form(i, s) {
-                Some(spec) => Ok(spec),
+                Some(spec) => normalize_interactive_spec(i, spec, true),
                 None => Ok(Value::Nil),
             }
         }
@@ -2069,7 +2077,7 @@ pub(crate) fn f_interactive_form(i: &mut Interp, args: crate::lisp::Argv) -> Eva
                     l.interactive.clone()
                 };
                 match raw {
-                    Some(spec) => normalize_interactive_spec(i, spec),
+                    Some(spec) => normalize_interactive_spec(i, spec, true),
                     // GNU data.c: OClosure-typed functions fall through to
                     // `calln(oclosure-interactive-form, fun)' when the
                     // generic exists.
@@ -2122,6 +2130,71 @@ pub(crate) fn f_interactive_form(i: &mut Interp, args: crate::lisp::Argv) -> Eva
     }
 }
 
+pub(super) fn f_command_modes(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    let resolved = f_indirect_function(i, vec![args[0].clone()].into())?;
+    if resolved.is_nil() {
+        return Ok(Value::Nil);
+    }
+    let property = i.q("command-modes");
+    let mut function = args[0].clone();
+    while let Some(id) = i.sym_id(&function) {
+        let modes = i.get_prop(id, property);
+        if !modes.is_nil() {
+            return Ok(modes);
+        }
+        function = i.symbol_function(id);
+    }
+    match &resolved {
+        Value::Subr(subr) => {
+            let form = super::comp::native_interactive_form(subr).unwrap_or(Value::Nil);
+            modes_from_interactive(i, &form)
+        }
+        Value::Lambda(lambda) => {
+            let Some(items) = &lambda.bc_items else {
+                return match &lambda.interactive {
+                    Some(form) => modes_from_interactive(i, form),
+                    None => Ok(Value::Nil),
+                };
+            };
+            let items = items
+                .try_borrow()
+                .map_err(|_| i.error("Cannot inspect a mutably borrowed byte-code object"))?;
+            let Some(Value::Vec(spec)) = items.get(5) else {
+                return Ok(Value::Nil);
+            };
+            spec.try_borrow()
+                .map(|spec| spec.get(1).cloned().unwrap_or(Value::Nil))
+                .map_err(|_| i.error("Cannot inspect a mutably borrowed interactive spec vector"))
+        }
+        Value::Cons(cell) => {
+            let (head, _) = cons_parts(i, cell)?;
+            let autoload = i.q("autoload");
+            if i.sym_is(&head, autoload) {
+                let modes = super::listfn::f_nth(i, vec![Value::Int(3), resolved].into())?;
+                return Ok(if matches!(modes, Value::Cons(_)) {
+                    modes
+                } else {
+                    Value::Nil
+                });
+            }
+            let form = raw_lambda_interactive(i, &resolved)?;
+            modes_from_interactive(i, &form)
+        }
+        _ => Ok(Value::Nil),
+    }
+}
+
+fn modes_from_interactive(i: &mut Interp, form: &Value) -> EvalResult {
+    let Value::Cons(form) = form else {
+        return Ok(Value::Nil);
+    };
+    match cons_parts(i, form)?.1 {
+        Value::Cons(args) => cons_parts(i, &args).map(|(_, modes)| modes),
+        Value::Nil => Ok(Value::Nil),
+        other => Err(i.wrong_type_mut("listp", &other)),
+    }
+}
+
 /// The `(interactive SPEC)' form of a `#[argdesc str consts depth
 /// doc ispec]' byte-code object — GNU stores the interactive spec as
 /// element 5 (Ffetch_bytecode / `interactive-form' read it from there).
@@ -2165,76 +2238,54 @@ pub(crate) fn macro_inner(i: &mut Interp, f: Value) -> Value {
 
 /// GNU `interactive-form' result for an `(interactive ...)' element:
 /// a bare `(interactive)' reads back as `(interactive nil)'.
-fn normalize_interactive_spec(i: &mut Interp, v: Value) -> EvalResult {
-    let interactive = i.q("interactive");
-    if let Value::Cons(cell) = &v {
-        let (head, tail) = cons_parts(i, cell)?;
-        if i.sym_id(&head) == Some(interactive) && tail.is_nil() {
-            return Ok(Value::list(vec![Value::Sym(interactive), Value::Nil]));
+pub(crate) fn normalize_interactive_spec(i: &mut Interp, form: Value, pad_empty: bool) -> EvalResult {
+    let Value::Cons(cell) = &form else {
+        return Ok(form);
+    };
+    let (head, args) = cons_parts(i, cell)?;
+    if !i.sym_is(&head, sym::INTERACTIVE) {
+        return Ok(form);
+    }
+    if args.is_nil() && pad_empty {
+        return Ok(Value::list(vec![head, Value::Nil]));
+    }
+    if let Value::Cons(args) = args {
+        let (spec, modes) = cons_parts(i, &args)?;
+        if modes.truthy() {
+            return Ok(Value::list(vec![head, spec]));
         }
     }
-    Ok(v)
+    Ok(form)
 }
 
-/// `interactive-form' over a cons-shaped function (unevaluated
-/// lambda/closure/macro data), as in GNU's Finteractive_form.
-fn interactive_form_list(i: &mut Interp, f: &Value) -> EvalResult {
-    let mut function = f.clone();
-    // `(macro . FUN)' — step inside the macro wrapper.
-    if let Value::Cons(cell) = &function {
-        let (head, tail) = cons_parts(i, cell)?;
-        if i.sym_id(&head) == Some(sym::MACRO) {
-            function = tail;
-        }
-    }
-    let Value::Cons(head_cell) = &function else {
+fn raw_lambda_interactive(i: &mut Interp, function: &Value) -> EvalResult {
+    let Value::Cons(cell) = function else {
         return Ok(Value::Nil);
     };
-    let (head, mut body) = cons_parts(i, head_cell)?;
-    // Callable lexical closures are represented as Lambda values and were
-    // handled above.  A raw `(closure ENV ...)' cons is only data in GNU.
-    let body_at = match i.sym_id(&head) {
-        Some(sym::LAMBDA) => 2,
-        _ => return Ok(Value::Nil),
-    };
-    // Only step through the fixed header before scanning body forms. GNU
-    // returns an interactive declaration as soon as it sees one, even if a
-    // later dotted or circular tail makes the entire function form invalid.
-    for _ in 1..body_at {
-        let Value::Cons(cell) = body else {
-            return Ok(Value::Nil);
-        };
-        body = cons_parts(i, &cell)?.1;
+    let (head, tail) = cons_parts(i, cell)?;
+    if !i.sym_is(&head, sym::LAMBDA) {
+        return Ok(Value::Nil);
     }
-    let interactive = i.q("interactive");
-    let declare = i.q("declare");
-    let ideclare = i.q("interactive-declare");
-    let mut seen = std::collections::HashSet::new();
-    while let Value::Cons(cell) = body.clone() {
-        if !seen.insert(Rc::as_ptr(&cell) as usize) {
-            return Ok(Value::Nil);
-        }
-        let (el, next) = cons_parts(i, &cell)?;
-        body = next;
-        if matches!(el, Value::Str(_)) {
-            continue;
-        }
-        let head_id = match &el {
-            Value::Cons(c) => i.sym_id(&cons_parts(i, c)?.0),
-            _ => None,
-        };
-        if head_id == Some(interactive) {
-            // Unevaluated lambda/closure data reads back verbatim —
-            // GNU returns the raw `(interactive)' (no nil padding).
-            return Ok(el);
-        }
-        if head_id == Some(declare) || head_id == Some(ideclare) {
-            continue;
-        }
-        break;
-    }
-    Ok(Value::Nil)
+    let body = super::call_canonical_builtin(i, "cdr", vec![tail])?;
+    super::listfn::f_assq(i, vec![Value::Sym(sym::INTERACTIVE), body].into())
 }
+
+fn interactive_form_list(i: &mut Interp, function: &Value) -> EvalResult {
+    let function = match function {
+        Value::Cons(cell) => {
+            let (head, tail) = cons_parts(i, cell)?;
+            if i.sym_is(&head, sym::MACRO) {
+                tail
+            } else {
+                function.clone()
+            }
+        }
+        _ => function.clone(),
+    };
+    let form = raw_lambda_interactive(i, &function)?;
+    normalize_interactive_spec(i, form, false)
+}
+
 fn f_variable_binding_locus(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let id = want_sym(i, &args[0])?;
     if let Some(b) = i.buffers.get(i.current_buffer) {

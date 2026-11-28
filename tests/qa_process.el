@@ -357,17 +357,54 @@
           (sit-for 0.1)
           (qa (process-status p) 'signal))
       (when (process-live-p p) (delete-process p)))))
-;; On a pty, this process heads the foreground group, so the canonical
-;; `lambda' sentinel deliberately leaves it running.
+;; macOS sends a configured interrupt character before consulting the
+;; foreground group. On hosts that use signals directly, lambda leaves a
+;; child that owns its terminal running.
 (let ((process-connection-type t))
   (let ((p (start-process "qa-ctl-lambda-pty" nil "sleep" "5")))
     (unwind-protect
         (progn
           (qa (process-running-child-p p) nil)
           (interrupt-process p 'lambda)
-          (accept-process-output p 0.1)
-          (qa (process-status p) 'run))
+          (accept-process-output p 0.5)
+          (qa (process-status p) (if (eq system-type 'darwin) 'signal 'run)))
       (when (process-live-p p) (delete-process p)))))
+
+(when (eq system-type 'darwin)
+  (defun qa-process-tty-control-byte (command signal group)
+    (let ((process-connection-type t))
+      (with-temp-buffer
+        (let ((p (start-process "qa-tty-control-byte" (current-buffer) "/bin/sh" "-c" command)))
+          (set-process-sentinel p #'ignore)
+          (unwind-protect
+              (progn
+                (let ((deadline (+ (float-time) 2)))
+                  (while (and (not (string-match-p "ready" (buffer-string)))
+                              (< (float-time) deadline) (process-live-p p))
+                    (accept-process-output p 0.05)))
+                (when (string-match-p "ready" (buffer-string))
+                  (set-process-coding-system p 'utf-8 'utf-16-le)
+                  (funcall signal p group)
+                  (let ((deadline (+ (float-time) 0.7)))
+                    (while (and (process-live-p p) (< (float-time) deadline))
+                      (accept-process-output p 0.05)))
+                  (list (process-status p)
+                        (and (string-match "ready[\r\n ]*\\([0-9]+\\)" (buffer-string))
+                             (string-to-number (match-string 1 (buffer-string)))))))
+            (when (process-live-p p) (delete-process p)))))))
+  (qa (qa-process-tty-control-byte
+       "stty raw -echo intr '^X'; printf 'ready\\n'; exec /usr/bin/od -An -tu1 -N1"
+       #'interrupt-process 'lambda) '(exit 24))
+  (qa (qa-process-tty-control-byte
+       "stty raw -echo quit '^Y'; printf 'ready\\n'; exec /usr/bin/od -An -tu1 -N1"
+       #'quit-process t) '(exit 25))
+  (qa (qa-process-tty-control-byte
+       "stty raw -echo susp '^U'; printf 'ready\\n'; exec /usr/bin/od -An -tu1 -N1"
+       #'stop-process t) '(exit 21))
+  (qa (qa-process-tty-control-byte
+       "stty intr undef; printf 'ready\\n'; exec /bin/sleep 3"
+       #'interrupt-process 'lambda) '(run nil)))
+
 ;; signal-process on a dead process returns -1
 (let ((p (start-process "qa-ctl4" nil "true")))
   (sit-for 0.3)
@@ -494,6 +531,19 @@
 
 ;; process-message? early perms check
 (qa (fboundp 'make-serial-process) t) ; exists in GNU 31.1
+
+(qa (let* ((process (make-pipe-process :name "qa-thread" :noquery t))
+           (initial (eq (process-thread process) (current-thread)))
+           (worker (make-thread (lambda () 'done) "qa-owner")))
+      (unwind-protect
+          (let* ((locked (eq (set-process-thread process worker) worker))
+                 (error-seen (condition-case err
+                                 (accept-process-output process 0)
+                               (error (error-message-string err))))
+                 (joined (thread-join worker)))
+            (list initial locked error-seen joined (process-thread process)))
+        (delete-process process)))
+    '(t t "Attempt to accept output from process qa-thread locked to thread qa-owner" done nil))
 
 
 ;; Batch display-message-or-buffer must not leave an echo-area message.

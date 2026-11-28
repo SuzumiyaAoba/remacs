@@ -319,6 +319,9 @@ impl<'a> Encoder<'a> {
     }
     pub fn value(&mut self, value: &Value) -> Result<Ref> {
         match value {
+            Value::ModuleFunction(_) | Value::UserPtr(_) => {
+                Err("Cannot dump a dynamic module object".into())
+            }
             Value::Nil => Ok(Ref::Nil),
             Value::Int(n) => Ok(Ref::Int(n.to_string())),
             Value::Sym(id) => self.symbol(*id),
@@ -447,6 +450,10 @@ impl<'a> Encoder<'a> {
             Value::Vec(values) | Value::Record(values) => {
                 let overlay = self.interp.is_overlay(&Value::Vec(values.clone()));
                 let kind = value.record_kind();
+                use crate::lisp::value::RecordKind;
+                if matches!(kind, Some(RecordKind::Xwidget | RecordKind::XwidgetView)) {
+                    return Err("Cannot dump external runtime handle objects".into());
+                }
                 let values = values.borrow();
                 if let Some(Value::Sym(tag)) = values.first() {
                     if matches!(

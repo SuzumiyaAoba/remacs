@@ -169,6 +169,11 @@ impl TextSystem {
         );
     }
 
+    /// Resolve an exact face for glyph IDs produced by a native shaper.
+    pub fn font_id_for_postscript_name(&self, name: &str) -> Option<FontId> {
+        self.platform_text_system.font_id_for_postscript_name(name)
+    }
+
     /// Get the bounding box for the given font and font size.
     /// A font's bounding box is the smallest rectangle that could enclose all glyphs
     /// in the font. superimposed over one another.
@@ -834,6 +839,12 @@ impl TextRun {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(C)]
 pub struct GlyphId(pub(crate) u32);
+
+impl From<u16> for GlyphId {
+    fn from(code: u16) -> Self {
+        Self(u32::from(code))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RenderGlyphParams {

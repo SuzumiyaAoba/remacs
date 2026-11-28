@@ -50,10 +50,10 @@
     (qa (decoded-time-day d) 20)
     (qa (decoded-time-month d) 6)
     (qa (decoded-time-year d) 2024)))
-;; encode-time returns a cons-pair time
-(qa (encode-time 0 30 14 29 9 2025) '(26842 6488))
+;; Use a fixed offset for the legacy time representation checks.
+(qa (encode-time 0 30 14 29 9 2025 "JST-9") '(26842 6488))
 ;; decode-time on a 4-list → fields
-(let ((d (decode-time '(27323 0 0 0))))
+(let ((d (decode-time '(27323 0 0 0) "JST-9")))
   (qa (list (decoded-time-second d)
             (decoded-time-minute d)
             (decoded-time-hour d)
@@ -154,7 +154,7 @@
 (qa (fboundp 'emacs-repository-version) nil)
 (qa (fboundp 'emacs-repository-branch) nil)
 (qa (fboundp 'system-name-detailed) nil)
-(qa (fboundp 'emacs-module-load) nil)         ; not without modules
+(qa (fboundp 'emacs-module-load) nil)
 ;; module-load exists; emacs-module-load doesn't
 (qa (fboundp 'module-load) t)
 ;; zoneinfo-style-world-list is a var, not fn

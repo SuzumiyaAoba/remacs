@@ -164,6 +164,29 @@ fn completion_overrides_run_before_batch_input_or_argument_validation() {
          (prin1 (completing-read 17 'table)))
        (prin1 (read-string "R:")))"#,
        b"tail\n", b"(17 table nil nil nil nil nil nil)R:\"tail\"", false);
+    check(r#"(progn
+       (let ((read-buffer-completion-ignore-case t)
+             (read-buffer-function (lambda (&rest args) (cons completion-ignore-case args))))
+         (prin1 (read-buffer 17 (current-buffer) 'exact #'identity))
+         (prin1 (read-buffer 18 nil t)))
+       (prin1 (read-string "R:")))"#,
+       b"tail\n", b"(t 17 \"*scratch*\" exact identity)(t 18 nil t)R:\"tail\"", false);
+}
+
+#[test]
+fn invalid_initial_contents_leave_batch_input_unread() {
+    check(r#"(progn
+       (prin1 (condition-case error
+                   (completing-read "P:" nil nil nil 'bad)
+                 (wrong-type-argument (cdr error))))
+       (prin1 (condition-case error
+                   (read-from-minibuffer "Q:" '(bad . 1))
+                 (wrong-type-argument (cdr error))))
+       (prin1 (condition-case error
+                   (read-from-minibuffer "Q:" '("initial" . bad))
+                 (wrong-type-argument (cdr error))))
+       (prin1 (read-string "R:" '("initial"))))"#,
+       b"tail\n", b"(stringp bad)(stringp bad)(fixnump bad)R:\"tail\"", false);
 }
 
 #[test]

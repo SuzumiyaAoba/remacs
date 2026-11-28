@@ -4383,7 +4383,7 @@ NEWNAME should be the name to give the new compressed or uncompressed file.")
 	      (progn
 		(ange-ftp-copy-file-internal tmp2 nfile t nil msg2)
 		(let (ange-ftp-process-verbose)
-		  (delete-file file))))
+		  (delete-file file)))))
       (ange-ftp-del-tmp-name tmp1)
       (ange-ftp-del-tmp-name tmp2))))
 
@@ -4419,7 +4419,7 @@ NEWNAME should be the name to give the new compressed or uncompressed file.")
 	      (progn
 		(ange-ftp-copy-file-internal tmp2 nfile t nil msg2)
 		(let (ange-ftp-process-verbose)
-		  (delete-file file))))
+		  (delete-file file)))))
       (ange-ftp-del-tmp-name tmp1)
       (ange-ftp-del-tmp-name tmp2))))
 

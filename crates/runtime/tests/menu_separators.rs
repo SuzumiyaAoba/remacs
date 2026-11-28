@@ -40,6 +40,7 @@ fn native_and_popup_separators_use_gnu_names_instead_of_event_name_heuristics() 
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap)
                 qa-separator-map (make-sparse-keymap))
+          (use-global-map global-map)
           (define-key qa-separator-map [line] '(menu-item "--single-line"))
           (define-key qa-separator-map [label] '(menu-item "separator options" ignore))
           (define-key global-map [menu-bar qa-separators]

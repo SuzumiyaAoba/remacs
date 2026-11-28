@@ -80,8 +80,8 @@ impl MatchContext<'_> {
                     let n = e - s;
                     if sp + n <= cap
                         && (0..n).all(|k| {
-                            (text[sp + k] == text[s + k]
-                                || (re.case_fold && syn.case_eq(text[sp + k], text[s + k])))
+                            text[sp + k] == text[s + k]
+                                || (re.case_fold && syn.case_eq(text[sp + k], text[s + k]))
                         })
                     {
                         sp += n;

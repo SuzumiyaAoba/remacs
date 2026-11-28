@@ -6190,10 +6190,11 @@ for the specified category of users."
 	((eq char ?a) #o7777)
         (t (error "%c: Bad `who' character" char))))
 
-(defun file-modes-char-to-right (char &optional from)
+(defun file-modes-char-to-right (char &optional from directory)
   "Convert CHAR to a numeric value of mode bits.
 CHAR is in [rwxXstugo] and represents symbolic access permissions.
-If CHAR is in [Xugo], the value is taken from FROM (or 0 if omitted)."
+If CHAR is in [Xugo], the value is taken from FROM (or 0 if omitted).
+DIRECTORY is non-nil if FROM describes a directory."
   (or from (setq from 0))
   (cond ((eq char ?r) #o0444)
 	((eq char ?w) #o0222)
@@ -6201,26 +6202,23 @@ If CHAR is in [Xugo], the value is taken from FROM (or 0 if omitted)."
 	((eq char ?s) #o6000)
 	((eq char ?t) #o1000)
 	;; Rights relative to the previous file modes.
-	((eq char ?X) (if (= (logand from #o111) 0) 0 #o0111))
-	((eq char ?u) (let ((uright (logand #o4700 from)))
-		        ;; FIXME: These divisions/shifts seem to be right
-                        ;; for the `7' part of the #o4700 mask, but not
-                        ;; for the `4' part.  Same below for `g' and `o'.
+	((eq char ?X) (if (or directory (/= (logand from #o111) 0)) #o0111 0))
+	((eq char ?u) (let ((uright (logand #o0700 from)))
 		        (+ uright (/ uright #o10) (/ uright #o100))))
-	((eq char ?g) (let ((gright (logand #o2070 from)))
+	((eq char ?g) (let ((gright (logand #o0070 from)))
 		        (+ gright (/ gright #o10) (* gright #o10))))
 	((eq char ?o) (let ((oright (logand #o1007 from)))
 		        (+ oright (* oright #o10) (* oright #o100))))
         (t (error "%c: Bad right character" char))))
 
-(defun file-modes-rights-to-number (rights who-mask &optional from)
+(defun file-modes-rights-to-number (rights who-mask &optional from directory)
   "Convert a symbolic mode string specification to an equivalent number.
 RIGHTS is the symbolic mode spec, it should match \"([+=-][rwxXstugo]*)+\".
 WHO-MASK is the bit-mask specifying the category of users to which to
 apply the access permissions.  See `file-modes-char-to-who'.
 FROM (or 0 if nil) gives the mode bits on which to base permissions if
 RIGHTS request to add, remove, or set permissions based on existing ones,
-as in \"og+rX-w\"."
+as in \"og+rX-w\".  DIRECTORY is non-nil if FROM describes a directory."
   (let* ((num-rights (or from 0))
 	 (list-rights (string-to-list rights))
 	 (op (pop list-rights)))
@@ -6231,7 +6229,7 @@ as in \"og+rX-w\"."
 		     '(?r ?w ?x ?X ?s ?t ?u ?g ?o))
 	  (setq num-right
 		(logior num-right
-			(file-modes-char-to-right char-right num-rights))))
+			(file-modes-char-to-right char-right num-rights directory))))
 	(setq num-right (logand who-mask num-right)
 	      num-rights
 	      (cond ((= op ?+) (logior num-rights num-right))
@@ -9152,7 +9150,8 @@ based on existing mode bits, as in \"og+rX-w\"."
                (string-to-number value 8))
               (octal-prefix-end
                (user-error "Invalid octal file mode: %s" value))
-              (t (file-modes-symbolic-to-number value modes)))))))
+              (t (file-modes-symbolic-to-number
+                  value modes (and orig-file (file-directory-p orig-file)))))))))
 (defun recode-file-name (file coding new-coding &optional ok-if-already-exists)
   "Change the encoding of FILE's name from CODING to NEW-CODING.
 The value is a new name of FILE.
@@ -41672,11 +41671,7 @@ font-lock keywords will not be case sensitive." (when lisp-syntax (set-syntax-ta
 ;; lisp-comment-indent
 (defun lisp-comment-indent nil "Like `comment-indent-default', but don't put space after open paren." (or (when (looking-at "\\s<\\s<") (let ((pt (point))) (skip-syntax-backward " ") (if (eq (preceding-char) 40) (cons (current-column) (current-column)) (goto-char pt) nil))) (comment-indent-default)))
 
-;; lisp-indent-calc-next
-(defun lisp-indent-calc-next (state) "Move to next line and return calculated indent for it.
-STATE is updated by side effect, the first state should be
-created by `lisp-indent-initial-state'.  This function may move
-by more than one line to cross a string literal." (pcase-let* (((cl-struct lisp-indent-state (stack indent-stack) ppss ppss-point) state) (indent-depth (car ppss)) (depth indent-depth)) (while (let ((last-sexp (nth 2 ppss))) (setq ppss (parse-partial-sexp ppss-point (progn (end-of-line) (point)) nil nil ppss)) (if (and (not (nth 2 ppss)) (= depth (car ppss))) (setf (nth 2 ppss) last-sexp) (setq last-sexp (nth 2 ppss))) (setq depth (car ppss)) (and (not (eobp)) (nth 3 ppss))) (let ((string-start (nth 8 ppss))) (setq ppss (parse-partial-sexp (point) (point-max) nil nil ppss 'syntax-table)) (setf (nth 2 ppss) string-start) (setq depth (car ppss))) (setq ppss-point (point))) (setq ppss-point (point)) (let* ((depth-delta (- depth indent-depth))) (cond ((< depth-delta 0) (setq indent-stack (nthcdr (- depth-delta) indent-stack))) ((> depth-delta 0) (setq indent-stack (nconc (make-list depth-delta nil) indent-stack))))) (prog1 (let (indent) (cond ((= (forward-line 1) 1) nil) ((null indent-stack) (setq ppss (parse-partial-sexp (point) (point)))) ((car indent-stack)) ((integerp (setq indent (calculate-lisp-indent ppss))) (setf (car indent-stack) indent)) ((consp indent) (car indent)) (t (error "This shouldn't happen")))) (setf (lisp-indent-state-stack state) indent-stack) (setf (lisp-indent-state-ppss-point state) ppss-point) (setf (lisp-indent-state-ppss state) ppss))))
+;; The prelude provides lisp-indent-calc-next using the state accessors.
 
 ;; lisp-indent-region
 (defun lisp-indent-region (start end) "Indent region as Lisp code, efficiently." (save-excursion (setq end (copy-marker end)) (goto-char start) (beginning-of-line) (let* ((parse-state (lisp-indent-initial-state)) (pr (unless (minibufferp) (make-progress-reporter "Indenting region..." (point) end)))) (let ((ppss (lisp-indent-state-ppss parse-state))) (unless (or (and (bolp) (eolp)) (nth 3 ppss)) (lisp-indent-line (calculate-lisp-indent ppss)))) (let ((indent nil)) (while (progn (setq indent (lisp-indent-calc-next parse-state)) (< (point) end)) (unless (or (and (bolp) (eolp)) (not indent)) (lisp-indent-line indent)) (and pr (progress-reporter-update pr (point))))) (and pr (progress-reporter-done pr)) (move-marker end nil))))
@@ -42186,7 +42181,7 @@ Only valid during macro-expansion." (or (not lexical-binding) (special-variable-
 (defun macroexp--expand-all (form) "Expand all macros in FORM.
 This is an internal version of `macroexpand-all'.
 Assumes the caller has bound `macroexpand-all-environment'." (macroexp--with-extended-form-stack form (if (eq (car-safe form) 'backquote-list*) (macroexpand (macroexp--all-forms form 1) macroexpand-all-environment) (setq form (macroexp-macroexpand form macroexpand-all-environment)) (let ((fn (car-safe form))) (pcase form (`(cond \, clauses) (let ((default-tail nil) (n 0) (rest clauses)) (while (cdr rest) (let ((c (car-safe (car rest)))) (when (cond ((consp c) (and (memq (car c) ''function) (cadr c))) ((symbolp c) (or (eq c t) (keywordp c))) (t t)) (setq default-tail (cdr rest)) (setq clauses (take (1+ n) clauses)) (setq rest nil))) (setq n (1+ n)) (setq rest (cdr rest))) (let ((expanded-form (macroexp--cons fn (macroexp--all-clauses clauses) form))) (if default-tail (macroexp-warn-and-return (format-message "Useless clause following default `cond' clause") expanded-form '(suspicious cond) t default-tail) expanded-form)))) (`(condition-case \, (or `(,err ,body \, handlers) pcase--dontcare)) (let ((exp-body (macroexp--expand-all body))) (if handlers (macroexp--cons fn (macroexp--cons err (macroexp--cons exp-body (macroexp--all-clauses handlers 1) (cddr form)) (cdr form)) form) (macroexp-warn-and-return (format-message "`condition-case' without handlers") exp-body (list 'suspicious 'condition-case) t form)))) (`(,(or 'defvar 'defconst) \, args) (if (and (car-safe args) (symbolp (car-safe args))) (progn (push (car args) macroexp--dynvars) (macroexp--all-forms form 2)) form)) (`(function \, rest) (if (and (eq (car-safe (car-safe rest)) 'lambda) (null (cdr rest))) (let ((f (car rest))) (let ((macroexp--dynvars macroexp--dynvars)) (macroexp--cons fn (macroexp--cons (macroexp--all-forms f 2) nil (cdr form)) form))) form)) (`(,(or 'function 'quote) \, _) form) (`(,(and fun (or 'let 'let*)) \, (or `(,bindings \, body) pcase--dontcare)) (let ((macroexp--dynvars macroexp--dynvars)) (macroexp--cons fun (macroexp--cons (macroexp--all-clauses bindings 1) (if (null body) (macroexp-unprogn (macroexp-warn-and-return (format-message "`%s' with empty body" fun) nil (list 'empty-body fun) 'compile-only fun)) (macroexp--all-forms body)) (cdr form)) form))) (`(while \, args) (if args (macroexp--all-forms form 1) (macroexp-warn-and-return (format-message "missing `while' condition") `(signal 'wrong-number-of-arguments '(while 0)) nil 'compile-only form))) (`(unwind-protect \, args) (if (cdr-safe args) (macroexp--all-forms form 1) (macroexp-warn-and-return (format-message "`unwind-protect' without unwind forms") (macroexp--expand-all (car-safe args)) (list 'suspicious 'unwind-protect) t form))) (`(setq \, args) (let ((nargs (length args)) (var (car-safe args))) (if (and (= nargs 2) (symbolp var) (not (booleanp var)) (not (keywordp var))) (let* ((expr (nth 1 args)) (new-expr (macroexp--expand-all expr))) (if (eq new-expr expr) form `(,fn ,var ,new-expr))) (if (oddp nargs) (macroexp-warn-and-return (format-message "odd number of arguments in `setq' form") `(signal 'wrong-number-of-arguments '(setq ,nargs)) nil 'compile-only fn) (let ((assignments nil)) (while (consp (cdr-safe args)) (let* ((var (car args)) (expr (cadr args)) (new-expr (macroexp--expand-all expr)) (assignment (if (and (symbolp var) (not (booleanp var)) (not (keywordp var))) `(,fn ,var ,new-expr) (macroexp-warn-and-return (format-message "attempt to set %s `%s'" (if (symbolp var) "constant" "non-variable") var) (cond ((keywordp var) `(if (eq ,var ,new-expr) ,var (signal 'setting-constant (list ',var)))) ((symbolp var) `(signal 'setting-constant (list ',var))) (t `(signal 'wrong-type-argument (list 'symbolp ',var)))) nil 'compile-only var)))) (push assignment assignments)) (setq args (cddr args))) (cons 'progn (nreverse assignments))))))) (`(funcall ,exp \, args) (let ((eexp (macroexp--expand-all exp)) (eargs (macroexp--all-forms args))) (if (eq (car-safe eexp) 'function) (let ((f (cadr eexp))) (cond ((and (symbolp f) (not (or (special-form-p f) (macrop f)))) (macroexp--expand-all `(,f \, eargs))) ((eq (car-safe f) 'lambda) (macroexp--unfold-lambda `(,fn ,eexp \, eargs))) (t `(,fn ,eexp \, eargs)))) `(,fn ,eexp \, eargs)))) (`(funcall \, _) form) (`(,(and func (pred symbolp)) \, _) (let ((handler (function-get func 'compiler-macro))) (if (null handler) (macroexp--all-forms form 1) (unless (functionp handler) (with-demoted-errors "macroexp--expand-all: %S" (autoload-do-load (indirect-function func) func))) (let ((newform (macroexp--compiler-macro handler form))) (if (eq form newform) (if (equal form (setq newform (macroexp--all-forms form 1))) form (setq form (macroexp--compiler-macro handler newform)) (if (eq newform form) newform (macroexp--expand-all form))) (macroexp--expand-all newform)))))) (`(,(and fun `(lambda \, _)) \, args) (macroexp--cons (macroexp--all-forms fun 2) (macroexp--all-forms args) form)) (_ form))))))
-(defun macroexpand--all-toplevel (form &optional environment) (let ((macroexpand-all-environment environment)) (macroexp--expand-all form)))
+;; Remacs installs the native macroexpand--all-toplevel after loading macroexp.
 (defun macroexp--backtrace nil "Return the Elisp backtrace, more recent frames first." (let ((bt nil) (i 0)) (while (let ((frame (backtrace-frame i))) (when frame (push frame bt) (setq i (1+ i))))) (nreverse bt)))
 (defun macroexp--trim-backtrace-frame (frame) (pcase frame (`(,_ macroexpand (,head \, _) \, _) `(macroexpand (,head …))) (`(,_ internal-macroexpand-for-load (,head ,second \, _) \, _) (if (or (symbolp second) (and (eq 'quote (car-safe second)) (symbolp (cadr second)))) `(macroexpand-all (,head ,second …)) '(macroexpand-all …))) (`(,_ load-with-code-conversion ,name \, _) `(load ,(file-name-nondirectory name)))))
 (defvar macroexp--pending-eager-loads 'nil "Stack of files currently undergoing eager macro-expansion.")
@@ -42513,7 +42508,7 @@ Get help	   %s
 " (let ((where (where-is-internal 'help-command nil t))) (cond ((equal where [8]) "C-h  (Hold down CTRL and press h)") (where (key-description where)) (t "M-x help"))))) (insert-button "Emacs manual" 'action (lambda (_button) (info-emacs-manual)) 'follow-link t) (insert (substitute-command-keys "	   \\[info-emacs-manual]	")) (insert-button "Browse manuals" 'action (lambda (_button) (Info-directory)) 'follow-link t) (insert (substitute-command-keys "	   \\[info]
 ")) (insert-button "Emacs tutorial" 'action (lambda (_button) (help-with-tutorial)) 'follow-link t) (insert (substitute-command-keys "	   \\[help-with-tutorial]	Undo changes	   \\[undo]
 ")) (insert-button "Buy manuals" 'action (lambda (_button) (view-order-manuals)) 'follow-link t) (insert (substitute-command-keys "	   \\[view-order-manuals]	Exit Emacs	   \\[save-buffers-kill-terminal]"))) (insert "
-") (insert-button "Activate menubar" 'action (lambda (_button) (tmm-menubar)) 'follow-link t) (if (and (eq (key-binding "��") 'tmm-menubar) (eq (key-binding [f10]) 'tmm-menubar)) (insert "   F10  or  ESC `  or   M-`") (insert (substitute-command-keys "   \\[tmm-menubar]"))) (insert (substitute-command-keys "
+") (insert-button "Activate menubar" 'action (lambda (_button) (tmm-menubar)) 'follow-link t) (if (and (eq (key-binding "\M-`") 'tmm-menubar) (eq (key-binding [f10]) 'tmm-menubar)) (insert "   F10  or  ESC `  or   M-`") (insert (substitute-command-keys "   \\[tmm-menubar]"))) (insert (substitute-command-keys "
 (`C-' means use the CTRL key.  `M-' means use the Meta (or Alt) key.
 If you have no Meta key, you may instead type ESC followed by the character.)")) (insert "
 Useful tasks:
@@ -44461,9 +44456,6 @@ Presumes point is at the end of the `cl-defmethod' symbol." (save-excursion (let
 ;;;; cl--generic-arg-specializer (emacs-lisp/cl-generic.el)
 (defun cl--generic-arg-specializer (method dispatch-arg) (or (if (integerp dispatch-arg) (nth dispatch-arg (cl--generic-method-specializers method)) (cdr (assoc dispatch-arg (cl--generic-method-specializers method)))) t))
 
-;;;; cl--generic-build-combined-method (emacs-lisp/cl-generic.el)
-(defun cl--generic-build-combined-method (generic methods) (let ((key (cons generic methods))) (pcase (gethash key cl--generic-combined-method-memoization) (:cl--generic--under-construction (setf (gethash key cl--generic-combined-method-memoization) (cl--generic-standard-method-combination generic methods))) ('nil (setf (gethash key cl--generic-combined-method-memoization) :cl--generic--under-construction) (let ((f nil)) (unwind-protect (setq f (cl-generic-combine-methods generic methods)) (setf (gethash key cl--generic-combined-method-memoization) f)))) (f f))))
-
 ;;;; cl--generic-cache-miss (emacs-lisp/cl-generic.el)
 (defun cl--generic-cache-miss (generic dispatch-arg dispatches-left methods-left types) (let ((methods 'nil)) (dolist (method methods-left) (let* ((specializer (cl--generic-arg-specializer method dispatch-arg)) (m (member specializer types))) (when m (push (cons (length m) method) methods)))) (setq methods (nreverse (mapcar #'cdr (sort methods #'car-less-than-car)))) (cl--generic-make-next-function generic dispatches-left methods)))
 
@@ -44498,11 +44490,6 @@ Every element of the list is of the form (SPECIALIZER .  GENERALIZERS)." (let ((
 (defun cl--generic-filter-specializers (specializers generalizer) "Return those SPECIALIZERS which use GENERALIZER.
 SPECIALIZERS is as returned by `cl--generic-collect-specializers'." (let ((res nil)) (dolist (spec+gens specializers) (when (memq generalizer (cdr spec+gens)) (push (car spec+gens) res))) res))
 
-;;;; cl--generic-get-dispatcher (emacs-lisp/cl-generic.el)
-(defun cl--generic-get-dispatcher (dispatch) (with-memoization (gethash (copy-sequence dispatch) cl--generic-dispatchers) (when (and purify-flag (eq cl--generic-compiler #'byte-compile)) (error "Missing cl-generic dispatcher in the prefilled cache!
-Missing for: %S
-You might need to add: %S" (mapcar (lambda (x) (if (cl--generic-generalizer-p x) (cl--generic-generalizer-name x) x)) dispatch) `(cl--generic-prefill-dispatchers ,@(delq nil (mapcar #'cl--generic-prefill-generalizer-sample dispatch))))) (let* ((dispatch-arg (car dispatch)) (generalizers (cdr dispatch)) (lexical-binding t) (outer-bindings nil) (tagcodes (mapcar (lambda (generalizer) (let ((code (funcall (cl--generic-generalizer-tagcode-function generalizer) 'arg)) (extra-args nil)) (when (eq code :need-specializers) (let* ((binding+code (cl--generic--tagcode-with-specializers generalizer dispatch-arg outer-bindings))) (setq outer-bindings (car binding+code)) (setq code (cdr binding+code)) (setq extra-args (list (caar outer-bindings))))) `(,generalizer ,code ,@extra-args))) generalizers)) (typescodes (mapcar (lambda (gen+code+args) `(funcall ',(cl--generic-generalizer-specializers-function (car gen+code+args)) ,@(cdr gen+code+args))) tagcodes)) (tagcodes (mapcar #'cadr tagcodes)) (tag-exp `(or ,@(if (macroexp-const-p (car (last tagcodes))) (butlast tagcodes) tagcodes))) (fixedargs '(arg)) (dispatch-idx dispatch-arg) (bindings nil)) (when (eq '&context (car-safe dispatch-arg)) (setq bindings `((arg ,(cdr dispatch-arg)))) (setq fixedargs nil) (setq dispatch-idx 0)) (dotimes (i dispatch-idx) (push (make-symbol (format "arg%d" (- dispatch-idx i 1))) fixedargs)) (funcall cl--generic-compiler `(lambda (generic dispatches-left methods) (let* ((method-cache (make-hash-table :test #'eql)) ,@(nreverse outer-bindings)) (lambda (,@fixedargs &rest args) (let ,bindings (apply (with-memoization (gethash ,tag-exp method-cache) (cl--generic-cache-miss generic ',dispatch-arg dispatches-left methods ,(if (cdr typescodes) `(append ,@typescodes) (car typescodes)))) ,@fixedargs args)))))))))
-
 ;;;; cl--generic-isnot-nnm-p (emacs-lisp/cl-generic.el)
 (defun cl--generic-isnot-nnm-p (cnm) "Return non-nil if CNM is the function that calls `cl-no-next-method'." (not (eq (oclosure-type cnm) 'cl--generic-nnm)))
 
@@ -44519,9 +44506,6 @@ You might need to add: %S" (mapcar (lambda (x) (if (cl--generic-generalizer-p x)
 ") (dolist (method (reverse (cl--generic-method-table (cl--generic 'cl-generic-generalizers)))) (let* ((info (cl--generic-method-info method))) (when (nth 2 info) (insert (nth 2 info) "
 
 ")))) (let ((combined-doc (buffer-string))) (if ud (help-add-fundoc-usage combined-doc (car ud)) combined-doc)))))
-
-;;;; cl--generic-make-function (emacs-lisp/cl-generic.el)
-(defun cl--generic-make-function (generic) "Return the function to put into the `symbol-function' of GENERIC." (with-memoization (cl--generic-lazy-function generic) (lambda (&rest args) (let* ((real (cl--generic-make-next-function generic (cl--generic-dispatches generic) (cl--generic-method-table generic))) (sym (cl--generic-name generic)) (old-adv-cc (get-advertised-calling-convention (symbol-function sym)))) (when (listp old-adv-cc) (set-advertised-calling-convention real old-adv-cc nil)) (when (symbol-function sym) (let ((current-load-list nil)) (defalias sym real))) (apply real args)))))
 
 ;;;; cl--generic-make-next-function (emacs-lisp/cl-generic.el)
 (defun cl--generic-make-next-function (generic dispatches methods) (let* ((dispatch (progn (while (and dispatches (let ((x (nth 1 (car dispatches)))) (or (null x) (equal x cl--generic-t-generalizer)))) (setq dispatches (cdr dispatches))) (pop dispatches)))) (if (not (and dispatch methods)) (cl--generic-build-combined-method generic methods) (let ((dispatcher (cl--generic-get-dispatcher dispatch))) (funcall dispatcher generic dispatches methods)))))
@@ -44563,9 +44547,6 @@ MET-NAME is as returned by `cl--generic-load-hist-format'." (let ((base-re (conc
 (defun cl--generic-specializers-apply-to-type-p (specializers type) "Return non-nil if a method with SPECIALIZERS applies to TYPE." (let ((applies nil)) (dolist (specializer specializers) (if (memq (car-safe specializer) '(subclass eieio--static)) (setq specializer (nth 1 specializer))) (and (not (memq specializer '(t eieio-default-superclass))) (or (equal type specializer) (when (symbolp specializer) (let ((sclass (cl--find-class specializer)) (tclass (cl--find-class type))) (when (and sclass tclass) (member specializer (cl--class-allparents tclass)))))) (setq applies t))) applies))
 
 ;;;; cl--generic-split-args NOT-FOUND
-
-;;;; cl--generic-standard-method-combination (emacs-lisp/cl-generic.el)
-(defun cl--generic-standard-method-combination (generic methods) (let ((mets-by-qual nil)) (dolist (method methods) (let ((qualifiers (cl-method-qualifiers method))) (if (eq (car qualifiers) :extra) (setq qualifiers (cddr qualifiers))) (unless (member qualifiers '(nil (:after) (:before) (:around))) (error "Unsupported qualifiers in function %S: %S" (cl--generic-name generic) qualifiers)) (push method (alist-get (car qualifiers) mets-by-qual)))) (cond ((null mets-by-qual) (lambda (&rest args) (apply #'cl-no-applicable-method generic args))) ((null (alist-get nil mets-by-qual)) (lambda (&rest args) (apply #'cl-no-primary-method generic args))) (t (let* ((fun nil) (ab-call (lambda (m) (cl-generic-call-method generic m))) (before (mapcar ab-call (reverse (cdr (assoc :before mets-by-qual))))) (after (mapcar ab-call (cdr (assoc :after mets-by-qual))))) (dolist (method (cdr (assoc nil mets-by-qual))) (setq fun (cl-generic-call-method generic method fun))) (when (or after before) (let ((next fun)) (setq fun (lambda (&rest args) (dolist (bf before) (apply bf args)) (prog1 (apply next args) (dolist (af after) (apply af args))))))) (dolist (method (cdr (assoc :around mets-by-qual))) (setq fun (cl-generic-call-method generic method fun))) fun)))))
 
 ;;;; cl--generic-type-specializers (emacs-lisp/cl-generic.el)
 (defun cl--generic-type-specializers (tag &rest _) (and (symbolp tag) (let ((class (cl--find-class tag))) (when class (cl--class-allparents class)))))
@@ -44625,11 +44606,6 @@ methods for TYPE." (let ((l nil)) (mapatoms (lambda (symbol) (let ((generic (and
 
 ;;;; cl-generic-apply (emacs-lisp/cl-generic.el)
 (defun cl-generic-apply (generic args) "Like `apply' but takes a cl-generic object rather than a function." (apply (cl--generic-name generic) args))
-
-;;;; cl-generic-call-method (emacs-lisp/cl-generic.el)
-(defun cl-generic-call-method (generic method &optional fun) "Return a function that calls METHOD.
-FUN is the function that should be called when METHOD calls
-`call-next-method'." (let ((met-fun (cl--generic-method-function method))) (pcase (cl--generic-method-call-con method) ('nil met-fun) ('curried (funcall met-fun (or fun (oclosure-lambda (cl--generic-nnm) (&rest args) (apply #'cl-no-next-method generic method args))))) (_ (lambda (&rest args) (apply met-fun (if fun (lambda (&rest cnm-args) (apply fun (or cnm-args args))) (oclosure-lambda (cl--generic-nnm) (&rest cnm-args) (apply #'cl-no-next-method generic method (or cnm-args args)))) args))))))
 
 ;;;; cl-generic-combine-methods (emacs-lisp/cl-generic.el)
 (cl-defgeneric cl-generic-combine-methods (generic methods) "Build the effective method made of METHODS.

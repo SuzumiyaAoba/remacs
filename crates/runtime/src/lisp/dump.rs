@@ -55,20 +55,34 @@ fn executable_fingerprint() -> std::result::Result<[u8; 32], String> {
     if let Some(hash) = EXECUTABLE.get() {
         return Ok(*hash);
     }
-    let mut file = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
+    let file = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    let hash = file_fingerprint(std::io::BufReader::new(file), env!("REMACS_TARGET"))
+        .map_err(|e| e.to_string())?;
+    let _ = EXECUTABLE.set(hash);
+    Ok(hash)
+}
+
+fn file_fingerprint(mut file: impl std::io::BufRead, target: &str) -> std::io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
+    // A Universal Mach-O contains distinct primitive registries and startup
+    // values in one file. Thin executables retain their whole-file digest.
+    if matches!(
+        file.fill_buf()?,
+        [0xca, 0xfe, 0xba, 0xbe | 0xbf, ..] | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..]
+    ) {
+        hasher.update(b"REmacs Mach-O slice\0");
+        hasher.update(target.as_bytes());
+    }
     let mut bytes = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut bytes).map_err(|e| e.to_string())?;
+        let n = file.read(&mut bytes)?;
         if n == 0 {
             break;
         }
         hasher.update(&bytes[..n]);
     }
-    let hash: [u8; 32] = hasher.finalize().into();
-    let _ = EXECUTABLE.set(hash);
-    Ok(hash)
+    Ok(hasher.finalize().into())
 }
 
 fn io_error<T: super::text::TextSource + ?Sized>(
@@ -101,6 +115,9 @@ pub(crate) fn save(i: &mut Interp, args: Argv) -> super::EvalResult {
     }
     if i.current_thread != 0 {
         return Err(i.error("This function can be called only in the main thread"));
+    }
+    if i.module_catch_depth != 0 || i.modules.has_global_refs() {
+        return Err(i.error("Cannot dump an active dynamic module environment or global reference"));
     }
     if i.threads
         .iter()
@@ -203,7 +220,18 @@ const STARTUP_VALUES: &[&str] = &[
     "initial-environment",
     "invocation-name",
     "invocation-directory",
+    "user-emacs-directory",
+    "startup-init-directory",
+    "startup--xdg-config-home-emacs",
+    "native-comp-eln-load-path",
+    "comp-deferred-pending-h",
+    "startup--original-eln-load-path",
     "installation-directory",
+    "data-directory",
+    "doc-directory",
+    "configure-info-directory",
+    "ns-version-string",
+    "charset-map-path",
     "noninteractive",
     "window-system",
     "initial-window-system",
@@ -318,7 +346,7 @@ pub fn load_with_arguments(
         load_time: start.elapsed().as_secs_f64(),
     });
     if let Some(arguments) = arguments {
-        i.reset_dump_arguments(arguments);
+        i.set_startup_arguments(arguments);
     }
     match super::builtins::evalfn::call_hook(&mut i, "after-pdump-load-hook") {
         Ok(_) => Ok(i),
@@ -339,6 +367,20 @@ pub fn load_with_arguments(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn universal_executable_fingerprints_distinguish_cpu_slices() {
+        use sha2::{Digest, Sha256};
+        for magic in [0xcafebabeu32, 0xcafebabf, 0xbebafeca, 0xbfbafeca] {
+            let data = magic.to_be_bytes();
+            let arm = super::file_fingerprint(data.as_slice(), "aarch64-apple-darwin").unwrap();
+            let intel = super::file_fingerprint(data.as_slice(), "x86_64-apple-darwin").unwrap();
+            assert_ne!(arm, intel);
+        }
+        let thin = b"thin executable";
+        let plain: [u8; 32] = Sha256::digest(thin).into();
+        assert_eq!(super::file_fingerprint(thin.as_slice(), "aarch64-apple-darwin").unwrap(), plain);
+    }
+
     use super::*;
 
     #[test]

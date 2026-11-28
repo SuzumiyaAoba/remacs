@@ -56,14 +56,19 @@ fn private_definition(i: &Interp, entry: &Value, known: &HashSet<String>) -> boo
     }
 }
 
-fn prelude_source(i: &mut Interp, file: &str) -> Result<String, super::Flow> {
-    let development =
-        std::env::current_exe().is_ok_and(|exe| exe.starts_with(env!("REMACS_SOURCE_ROOT")));
-    if development && Path::new(file).is_file() {
-        return Ok(file.to_string());
+fn prelude_source(i: &mut Interp, file: &str) -> Result<super::text::EmacsText, super::Flow> {
+    if let Some(root) = super::load::bundle_resources() {
+        let path = root.join("lisp/remacs-prelude.el");
+        if path.is_file() {
+            return Ok(super::text::EmacsText::from_os_str(path.as_os_str()));
+        }
+    } else if std::env::current_exe().is_ok_and(|exe| exe.starts_with(env!("REMACS_SOURCE_ROOT")))
+        && Path::new(file).is_file()
+    {
+        return Ok(file.into());
     }
     super::embedded_cache::materialize("remacs-prelude", super::prelude::PRELUDE)
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| super::text::EmacsText::from_os_str(path.as_os_str()))
         .map_err(|error| i.error(format!("Publishing bootstrap source: {error}")))
 }
 
@@ -102,7 +107,7 @@ pub(crate) fn restore(i: &mut Interp) -> EvalResult {
             continue;
         }
         let file = if file == prelude {
-            crate::lisp::text::EmacsText::from(prelude_source(i, &file)?)
+            prelude_source(i, &file)?
         } else if let Some(key) = file.strip_prefix("builtin:") {
             super::load::dump_source_file(i, key)?
         } else {

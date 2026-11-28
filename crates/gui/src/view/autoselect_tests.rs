@@ -59,10 +59,7 @@ fn autoselect_only_uses_visible_text_areas_even_without_a_buffer_hit() {
         .unwrap();
     app.run_until_parked();
     let (cell, line) = handle
-        .update(&mut app, |view, _, _| {
-            let geometry = view.geometry.as_ref().unwrap();
-            (geometry.char_width as f32, geometry.char_height as f32)
-        })
+        .update(&mut app, |view, _, _| (f32::from(view.cell_width), f32::from(view.line_height)))
         .unwrap();
     let (bridge_tx, bridge_rx) = mpsc::channel();
     for event in rx.try_iter() {
@@ -93,7 +90,7 @@ fn autoselect_only_uses_visible_text_areas_even_without_a_buffer_hit() {
     for ((_, expected), position) in targets.into_iter().zip(points) {
         visual.simulate_mouse_move(position, None, Modifiers::none());
         let mut count = 0;
-        for event in rx.try_iter() {
+        for event in rx.try_iter().filter_map(GuiEvent::resolve_mouse_move) {
             if let GuiEvent::MouseMove {
                 text_window_id,
                 position,

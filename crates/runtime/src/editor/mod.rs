@@ -15,6 +15,19 @@ use crate::lisp::error::{EvalResult, Flow};
 use crate::lisp::obarray::sym;
 use crate::lisp::value::{StrRef, Subr, SymId, Value};
 
+pub(crate) mod fonts;
+use fonts::{f_font_get, f_font_put};
+pub(crate) mod fontsets;
+mod frame_hierarchy;
+pub(crate) mod frame_selection;
+use frame_selection::{f_frame_list, f_last_nonminibuffer_frame, f_visible_frame_list};
+pub mod ns_frame;
+mod sync_coding;
+pub(crate) mod tty_layout;
+pub(crate) mod window_collapse;
+mod window_layout;
+mod window_list;
+
 std::thread_local! {
     // Native configuration identity must not be forgeable by a record tag.
     // Weak handles neither keep snapshots alive nor allow pointer reuse.
@@ -60,7 +73,14 @@ fn register_window_configuration(value: &Value) {
 }
 
 pub(crate) mod changes;
+pub mod attached_tty;
 pub(crate) mod winxtra;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowStartRequest {
+    Forced,
+    Optional,
+}
 
 /// An editor window: a viewport into a buffer, or an internal
 /// combination window in the frame's window tree (GNU's vc/hc
@@ -76,10 +96,15 @@ pub struct Window {
     /// End position recorded by the last redisplay for this buffer/start.
     /// The text modification tick invalidates the cached endpoint.
     pub redisplay_end: Option<(usize, u64, usize, usize)>,
+    /// Glyphs displayed in the native window's mode, header, and tab lines.
+    pub(crate) formatted_lines: crate::frontend::FormattedWindowLines,
     /// Horizontal scroll column.
     pub hscroll: usize,
     /// Vertical scroll offset in pixels.
     pub vscroll: usize,
+    /// An explicit `set-window-start` to apply at native redisplay.
+    pub(crate) start_request: Option<WindowStartRequest>,
+    pub(crate) preserve_vscroll: bool,
     /// Screen layout (terminal cells, set by the front-end).
     pub top: usize,
     pub height: usize,
@@ -170,9 +195,16 @@ pub struct Window {
 
 pub type WindowRef = Rc<RefCell<Window>>;
 
+enum FrameMinibuffer {
+    Own,
+    Only,
+    Shared(WindowRef),
+}
+
 /// An editor frame (a terminal or GUI frame).
 pub struct Frame {
     pub id: usize,
+    pub(crate) lisp_id: usize,
     /// Whether the native mouse pointer is currently visible in this frame.
     pub pointer_visible: bool,
     /// The Lisp name string, shared so mutations and text properties
@@ -182,7 +214,8 @@ pub struct Frame {
     /// the tree hanging off `root', NOT here).
     pub windows: Vec<WindowRef>,
     pub selected: WindowRef,
-    /// The minibuffer window (echo area in ttys).
+    /// This frame's own minibuffer window (echo area in ttys).
+    /// An NS frame borrowing one keeps the window in its `minibuffer` parameter.
     pub minibuffer: Option<WindowRef>,
     /// The frame's root window: a leaf while unsplit (GNU: that leaf
     /// IS the root), an internal vc/hc window once split.
@@ -192,14 +225,15 @@ pub struct Frame {
     /// the shifted geometry while the *inside* edges keep the
     /// pre-shift pixel rows).
     pub menu_shift: bool,
-    /// GNU `FRAME_TOP_MARGIN' (menu-bar + tab-bar lines on a tty):
-    /// materialized into window geometry by `resize_frame_windows'
-    /// (`set-window-configuration', first split) and subtracted from
-    /// `frame-text-height'/'frame-text-lines'.  0 until the first
-    /// restore/split re-lays the frame.
+    /// Lines above the root window, excluded from the frame's text height.
     pub text_margin: usize,
+    /// Bar layout for a frame displayed on a physical terminal.
+    pub(crate) tty_layout: Option<tty_layout::Layout>,
     pub width: usize,
     pub height: usize,
+    /// Canonical size of a display cell in the AppKit frame's opened font.
+    pub(crate) font_cell_size: Option<(usize, usize)>,
+    pub(crate) ns_layout: Option<ns_frame::Layout>,
     /// GNU `old_selected_window': window selected before the last
     /// frame switch; nil until the first `do_switch_frame'.
     pub old_selected: Option<WindowRef>,
@@ -227,12 +261,41 @@ static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 fn next_id() -> usize {
     NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
-/// `frame-id' is a per-frame ordinal (GNU frame.c: F1 → 1, F2 → 2, …)
-/// — NOT shared with the window-id counter, or the first tty frame
-/// reports 3 because two windows were allocated before it.
+/// Native frame identifiers remain unique when Lisp reuses a deleted frame's ID.
 static NEXT_FRAME_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 pub(crate) fn next_frame_id() -> usize {
     NEXT_FRAME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn assign_new_lisp_frame_id(i: &mut Interp, frame: &FrameRef) {
+    frame.borrow_mut().lisp_id = i.next_lisp_frame_id;
+    i.next_lisp_frame_id += 1;
+}
+
+pub(crate) fn requested_lisp_frame_id(value: &Value) -> Option<usize> {
+    value.int().filter(|id| (1..=i128::from(i32::MAX)).contains(id)).map(|id| id as usize)
+}
+
+fn assign_lisp_frame_id(i: &mut Interp, frame: &FrameRef, entries: &[Value]) -> Result<(), Flow> {
+    let requested = match state_assq(i, entries, "frame-id") {
+        Some(Value::Cons(pair)) => requested_lisp_frame_id(&pair.borrow().cdr),
+        _ => None,
+    };
+    if let Some(id) = requested {
+        if id >= i.next_lisp_frame_id {
+            return Err(i.error("Specified frame ID unassigned"));
+        }
+        if i.frames.iter().any(|frame| {
+            let frame = frame.borrow();
+            !frame.dead && frame.lisp_id == id
+        }) {
+            return Err(i.error("Specified frame ID already in use"));
+        }
+        frame.borrow_mut().lisp_id = id;
+    } else {
+        assign_new_lisp_frame_id(i, frame);
+    }
+    Ok(())
 }
 
 /// Advance GNU's selection counter within this editor instance.
@@ -281,6 +344,7 @@ impl Window {
                 point: 0,
                 start: 0,
                 redisplay_end: None,
+                formatted_lines: Default::default(),
                 hscroll: 0,
                 vscroll: 0,
                 top: 0,
@@ -298,6 +362,8 @@ impl Window {
                 scroll_bars: None,
                 suspend_hscroll: false,
                 suspend_vscroll: false,
+                start_request: None,
+                preserve_vscroll: false,
                 old_point: 0,
                 old_point_marker: Value::Nil,
                 min_hscroll: 0,
@@ -356,6 +422,27 @@ pub(crate) fn w_parent(w: &WindowRef) -> Option<WindowRef> {
     w.borrow().parent.as_ref().and_then(|p| p.upgrade())
 }
 
+pub(crate) fn window_parameters_ignored(i: &Interp) -> bool {
+    i.q_soft("ignore-window-parameters").is_some_and(|symbol| {
+        let value = i.symbol_value(symbol);
+        !value.is_nil() && !matches!(value, Value::Sym(symbol) if symbol == sym::UNBOUND)
+    })
+}
+
+pub(crate) fn atomic_window_root(i: &Interp, window: &WindowRef) -> WindowRef {
+    let mut root = window.clone();
+    let Some(atom) = i.q_soft("window-atom") else {
+        return root;
+    };
+    let atomic = |window: &WindowRef| crate::lisp::eval::plist_get(&window.borrow().params, atom).truthy();
+    if atomic(&root) {
+        while let Some(parent) = w_parent(&root).filter(atomic) {
+            root = parent;
+        }
+    }
+    root
+}
+
 /// Sibling group: the parent's children, or the frame's parentless
 /// chain (root … minibuffer) for root/minibuffer windows — GNU's
 /// `window-next-sibling'/`-prev-sibling' semantics.  Returns the
@@ -373,7 +460,7 @@ pub(crate) fn w_siblings(f: &Frame, w: &WindowRef) -> (Vec<WindowRef>, usize) {
         if let Some(r) = &f.root {
             group.push(r.clone());
         }
-        if let Some(m) = &f.minibuffer {
+        if let Some(m) = f.separate_minibuffer() {
             group.push(m.clone());
         }
         let pos = group
@@ -381,6 +468,16 @@ pub(crate) fn w_siblings(f: &Frame, w: &WindowRef) -> (Vec<WindowRef>, usize) {
             .position(|k| Rc::ptr_eq(k, w))
             .unwrap_or(usize::MAX);
         (group, pos)
+    }
+}
+
+pub(crate) fn frame_minibuffer(i: &Interp, frame: &FrameRef) -> Option<WindowRef> {
+    if let Some(owned) = frame.borrow().minibuffer.clone() {
+        return Some(owned);
+    }
+    match frame_parameter_value(i, frame, "minibuffer") {
+        Value::Window(window) if !window.borrow().dead => Some(window),
+        _ => None,
     }
 }
 
@@ -397,41 +494,67 @@ pub(crate) fn frame_of_window(i: &Interp, w: &WindowRef) -> Option<FrameRef> {
                 || fb.root.as_ref().map(|r| r.borrow().id == wid) == Some(true)
         })
         .cloned()
+        .or_else(|| w_parent(w).and_then(|parent| frame_of_window(i, &parent)))
 }
 
 impl Frame {
     pub fn new_tty(buffer: usize, minibuf: usize, width: usize, height: usize) -> FrameRef {
+        Self::new_with_minibuffer(buffer, minibuf, width, height, &FrameMinibuffer::Own)
+    }
+
+    fn new_with_minibuffer(
+        buffer: usize,
+        minibuf: usize,
+        width: usize,
+        height: usize,
+        layout: &FrameMinibuffer,
+    ) -> FrameRef {
+        let mini_only = matches!(layout, FrameMinibuffer::Only);
+        let own_separate_minibuffer = matches!(layout, FrameMinibuffer::Own);
+        let buffer = if mini_only { minibuf } else { buffer };
         let main = Window::new(buffer);
-        let mb = Window::new(minibuf);
         {
-            // GNU tty layout: the root window spans the frame minus the
-            // echo area; the minibuffer window occupies the last line.
             let mut m = main.borrow_mut();
             m.left = 0;
             m.top = 0;
             m.width = width;
-            m.height = height.saturating_sub(1);
-            let mut e = mb.borrow_mut();
-            e.minibuffer = true;
-            e.left = 0;
-            e.top = height.saturating_sub(1);
-            e.width = width;
-            e.height = 1;
+            m.height = height.saturating_sub(usize::from(own_separate_minibuffer));
+            m.minibuffer = mini_only;
         }
+        let minibuffer = match layout {
+            FrameMinibuffer::Own => {
+                let window = Window::new(minibuf);
+                {
+                    let mut e = window.borrow_mut();
+                    e.minibuffer = true;
+                    e.left = 0;
+                    e.top = height.saturating_sub(1);
+                    e.width = width;
+                    e.height = 1;
+                }
+                Some(window)
+            }
+            FrameMinibuffer::Only => Some(main.clone()),
+            FrameMinibuffer::Shared(_) => None,
+        };
         let frame = crate::lisp::memory::allocate(
             Frame {
                 id: next_frame_id(),
+                lisp_id: 0,
                 pointer_visible: true,
                 name: Value::string_ref("F1"),
                 windows: vec![main.clone()],
                 selected: main.clone(),
-                minibuffer: Some(mb),
+                minibuffer,
                 // GNU: the lone live window IS the root window.
                 root: Some(main),
                 menu_shift: false,
                 text_margin: 0,
+                tty_layout: None,
                 width,
                 height,
+                font_cell_size: None,
+                ns_layout: None,
                 old_selected: None,
                 change_stamp: Rc::new(std::cell::Cell::new(1)),
                 change_window_count: 0,
@@ -455,6 +578,14 @@ impl Frame {
         }
         frame
     }
+
+    pub(crate) fn minibuffer_only(&self) -> bool {
+        matches!((&self.root, &self.minibuffer), (Some(root), Some(mini)) if Rc::ptr_eq(root, mini))
+    }
+
+    pub fn separate_minibuffer(&self) -> Option<&WindowRef> {
+        self.minibuffer.as_ref().filter(|_| !self.minibuffer_only())
+    }
 }
 
 /// Reflow the selected frame's window tree to the front-end's current
@@ -463,22 +594,28 @@ impl Frame {
 pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
     let width = width.max(1);
     let height = height.max(2);
-    let (root, minibuffer, root_top) = {
+    let (root, minibuffer, root_top, text_height, tty_margin) = {
         let frame_data = frame.borrow();
         let root = frame_data.root.clone();
-        let minibuffer = frame_data.minibuffer.clone();
-        let root_top = root.as_ref().map_or(0, |root| root.borrow().top);
-        (root, minibuffer, root_top)
+        let minibuffer = frame_data.separate_minibuffer().cloned();
+        let tty_margin = frame_data.tty_layout.as_ref().map(|layout| {
+            let (menu, tabs) = layout.visible_rows(height);
+            menu + tabs
+        });
+        let root_top = tty_margin.unwrap_or_else(|| root.as_ref().map_or(0, |root| root.borrow().top));
+        let text_height = height - tty_margin.unwrap_or(0);
+        (root, minibuffer, root_top, text_height, tty_margin)
     };
     let minibuffer_height = minibuffer
         .as_ref()
         .map_or(0, |window| window.borrow().height)
-        .min(height.saturating_sub(1));
-    let root_height = height.saturating_sub(minibuffer_height);
+        .min(text_height.saturating_sub(1));
+    let root_height = text_height.saturating_sub(minibuffer_height);
     let geometry_changed = {
         let frame_data = frame.borrow();
         frame_data.width != width
             || frame_data.height != height
+            || tty_margin.is_some_and(|margin| margin != frame_data.text_margin)
             || root.as_ref().is_some_and(|root| {
                 let root = root.borrow();
                 root.left != 0
@@ -502,6 +639,9 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
         let mut frame_data = frame.borrow_mut();
         frame_data.width = width;
         frame_data.height = height;
+        if let Some(margin) = tty_margin {
+            frame_data.text_margin = margin;
+        }
     }
     if let Some(root) = &root {
         {
@@ -524,10 +664,22 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
     }
 }
 
+/// Set up the first frame displayed on a local terminal before Lisp startup.
+pub fn initialize_local_terminal_frame(i: &mut Interp, width: usize, height: usize) {
+    if let Some(frame) = i.selected_frame.clone() {
+        reflow_frame_windows(&frame, width, height);
+        let device = tty_layout::DeviceGeometry::new((width, height));
+        tty_layout::initialize(i, &frame, device, true, false);
+    }
+}
+
 /// The frame's batch menu-bar shift (0 or 1 rows) — derived from the
 /// minibuffer's top edge so it also applies to frames whose geometry
 /// was installed by `set-window-configuration'.
 pub(crate) fn fmenu_shift(f: &Frame) -> usize {
+    if f.tty_layout.is_some() {
+        return 0;
+    }
     let mtop = f
         .minibuffer
         .as_ref()
@@ -682,7 +834,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         "delete-other-windows",
         0,
         2,
-        f_delete_other_windows,
+        window_collapse::f_delete_other_windows,
         "Delete all but WINDOW."
     ),
     S!(
@@ -699,69 +851,13 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_select_window,
         "Make WINDOW selected."
     ),
-    S!(
-        "one-window-p",
-        0,
-        2,
-        f_one_window_p,
-        "t if only one window."
-    ),
     S!("next-window", 0, 3, f_next_window, "Next window in cycle."),
-    S!(
-        "enlarge-window",
-        1,
-        2,
-        f_enlarge_window,
-        "Make selected window taller."
-    ),
-    S!(
-        "shrink-window",
-        1,
-        2,
-        f_shrink_window,
-        "Make selected window shorter."
-    ),
-    S!(
-        "enlarge-window-horizontally",
-        1,
-        1,
-        f_enlarge_window_horizontally,
-        ""
-    ),
-    S!(
-        "shrink-window-horizontally",
-        1,
-        1,
-        f_shrink_window_horizontally,
-        ""
-    ),
     S!(
         "balance-windows",
         0,
         1,
-        f_balance_windows,
-        "Equalize window heights."
-    ),
-    S!(
-        "maximize-window",
-        0,
-        1,
-        f_maximize_window,
-        "Make window as tall as possible."
-    ),
-    S!(
-        "minimize-window",
-        0,
-        1,
-        f_minimize_window,
-        "Make window as short as possible."
-    ),
-    S!(
-        "adjust-window-trailing-edge",
-        2,
-        4,
-        f_adjust_window_trailing_edge,
-        ""
+        window_layout::f_balance_windows,
+        "Balance the sizes of windows in WINDOW-OR-FRAME or the selected frame."
     ),
     S!(
         "switch-to-buffer-other-window",
@@ -1037,7 +1133,7 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     S!("frame-live-p", 1, 1, f_frame_live_p, "t if FRAME is live."),
     S!("frame-list", 0, 0, f_frame_list, "All live frames."),
-    S!("visible-frame-list", 0, 0, f_frame_list, ""),
+    S!("visible-frame-list", 0, 0, f_visible_frame_list, ""),
     S!("delete-frame", 0, 2, f_delete_frame, "Delete FRAME."),
     S!(
         "frame-parameter",
@@ -1316,7 +1412,7 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     S!("input-pending-p", 0, 1, f_input_pending_p, ""),
     S!("discard-input", 0, 0, f_discard_input, ""),
-    S!("last-nonminibuffer-frame", 0, 0, f_selected_frame, ""),
+    S!("last-nonminibuffer-frame", 0, 0, f_last_nonminibuffer_frame, ""),
     // kill ring
     S!("kill-new", 1, 2, f_kill_new, "Push STRING onto kill-ring."),
     S!(
@@ -1707,7 +1803,7 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     S!("default-file-modes", 0, 0, f_default_file_modes, ""),
     S!("set-default-file-modes", 1, 1, f_set_default_file_modes, ""),
-    S!("file-modes-symbolic-to-number", 1, 2, f_modes_sym2num, ""),
+    S!("file-modes-symbolic-to-number", 1, 3, f_modes_sym2num, ""),
     S!("unix-sync", 0, 0, f_unix_sync, ""),
     S!("file-system-info", 1, 1, f_file_system_info, ""),
     S!("file-equal-p", 2, 2, f_file_equal_p, ""),
@@ -2015,7 +2111,14 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_display_message_or_buffer,
         ""
     ),
-    S!("redisplay", 0, 1, f_redisplay, "Redisplay."),
+    S!(
+        "redisplay",
+        0,
+        1,
+        f_redisplay,
+        "Perform redisplay.\nOptional arg FORCE exists for historical reasons and is ignored.\n\
+         Value is t if redisplay has been performed, nil if executing a keyboard macro."
+    ),
     S!("force-mode-line-update", 0, 1, f_force_mode_line_update, ""),
     S!("tooltip-show", 1, 4, f_tooltip_show, ""),
     S!("tooltip-hide", 0, 1, f_tooltip_hide, ""),
@@ -2075,15 +2178,8 @@ pub(crate) static SUBRS: &[Subr] = &[
         "Record keystrokes to FILE."
     ),
     S!("suspend-emacs", 0, 1, f_suspend_emacs, "Suspend Emacs."),
-    S!("suspend-frame", 0, 0, f_suspend_emacs, "Suspend the frame."),
+    S!("suspend-frame", 0, 0, f_suspend_frame, "Suspend the selected frame or terminal."),
     S!("byteorder", 0, 0, f_byteorder, "Byte order: ?l or ?B."),
-    S!(
-        "command-line-1",
-        1,
-        1,
-        f_command_line_1_stub,
-        "Process command-line args (done)."
-    ),
     S!(
         "normal-top-level",
         0,
@@ -2457,12 +2553,12 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("x-color-values", 1, 1, f_x_color_values, ""),
     S!("xw-color-values", 1, 2, f_xw_color_values, ""),
     S!("tty-color-values", 1, 1, f_tty_color_values, ""),
-    S!("x-list-fonts", 1, 5, f_x_no_display, ""),
+    S!("x-list-fonts", 1, 5, fonts::f_x_list_fonts, ""),
     S!("font-xlfd-name", 1, 3, f_font_xlfd_name, ""),
     S!("fontp", 1, 2, f_fontp, ""),
     S!("find-font", 1, 2, f_find_font, ""),
     S!("internal-char-font", 1, 2, f_internal_char_font, ""),
-    S!("clear-font-cache", 0, 0, f_nil, ""),
+    S!("clear-font-cache", 0, 0, f_clear_font_cache, "Clear the font cache."),
     S!("list-fonts", 1, 4, f_list_fonts, ""),
     // cursor/display misc
     // `cursor-type` is a variable in Emacs, not a function —
@@ -2474,20 +2570,20 @@ pub(crate) static SUBRS: &[Subr] = &[
     // are Lisp in GNU (disp-table.el) — see prelude.rs.
     S!("describe-display-table", 1, 1, f_describe_display_table, ""),
     // `standard-display-table' is a variable in GNU (nil in batch).
-    S!("open-font", 1, 3, f_open_font, ""),
-    S!("query-font", 1, 1, f_query_font, ""),
+    S!("open-font", 1, 3, fonts::f_open_font, ""),
+    S!("query-font", 1, 1, fonts::f_query_font, ""),
     S!("font-get", 2, 2, f_font_get, ""),
     S!("font-put", 3, 3, f_font_put, ""),
     S!("set-fontset-font", 3, 5, f_fontset_font, ""),
     S!("new-fontset", 2, 2, f_new_fontset, ""),
-    S!("fontset-info", 1, 2, f_x_no_display, ""),
+    S!("fontset-info", 1, 2, f_fontset_info, ""),
     S!("fontset-font", 2, 3, f_fontset_font_read, ""),
     S!("fontset-list", 0, 0, f_fontset_list, ""),
     // menus/popups
     S!("x-popup-menu", 2, 2, f_x_popup_menu, ""),
     S!("x-popup-dialog", 2, 3, f_x_popup_dialog, ""),
     S!("menu-or-popup-active-p", 0, 0, f_nil, ""),
-    S!("menu-bar-menu-at-x-y", 2, 3, f_nil, ""),
+    S!("menu-bar-menu-at-x-y", 2, 3, tty_layout::menu_at_position, ""),
     // echo/help
     S!(
         "documentation-property",
@@ -2534,9 +2630,6 @@ pub(crate) static SUBRS: &[Subr] = &[
 
 fn f_nil(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
-}
-fn f_second(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    Ok(a.iter().nth(1).cloned().unwrap_or(Value::Nil))
 }
 fn arg(a: &[Value], i: usize) -> Value {
     a.get(i).cloned().unwrap_or(Value::Nil)
@@ -2938,6 +3031,7 @@ pub(crate) fn f_set_window_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
             wb.point = target_point;
             set_window_old_point(i, &mut wb, target_point);
             wb.start = target_start;
+            wb.start_request = None;
             wb.hscroll = 0;
             wb.min_hscroll = 0;
             wb.suspend_hscroll = false;
@@ -3013,8 +3107,20 @@ fn f_window_cursor_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_set_window_start(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
-    let pos = want_int(i, &a[1])?.max(1) as usize - 1;
+    let mut pos = crate::lisp::builtins::want_int_or_mark(i, &a[1])?.max(1) as usize - 1;
+    let native = frame_of_window(i, &w).is_some_and(|frame| ns_frame::has_native_layout(&frame));
     let mut ww = w.borrow_mut();
+    if native {
+        if let Some(buffer) = i.buffers.get(ww.buffer) {
+            let buffer = buffer.borrow();
+            pos = pos.clamp(buffer.begv, buffer.zv);
+        }
+        if arg(&a, 2).is_nil() {
+            ww.start_request = Some(WindowStartRequest::Forced);
+        } else {
+            ww.start_request.get_or_insert(WindowStartRequest::Optional);
+        }
+    }
     ww.start = pos;
     ww.redisplay_end = None;
     Ok(a[1].clone())
@@ -3080,13 +3186,16 @@ pub(crate) fn f_window_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     // (CHECK_WINDOW -> windowp), then FRAME stays un-decoded — a nil
     // frame becomes the selected frame and anything else must satisfy
     // EQ against the window's frame (`Window is on a different frame').
+    let fval = arg(&a, 0);
     let warg = arg(&a, 2);
     let w = match &warg {
-        Value::Nil => sel_window(i).ok_or_else(|| i.error("No window"))?,
+        Value::Nil => match &fval {
+            Value::Frame(frame) => frame.borrow().selected.clone(),
+            _ => sel_window(i).ok_or_else(|| i.error("No window"))?,
+        },
         Value::Window(w) => w.clone(),
         other => return Err(i.wrong_type_mut("windowp", other)),
     };
-    let fval = arg(&a, 0);
     let f = if fval.is_nil() {
         sel_frame(i).ok_or_else(|| i.error("No frame"))?
     } else {
@@ -3118,7 +3227,7 @@ pub(crate) fn f_window_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
         let fb = f.borrow();
         let mut ws = fb.windows.clone();
         if include_mini {
-            if let Some(mb) = &fb.minibuffer {
+            if let Some(mb) = fb.separate_minibuffer() {
                 ws.push(mb.clone());
             }
         }
@@ -3137,24 +3246,11 @@ fn f_window_minibuffer_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::from_bool(w.borrow().minibuffer))
 }
 
-fn f_minibuffer_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let f = frame_live(i, &arg(&a, 0))?;
-    match &f.borrow().minibuffer {
-        Some(w) => Ok(Value::Window(w.clone())),
-        None => Ok(Value::Nil),
-    }
+fn f_active_minibuffer_window(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(i.active_minibuffer().cloned().map_or(Value::Nil, Value::Window))
 }
 
-fn f_active_minibuffer_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // nil unless a minibuffer is currently active.
-    if i.minibuf_level == 0 {
-        return Ok(Value::Nil);
-    }
-    f_minibuffer_window(i, a)
-}
-
-/// The sole terminal object: a lazily-created record standing in for
-/// GNU's `#<terminal 0 on initial_terminal>' (singleton — `eq' holds).
+/// Return the stable identity of the initial text terminal.
 pub(crate) fn terminal_token(i: &mut Interp) -> Value {
     if let Some(t) = &i.terminal {
         return t.clone();
@@ -3162,7 +3258,11 @@ pub(crate) fn terminal_token(i: &mut Interp) -> Value {
     let t = Value::record(vec![
         Value::Sym(i.q("terminal")),
         Value::Int(0),
-        Value::string("initial_terminal"),
+        Value::string(if i.local_terminal.is_some() {
+            "/dev/tty"
+        } else {
+            "initial_terminal"
+        }),
     ]);
     i.terminal = Some(t.clone());
     t
@@ -3174,6 +3274,21 @@ pub(crate) fn is_terminal(i: &Interp, v: &Value) -> bool {
     i.terminal
         .as_ref()
         .is_some_and(|terminal| crate::lisp::builtins::eq_values(terminal, v))
+        || is_ns_terminal(i, v)
+        || (!matches!(v, Value::Nil | Value::Frame(_)) && attached_tty::index(i, v).is_some())
+}
+
+pub(crate) fn is_ns_terminal(i: &Interp, v: &Value) -> bool {
+    i.ns_terminal
+        .as_ref()
+        .is_some_and(|terminal| crate::lisp::builtins::eq_values(terminal, v))
+}
+
+pub(crate) fn ns_terminal_name(i: &Interp) -> Option<Value> {
+    let Value::Record(terminal) = i.ns_terminal.as_ref()? else {
+        return None;
+    };
+    terminal.borrow().get(2).cloned()
 }
 
 /// Window-specific display tables are kept with the window parameters.
@@ -3226,31 +3341,32 @@ fn f_merge_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(a[1].clone())
 }
 
-/// `keymap-prompt' — GNU scans KEYMAP's cdr for the first string
-/// element (the menu prompt); non-keymaps return nil, no error.
+/// Find the first prompt in GNU's depth-first order, without autoloading
+/// symbolic keymaps just to inspect their prompts.
 pub(crate) fn f_keymap_prompt(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if !is_keymap(i, &a[0]) {
+    let Some(map) = keymap_definition(i, &a[0]).filter(|v| is_keymap(i, v)) else {
         return Ok(Value::Nil);
-    }
-    let mut tail = match &a[0] {
-        Value::Cons(c) => c.borrow().cdr.clone(),
-        _ => Value::Nil,
     };
-    loop {
-        match tail {
-            Value::Cons(link) => {
-                let (car, next) = {
-                    let b = link.borrow();
-                    (b.car.clone(), b.cdr.clone())
-                };
-                if let Value::Str(_) = car {
-                    return Ok(car);
-                }
+    let mut pending = vec![map];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(mut tail) = pending.pop() {
+        while let Value::Cons(cell) = &tail {
+            if !seen.insert(Rc::as_ptr(cell)) {
+                break;
+            }
+            let (entry, next) = crate::lisp::eval::cons_parts(i, cell)?;
+            if matches!(entry, Value::Str(_)) {
+                return Ok(entry);
+            }
+            if let Some(embedded) = keymap_definition(i, &entry).filter(|v| is_keymap(i, v)) {
+                pending.push(next);
+                tail = embedded;
+            } else {
                 tail = next;
             }
-            _ => return Ok(Value::Nil),
         }
     }
+    Ok(Value::Nil)
 }
 
 /// `syntax-class' — a syntax descriptor is a cons (CLASS . MATCHING);
@@ -3309,11 +3425,8 @@ fn f_major_mode_restore(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-/// `fontset-list' — the default fontset's name, like GNU.
-fn f_fontset_list(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Ok(Value::list(vec![Value::string(
-        "-*-*-*-*-*-*-*-*-*-*-*-*-fontset-default",
-    )]))
+fn f_fontset_list(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(fontsets::list(i))
 }
 
 /// Window configuration specs retain live markers for point/start so
@@ -4247,11 +4360,18 @@ fn f_window_system(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     ))
 }
 fn f_frame_terminal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Validate optional FRAME like GNU, then return its terminal.
-    if let Some(v) = a.first() {
-        let _ = frame_live(i, v)?;
+    let frame = frame_live(i, &arg(&a, 0))?;
+    Ok(frame_terminal(i, &frame))
+}
+
+fn frame_terminal(i: &mut Interp, frame: &FrameRef) -> Value {
+    if let Some(index) = attached_tty::frame_index(i, frame) {
+        return i.attached_terminals[index].token.clone();
     }
-    Ok(terminal_token(i))
+    if frame_is_nextstep(i, frame) && let Some(terminal) = &i.ns_terminal {
+        return terminal.clone();
+    }
+    terminal_token(i)
 }
 
 /// The tag name when V is one of our font objects: a record tagged
@@ -4328,36 +4448,41 @@ fn font_families_matching_spec(
 }
 
 fn f_find_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU font.c: decode_live_frame(FRAME, arg 1) before the
-    // font-spec check on arg 0; batch finds no matching font → nil.
-    let frame = frame_live(i, a.get(1).unwrap_or(&Value::Nil))?;
-    if font_kind(i, &a[0]).as_deref() != Some("font-spec") {
-        return Err(i.wrong_type_mut("font-spec", &a[0]));
+    let frame = arg(&a, 1);
+    match f_list_fonts(i, vec![a[0].clone(), frame, Value::Int(1)].into())? {
+        Value::Cons(entities) => Ok(entities.borrow().car.clone()),
+        other => Ok(other),
     }
-    if !frame_is_graphical(i, &frame) {
-        return Ok(Value::Nil);
-    }
-    let Some(family) = font_families_matching_spec(i, &frame, &a[0])?.into_iter().next() else {
-        return Ok(Value::Nil);
-    };
-    Ok(font_entity(i, family))
 }
+
 fn f_list_fonts(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU font.c: decode_live_frame(FRAME, arg 1) fires before
-    // the font-spec check on arg 0 (and before SEPARATE/COUNT too).
     let frame = frame_live(i, a.get(1).unwrap_or(&Value::Nil))?;
     if font_kind(i, &a[0]).as_deref() != Some("font-spec") {
         return Err(i.wrong_type_mut("font-spec", &a[0]));
     }
+    let count = arg(&a, 2);
+    let limit = if count.is_nil() {
+        usize::MAX
+    } else {
+        let count = crate::lisp::builtins::want_fixnum(i, &count)?;
+        if count <= 0 {
+            return Ok(Value::Nil);
+        }
+        usize::try_from(count).unwrap_or(usize::MAX)
+    };
+    let prefer = arg(&a, 3);
+    if !prefer.is_nil() && font_kind(i, &prefer).as_deref() != Some("font-spec") {
+        return Err(i.wrong_type_mut("font-spec", &prefer));
+    }
     if !frame_is_graphical(i, &frame) {
         return Ok(Value::Nil);
+    }
+    if let Some(mut entities) = fonts::list_native_entities(i, &frame, &a[0], &prefer)? {
+        entities.truncate(limit);
+        return Ok(Value::list(entities));
     }
     let mut families = font_families_matching_spec(i, &frame, &a[0])?;
-    if let Some(Value::Int(count)) = a.get(3)
-        && *count >= 0
-    {
-        families.truncate(usize::try_from(*count).unwrap_or(usize::MAX));
-    }
+    families.truncate(limit);
     Ok(Value::list(
         families
             .into_iter()
@@ -4366,21 +4491,10 @@ fn f_list_fonts(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     ))
 }
 
-fn f_open_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU font.c: optional FRAME (arg 2) decodes via frame_live_p
-    // before the font-entity check on FONT-ENTITY (arg 0).
-    if let Some(v) = a.get(2) {
-        let _ = frame_live(i, v)?;
-    }
-    if font_kind(i, &a[0]).as_deref() != Some("font-entity") {
-        return Err(i.wrong_type_mut("font-entity", &a[0]));
-    }
-    Ok(Value::Nil)
-}
-
-fn f_query_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if font_kind(i, &a[0]).as_deref() != Some("font-object") {
-        return Err(i.wrong_type_mut("font-object", &a[0]));
+fn f_clear_font_cache(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    if !i.frames.iter().any(|frame| !frame.borrow().dead && frame_is_nextstep(i, frame)) {
+        i.native_font_entity_cache.clear();
+        i.display_font_objects.clear();
     }
     Ok(Value::Nil)
 }
@@ -4396,53 +4510,115 @@ fn f_set_minibuffer_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_minibuffer_window_active_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Active iff the minibuffer has contents / is selected.
-    let _ = (i, a);
-    Ok(Value::Nil)
+    Ok(Value::from_bool(matches!(&a[0], Value::Window(window)
+        if i.active_minibuffer().is_some_and(|active| Rc::ptr_eq(active, window)))))
+}
+
+#[derive(Clone, Copy)]
+struct WindowSplitPixels {
+    total: i128,
+    new: i128,
+    char_size: i128,
+}
+
+impl WindowSplitPixels {
+    fn cells(self, total: i128, new_after: bool) -> (i128, i128) {
+        let kept = self.total.saturating_sub(self.new);
+        let old_cells = (kept / self.char_size).max(1);
+        let new_cells = (self.new / self.char_size).max(1);
+        let spare = total.saturating_sub(old_cells.saturating_add(new_cells)).max(0);
+        let old_remainder = kept % self.char_size;
+        let new_remainder = self.new % self.char_size;
+        let extra = new_remainder > old_remainder || (new_remainder == old_remainder && new_after);
+        let new_cells = new_cells.saturating_add(if extra { spare } else { 0 });
+        (total.saturating_sub(new_cells), new_cells)
+    }
+
+    fn apply(self, i: &mut Interp, old: &WindowRef, new: &WindowRef, horizontal: bool) -> Result<(), Flow> {
+        let old_delta = self.total.saturating_sub(self.new) - winxtra::window_pixel_extent(i, old, horizontal)?;
+        let new_delta = self.new - winxtra::window_pixel_extent(i, new, horizontal)?;
+        let mut old = old.borrow_mut();
+        let mut new = new.borrow_mut();
+        if horizontal {
+            old.pixelwise_width_adjustment += old_delta;
+            new.pixelwise_width_adjustment += new_delta;
+        } else {
+            old.pixelwise_height_adjustment += old_delta;
+            new.pixelwise_height_adjustment += new_delta;
+        }
+        Ok(())
+    }
+}
+
+fn round_split_pixels(pixels: i128, char_size: i128) -> i128 {
+    let units = pixels / char_size;
+    let remainder = (pixels % char_size).abs();
+    let round_away = 2 * remainder > char_size || (2 * remainder == char_size && units % 2 != 0);
+    units.saturating_add(if round_away { pixels.signum() } else { 0 }).saturating_mul(char_size)
 }
 
 pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_err_valid(i, &arg(&a, 0))?;
-    {
+    let internal = {
         let wb = w.borrow();
-        if wb.dead || wb.horiz.is_some() {
-            let shown = i.princ_to_string(&a[0]);
-            return Err(i.error(format!("{shown} is not a valid window")));
-        }
         if wb.minibuffer {
             return Err(i.error("Cannot split minibuffer window"));
         }
-    }
-    // GNU Fsplit_window: `above'/`below' split vertically, `left'
-    // horizontally with the new window on the left, and ANY other
-    // non-nil side (including `right', t, bogus) horizontally with
-    // the new window on the right.
-    let side = match a
-        .get(2)
-        .and_then(|v| i.sym_id(v))
-        .map(|s| i.symbol_name(s))
-        .as_deref()
-    {
-        Some("above") => 1,
-        Some("left") => 3,
-        Some("below") | None => 0,
-        _ => 2,
+        wb.horiz.is_some()
+    };
+    let side_value = arg(&a, 2);
+    let symbol = i.sym_id(&side_value);
+    let is_side = |name| symbol.is_some_and(|id| i.q_soft(name) == Some(id));
+    let side = if side_value.is_nil() || is_side("below") || is_side("down") {
+        0
+    } else if is_side("above") || is_side("up") {
+        1
+    } else if is_side("left") {
+        3
+    } else {
+        2
     };
     let hor = side >= 2;
     // GNU: positive SIZE is the part the PARENT keeps; negative SIZE
     // is the size of the NEW window; nil halves the parent.
     let size = arg(&a, 1).int();
-    let Some(f) = sel_frame(i) else {
+    let Some(f) = frame_of_window(i, &w) else {
         return Err(i.error("No frame"));
     };
+    let total_cells = {
+        let w = w.borrow();
+        (if hor { w.width } else { w.height }) as i128
+    };
+    let pixel_split = if ns_frame::has_native_layout(&f) {
+        let total = winxtra::window_pixel_extent(i, &w, hor)?;
+        let char_size = (if hor { frame_char_width(i, &f) } else { frame_char_height(i, &f) }).max(1) as i128;
+        let pixelwise = i.q_soft("window-resize-pixelwise")
+            .is_some_and(|symbol| i.symbol_value(symbol).truthy());
+        let round = |pixels| if pixelwise { pixels } else { round_split_pixels(pixels, char_size) };
+        let requested = size.map(|size| {
+            if arg(&a, 3).truthy() { round(size) } else { size.saturating_mul(char_size) }
+        });
+        let new = match requested {
+            Some(size) if size >= 0 => total.saturating_sub(size),
+            Some(size) => size.saturating_neg(),
+            None => round(total / 2),
+        };
+        Some(WindowSplitPixels { total, new, char_size })
+    } else {
+        None
+    };
+    let (old_cells, new_cells) = pixel_split.map_or_else(
+        || match size {
+            Some(size) if size >= 0 => (size, total_cells.saturating_sub(size)),
+            Some(size) => (total_cells.saturating_add(size), size.saturating_neg()),
+            None => (total_cells - total_cells / 2, total_cells / 2),
+        },
+        |split| split.cells(total_cells, side == 0 || side == 2),
+    );
     // Reject impossible splits before changing frame geometry, allocating a
     // window, or recording a buffer display. Nil SIZE honors the preferred
     // minimum; explicit SIZE is allowed down to the safe minimum.
     {
-        let total = {
-            let wb = w.borrow();
-            (if hor { wb.width } else { wb.height }) as i128
-        };
         let get_min = |i: &mut Interp, name: &str, default: i128| {
             let id = i.q(name);
             i.symbol_value(id).int().unwrap_or(default)
@@ -4453,10 +4629,11 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             get_min(i, "window-safe-min-height", 1).max(1)
         };
         let too_small = match size {
-            Some(s) if s >= 0 => s < safe || s >= total || total - s < safe,
-            Some(s) => s
-                .checked_neg()
-                .is_none_or(|new| new < safe || total - new < safe),
+            Some(_) => pixel_split.map_or(
+                old_cells < safe || new_cells < safe,
+                |split| split.new < safe.saturating_mul(split.char_size)
+                    || split.total.saturating_sub(split.new) < safe.saturating_mul(split.char_size),
+            ),
             None => {
                 let decorations = if hor {
                     let margins = w.borrow().margins;
@@ -4481,25 +4658,26 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
                     get_min(i, "window-min-height", 4)
                 }
                 .max(safe.saturating_add(decorations));
-                (total + 1) / 2 < preferred
+                old_cells < preferred
             }
         };
-        if too_small {
+        let subtree_too_small = if internal {
+            let ignore = if size.is_some() { Value::Sym(i.q("safe")) } else { Value::Nil };
+            old_cells < window_minimum(i, &w, hor, &ignore, false)
+        } else {
+            false
+        };
+        if too_small || subtree_too_small {
             let shown = i.princ_to_string(&Value::Window(w.clone()));
             return Err(i.error(format!("Window {shown} too small for splitting")));
         }
         // The low-level splitter still requires one row / two columns,
         // including when preferred and safe minima have been lowered.
-        let (old, new) = match size {
-            Some(s) if s >= 0 => (s, total - s),
-            Some(s) => (total + s, -s),
-            None => (total - total / 2, total / 2),
-        };
         let floor = if hor { 2 } else { 1 };
-        if old < floor {
+        if old_cells < floor {
             return Err(i.error("Resizing old window failed"));
         }
-        if new < floor {
+        if new_cells < floor {
             return Err(i.error("Size of new window too small (after split)"));
         }
     }
@@ -4510,9 +4688,10 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     // root (0 1 80 25), minibuffer (0 25 80 26)).  A horizontal
     // ('right/'left) split does NOT shift: GNU reports
     // (0 0 40 24)/(40 0 80 24).
+    let graphical = frame_is_graphical(i, &f);
     {
         let mut ff = f.borrow_mut();
-        if !ff.menu_shift && !hor {
+        if !graphical && ff.tty_layout.is_none() && !ff.menu_shift && !hor {
             let mut mtop = 0;
             for w2 in &ff.windows {
                 let mut wb = w2.borrow_mut();
@@ -4533,8 +4712,9 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             ff.menu_shift = true;
         }
     }
-    let buf = w.borrow().buffer;
-    let point = window_point(i, &w);
+    let reference = if internal { f.borrow().selected.clone() } else { w.clone() };
+    let buf = reference.borrow().buffer;
+    let point = window_point(i, &reference);
     let new = Window::new(buf);
     new.borrow_mut().change_frame = Some(f.borrow().id);
     new.borrow_mut().change_clock = Some(f.borrow().change_stamp.clone());
@@ -4543,47 +4723,17 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         let wb = w.borrow();
         (wb.left, wb.top, wb.width, wb.height, wb.normal_size)
     };
-    let total = if hor { ww_ } else { wh };
-    let new_extent = match size {
-        None => (total / 2) as f64,
-        Some(size) if size >= 0 => (total as i128 - size) as f64,
-        Some(size) => (-size) as f64,
-    };
+    let new_extent = new_cells as f64;
     let new_normal = if size.is_none() {
         0.5
     } else {
-        new_extent / total as f64
+        pixel_split.map_or(new_extent / total_cells as f64, |split| {
+            split.new as f64 / split.total as f64
+        })
     };
     let keep_normal = 1.0 - new_normal;
-    // Geometry: halve W along the split axis and place NEW on SIDE.
+    let (keep, sz) = (old_cells as usize, new_cells as usize);
     let (w_new_geo, n_geo) = {
-        let (keep, sz) = if hor {
-            let total = ww_;
-            match size {
-                Some(s) if s >= 0 => (
-                    (s.max(0) as usize).min(total),
-                    total.saturating_sub(s.max(0) as usize),
-                ),
-                Some(s) => {
-                    let n = (-s).max(0) as usize;
-                    (total.saturating_sub(n), n.min(total))
-                }
-                None => (total - total / 2, total / 2),
-            }
-        } else {
-            let total = wh;
-            match size {
-                Some(s) if s >= 0 => (
-                    (s.max(0) as usize).min(total),
-                    total.saturating_sub(s.max(0) as usize),
-                ),
-                Some(s) => {
-                    let n = (-s).max(0) as usize;
-                    (total.saturating_sub(n), n.min(total))
-                }
-                None => (total - total / 2, total / 2),
-            }
-        };
         if hor {
             if side == 2 {
                 // new window on the right
@@ -4605,7 +4755,15 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         let mut nw = new.borrow_mut();
         nw.point = point;
         set_window_old_point(i, &mut nw, point);
-        nw.start = wb.start;
+        if internal {
+            let reference = reference.borrow();
+            nw.start = reference.start;
+            nw.margins = reference.margins;
+            nw.fringes = reference.fringes;
+            nw.scroll_bars = reference.scroll_bars;
+        } else {
+            nw.start = wb.start;
+        }
         nw.left = n_geo.0;
         nw.top = n_geo.1;
         nw.width = n_geo.2;
@@ -4615,20 +4773,42 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         wb.width = w_new_geo.2;
         wb.height = w_new_geo.3;
     }
-    // GNU Fsplit_window_internal: when W's parent is a combination in
-    // the same direction without a combination limit, the new window
-    // is grafted onto it; otherwise a fresh internal window replaces
-    // W in the tree and parents both.
+    // GNU Fsplit_window_internal reuses a parent in the same direction
+    // unless this split requires a new combination.
     let parent = w_parent(&w);
-    let reuse = parent
-        .as_ref()
-        .map(|p| {
-            let pb = p.borrow();
-            pb.horiz == Some(hor) && !pb.combination_limit
-        })
-        .unwrap_or(false);
+    let limit = i.q("window-combination-limit");
+    let resize = i.q("window-combination-resize");
+    let resize_side = i.q("side");
+    let side_split = i.sym_is(&i.symbol_value(resize), resize_side);
+    let split_parameter = i.q("split-window");
+    let window_side = i.q("window-side");
+    let split_override = crate::lisp::eval::plist_get(&w.borrow().params, split_parameter);
+    let beside_side_window = if !window_parameters_ignored(i)
+        && !i.sym_is(&split_override, sym::T)
+        && !side_split
+    {
+        let (siblings, position) = w_siblings(&f.borrow(), &w);
+        position.checked_sub(1).and_then(|index| siblings.get(index))
+            .into_iter()
+            .chain(siblings.get(position.saturating_add(1)))
+            .any(|sibling| crate::lisp::eval::plist_get(&sibling.borrow().params, window_side).truthy())
+    } else {
+        false
+    };
+    let combination_limit = beside_side_window || i.sym_is(&i.symbol_value(limit), sym::T);
+    let reuse = !combination_limit
+        && parent.as_ref().is_some_and(|parent| parent.borrow().horiz == Some(hor));
     if reuse {
         let p = parent.unwrap();
+        if pixel_split.is_some() {
+            let old = w.borrow();
+            let mut new = new.borrow_mut();
+            if hor {
+                new.pixelwise_height_adjustment = old.pixelwise_height_adjustment;
+            } else {
+                new.pixelwise_width_adjustment = old.pixelwise_width_adjustment;
+            }
+        }
         {
             let original = if hor { normal_size.1 } else { normal_size.0 };
             let parent_total = {
@@ -4637,6 +4817,8 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             };
             let added = if size.is_none() {
                 original / 2.0
+            } else if pixel_split.is_some() {
+                new_normal * original
             } else {
                 new_extent / parent_total as f64
             };
@@ -4675,7 +4857,13 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         {
             let mut pb = p.borrow_mut();
             pb.normal_size = normal_size;
+            pb.combination_limit = combination_limit;
             pb.parent = w.borrow().parent.clone();
+            if pixel_split.is_some() {
+                let mut old = w.borrow_mut();
+                pb.pixelwise_width_adjustment = std::mem::take(&mut old.pixelwise_width_adjustment);
+                pb.pixelwise_height_adjustment = std::mem::take(&mut old.pixelwise_height_adjustment);
+            }
             // below/right → (W NEW); above/left → (NEW W).
             if side == 0 || side == 2 {
                 pb.children = vec![w.clone(), new.clone()];
@@ -4704,16 +4892,39 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     // GNU inserts the new window adjacent to its parent in the
     // window-list order: after it for below/right, before it for
     // above/left.
-    let mut ff = f.borrow_mut();
-    let wid = w.borrow().id;
-    let idx = ff
-        .windows
-        .iter()
-        .position(|w2| w2.borrow().id == wid)
-        .unwrap_or(ff.windows.len());
-    ff.windows
-        .insert(idx + usize::from(side == 0 || side == 2), new.clone());
-    drop(ff);
+    {
+        let mut frame = f.borrow_mut();
+        if let Some(root) = &frame.root {
+            let mut leaves = Vec::new();
+            subtree_leaves(root, &mut leaves);
+            window_layout::record_split_normals(root, &w, &new, hor, !reuse);
+            frame.windows = leaves;
+        }
+    }
+    if internal {
+        relay_children(&w);
+    }
+    if let Some(split) = pixel_split {
+        split.apply(i, &w, &new, hor)?;
+    }
+    if side_split {
+        let inherited = crate::lisp::eval::plist_get(&w.borrow().params, window_side);
+        let side = if inherited.is_nil() {
+            Value::Sym(i.q(match side {
+                0 => "bottom",
+                1 => "top",
+                2 => "right",
+                _ => "left",
+            }))
+        } else {
+            inherited.clone()
+        };
+        let parameter = Value::Sym(window_side);
+        f_set_window_parameter(i, vec![Value::Window(new.clone()), parameter.clone(), side].into())?;
+        if !reuse && !inherited.is_nil() && let Some(parent) = w_parent(&new) {
+            f_set_window_parameter(i, vec![Value::Window(parent), parameter, inherited].into())?;
+        }
+    }
     // GNU's internal buffer installation runs the primitive hook;
     // the public Lisp splitter then calls the public runner as well.
     // Release frame borrows before either notification enters Lisp.
@@ -4786,7 +4997,7 @@ pub(crate) fn mark_tree_dead(i: &Interp, w: &WindowRef) {
 }
 
 fn materialize_menu_bar_after_root_collapse(frame: &mut Frame) {
-    if frame.menu_shift {
+    if frame.ns_layout.is_some() || frame.tty_layout.is_some() || frame.menu_shift {
         return;
     }
     let Some(root) = frame.root.clone() else {
@@ -4804,23 +5015,49 @@ fn materialize_menu_bar_after_root_collapse(frame: &mut Frame) {
 
 fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_err_valid(i, &arg(&a, 0))?;
-    {
-        let wb = w.borrow();
-        if wb.dead {
-            let shown = i.princ_to_string(&a[0]);
-            return Err(i.error(format!("{shown} is not a valid window")));
+    let f = frame_of_window(i, &w).ok_or_else(|| i.error("No frame"))?;
+    let parameter = i.q("delete-window");
+    let handler = crate::lisp::eval::plist_get(&w.borrow().params, parameter);
+    if !window_parameters_ignored(i) && !i.sym_is(&handler, sym::T) {
+        if i.function_p(&handler) {
+            return i.apply(&handler, vec![Value::Window(w)]);
         }
-        if wb.minibuffer {
-            return Err(i.error("Attempt to delete the minibuffer window"));
+        let atomic = atomic_window_root(i, &w);
+        if !Rc::ptr_eq(&w, &atomic) {
+            if f.borrow().root.as_ref().is_some_and(|root| Rc::ptr_eq(root, &atomic)) {
+                return Err(i.error("Root of atomic window is root window of its frame"));
+            }
+            return f_delete_window(i, vec![Value::Window(atomic)].into());
         }
-        if wb.horiz.is_some() {
-            return Err(i.error("Attempt to delete an internal window"));
+        if w_parent(&w).is_some() {
+            let main = Value::Sym(i.q("window-main-window"));
+            let main = i.apply(&main, vec![Value::Frame(f.clone())])?;
+            if matches!(main, Value::Window(main) if Rc::ptr_eq(&main, &w)) {
+                let frame = i.princ_to_string(&Value::Frame(f));
+                return Err(i.error(format!("Attempt to delete main window of frame {frame}")));
+            }
         }
     }
-    let wid = w.borrow().id;
-    let f = sel_frame(i).unwrap();
+    if w.borrow().minibuffer || w_parent(&w).is_none() {
+        return Err(i.error("Attempt to delete minibuffer or sole ordinary window"));
+    }
+    let mut leaves = Vec::new();
+    subtree_leaves(&w, &mut leaves);
+    let deleted: std::collections::HashSet<_> = leaves.iter().map(|leaf| leaf.borrow().id).collect();
+    let selected = f.borrow().selected.clone();
+    let sel_dead = deleted.contains(&selected.borrow().id);
+    let choice = i.q("delete-window-choose-selected");
+    let pos = i.q("pos");
+    let mru = i.q("mru");
+    let choice = i.symbol_value(choice);
+    let position = if sel_dead && i.sym_is(&choice, pos) {
+        window_point_on_frame(i, &selected)?
+    } else {
+        None
+    };
+    let use_mru = i.sym_is(&choice, mru) || i.sym_is(&choice, sym::UNBOUND);
     let mut ff = f.borrow_mut();
-    if ff.windows.len() <= 1 {
+    if deleted.len() >= ff.windows.len() {
         return Err(i.error("Attempt to delete minibuffer or sole ordinary window"));
     }
     let root_was_internal = ff
@@ -4830,7 +5067,7 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let del_idx = ff
         .windows
         .iter()
-        .position(|w2| w2.borrow().id == wid)
+        .position(|window| deleted.contains(&window.borrow().id))
         .unwrap_or(0);
     if let Some(p) = w_parent(&w) {
         let mut pb = p.borrow_mut();
@@ -4863,6 +5100,7 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 tb.normal_size.0 += w.borrow().normal_size.0;
             }
             if horiz {
+                tb.pixelwise_width_adjustment += w.borrow().pixelwise_width_adjustment;
                 if tl + tw == dl {
                     // T directly left of W: extend right.
                     tb.width += dsize;
@@ -4871,14 +5109,16 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                     tb.left = dl;
                     tb.width += dsize;
                 }
-            } else if tt + th == dt {
-                // T directly above W: extend down.
-                tb.height += dsize;
             } else {
-                // T directly below W: extend up.
-                tb.top = dt;
+                tb.pixelwise_height_adjustment += w.borrow().pixelwise_height_adjustment;
+                if tt + th != dt {
+                    // T directly below W: extend up.
+                    tb.top = dt;
+                }
                 tb.height += dsize;
             }
+            drop(tb);
+            relay_children(t);
         }
         pb.children.retain(|k| !Rc::ptr_eq(k, &w));
         drop(pb);
@@ -4886,7 +5126,7 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         // takes the parent's slot and geometry, recursively upward.
         let mut cur = p;
         loop {
-            let (pl, pt, pw, ph, pparent, kids, normal_size) = {
+            let (pl, pt, pw, ph, pparent, kids, normal_size, pixel_x, pixel_y) = {
                 let cb = cur.borrow();
                 (
                     cb.left,
@@ -4896,6 +5136,8 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                     cb.parent.clone(),
                     cb.children.clone(),
                     cb.normal_size,
+                    cb.pixelwise_width_adjustment,
+                    cb.pixelwise_height_adjustment,
                 )
             };
             if kids.len() != 1 {
@@ -4910,6 +5152,8 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 sb.height = ph;
                 sb.parent = pparent.clone();
                 sb.normal_size = normal_size;
+                sb.pixelwise_width_adjustment = pixel_x;
+                sb.pixelwise_height_adjustment = pixel_y;
             }
             {
                 let mut cb = cur.borrow_mut();
@@ -4936,87 +5180,76 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
     }
     w.borrow_mut().parent = None;
-    let old_buffer = i.buffer_value(w.borrow().buffer).unwrap_or(Value::Nil);
-    w.borrow_mut().old_buffer = old_buffer;
-    w.borrow_mut().dead = true;
-    let sel_dead = ff.selected.borrow().id == wid;
-    ff.windows.retain(|w2| w2.borrow().id != wid);
-    if sel_dead {
-        // GNU: deleting the selected window selects the window
-        // FOLLOWING it in the frame's window chain.
-        let idx = del_idx % ff.windows.len().max(1);
-        ff.selected = ff.windows[idx].clone();
-    }
+    mark_tree_dead(i, &w);
+    ff.windows.retain(|window| !deleted.contains(&window.borrow().id));
     if root_was_internal && ff.windows.len() == 1 {
         materialize_menu_bar_after_root_collapse(&mut ff);
+    }
+    let fallback = sel_dead.then(|| ff.windows[del_idx % ff.windows.len()].clone());
+    drop(ff);
+    if let Some(fallback) = fallback {
+        select_window_after_deletion(i, &f, fallback, position, use_mru)?;
     }
     Ok(Value::Nil)
 }
 
-fn f_delete_other_windows(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = win_err_valid(i, &arg(&a, 0))?;
-    let wid = w.borrow().id;
-    let old_buffer = w.borrow().old_buffer.clone();
-    let f = sel_frame(i).unwrap();
-    let mut ff = f.borrow_mut();
-    let root_was_internal = ff
-        .root
-        .as_ref()
-        .is_some_and(|root| root.borrow().horiz.is_some());
-    // GNU expands the kept window over the whole root area: the
-    // frame's root window extent.
-    let (rl, rt, rw, rh) = ff
-        .root
-        .as_ref()
-        .map(|r| {
-            let rb = r.borrow();
-            (rb.left, rb.top, rb.width, rb.height)
-        })
-        .unwrap_or_else(|| {
-            let mb_top = ff
-                .minibuffer
-                .as_ref()
-                .map(|m| m.borrow().top)
-                .unwrap_or(ff.height);
-            (0, 0, ff.width, mb_top)
-        });
-    // Kill every other leaf and the internal nodes above W.
-    let dead_internal: Vec<WindowRef> = if let Some(r) = &ff.root {
-        if r.borrow().horiz.is_some() && !Rc::ptr_eq(r, &w) {
-            vec![r.clone()]
-        } else {
-            Vec::new()
+fn window_point_on_frame(i: &mut Interp, window: &WindowRef) -> Result<Option<(i128, i128)>, Flow> {
+    let posn = Value::Sym(i.q("posn-at-point"));
+    let position = i.apply(&posn, vec![Value::Nil, Value::Window(window.clone())])?;
+    let positions = position.list_to_vec().unwrap_or_default();
+    let Some(Value::Cons(point)) = positions.get(2) else {
+        return Ok(None);
+    };
+    let point = point.borrow();
+    let (Some(x), Some(y)) = (point.car.int(), point.cdr.int()) else {
+        return Ok(None);
+    };
+    let edges = Value::Sym(i.q("window-edges"));
+    let bounds = i.apply(&edges, vec![Value::Window(window.clone()), Value::Nil, Value::Nil, Value::t()])?;
+    let bounds = bounds.list_to_vec().unwrap_or_default();
+    Ok(bounds.first().and_then(Value::int).zip(bounds.get(1).and_then(Value::int))
+        .and_then(|(left, top)| left.checked_add(x).zip(top.checked_add(y))))
+}
+
+fn select_window_after_deletion(
+    i: &mut Interp,
+    frame: &FrameRef,
+    fallback: WindowRef,
+    position: Option<(i128, i128)>,
+    use_mru: bool,
+) -> EvalResult {
+    let by_position = if let Some((x, y)) = position {
+        let function = Value::Sym(i.q("window-at-x-y"));
+        // Keep the selected window live while the Lisp lookup walks the frame.
+        f_set_frame_selected_window(i, vec![Value::Frame(frame.clone()), Value::Window(fallback.clone()), Value::t()].into())?;
+        match i.apply(&function, vec![Value::Int(x), Value::Int(y), Value::Frame(frame.clone()), Value::t()])? {
+            Value::Window(window) => Some(window),
+            _ => None,
         }
     } else {
-        Vec::new()
+        None
     };
-    for r in dead_internal {
-        mark_tree_dead(i, &r);
-    }
-    ff.windows.retain(|w2| {
-        let keep = w2.borrow().id == wid;
-        if !keep {
-            w2.borrow_mut().dead = true;
+    let no_other = i.q("no-other-window");
+    let ignore = window_parameters_ignored(i);
+    let usable = |window: &WindowRef| {
+        ignore || crate::lisp::eval::plist_get(&window.borrow().params, no_other).is_nil()
+    };
+    let selected = by_position.or_else(|| {
+        let frame = frame.borrow();
+        if use_mru {
+            if let Some(candidate) = frame.windows.iter().rev()
+                .filter(|window| usable(window) && !window.borrow().dedicated.truthy())
+                .max_by_key(|window| window.borrow().use_time)
+            {
+                return Some(candidate.clone());
+            }
         }
-        keep
-    });
-    {
-        let mut wb = w.borrow_mut();
-        wb.left = rl;
-        wb.top = rt;
-        wb.width = rw;
-        wb.height = rh;
-        wb.parent = None;
-        wb.dead = false;
-        wb.old_buffer = old_buffer;
-        wb.normal_size = (1.0, 1.0);
-    }
-    ff.root = Some(w.clone());
-    ff.selected = w.clone();
-    if root_was_internal {
-        materialize_menu_bar_after_root_collapse(&mut ff);
-    }
-    Ok(Value::Nil)
+        if !usable(&fallback) {
+            return frame.windows.iter().find(|window| usable(window)).cloned();
+        }
+        None
+    }).unwrap_or(fallback);
+    f_set_frame_selected_window(i, vec![Value::Frame(frame.clone()), Value::Window(selected)].into())
 }
 
 fn window_cycle(i: &Interp, dir: i128, from: &WindowRef) -> Option<WindowRef> {
@@ -5030,19 +5263,44 @@ fn window_cycle(i: &Interp, dir: i128, from: &WindowRef) -> Option<WindowRef> {
 }
 
 fn f_other_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let n = want_num_or_mark(i, &arg(&a, 0))?;
-    let sel = sel_window(i).unwrap();
-    let mut cur = sel;
-    for _ in 0..n.abs() {
-        cur = window_cycle(i, n.signum(), &cur).unwrap_or(cur);
+    let selected = sel_window(i).ok_or_else(|| i.error("No window"))?;
+    let all_frames = arg(&a, 1);
+    if !window_parameters_ignored(i) {
+        let parameter = i.q("other-window");
+        let handler = crate::lisp::eval::plist_get(&selected.borrow().params, parameter);
+        if i.function_p(&handler) {
+            return i.apply(&handler, vec![a[0].clone(), all_frames]);
+        }
     }
-    f_select_window(i, vec![Value::Window(cur.clone())].into())?;
-    // GNU -Q --batch: other-window selects the window but returns nil.
-    if i.noninteractive {
-        Ok(Value::Nil)
-    } else {
-        Ok(Value::Window(cur))
+
+    let count = want_num_or_mark(i, &a[0])?;
+    let mut remaining = count.unsigned_abs();
+    let step = Value::Sym(i.q(if count < 0 { "previous-window" } else { "next-window" }));
+    let no_other = Value::Sym(i.q("window-no-other-p"));
+    let original = Value::Window(selected);
+    let mut window = original.clone();
+    let mut skipped = None;
+    while remaining != 0 {
+        window = i.apply(&step, vec![window, Value::Nil, all_frames.clone()])?;
+        if let Some((first, steps)) = &skipped && eq_values(first, &window) {
+            if *steps == remaining {
+                return Ok(Value::Nil);
+            }
+        } else if i.apply(&no_other, vec![window.clone()])?.truthy() {
+            skipped.get_or_insert_with(|| (window.clone(), remaining));
+        } else {
+            remaining -= 1;
+        }
     }
+    if a.get(2).is_some_and(Value::truthy) && !i.noninteractive && eq_values(&window, &original) {
+        let executing_macro = i.q("executing-kbd-macro");
+        if !i.symbol_value(executing_macro).truthy() {
+            let message = Value::Sym(i.q("message"));
+            i.apply(&message, vec![Value::string("No other window to select")])?;
+        }
+    }
+    f_select_window(i, vec![window].into())?;
+    Ok(Value::Nil)
 }
 
 pub(crate) fn f_select_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -5064,10 +5322,17 @@ pub(crate) fn f_select_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
             .as_ref()
             .is_none_or(|old| !Rc::ptr_eq(old, &f));
         if changed_frame {
+            frame_selection::track_frame_switch(i, &f);
             let previous = f.borrow().selected.clone();
             f.borrow_mut().old_selected = Some(previous);
+            if crate::lifecycle::daemon::is_active() {
+                let window_system = i.q("window-system");
+                let value = frame_parameter_value(i, &f, "window-system");
+                i.set_symbol_default_no_watchers(window_system, value)?;
+            }
         }
         f.borrow_mut().selected = w.clone();
+        attached_tty::select_frame(i, &f);
         i.selected_frame = Some(f);
         let (bid, point) = {
             let wb = w.borrow();
@@ -5095,84 +5360,28 @@ fn f_window_use_time(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Int(w.borrow().use_time as i128))
 }
 
-fn f_one_window_p(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let f = sel_frame(i).unwrap();
-    Ok(Value::from_bool(f.borrow().windows.len() == 1))
-}
-
 fn next_window_in_cycle(i: &mut Interp, a: crate::lisp::Argv, forward: bool) -> EvalResult {
     let from = win_live(i, &arg(&a, 0))?;
     let Some(origin) = frame_of_window(i, &from) else {
         return Ok(Value::Window(from));
     };
-    let minibuf = arg(&a, 1);
-    let mini = origin.borrow().minibuffer.clone();
-    let active_mini = if minibuf.is_nil() && i.minibuf_level > 0 {
-        sel_frame(i).and_then(|f| f.borrow().minibuffer.clone())
-    } else {
-        None
-    };
-    let include_all_mini = i.sym_id(&minibuf) == Some(sym::T);
     let all_frames = arg(&a, 2);
-    let frames = match &all_frames {
-        Value::Frame(f) => {
-            let f = frame_live(i, &Value::Frame(f.clone()))?;
-            if !Rc::ptr_eq(&f, &origin) {
-                let first = f.borrow().windows.first().cloned();
-                return Ok(first.map(Value::Window).unwrap_or(Value::Window(from)));
-            }
-            vec![f]
-        }
-        Value::Sym(s) if *s == sym::T || i.symbol_name(*s) == "visible" => i.frames.clone(),
-        Value::Int(0) => i.frames.clone(),
-        Value::Nil if include_all_mini || active_mini.is_some() => i
-            .frames
-            .iter()
-            .filter(|f| {
-                Rc::ptr_eq(f, &origin)
-                    || mini.as_ref().is_some_and(|m| {
-                        f.borrow()
-                            .minibuffer
-                            .as_ref()
-                            .is_some_and(|other| Rc::ptr_eq(m, other))
-                    })
-            })
-            .cloned()
-            .collect(),
-        _ => vec![origin],
-    };
-    // Frames in the current terminal model are visible. Keep minibuffer
-    // windows in the ring even when excluded, so FROM can locate one.
-    let mut windows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for frame in frames {
-        let frame = frame.borrow();
-        if frame.dead {
-            continue;
-        }
-        for window in frame.windows.iter().chain(frame.minibuffer.iter()) {
-            let w = window.borrow();
-            if !w.dead && w.horiz.is_none() && seen.insert(w.id) {
-                windows.push(window.clone());
-            }
-        }
+    if let Value::Frame(frame) = &all_frames && !Rc::ptr_eq(frame, &origin) {
+        let frame = frame_live(i, &all_frames)?;
+        let first = frame.borrow().windows.first().cloned();
+        return Ok(first.map_or(Value::Window(from), Value::Window));
     }
-    let Some(start) = windows.iter().position(|w| Rc::ptr_eq(w, &from)) else {
+    let mut windows = window_list::ordered_candidates(i, &from, &arg(&a, 1), &all_frames);
+    if !forward {
+        windows.reverse();
+    }
+    let Some(start) = windows.iter().position(|(window, _)| Rc::ptr_eq(window, &from)) else {
         return Ok(Value::Window(from));
     };
-    for step in 1..=windows.len() {
-        let offset = if forward { step } else { windows.len() - step };
-        let candidate = &windows[(start + offset) % windows.len()];
-        if !candidate.borrow().minibuffer
-            || include_all_mini
-            || active_mini
-                .as_ref()
-                .is_some_and(|m| Rc::ptr_eq(m, candidate))
-        {
-            return Ok(Value::Window(candidate.clone()));
-        }
-    }
-    Ok(Value::Window(from))
+    windows.rotate_left(start + 1);
+    Ok(Value::Window(windows.into_iter()
+        .find_map(|(window, candidate)| candidate.then_some(window))
+        .unwrap_or(from)))
 }
 
 fn f_next_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -5321,18 +5530,48 @@ fn f_get_buffer_window_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     Ok(Value::list(out))
 }
 
+fn native_window_total_round(
+    i: &mut Interp, frame: &FrameRef, window: &WindowRef, horizontal: bool, round: &Value,
+) -> Result<Option<i128>, Flow> {
+    if !ns_frame::has_native_layout(frame) {
+        return Ok(None);
+    }
+    let Some(round) = i.sym_id(round) else {
+        return Ok(None);
+    };
+    let ceiling = Some(round) == i.q_soft("ceiling");
+    if !ceiling && Some(round) != i.q_soft("floor") {
+        return Ok(None);
+    }
+    let unit = (if horizontal { frame_char_width(i, frame) } else { frame_char_height(i, frame) })
+        .max(1) as i128;
+    let pixels = winxtra::window_pixel_extent(i, window, horizontal)?;
+    Ok(Some(if ceiling { (pixels + unit - 1) / unit } else { pixels / unit }))
+}
+
 fn f_window_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_of(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w) {
+        if let Some(height) = native_window_total_round(i, &frame, &w, false, &arg(&a, 1))? {
+            return Ok(Value::Int(height));
+        }
+        if let Some(height) = ns_frame::root_window_cells(i, &frame, &w, false) {
+            return Ok(Value::Int(height as i128));
+        }
+    }
     Ok(Value::Int(w.borrow().height as i128))
 }
 fn f_window_body_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w) && ns_frame::has_native_layout(&frame) {
+        return native_window_body_size(i, &frame, &w, false, &arg(&a, 1));
+    }
     let header = winxtra::window_format_line_height(i, &w, "header-line-format")?;
     let tab = winxtra::window_format_line_height(i, &w, "tab-line-format")?;
     // Body excludes the header, tab, and mode lines.
     let mode_line = winxtra::window_mode_line_height(i, &w)?;
     let height = w.borrow().height;
-    let (scroll_height, _, _, horizontal_scroll_side, _) =
+    let (_, _, scroll_height, horizontal_scroll_side, _) =
         winxtra::window_scroll_bar_settings(i, &w);
     let frame = frame_of_window(i, &w);
     let char_height = frame
@@ -5405,6 +5644,10 @@ pub(crate) fn win_body_width(i: &Interp, w: &WindowRef) -> usize {
     let char_width = frame
         .as_ref()
         .map_or(1, |frame| frame_char_width(i, frame).max(1));
+    if let Some(frame) = frame.as_ref().filter(|frame| ns_frame::has_native_layout(frame)) {
+        let (left, right) = native_window_text_edges(i, frame, w);
+        return (right - left) as usize / char_width;
+    }
     let (scroll_width, vertical_scroll_side, _, _, _) =
         winxtra::window_scroll_bar_settings(i, w);
     let scroll_cells = if vertical_scroll_side.is_some() {
@@ -5534,34 +5777,45 @@ fn window_remapped_default_char_size(i: &Interp, w: &WindowRef, horizontal: bool
 
 fn f_window_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_of(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w) && ns_frame::has_native_layout(&frame) {
+        return native_window_body_size(i, &frame, &w, true, &Value::Nil);
+    }
     Ok(Value::Int(win_body_width(i, &w) as i128))
 }
 fn f_window_total_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_of(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w) {
+        if let Some(width) = native_window_total_round(i, &frame, &w, true, &arg(&a, 1))? {
+            return Ok(Value::Int(width));
+        }
+        if let Some(width) = ns_frame::root_window_cells(i, &frame, &w, true) {
+            return Ok(Value::Int(width as i128));
+        }
+    }
     Ok(Value::Int(w.borrow().width as i128))
 }
 fn f_window_body_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w) && ns_frame::has_native_layout(&frame) {
+        return native_window_body_size(i, &frame, &w, true, &arg(&a, 1));
+    }
     let body_width = win_body_width(i, &w);
     let remapped_units = a.get(1).is_some_and(|value| {
         matches!(value, Value::Sym(symbol) if i.symbol_name(*symbol) == "remap")
     });
     if remapped_units && window_face_remapping_enabled(i, &w) {
-        let body_pixels =
-            (body_width as f64 * winxtra::window_pixel_scale_x(i, &w)).round().max(0.0) as usize;
+        let body_pixels = (body_width as f64 * winxtra::window_pixel_scale_x(i, &w)).round().max(0.0) as usize;
         let character_width = window_remapped_default_char_size(i, &w, true).max(1);
         Ok(Value::Int((body_pixels / character_width) as i128))
     } else if a.get(1).is_some_and(Value::truthy) && !remapped_units {
-        Ok(Value::Int(
-            (body_width as f64 * winxtra::window_pixel_scale_x(i, &w)).round() as i128,
-        ))
+        let pixels = (body_width as f64 * winxtra::window_pixel_scale_x(i, &w)).round() as i128;
+        Ok(Value::Int(pixels))
     } else {
         Ok(Value::Int(body_width as i128))
     }
 }
 fn f_window_text_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = win_live(i, &arg(&a, 0))?;
-    Ok(Value::Int(win_body_width(i, &w) as i128))
+    f_window_body_width(i, vec![arg(&a, 0), Value::Nil].into())
 }
 fn f_window_hscroll(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
@@ -5592,6 +5846,94 @@ fn f_temp_output_buffer_reset_window_state(i: &mut Interp, a: crate::lisp::Argv)
     Ok(Value::Nil)
 }
 
+pub(crate) fn native_window_pixel_bounds(
+    i: &mut Interp, frame: &FrameRef, window: &WindowRef, body: bool,
+) -> Result<(i128, i128, i128, i128), Flow> {
+    let (mut left, top, mut right, mut bottom) = if body {
+        winxtra::inside_pixel_edges_of(i, window)?
+    } else {
+        winxtra::pixel_edges_of(i, &Value::Window(window.clone()))?
+    };
+    if body {
+        (left, right) = native_window_text_edges(i, frame, window);
+        let (_, _, scroll_height, horizontal, _) =
+            winxtra::window_scroll_bar_settings(i, window);
+        if horizontal.is_some() {
+            bottom -= scroll_height.unwrap_or(0) as i128;
+        }
+        bottom = bottom.max(top);
+    }
+    Ok((left, top, right, bottom))
+}
+
+pub(crate) fn native_window_text_edges(i: &Interp, frame: &FrameRef, window: &WindowRef) -> (i128, i128) {
+    let (mut left, _, mut right, _) = winxtra::window_pixel_edges_in_frame(i, frame, window);
+    right -= winxtra::window_divider_widths(i, frame, window).0 as i128;
+    let cell_width = frame_char_width(i, frame) as i128;
+    let (scroll_width, side, _, _, _) = winxtra::window_scroll_bar_settings(i, window);
+    let window = window.borrow();
+    let parameters = &frame.borrow().params;
+    let (left_fringe, right_fringe, _, _) = window.fringes.unwrap_or_default();
+    let fringe_width = |width: Option<usize>, name: &str| {
+        width.unwrap_or_else(|| crate::frontend::frame_fringe_pixels(i, parameters, name)) as i128
+    };
+    left += fringe_width(left_fringe, "left-fringe") + cell_width * window.margins.0 as i128;
+    right -= fringe_width(right_fringe, "right-fringe") + cell_width * window.margins.1 as i128;
+    match side {
+        Some(true) => left += scroll_width.unwrap_or(0) as i128,
+        Some(false) => right -= scroll_width.unwrap_or(0) as i128,
+        None => {}
+    }
+    (left, right.max(left))
+}
+
+fn native_window_body_size(
+    i: &mut Interp, frame: &FrameRef, window: &WindowRef, horizontal: bool, units: &Value,
+) -> EvalResult {
+    let (left, top, right, bottom) = native_window_pixel_bounds(i, frame, window, true)?;
+    let extent = if horizontal { right - left } else { bottom - top };
+    let remap = i.sym_id(units).is_some_and(|symbol| Some(symbol) == i.q_soft("remap"));
+    let char_size = if remap && window_face_remapping_enabled(i, window) {
+        window_remapped_default_char_size(i, window, horizontal)
+    } else if units.is_nil() || remap {
+        if horizontal { frame_char_width(i, frame) } else { frame_char_height(i, frame) }
+    } else {
+        1
+    };
+    Ok(Value::Int(extent / char_size.max(1) as i128))
+}
+
+fn native_window_edges(
+    i: &mut Interp, frame: &FrameRef, window: &WindowRef, body: bool, absolute: bool, pixelwise: bool,
+) -> EvalResult {
+    let (left, top, right, bottom) = native_window_pixel_bounds(i, frame, window, body)?;
+    let border = frame_internal_border_width(i, frame) as i128;
+    let (mut left, mut top, mut right, mut bottom) =
+        (left + border, top + border, right + border, bottom + border);
+    let cell_width = frame_char_width(i, frame).max(1) as i128;
+    let cell_height = frame_char_height(i, frame).max(1) as i128;
+    if absolute {
+        let frame_edges = Value::Sym(i.q("frame-edges"));
+        let native_edges = Value::Sym(i.q("native-edges"));
+        let geometry = i.apply(&frame_edges, vec![Value::Frame(frame.clone()), native_edges])?;
+        let fields = geometry.list_to_vec().unwrap_or_default();
+        let x = fields.first().and_then(Value::int).unwrap_or(0);
+        let y = fields.get(1).and_then(Value::int).unwrap_or(0);
+        left += x;
+        top += y;
+        right += x;
+        bottom += y;
+    } else if !pixelwise {
+        left /= cell_width;
+        top /= cell_height;
+        right = (right + cell_width - 1) / cell_width;
+        bottom = (bottom + cell_height - 1) / cell_height;
+    }
+    Ok(Value::list(vec![
+        Value::Int(left), Value::Int(top), Value::Int(right), Value::Int(bottom),
+    ]))
+}
+
 fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU `Fwindow_edges' (window.c):
     // decode_any_window on WINDOW (nil → selected, dead windows ok);
@@ -5606,6 +5948,14 @@ fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         win_err_valid(i, &arg(&a, 0))?
     };
     let frame = frame_of_window(i, &w);
+    let absolute = arg(&a, 2).truthy();
+    let pixelwise = arg(&a, 3).truthy();
+    if (body || absolute || pixelwise)
+        && let Some(frame) = &frame
+        && ns_frame::has_native_layout(frame)
+    {
+        return native_window_edges(i, frame, &w, body, absolute, pixelwise);
+    }
     let chrome = frame
         .as_ref()
         .map(|frame| crate::frontend::frame_chrome_rows(i, frame, frame.borrow().height))
@@ -5796,21 +6146,13 @@ struct VisualRowLayout {
     line_start: usize,
     line_end: usize,
     line: EmacsText,
-    ranges: Vec<std::ops::Range<usize>>,
+    rows: crate::frontend::WindowLineRows,
     row: usize,
 }
 
 impl VisualRowLayout {
-    fn row_start(&self) -> usize {
-        self.line_start.saturating_add(self.ranges[self.row].start)
-    }
-
-    fn row_end(&self) -> usize {
-        self.line_start.saturating_add(self.ranges[self.row].end)
-    }
-
-    fn row_ends_physical_line(&self) -> bool {
-        self.ranges[self.row].end == self.line.chars().count()
+    fn screen_order(&self) -> (usize, usize) {
+        (self.line_start, self.row)
     }
 }
 
@@ -5819,24 +6161,21 @@ fn visual_row_layout_at(
     buffer: &crate::buffer::Buffer,
     window: &WindowRef,
     position: usize,
+    window_start: bool,
 ) -> Option<VisualRowLayout> {
     let position = position.clamp(buffer.begv, buffer.zv);
     let line_number = buffer.text.line_of_pos(position);
     let line_start = buffer.text.line_start(line_number).max(buffer.begv);
     let line_end = buffer.text.line_end(line_start).min(buffer.zv);
     let line = buffer.text.substring(line_start, line_end);
-    let ranges =
-        crate::frontend::visual_line_ranges_for_window(i, buffer.id, window, &line, line_start)?;
+    let rows = crate::frontend::visual_line_rows_for_window(i, buffer.id, window, &line, line_start)?;
     let offset = position.saturating_sub(line_start);
-    let row = ranges.iter().position(|range| {
-        offset >= range.start
-            && (offset < range.end || (offset == range.end && range.end == line.chars().count()))
-    })?;
+    let row = if window_start { rows.row_at_window_start(offset) } else { rows.row_at_source(offset) }?;
     Some(VisualRowLayout {
         line_start,
         line_end,
         line,
-        ranges,
+        rows,
         row,
     })
 }
@@ -5847,9 +6186,9 @@ fn visual_next_row_start(
     window: &WindowRef,
     position: usize,
 ) -> Option<usize> {
-    let layout = visual_row_layout_at(i, buffer, window, position)?;
-    if let Some(next) = layout.ranges.get(layout.row + 1) {
-        Some(layout.line_start.saturating_add(next.start))
+    let layout = visual_row_layout_at(i, buffer, window, position, true)?;
+    if let Some(next) = layout.rows.row_start(layout.row + 1) {
+        Some(layout.line_start.saturating_add(next))
     } else {
         (layout.line_end < buffer.zv).then(|| layout.line_end.saturating_add(1))
     }
@@ -5861,13 +6200,10 @@ fn visual_previous_row_start(
     window: &WindowRef,
     position: usize,
 ) -> Option<usize> {
-    let layout = visual_row_layout_at(i, buffer, window, position)?;
+    let layout = visual_row_layout_at(i, buffer, window, position, true)?;
     if layout.row > 0 {
-        Some(
-            layout
-                .line_start
-                .saturating_add(layout.ranges[layout.row - 1].start),
-        )
+        let previous = layout.rows.row_start(layout.row - 1)?;
+        Some(layout.line_start.saturating_add(previous))
     } else if layout.line_start > buffer.begv {
         let previous_position = layout.line_start.saturating_sub(1);
         let previous_line_number = buffer.text.line_of_pos(previous_position);
@@ -5879,16 +6215,15 @@ fn visual_previous_row_start(
         let previous_line = buffer
             .text
             .substring(previous_line_start, previous_line_end);
-        let previous_ranges = crate::frontend::visual_line_ranges_for_window(
+        let previous_rows = crate::frontend::visual_line_rows_for_window(
             i,
             buffer.id,
             window,
             &previous_line,
             previous_line_start,
         )?;
-        previous_ranges
-            .last()
-            .map(|range| previous_line_start.saturating_add(range.start))
+        let previous = previous_rows.row_start(previous_rows.len().checked_sub(1)?)?;
+        Some(previous_line_start.saturating_add(previous))
     } else {
         None
     }
@@ -5901,33 +6236,23 @@ fn visual_row_distance(
     from: usize,
     to: usize,
 ) -> Option<isize> {
-    if to >= from {
-        let mut position = from;
-        let mut distance = 0isize;
-        loop {
-            let layout = visual_row_layout_at(i, buffer, window, position)?;
-            let row_end = layout.row_end();
-            if to >= layout.row_start()
-                && (to < row_end || (to == row_end && layout.row_ends_physical_line()))
-            {
-                return Some(distance);
-            }
-            position = visual_next_row_start(i, buffer, window, position)?;
-            distance = distance.saturating_add(1);
-        }
-    } else {
-        let mut position = from;
-        let mut distance = 0isize;
-        loop {
-            let layout = visual_row_layout_at(i, buffer, window, position)?;
-            let row_start = layout.row_start();
-            if to >= row_start && to <= layout.row_end() {
-                return Some(-distance);
-            }
-            position = visual_previous_row_start(i, buffer, window, position)?;
-            distance = distance.saturating_add(1);
-        }
+    let from = visual_row_layout_at(i, buffer, window, from, true)?;
+    let to = visual_row_layout_at(i, buffer, window, to, false)?;
+    if from.line_start == to.line_start {
+        return Some(to.row as isize - from.row as isize);
     }
+    let (first, last, sign) = if from.line_start < to.line_start { (from, to, 1) }
+        else { (to, from, -1) };
+    let mut distance = first.rows.len().saturating_sub(first.row).saturating_add(last.row);
+    let mut position = first.line_end + 1;
+    while position < last.line_start {
+        let end = buffer.text.line_end(position).min(buffer.zv);
+        let line = buffer.text.substring(position, end);
+        let rows = crate::frontend::visual_line_rows_for_window(i, buffer.id, window, &line, position)?;
+        distance = distance.saturating_add(rows.len());
+        position = end + 1;
+    }
+    Some(isize::try_from(distance).unwrap_or(isize::MAX) * sign)
 }
 
 fn visual_position_at_column(
@@ -5972,7 +6297,7 @@ fn window_scroll_visual(
     preserve_always: bool,
     whole: bool,
 ) -> Option<(usize, Option<usize>, bool)> {
-    visual_row_layout_at(i, buffer, window, start)?;
+    visual_row_layout_at(i, buffer, window, start, true)?;
     if n == 0 {
         return Some((start, None, false));
     }
@@ -6003,15 +6328,21 @@ fn window_scroll_visual(
         };
         last_visible_start = next;
     }
-    let last_layout = visual_row_layout_at(i, buffer, window, last_visible_start)?;
-    let after_last_visible = if last_layout.row_ends_physical_line() {
-        point > last_layout.row_end()
-    } else {
-        point >= last_layout.row_end()
-    };
-    let snapped_point = if direction > 0 && point < new_start {
-        Some(new_start)
-    } else if direction < 0 && after_last_visible {
+    let last_layout = visual_row_layout_at(i, buffer, window, last_visible_start, true)?;
+    let first_layout = visual_row_layout_at(i, buffer, window, new_start, true)?;
+    let point_layout = visual_row_layout_at(i, buffer, window, point, false)?;
+    let snapped_point = if direction > 0
+        && (point < new_start || point_layout.screen_order() < first_layout.screen_order())
+    {
+        let next_visible = if point >= new_start && first_layout.line_start == point_layout.line_start {
+            first_layout.rows.first_visible_source_at_or_after(
+                first_layout.row, point - first_layout.line_start,
+            ).map(|offset| first_layout.line_start + offset)
+        } else {
+            None
+        };
+        Some(next_visible.unwrap_or(new_start))
+    } else if direction < 0 && point_layout.screen_order() > last_layout.screen_order() {
         Some(last_visible_start)
     } else {
         None
@@ -6028,29 +6359,21 @@ fn window_scroll_visual(
                 };
                 point_row_start = next;
             }
-            let old_layout = visual_row_layout_at(i, buffer, window, point)?;
-            let point_column = vertical_display_column_for_row(
-                &old_layout.line,
-                &old_layout.ranges[old_layout.row],
-                point.saturating_sub(old_layout.line_start),
-                crate::frontend::buffer_setting(i, "tab-width", buffer.id)
-                    .int()
-                    .and_then(|width| usize::try_from(width).ok())
-                    .filter(|width| *width > 0)
-                    .unwrap_or(8),
-            );
-            let new_layout = visual_row_layout_at(i, buffer, window, point_row_start)?;
-            Some(visual_position_at_column(
-                &new_layout.line,
-                &new_layout.ranges[new_layout.row],
-                new_layout.line_start,
-                point_column,
-                crate::frontend::buffer_setting(i, "tab-width", buffer.id)
-                    .int()
-                    .and_then(|width| usize::try_from(width).ok())
-                    .filter(|width| *width > 0)
-                    .unwrap_or(8),
-            ))
+            let tab_width = crate::frontend::buffer_setting(i, "tab-width", buffer.id)
+                .int().and_then(|width| usize::try_from(width).ok())
+                .filter(|width| *width > 0).unwrap_or(8);
+            let cell_width = frame_of_window(i, window).map_or(1, |frame| frame_char_width(i, &frame).max(1));
+            let point_offset = point.saturating_sub(point_layout.line_start);
+            let point_pixel = point_layout.rows.visual_pixel_for_source(point_layout.row, point_offset)
+                .unwrap_or_else(|| vertical_display_column_for_row(
+                    &point_layout.line, &point_layout.rows.ranges[point_layout.row], point_offset, tab_width,
+                ).saturating_mul(cell_width));
+            let new_layout = visual_row_layout_at(i, buffer, window, point_row_start, true)?;
+            Some(new_layout.rows.source_at_visual_pixel(new_layout.row, point_pixel)
+                .map_or_else(|| visual_position_at_column(
+                    &new_layout.line, &new_layout.rows.ranges[new_layout.row], new_layout.line_start,
+                    point_pixel / cell_width, tab_width,
+                ), |offset| new_layout.line_start + offset))
         } else {
             snapped_point
         };
@@ -6599,7 +6922,15 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     // type checks still run first).
     let w = win_live(i, &arg(&a, 1))?;
     let pos = match arg(&a, 0) {
-        Value::Nil => cur(i).borrow().point() as i128 + 1,
+        Value::Sym(symbol) if symbol == sym::T => None,
+        Value::Nil => {
+            let point = if sel_window(i).is_some_and(|selected| Rc::ptr_eq(&selected, &w)) {
+                cur(i).borrow().point()
+            } else {
+                w.borrow().point
+            };
+            Some(point as i128 + 1)
+        }
         // GNU fix_position: a marker yields marker_position (detached →
         // "Marker does not point anywhere"); other non-ints are
         // integer-or-marker-p.
@@ -6608,27 +6939,46 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             if mm.buffer.is_none() {
                 return Err(i.error("Marker does not point anywhere"));
             }
-            mm.position as i128 + 1
+            Some(mm.position as i128 + 1)
         }
         v => match v.int() {
-            Some(n) => n,
+            Some(n) => Some(n),
             None => return Err(i.wrong_type_mut("integer-or-marker-p", &v)),
         },
     };
     if i.noninteractive {
         return Ok(Value::Nil);
     }
-    let Some(position) = pos
-        .checked_sub(1)
-        .and_then(|position| usize::try_from(position).ok())
+    let position = if let Some(pos) = pos {
+        let Some(position) = pos
+            .checked_sub(1)
+            .and_then(|position| usize::try_from(position).ok())
+        else {
+            return Ok(Value::Nil);
+        };
+        Some(position)
+    } else {
+        None
+    };
+    let frame = frame_of_window(i, &w);
+    let partially = arg(&a, 2).truthy();
+    if let Some(frame) = &frame
+        && ns_frame::has_native_layout(frame)
+    {
+        return winxtra::native_pos_visible_in_window(i, frame, &w, position, partially);
+    }
+    let buffer_id = w.borrow().buffer;
+    let position = position.or_else(|| {
+        let last_row = w.borrow().height.saturating_sub(1);
+        crate::frontend::position_at_display_cell(i, &w, last_row, 0, false)
+            .or_else(|| i.buffers.get(buffer_id).map(|buffer| buffer.borrow().zv))
+    });
+    let Some((row, column)) = position
+        .and_then(|position| crate::frontend::position_display_cell(i, &w, position, false))
     else {
         return Ok(Value::Nil);
     };
-    let Some((row, column)) = crate::frontend::position_display_cell(i, &w, position) else {
-        return Ok(Value::Nil);
-    };
-    if arg(&a, 2).truthy() {
-        let frame = frame_of_window(i, &w);
+    if partially {
         let (char_width, line_height) = frame
             .as_ref()
             .map(|frame| {
@@ -6653,7 +7003,6 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
                 0
             }
         });
-        let buffer_id = w.borrow().buffer;
         let header_rows =
             if crate::frontend::buffer_setting(i, "header-line-format", buffer_id).is_nil() {
                 0
@@ -6686,11 +7035,7 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             default_y
         };
         Ok(Value::list(vec![
-            Value::Int(
-                (left_fringe
-                    + left_margin.saturating_mul(char_width)
-                    + column.saturating_mul(char_width)) as i128,
-            ),
+            Value::Int(left_fringe as i128 + (left_margin as i128 + column) * char_width as i128),
             Value::Int(y as i128),
         ]))
     } else {
@@ -6756,12 +7101,6 @@ fn f_window_margins(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// `-mouse-p' / `-selections-p': the optional arg goes through
 /// `get-device-terminal' first (a bogus name/object signals); on a
 /// tty batch frame the predicates then all return nil.
-fn f_display_pred_nil(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let v = a.get(0).cloned().unwrap_or(Value::Nil);
-    let _ = crate::lisp::builtins::misc::decode_display(i, &v)?;
-    Ok(Value::Nil)
-}
-
 fn f_display_mouse_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let display = a.get(0).cloned().unwrap_or(Value::Nil);
     let frame = crate::lisp::builtins::misc::decode_display(i, &display)?;
@@ -6924,11 +7263,17 @@ pub(crate) fn frame_parameter_positive_size(
 }
 
 pub(crate) fn frame_char_width(i: &Interp, frame: &crate::editor::FrameRef) -> usize {
+    if let Some((width, _)) = frame.borrow().font_cell_size {
+        return width;
+    }
     let fallback = if frame_is_graphical(i, frame) { 8 } else { 1 };
     frame_parameter_positive_size(i, frame, "char-width", fallback)
 }
 
 pub(crate) fn frame_char_height(i: &Interp, frame: &crate::editor::FrameRef) -> usize {
+    if let Some((_, height)) = frame.borrow().font_cell_size {
+        return height;
+    }
     let fallback = if frame_is_graphical(i, frame) { 19 } else { 1 };
     frame_parameter_positive_size(i, frame, "char-height", fallback)
 }
@@ -7008,7 +7353,8 @@ pub(crate) fn frame_is_gpui(i: &Interp, frame: &crate::editor::FrameRef) -> bool
 fn f_display_color_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let display = a.get(0).cloned().unwrap_or(Value::Nil);
     let frame = crate::lisp::builtins::misc::decode_display(i, &display)?;
-    Ok(Value::from_bool(frame_is_graphical(i, &frame)))
+    Ok(Value::from_bool(frame_is_graphical(i, &frame)
+        || winxtra::tty_color_cells(i, &Value::Frame(frame)) > 0))
 }
 
 fn f_selected_frame(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -7023,9 +7369,9 @@ fn f_framep(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         _ => Ok(Value::Nil),
     }
 }
-fn f_frame_live_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+fn f_frame_live_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     match &a[0] {
-        Value::Frame(f) => Ok(Value::from_bool(!f.borrow().dead)),
+        Value::Frame(f) if !f.borrow().dead => Ok(frame_system_type(i, f)),
         _ => Ok(Value::Nil),
     }
 }
@@ -7163,8 +7509,6 @@ fn f_show_cursor_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_frame_focus_state(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: terminal arguments return nil; graphical frames report the
-    // last focus event recorded by `handle-focus-in/out'.
     let frame = match a.first() {
         None | Some(Value::Nil) => sel_frame(i),
         Some(Value::Frame(frame)) if !frame.borrow().dead => Some(frame.clone()),
@@ -7174,48 +7518,108 @@ fn f_frame_focus_state(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let Some(frame) = frame else {
         return Ok(Value::Nil);
     };
-    if crate::editor::frame_is_graphical(i, &frame) {
-        Ok(frame_parameter_value(i, &frame, "last-focus-update"))
-    } else {
-        Ok(Value::Nil)
+    let terminal = Value::Frame(frame.clone());
+    if let Some(top) = winxtra::tty_top_frame(i, &terminal) {
+        if !Rc::ptr_eq(&top, &frame)
+            || frame_visibility(i, &frame) == crate::frontend::FrameVisibility::Hidden
+        {
+            return Ok(Value::Nil);
+        }
+        let key = Value::Sym(i.q("tty-focus-state"));
+        let state = winxtra::f_terminal_parameter(i, vec![terminal, key].into())?;
+        let focused = i.q("focused");
+        let defocused = i.q("defocused");
+        return Ok(match state {
+            Value::Sym(symbol) if symbol == focused => Value::t(),
+            Value::Sym(symbol) if symbol == defocused => Value::Nil,
+            _ => Value::Sym(i.q("unknown")),
+        });
     }
-}
-fn f_frame_list(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Ok(Value::list(
-        i.frames
-            .iter()
-            .filter(|f| !f.borrow().dead)
-            .map(|f| Value::Frame(f.clone()))
-            .collect(),
-    ))
+    Ok(frame_parameter_value(i, &frame, "last-focus-update"))
 }
 fn f_delete_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let f = frame_any(i, &arg(&a, 0))?;
-    if f.borrow().dead {
+    delete_frame(i, f, arg(&a, 1).truthy(), true)
+}
+
+fn delete_frame(i: &mut Interp, f: FrameRef, force: bool, run_hooks: bool) -> EvalResult {
+    delete_frame_with_dependents(i, f, force, run_hooks, &mut std::collections::HashSet::new())
+}
+
+fn delete_frame_with_dependents(
+    i: &mut Interp,
+    f: FrameRef,
+    force: bool,
+    run_hooks: bool,
+    seen: &mut std::collections::HashSet<usize>,
+) -> EvalResult {
+    if f.borrow().dead || !seen.insert(f.borrow().id) {
         return Ok(Value::Nil);
     }
-    if i.frames.iter().filter(|x| !x.borrow().dead).count() <= 1 {
-        let message = if arg(&a, 1).truthy() {
+    if !frame_selection::has_replacement_frame(i, &f, force) {
+        let message = if force {
             "Attempt to delete the only frame"
         } else {
             "Attempt to delete the sole visible or iconified frame"
         };
         return Err(i.error(message));
     }
+    let shared_minibuffer = if f.borrow().minibuffer.is_none() {
+        frame_minibuffer(i, &f)
+    } else {
+        None
+    };
+    let mut minibuffer_child = None;
+    let root = frame_hierarchy::parent_frame(i, &f).is_none();
+    for dependent in frame_selection::live_frames(i) {
+        if Rc::ptr_eq(&dependent, &f) || dependent.borrow().dead {
+            continue;
+        }
+        let child = frame_hierarchy::parent_frame(i, &dependent)
+            .is_some_and(|parent| Rc::ptr_eq(&parent, &f));
+        let delete_before = root && matches!(frame_parameter_value(i, &dependent, "delete-before"),
+            Value::Frame(target) if Rc::ptr_eq(&target, &f));
+        if !child && !delete_before {
+            continue;
+        }
+        if child
+            && shared_minibuffer.as_ref().is_some_and(|shared| {
+                dependent.borrow().minibuffer.as_ref().is_some_and(|mini| Rc::ptr_eq(shared, mini))
+            })
+        {
+            let parent = Value::Sym(i.q("parent-frame"));
+            store_frame_parameter(i, &dependent, parent, Value::Nil)?;
+            minibuffer_child = Some(dependent);
+        } else {
+            delete_frame_with_dependents(i, dependent, false, run_hooks, seen)?;
+        }
+        if f.borrow().dead {
+            return Ok(Value::Nil);
+        }
+    }
+    let native_ns = frame_is_nextstep(i, &f);
+    if native_ns && let Some(minibuffer) = f.borrow().minibuffer.clone()
+        && i.frames.iter().any(|other| {
+            !Rc::ptr_eq(other, &f) && !other.borrow().dead
+                && frame_minibuffer(i, other).is_some_and(|shared| Rc::ptr_eq(&shared, &minibuffer))
+        })
+    {
+        return Err(i.error("Attempt to delete a surrogate minibuffer frame"));
+    }
     let run_hook_with_args = Value::Sym(i.q("run-hook-with-args"));
-    let delete_frame_functions = Value::Sym(i.q("delete-frame-functions"));
-    i.apply(
-        &run_hook_with_args,
-        vec![delete_frame_functions, Value::Frame(f.clone())],
-    )?;
-    if sel_frame(i).is_some_and(|selected| Rc::ptr_eq(&selected, &f)) {
-        let replacement = i
-            .frames
-            .iter()
-            .filter(|other| !Rc::ptr_eq(other, &f) && !other.borrow().dead)
-            .max_by_key(|other| other.borrow().selected.borrow().use_time)
-            .cloned()
-            .unwrap();
+    if run_hooks {
+        let delete_frame_functions = Value::Sym(i.q("delete-frame-functions"));
+        i.apply(
+            &run_hook_with_args,
+            vec![delete_frame_functions, Value::Frame(f.clone())],
+        )?;
+        if f.borrow().dead {
+            return Ok(Value::Nil);
+        }
+    }
+    if sel_frame(i).is_some_and(|selected| Rc::ptr_eq(&selected, &f))
+        && let Some(replacement) = frame_selection::replacement_frame(i, &f)
+    {
         let window = replacement.borrow().selected.clone();
         f_select_window(i, vec![Value::Window(window)].into())?;
     }
@@ -7235,13 +7639,41 @@ fn f_delete_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         f.buried_buffer_list.clear();
         f.dead = true;
     }
+    let frame_id = f.borrow().id;
+    i.fontset_opened.retain(|(id, _, _, _), _| *id != frame_id);
     i.frames.retain(|other| !Rc::ptr_eq(other, &f));
-    let after_delete_frame_functions = Value::Sym(i.q("after-delete-frame-functions"));
-    i.apply(
-        &run_hook_with_args,
-        vec![after_delete_frame_functions, Value::Frame(f)],
-    )?;
-    Ok(Value::Nil)
+    frame_selection::remove_frame_selection_state(i, &f);
+    attached_tty::remove_frame(i, &f)?;
+    if native_ns {
+        ns_frame::replace_default_minibuffer_frame(i, &f)?;
+    }
+    let after_deletion = if run_hooks {
+        let after_delete_frame_functions = Value::Sym(i.q("after-delete-frame-functions"));
+        i.apply(
+            &run_hook_with_args,
+            vec![after_delete_frame_functions, Value::Frame(f)],
+        ).map(|_| Value::Nil)
+    } else {
+        Ok(Value::Nil)
+    };
+    let remaining_minibuffer = if let Some(child) = minibuffer_child.filter(|child| !child.borrow().dead) {
+        let borrowed = i.frames.iter().any(|other| {
+            !Rc::ptr_eq(other, &child) && !other.borrow().dead
+                && frame_minibuffer(i, other).is_some_and(|window| {
+                    shared_minibuffer.as_ref().is_some_and(|shared| Rc::ptr_eq(&window, shared))
+                })
+        });
+        if borrowed && frame_visibility(i, &child) == crate::frontend::FrameVisibility::Hidden {
+            set_frame_visibility(i, &child, true).map(|_| Value::Nil)
+        } else if !borrowed && frame_selection::has_replacement_frame(i, &child, force) {
+            delete_frame_with_dependents(i, child, true, false, seen)
+        } else {
+            Ok(Value::Nil)
+        }
+    } else {
+        Ok(Value::Nil)
+    };
+    after_deletion.and(remaining_minibuffer)
 }
 
 fn f_frame_parameter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -7284,16 +7716,37 @@ fn f_frame_parameter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     {
         return Ok(frame_parameter_value(i, &f, "visibility"));
     }
-    let v = crate::lisp::eval::plist_get_v(&f.borrow().params, &i.sym(ps));
-    if !v.is_nil() {
-        return Ok(v);
-    }
     let width_parameter = i.q("width");
     let height_parameter = i.q("height");
+    let menu_bar_lines_parameter = i.q("menu-bar-lines");
+    let tab_bar_lines_parameter = i.q("tab-bar-lines");
+    let f_data = f.borrow();
+    if let Some(layout) = &f_data.tty_layout {
+        let measured = match ps {
+            ps if ps == width_parameter => Some(f_data.width),
+            ps if ps == height_parameter => Some(f_data.height.saturating_sub(f_data.text_margin)),
+            ps if ps == menu_bar_lines_parameter => Some(layout.menu_lines),
+            ps if ps == tab_bar_lines_parameter => Some(layout.tab_lines),
+            _ => None,
+        };
+        if let Some(measured) = measured {
+            return Ok(Value::Int(measured as i128));
+        }
+    }
+    drop(f_data);
+    if (ps == width_parameter || ps == height_parameter)
+        && let Some((width, height)) = ns_frame::reported_size(i, &f)
+    {
+        return Ok(Value::Int(if ps == width_parameter { width } else { height } as i128));
+    }
+    let nil_style_parameter = frame_is_nextstep(i, &f)
+        && (ps == i.q("cursor-color") || ps == i.q("background-mode") || ps == i.q("modeline"));
+    let stored = crate::lisp::eval::plist_lookup(&f.borrow().params, ps);
+    if let Some(v) = stored && (!v.is_nil() || nil_style_parameter) {
+        return Ok(v);
+    }
     let modeline_parameter = i.q("modeline");
     let minibuffer_parameter = i.q("minibuffer");
-    let tab_bar_lines_parameter = i.q("tab-bar-lines");
-    let menu_bar_lines_parameter = i.q("menu-bar-lines");
     let background_color_parameter = i.q("background-color");
     let foreground_color_parameter = i.q("foreground-color");
     let cursor_color_parameter = i.q("cursor-color");
@@ -7341,7 +7794,9 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
     if f.borrow().dead {
         return Ok(Value::Nil);
     }
-    let (stored, name, w, h, mbuf, buffers, buried) = {
+    let graphical = frame_is_graphical(i, &f);
+    let ns_size = ns_frame::reported_size(i, &f);
+    let (stored, name, w, h, tty_margin, mbuf, buffers, buried) = {
         let ff = f.borrow();
         let items = ff.params.list_to_vec().unwrap_or_default();
         let mut stored = Vec::new();
@@ -7367,11 +7822,13 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
             Value::Str(ff.name.clone()),
             ff.width,
             ff.height,
+            ff.tty_layout.as_ref().map(|_| ff.text_margin),
             ff.minibuffer.is_some(),
             buffers,
             buried,
         )
     };
+    let (w, h) = ns_size.unwrap_or((w, h.saturating_sub(tty_margin.unwrap_or(0))));
     // GNU's tty frame parameter list, in order.
     let dark = i.q("dark");
     let mono = i.q("mono");
@@ -7399,7 +7856,8 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
     for (k, dv) in defaults {
         let kid = i.q(k);
         let from_store = stored.iter().find_map(|v| match v {
-            _ if k == "name" || k == "font" => None,
+            _ if k == "name" || (k == "font" && !graphical)
+                || ((ns_size.is_some() || tty_margin.is_some()) && matches!(k, "width" | "height")) => None,
             Value::Cons(c) if matches!(c.borrow().car, Value::Sym(s) if s == kid) => {
                 Some(c.borrow().cdr.clone())
             }
@@ -7496,9 +7954,41 @@ fn store_frame_parameter(
     let width_parameter = i.q("width");
     let height_parameter = i.q("height");
     let cursor_color_parameter = i.q("cursor-color");
+    let menu_bar_lines_parameter = i.q("menu-bar-lines");
+    let tab_bar_lines_parameter = i.q("tab-bar-lines");
     let alpha_parameter = i.q("alpha");
     let alpha_background_parameter = i.q("alpha-background");
     let key = ps.map(|ps| i.sym(ps)).unwrap_or(key);
+    if ps == i.q_soft("parent-frame") && ps.is_some() && frame_is_nextstep(i, f) {
+        value = frame_hierarchy::validate_parent(i, f, value)?;
+    }
+    let bar = match ps {
+        Some(parameter) if parameter == menu_bar_lines_parameter => Some(tty_layout::Bar::Menu),
+        Some(parameter) if parameter == tab_bar_lines_parameter => Some(tty_layout::Bar::Tab),
+        _ => None,
+    };
+    if let Some(bar) = bar && f.borrow().tty_layout.is_some() {
+        tty_layout::set_bar_lines(i, f, bar, &value);
+        return Ok(());
+    }
+    if ps == Some(tab_bar_lines_parameter) && ns_frame::has_native_layout(f) {
+        ns_frame::set_tab_bar_lines(i, f, value);
+        return Ok(());
+    }
+    if ps == i.q_soft("tabs") && ps.is_some() && ns_frame::has_native_layout(f) {
+        i.native_menu_commands.invalidate_tab_bar(f.borrow().id);
+    }
+    if let Some(parameter) = ps && frame_is_nextstep(i, f) {
+        if i.frame_window_backend.is_some() && i.q_soft("tool-bar-position") == Some(parameter)
+            && !i.q_soft("top").is_some_and(|top| i.sym_is(&value, top))
+        {
+            return Err(i.error_q::<str>("Tool bar position must be `top'", &[]));
+        }
+        if i.q_soft("tool-bar-lines") == Some(parameter) {
+            ns_frame::change_tool_bar_lines(i, f, &value);
+        }
+        value = ns_frame::decoration_parameter(i, parameter, value)?;
+    }
     if frame_is_graphical(i, f) {
         if ps == Some(alpha_parameter) {
             validate_frame_alpha(i, &value)?;
@@ -7511,11 +8001,19 @@ fn store_frame_parameter(
         // fixed font even when callers supply arbitrary font parameters.
         return Ok(());
     }
+    if ps == Some(font_parameter) && ns_frame::has_native_layout(f) {
+        value = fonts::apply_frame_parameter(i, f, &value)?;
+    }
     if ps == Some(visibility_parameter) && frame_is_graphical(i, f) {
         let icon = i.q("icon");
         let visible = !value.is_nil() && !i.sym_is(&value, icon);
         let value = if visible { Value::t() } else { value };
         return set_frame_visibility_value(i, f, value, visible);
+    }
+    if (ps == Some(width_parameter) || ps == Some(height_parameter))
+        && ns_frame::resize_parameter(i, f, &value, ps == Some(width_parameter))?
+    {
+        return Ok(());
     }
     if ps == Some(minibuffer_parameter) {
         let mut old = crate::lisp::eval::plist_get_v(&f.borrow().params, &key);
@@ -7545,6 +8043,8 @@ fn store_frame_parameter(
                     return Err(i.error_q::<str>(message, &[]));
                 }
                 value = old;
+            } else if frame_is_nextstep(i, f) {
+                ns_frame::check_shared_minibuffer(i, window)?;
             } else {
                 f.borrow_mut().minibuffer = Some(window.clone());
             }
@@ -7558,6 +8058,14 @@ fn store_frame_parameter(
             }
         }
     }
+    let decoration = ps.filter(|&parameter| {
+        matches!(
+            i.symbol_name(parameter).as_str(),
+            "internal-border-width" | "left-fringe" | "right-fringe" | "vertical-scroll-bars"
+                | "horizontal-scroll-bars" | "scroll-bar-width" | "scroll-bar-height"
+        ) && !eq_values(&crate::lisp::eval::plist_get_v(&f.borrow().params, &key), &value)
+    });
+    let previous_layout = decoration.and_then(|_| ns_frame::dimensions(i, f));
     if ps == Some(buffer_list_parameter) || ps == Some(buried_buffer_list_parameter) {
         let mut ids = Vec::new();
         for head in collect_list_prefix(i, &value)? {
@@ -7626,6 +8134,9 @@ fn store_frame_parameter(
             f.borrow_mut().name = name;
         }
     }
+    if let (Some(parameter), Some(previous)) = (decoration, previous_layout) {
+        ns_frame::decoration_changed(i, f, parameter, previous);
+    }
     if ps == Some(cursor_color_parameter) {
         if let (Some(cursor), Some(override_property)) = (
             i.q_soft("cursor"),
@@ -7678,21 +8189,33 @@ fn f_set_frame_selected_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
 
 fn f_frame_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let f = frame_of(i, &arg(&a, 0))?;
-    Ok(Value::Int(f.borrow().width as i128))
+    let width = ns_frame::reported_size(i, &f).map_or_else(|| f.borrow().width, |size| size.0);
+    Ok(Value::Int(width as i128))
 }
 
 fn f_frame_pixel_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let frame = frame_of(i, &arg(&a, 0))?;
-    Ok(Value::Int(frame_pixel_width(i, &frame) as i128))
+    let width = ns_frame::dimensions(i, &frame)
+        .map_or_else(|| frame_pixel_width(i, &frame), |size| size.native.0);
+    Ok(Value::Int(width as i128))
 }
 
 fn f_frame_pixel_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let frame = frame_of(i, &arg(&a, 0))?;
-    Ok(Value::Int(frame_pixel_height(i, &frame) as i128))
+    let height = ns_frame::dimensions(i, &frame)
+        .map_or_else(|| frame_pixel_height(i, &frame), |size| size.native.1);
+    Ok(Value::Int(height as i128))
 }
 fn f_frame_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let f = frame_of(i, &arg(&a, 0))?;
-    Ok(Value::Int(f.borrow().height as i128))
+    let height = ns_frame::reported_size(i, &f).map_or_else(
+        || {
+            let f = f.borrow();
+            f.height.saturating_sub(if f.tty_layout.is_some() { f.text_margin } else { 0 })
+        },
+        |size| size.1,
+    );
+    Ok(Value::Int(height as i128))
 }
 
 fn f_frame_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -7734,27 +8257,208 @@ fn f_frame_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
+fn ns_frame_parameters(
+    i: &mut Interp,
+    entries: &mut Vec<Value>,
+    raw_ns: bool,
+) -> Result<bool, Flow> {
+    if !cfg!(target_os = "macos")
+        || (i.frame_window_backend.is_none() && !crate::lifecycle::daemon::is_active())
+    {
+        return Ok(false);
+    }
+    let ns = Value::Sym(i.q("ns"));
+    let parameter = |name| {
+        let Value::Cons(pair) = state_assq(i, entries, name)? else {
+            return None;
+        };
+        Some(pair.borrow().cdr.clone())
+    };
+    let selected_ns = i
+        .selected_frame
+        .as_ref()
+        .is_some_and(|frame| frame_is_nextstep(i, frame));
+    let terminal = parameter("terminal");
+    let graphical = raw_ns || if let Some(terminal) = &terminal {
+        match terminal {
+            Value::Nil => selected_ns,
+            Value::Frame(frame) if !frame.borrow().dead => frame_is_nextstep(i, frame),
+            terminal if is_terminal(i, terminal) => is_ns_terminal(i, terminal),
+            other => {
+                return Err(i.error(format!(
+                    "Terminal {} does not exist",
+                    i.princ_to_string(other)
+                )));
+            }
+        }
+    } else if let Some(system) = parameter("window-system") {
+        crate::lisp::builtins::eq_values(&ns, &system)
+    } else {
+        match parameter("display") {
+            Some(Value::Str(_)) => true,
+            None | Some(Value::Nil) => selected_ns,
+            Some(other) => return Err(i.wrong_type_mut("stringp", &other)),
+        }
+    };
+    if !graphical {
+        if terminal.is_some() {
+            entries.insert(0, Value::cons(Value::Sym(i.q("window-system")), Value::Nil));
+        }
+        return Ok(false);
+    }
+    if i.frame_window_backend.is_none() {
+        return Err(i.error("Nextstep windows are not in use or not initialized"));
+    }
+    let display_name = ns_frame::ensure_terminal(i, None)?;
+    let global_defaults = i.q("default-frame-alist");
+    let global_defaults = crate::lisp::builtins::want_list(i, &i.symbol_value(global_defaults))?;
+    let mut params = vec![
+        Value::cons(Value::Sym(i.q("window-system")), ns),
+        Value::cons(Value::Sym(i.q("display")), display_name),
+    ];
+    params.append(entries);
+    let mut system_defaults = Vec::new();
+    if !raw_ns {
+        if let Some(frame) = i.selected_frame.clone() {
+            let inherited = i.q("frame-inherited-parameters");
+            let inherited = crate::lisp::builtins::want_list(i, &i.symbol_value(inherited))?;
+            for key in inherited {
+                if i.sym_id(&key).is_some() && !has_parameter(&params, &key) {
+                    let value = f_frame_parameter(
+                        i, vec![Value::Frame(frame.clone()), key.clone()].into(),
+                    )?;
+                    if !value.is_nil() {
+                        params.push(Value::cons(key, value));
+                    }
+                }
+            }
+        }
+        let defaults = i.q("window-system-default-frame-alist");
+        let defaults = crate::lisp::builtins::want_list(i, &i.symbol_value(defaults))?;
+        if let Some(Value::Cons(pair)) = state_assq(i, &defaults, "ns") {
+            system_defaults = crate::lisp::builtins::want_list(i, &pair.borrow().cdr)?;
+        }
+    }
+    for entry in system_defaults.into_iter().chain(global_defaults) {
+        let missing = matches!(&entry, Value::Cons(pair) if !has_parameter(&params, &pair.borrow().car));
+        if missing {
+            params.push(entry);
+        }
+    }
+    let menu = i.q("menu-bar-mode");
+    let tab = i.q("tab-bar-mode");
+    let tool = i.q("tool-bar-mode");
+    let menu_lines = Value::Int(i128::from(i.symbol_value(menu).truthy()));
+    let tab_lines = Value::Int(i128::from(i.symbol_value(tab).truthy()));
+    let tool_lines = Value::Int(i128::from(i.symbol_value(tool).truthy()));
+    let right = Value::Sym(i.q("right"));
+    for (name, value) in [
+        ("menu-bar-lines", menu_lines),
+        ("tab-bar-lines", tab_lines),
+        ("tool-bar-lines", tool_lines),
+        ("vertical-scroll-bars", right),
+    ].into_iter().chain(ns_frame::FRAME_DECORATION_DEFAULTS.into_iter()
+        .map(|(name, value)| (name, Value::Int(value)))) {
+        if state_assq(i, &params, name).is_none() {
+            params.push(Value::cons(Value::Sym(i.q(name)), value));
+        }
+    }
+    *entries = params;
+    Ok(true)
+}
+
+fn has_parameter(entries: &[Value], key: &Value) -> bool {
+    entries.iter().any(|entry| match entry {
+        Value::Cons(pair) => eq_values(&pair.borrow().car, key),
+        _ => false,
+    })
+}
+
+pub(crate) fn f_x_create_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let entries = crate::lisp::builtins::want_list(i, &a[0])?;
+    if !cfg!(target_os = "macos") || i.noninteractive || i.frame_window_backend.is_none() {
+        return Err(i.error("Nextstep windows are not in use or not initialized"));
+    }
+    if i.ns_terminal.is_none() {
+        return Err(i.error("Nextstep windows are not in use or not initialized"));
+    }
+    let terminal = match state_assq(i, &entries, "terminal") {
+        Some(Value::Cons(pair)) => pair.borrow().cdr.clone(),
+        _ => Value::Nil,
+    };
+    ns_frame::check_terminal(i, &terminal)?;
+    if let Some(Value::Cons(pair)) = state_assq(i, &entries, "name")
+        && !matches!(&pair.borrow().cdr, Value::Nil | Value::Str(_))
+    {
+        return Err(i.error("Invalid frame name--not a string or nil"));
+    }
+    make_frame(i, entries, None, true)
+}
+
 fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU Fmake_frame CHECK_LISTs the parameter alist — a dotted
     // tail signals listp too — before terminal-init gets a chance
     // to error.
     let pl = arg(&a, 0);
-    let is_list = match &pl {
-        Value::Nil => true,
-        v => v.list_to_vec().is_ok(),
-    };
-    if !is_list {
-        return Err(i.wrong_type_mut("listp", &pl));
-    }
+    let entries = crate::lisp::builtins::want_list(i, &pl)?;
     // GNU batch: `make-frame' bails on terminal-init with
     // "Unknown terminal type" — no usable display exists.
     if i.noninteractive {
         return Err(i.error("Unknown terminal type"));
     }
+    if attached_tty::request(i, &entries)?.is_some() {
+        before_make_frame(i)?;
+        let create = Value::Sym(i.q("tty-create-frame-with-faces"));
+        let frame = i.apply(&create, vec![pl])?;
+        finish_make_frame(i, frame)
+    } else if i.local_terminal.is_some() {
+        before_make_frame(i)?;
+        let frame = make_frame(i, entries, None, false)?;
+        if let Value::Frame(created) = &frame
+            && !frame_is_graphical(i, created)
+        {
+            let window = created.borrow().selected.clone();
+            f_select_window(i, vec![Value::Window(window)].into())?;
+        }
+        finish_make_frame(i, frame)
+    } else {
+        make_frame(i, entries, None, false)
+    }
+}
+
+fn before_make_frame(i: &mut Interp) -> EvalResult {
+    let run_hooks = Value::Sym(i.q("run-hooks"));
+    let before = Value::Sym(i.q("before-make-frame-hook"));
+    i.apply(&run_hooks, vec![before])
+}
+
+fn finish_make_frame(i: &mut Interp, frame: Value) -> EvalResult {
+    let erase_setup = Value::Sym(i.q("normal-erase-is-backspace-setup-frame"));
+    i.apply(&erase_setup, vec![frame.clone()])?;
+    let after_frame = Value::Sym(i.q("frame-after-make-frame"));
+    i.apply(&after_frame, vec![frame.clone(), Value::t()])?;
+    let run_hook = Value::Sym(i.q("run-hook-with-args"));
+    let after = Value::Sym(i.q("after-make-frame-functions"));
+    i.apply(&run_hook, vec![after, frame.clone()])?;
+    Ok(frame)
+}
+
+fn make_frame(
+    i: &mut Interp,
+    mut entries: Vec<Value>,
+    tty: Option<attached_tty::Request>,
+    raw_ns: bool,
+) -> EvalResult {
     // On a tty, a "new frame" is a new full-screen view sharing the tty.
     // A graphical frontend consumes the same frame object and creates its
     // native window from the stored parameters after this call returns.
     let selected = i.selected_frame.clone();
+    if !raw_ns && let Some(Value::Cons(parameter)) = state_assq(i, &entries, "undeleted") {
+        let restored_id = parameter.borrow().cdr.clone();
+        if !restored_id.is_nil() {
+            entries.insert(0, Value::cons(Value::Sym(i.q("frame-id")), restored_id));
+        }
+    }
     let buf = i.current_buffer;
     let minibuf = selected
         .as_ref()
@@ -7770,11 +8474,36 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         .unwrap_or((80, 25));
     let mut width = default_size.0;
     let mut height = default_size.1;
-    let mut parameters = pl.clone();
+    let native_ns = tty.is_none() && ns_frame_parameters(i, &mut entries, raw_ns)?;
+    let minibuffer_request = if native_ns {
+        let key = Value::Sym(i.q("minibuffer"));
+        let request = state_assq(i, &entries, "minibuffer").and_then(|entry| match entry {
+            Value::Cons(pair) => Some(pair.borrow().cdr.clone()),
+            _ => None,
+        });
+        entries.retain(|entry| {
+            !matches!(entry, Value::Cons(pair) if eq_values(&pair.borrow().car, &key))
+        });
+        request
+    } else {
+        None
+    };
+    let child_minibuffer = native_ns && !raw_ns && minibuffer_request.as_ref().is_some_and(|request| {
+        i.q_soft("child-frame").is_some_and(|child| i.sym_is(request, child))
+    });
+    if native_ns {
+        (width, height) = (80, 36);
+    }
+    if tty.is_some() {
+        entries.insert(0, Value::cons(Value::Sym(i.q("window-system")), Value::Nil));
+    }
+    let mut parameters = Value::list(entries.clone());
     let mut initial_window_system = None;
-    if let Ok(entries) = pl.list_to_vec() {
+    {
+        let mut width_set = false;
+        let mut height_set = false;
         let mut has_window_system = false;
-        for entry in entries {
+        for entry in &entries {
             let Value::Cons(pair) = entry else {
                 continue;
             };
@@ -7787,7 +8516,8 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 _ => continue,
             };
             match name.as_str() {
-                "width" => {
+                "width" if !native_ns || !width_set => {
+                    width_set = true;
                     if let Some(value) = value.int().filter(|value| *value > 0) {
                         width = value as usize;
                     } else if let Some(value) =
@@ -7796,7 +8526,8 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                         width = value;
                     }
                 }
-                "height" => {
+                "height" if !native_ns || !height_set => {
+                    height_set = true;
                     if let Some(value) = value.int().filter(|value| *value > 1) {
                         height = value as usize;
                     } else if let Some(value) =
@@ -7825,7 +8556,32 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
         }
     }
-    let f = Frame::new_tty(buf, minibuf, width, height);
+    if native_ns && !raw_ns {
+        before_make_frame(i)?;
+    }
+    let (terminal, tty_device) = if let Some(tty) = tty {
+        let (index, size) = attached_tty::open(i, tty)?;
+        (width, height) = size;
+        let terminal = &i.attached_terminals[index];
+        (Some(terminal.token.clone()), Some(terminal.geometry.clone()))
+    } else {
+        (None, None)
+    };
+    let minibuffer_layout = if native_ns {
+        let minibuffer = if child_minibuffer { Some(Value::Nil) } else { minibuffer_request };
+        ns_frame::resolve_minibuffer(i, minibuffer)?
+    } else {
+        FrameMinibuffer::Own
+    };
+    let minibuf = if native_ns { i.get_minibuffer(0) } else { minibuf };
+    let f = Frame::new_with_minibuffer(buf, minibuf, width, height, &minibuffer_layout);
+    if let Err(flow) = assign_lisp_frame_id(i, &f, &entries) {
+        f.borrow_mut().dead = true;
+        if let Some(terminal) = &terminal {
+            attached_tty::discard_unused(i, terminal);
+        }
+        return Err(flow);
+    }
     let name = next_frame_name(i);
     f.borrow_mut().name = crate::lisp::Value::string_ref(name);
     if let Some(window_system) = initial_window_system {
@@ -7834,15 +8590,74 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         f.borrow_mut().params = params;
     }
     if let Err(flow) =
-        f_modify_frame_parameters(i, vec![Value::Frame(f.clone()), parameters].into())
+        f_modify_frame_parameters(i, vec![Value::Frame(f.clone()), parameters.clone()].into())
     {
         f.borrow_mut().dead = true;
+        if let Some(terminal) = &terminal {
+            attached_tty::discard_unused(i, terminal);
+        }
         return Err(flow);
     }
-    i.frames.push(f.clone());
+    let tty_device = tty_device.or_else(|| {
+        if frame_is_graphical(i, &f) {
+            return None;
+        }
+        let selected = selected.as_ref()?.borrow();
+        selected.tty_layout.as_ref().map(|layout| layout.device.clone())
+    });
+    if let Some(device) = tty_device {
+        let menu = i.q("menu-bar-mode");
+        let tab = i.q("tab-bar-mode");
+        tty_layout::initialize(i, &f, device, i.symbol_value(menu).truthy(), i.symbol_value(tab).truthy());
+    }
+    if native_ns {
+        let minibuffer_parameter = Value::Sym(i.q("minibuffer"));
+        let value = match minibuffer_layout {
+            FrameMinibuffer::Own => Value::t(),
+            FrameMinibuffer::Only => Value::Sym(i.q("only")),
+            FrameMinibuffer::Shared(window) => Value::Window(window),
+        };
+        let mut params = crate::lisp::eval::plist_put_front(&f.borrow().params, &minibuffer_parameter, value);
+        if f.borrow().minibuffer_only() {
+            let unsplittable = Value::Sym(i.q("unsplittable"));
+            params = crate::lisp::eval::plist_put_front(&params, &unsplittable, Value::t());
+            let modeline = Value::Sym(i.q("modeline"));
+            params = crate::lisp::eval::plist_put_front(&params, &modeline, Value::Nil);
+        }
+        f.borrow_mut().params = params;
+        let style = if raw_ns {
+            ns_frame::initialize_raw_display(i, &f, parameters)
+        } else {
+            ns_frame::initialize_display(i, &f, parameters)
+        };
+        if let Err(flow) = style {
+            f.borrow_mut().dead = true;
+            return Err(flow);
+        }
+        if let Some(size) = ns_frame::initialize_layout(i, &f, selected.as_ref(), raw_ns) {
+            (width, height) = size;
+        }
+    }
+    if let Some(terminal) = &terminal
+        && !attached_tty::insert_frame(i, terminal, &f)
+    {
+        f.borrow_mut().dead = true;
+        return Err(i.error("Terminal was deleted while creating a frame"));
+    }
+    if (native_ns && crate::lifecycle::daemon::is_active()) || terminal.is_some() {
+        i.frames.insert(0, f.clone());
+    } else {
+        i.frames.push(f.clone());
+    }
     f.borrow_mut().width = width;
     f.borrow_mut().height = height;
     reflow_frame_windows(&f, width, height);
+    if native_ns && !raw_ns {
+        if child_minibuffer {
+            ns_frame::attach_child_minibuffer(i, &f)?;
+        }
+        return finish_make_frame(i, Value::Frame(f));
+    }
     Ok(Value::Frame(f))
 }
 
@@ -7965,20 +8780,20 @@ fn f_xw_color_values(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(color_rgb_list(i, &a[0]))
 }
 
-/// `x-list-fonts' / `fontset-info' — GNU signals "Window system is
-/// not in use or not initialized" for any arg on a tty batch.
-fn f_x_no_display(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Err(i.error("Window system is not in use or not initialized"))
+fn f_fontset_info(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    fontsets::fontset_info(i, args)
 }
 
-/// Fontsets created this session via `new-fontset' — GNU keeps real
-/// fontset objects; we model just existence so `set-fontset-font'
-/// reaches its target validation.
+/// Recognize the full name and short alias of a base fontset.
 fn fontset_exists(i: &Interp, name: &EmacsStr) -> bool {
+    if fontsets::full_name(i, name).is_some() {
+        return true;
+    }
     let aid = match i.q_soft("fontset-alias-alist") {
         Some(s) => s,
         None => return false,
     };
+    let name = name.to_lowercase();
     i.symbol_value(aid)
         .list_to_vec()
         .unwrap_or_default()
@@ -7993,29 +8808,9 @@ fn fontset_exists(i: &Interp, name: &EmacsStr) -> bool {
             }
         })
 }
-fn fontset_register(i: &mut Interp, name: &EmacsStr) {
-    if fontset_exists(i, name) {
-        return;
-    }
-    let aid = i.q("fontset-alias-alist");
-    let cur = i.symbol_value(aid);
-    let entry = Value::cons(Value::string(name), Value::string(name));
-    i.store_internal_value(aid, Value::cons(entry, cur));
-}
 
-/// `fontset-font' — NAME string + existing fontset returns nil.
 fn f_fontset_font_read(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match &a[0] {
-        Value::Str(s) => {
-            let name = s.borrow().clone();
-            if fontset_exists(i, &name) {
-                Ok(Value::Nil)
-            } else {
-                Err(i.error_q("Fontset `%s' does not exist", &[&name]))
-            }
-        }
-        other => Err(i.wrong_type_mut("stringp", other)),
-    }
+    fontsets::query(i, a)
 }
 
 /// `set-fontset-font' — GNU fontset.c Fset_fontset_font check order:
@@ -8090,10 +8885,11 @@ fn f_fontset_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
         }
         Value::Nil => {}
-        Value::Sym(_) => {
+        Value::Sym(id) => {
             // charset/script name — GNU validates it exists.
             let sname = i.symbol_name(i.sym_id(&target).unwrap()).to_string();
-            let known = crate::lisp::builtins::charset::charset_defined(i, &sname)
+            let known = fontsets::known_script(i, *id)
+                || crate::lisp::builtins::charset::charset_defined(i, &sname)
                 || crate::lisp::builtins::misc::coding_known(i, &target).is_some()
                 || matches!(
                     sname.as_str(),
@@ -8120,15 +8916,19 @@ fn f_fontset_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Err(i.error("Can\u{2019}t set a font for partial ASCII range"));
         }
     }
-    Ok(Value::Nil)
+    fontsets::set(i, &a)
 }
 
 /// `new-fontset' — GNU requires a string name in XLFD form whose
 /// registry field matches "fontset-*".
 fn f_new_fontset(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let Value::Str(s) = &a[0] else {
+    if !matches!(&a[0], Value::Str(_)) {
         return Err(i.wrong_type_mut("stringp", &a[0]));
-    };
+    }
+    let name_value = crate::lisp::builtins::strfn::casify(
+        i, &a[0], crate::lisp::builtins::strfn::CaseOp::Down,
+    )?;
+    let Value::Str(s) = &name_value else { unreachable!("downcase of a string") };
     let name = s.borrow().clone();
     // GNU x_check_fontset_name: XLFD names (-*-...-fontset-*) pass on
     // their registry field; non-XLFD names are valid only if they
@@ -8151,20 +8951,24 @@ fn f_new_fontset(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         hit
     };
-    if !is_alias {
-        if !name.contains('-') {
-            return Err(i.error("Fontset name must be in XLFD format"));
-        }
-        // In XLFD the final registry/encoding field is two tokens. For
-        // example, `fontset-default' has registry `fontset' and encoding
-        // `default'. Check the registry token, not the final token.
-        let fields = name.split('-').collect::<Vec<_>>();
-        if fields.len() != 15 || !fields[0].is_empty() || fields[13] != "fontset" {
-            return Err(i.error("Registry field of fontset name must be \"fontset-*\""));
-        }
+    if is_alias {
+        fontsets::initialize_named(i, &name_value, arg(&a, 1))?;
+        return Ok(name_value);
     }
-    fontset_register(i, &name);
-    Ok(a[0].clone())
+    let fields = name.split('-').collect::<Vec<_>>();
+    if fields.len() != 15 || !fields[0].is_empty() {
+        return Err(i.error("Fontset name must be in XLFD format"));
+    }
+    if fields[13] != "fontset" || fields[14].is_empty() {
+        return Err(i.error("Registry field of fontset name must be \"fontset-*\""));
+    }
+    let alias = Value::string(format!("fontset-{}", fields[14]));
+    let aliases = i.q("fontset-alias-alist");
+    let list = Value::cons(Value::cons(name_value.clone(), alias), i.symbol_value(aliases));
+    i.store_internal_value(aliases, list);
+    fontsets::register(i, name_value.clone());
+    fontsets::initialize_named(i, &name_value, arg(&a, 1))?;
+    Ok(name_value)
 }
 
 /// `internal-char-font' — GNU signature is (POSITION &optional CH),
@@ -8241,16 +9045,27 @@ fn f_internal_char_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// attribute besides nil/`unspecified' (GNU checks the face vector's
 /// attr slots).  Unknown faces signal "Invalid face".
 fn f_lisp_face_check_nil(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let _ = face_frame_live(i, &arg(&a, 1))?;
+    let frame_value = arg(&a, 1);
+    face_frame_live(i, &frame_value)?;
     let name = face_name_of(i, &a[0])?;
+    let (frame, t_layer) = face_frame_context(i, &frame_value);
+    let unsp = i.q("unspecified");
+    if let Some(attributes) = frame.and_then(|frame| {
+        frame.borrow().face_attributes.iter()
+            .find(|(face, _)| *face == name)
+            .map(|(_, attributes)| attributes.clone())
+    }) {
+        let items = attributes.list_to_vec().unwrap_or_default();
+        let empty = items.iter().skip(1).step_by(2)
+            .all(|value| matches!(value, Value::Sym(symbol) if *symbol == unsp));
+        return Ok(Value::from_bool(empty));
+    }
     // FRAME=t reads the new-frame defaults layer (GNU LFACE t): a face
     // with no t-defaults yet is empty even when its realized spec is set.
-    let t_layer = matches!(arg(&a, 1), Value::Sym(s) if s == sym::T);
     // `remacs--raw-face' sentinel (internal-make-lisp-face's name-only
     // registration) means "Invalid face"; `unspecified' attr values don't
     // count toward non-empty.
     let raw = i.q("remacs--raw-face");
-    let unsp = i.q("unspecified");
     let (is_raw, plist_empty, found) = {
         let table = if t_layer {
             &i.face_t_table
@@ -8304,21 +9119,60 @@ fn f_lisp_face_attribute_values(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
 /// `internal-merge-in-global-face' — FACE must name a known face and
 /// FRAME must be live; returns nil.
 fn f_internal_merge_in_global_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Finternal_merge_in_global_face:
-    // decode_live_frame(FRAME) runs before the face check — a nil or
-    // dead frame signals frame-live-p even when FACE is invalid.
-    match &a[1] {
-        Value::Frame(f) if !f.borrow().dead => {}
+    let frame = match &a[1] {
+        Value::Frame(frame) if !frame.borrow().dead => frame.clone(),
         other => return Err(i.wrong_type_mut("frame-live-p", other)),
-    }
-    match &a[0] {
-        Value::Sym(s) => {
-            let name = *s;
-            if !face_known(i, &name) {
-                return Err(invalid_face(i, &a[0]));
+    };
+    let Value::Sym(face) = &a[0] else {
+        return Err(invalid_face(i, &a[0]));
+    };
+    let Some(name) = face_resolve(i, face) else {
+        return Err(invalid_face(i, &a[0]));
+    };
+    let Some(defaults) = i
+        .face_t_table
+        .iter()
+        .find(|(face, _)| *face == name)
+        .and_then(|(_, defaults)| defaults.list_to_vec().ok())
+    else {
+        return Ok(Value::Nil);
+    };
+    let is_default = builtin_face_name(i, name) == Some("default");
+    let unspecified = Value::Sym(i.q("unspecified"));
+    let ignore_defface = Value::Sym(i.q(":ignore-defface"));
+    for pair in defaults.chunks_exact(2) {
+        let Some(property) = i.sym_id(&pair[0]) else {
+            continue;
+        };
+        let attribute = i.symbol_name(property);
+        let value = &pair[1];
+        if crate::lisp::builtins::eq_values(value, &unspecified) {
+            continue;
+        }
+        let value = if crate::lisp::builtins::eq_values(value, &ignore_defface) {
+            unspecified.clone()
+        } else {
+            value.clone()
+        };
+        set_frame_face_attr(i, &frame, &name, &attribute, value.clone());
+        if is_default && !i.noninteractive && matches!(value, Value::Str(_)) {
+            let parameter = match attribute.as_str() {
+                ":foreground" => Some("foreground-color"),
+                ":background" => Some("background-color"),
+                _ => None,
+            };
+            if let Some(parameter) = parameter {
+                let key = Value::Sym(i.q(parameter));
+                store_frame_parameter(i, &frame, key, value)?;
             }
         }
-        other => return Err(invalid_face(i, other)),
+    }
+    if is_default && ns_frame::has_native_layout(&frame) {
+        let original_request = frame_parameter_value(i, &frame, "font-parameter");
+        if fonts::apply_configured_default_face_font(i, &frame)? && !original_request.is_nil() {
+            let key = Value::Sym(i.q("font-parameter"));
+            store_frame_parameter(i, &frame, key, original_request)?;
+        }
     }
     Ok(Value::Nil)
 }
@@ -8367,8 +9221,11 @@ fn font_spec_prop(i: &Interp, spec: &Value, prop: &str) -> Option<Value> {
 /// GNU parses the spec's `:name' as XLFD; a plain name fills the
 /// family field, an XLFD name's second field is the family.
 fn font_spec_family(i: &Interp, spec: &Value) -> Option<EmacsText> {
-    if let Some(Value::Str(s)) = font_spec_prop(i, spec, ":family") {
-        return Some(s.borrow().clone());
+    match font_spec_prop(i, spec, ":family") {
+        Some(Value::Str(name)) => return Some(name.borrow().clone()),
+        Some(Value::Sym(symbol)) if symbol != sym::NIL => return Some(i.symbol_name(symbol).into()),
+        Some(_) => return None,
+        None => {}
     }
     if let Some(Value::Str(s)) = font_spec_prop(i, spec, ":name") {
         let name = s.borrow().clone();
@@ -8380,92 +9237,17 @@ fn font_spec_family(i: &Interp, spec: &Value) -> Option<EmacsText> {
     None
 }
 
-/// `font-xlfd-name' — GNU requires a font object (typed `font'
-/// check) and renders the spec as an XLFD wildcard string.
 fn f_font_xlfd_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if font_kind(i, &a[0]).is_none() {
         return Err(i.wrong_type_mut("font", &a[0]));
     }
-    let sym_name = |i: &Interp, v: Option<Value>| -> Option<String> {
-        match v {
-            Some(Value::Sym(id)) => Some(i.symbol_name(id).to_string()),
-            _ => None,
-        }
-    };
-    let family = font_spec_family(i, &a[0]).unwrap_or_else(|| ("*".to_string()).into());
-    let weight =
-        sym_name(i, font_spec_prop(i, &a[0], ":weight")).unwrap_or_else(|| "*".to_string());
-    let slant = sym_name(i, font_spec_prop(i, &a[0], ":slant")).unwrap_or_else(|| "*".to_string());
-    let width = sym_name(i, font_spec_prop(i, &a[0], ":width")).unwrap_or_else(|| "*".to_string());
-    let size = match font_spec_prop(i, &a[0], ":size") {
-        Some(Value::Int(n)) => format!("{}", n * 10),
-        Some(Value::Float(f)) => format!("{}", (*f * 10.0) as i64),
-        _ => "*".to_string(),
-    };
-    Ok(Value::string(format!(
-        "-*-{family}-{weight}-{slant}-{width}-*-*-*-{size}-*-*-*-*-*"
-    )))
-}
-
-/// `font-get' — a font-spec stores its properties as a plist; GNU
-/// returns the property value or nil.  `:family' falls back to the
-/// spec's `:name' (GNU parses it as XLFD).
-fn f_font_get(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if font_kind(i, &a[0]).is_none() {
-        return Err(i.wrong_type_mut("font", &a[0]));
-    }
-    if let Value::Sym(id) = &a[1] {
-        if i.symbol_name(*id) == ":family" {
-            // GNU stores the spec's family as a symbol.
-            if let Some(f) = font_spec_family(i, &a[0]) {
-                let sym = i.intern(&f);
-                return Ok(Value::Sym(sym));
-            }
-            return Ok(Value::Nil);
-        }
-    }
-    if let Some(v) = font_spec_prop_by_key(i, &a[0], &a[1]) {
-        return Ok(v);
-    }
-    Ok(Value::Nil)
-}
-
-fn font_spec_prop_by_key(i: &Interp, spec: &Value, key: &Value) -> Option<Value> {
-    if let Value::Record(r) = spec {
-        let fields = r.borrow();
-        if let Some(Value::Cons(_)) = fields.get(1) {
-            let mut cur = fields[1].clone();
-            while let Value::Cons(c) = cur {
-                let (car, cdr) = (c.borrow().car.clone(), c.borrow().cdr.clone());
-                if let Value::Cons(c2) = cdr {
-                    let _ = i;
-                    if eq_values(&car, key) {
-                        return Some(c2.borrow().car.clone());
-                    }
-                    cur = c2.borrow().cdr.clone();
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    None
-}
-
-/// `font-put' — GNU Ffont_put CHECK_FONTs its first arg (type name
-/// `font'), then returns VALUE.
-fn f_font_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let is_spec = a[0].record_kind() == Some(crate::lisp::value::RecordKind::FontSpec);
-    if !is_spec {
-        return Err(i.wrong_type_mut("font-spec", &a[0]));
-    }
-    Ok(a[2].clone())
+    fonts::font_xlfd_name(i, &a[0], arg(&a, 1).truthy(), arg(&a, 2).truthy())
 }
 
 /// `x-popup-menu' — GNU menu.c x_popup_menu_1: POSITION is decoded
 /// first (see decode_popup_position), then the menu (TITLE PANE...)
 /// is validated — each pane a list whose car is a string and whose
-/// cdr is a list of items.  Returns nil on a tty.
+/// cdr is a list of items.  The interactive frontend displays the menu.
 fn f_x_popup_menu(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if matches!(a[0], Value::Nil) {
         return Ok(Value::Nil); // obsolete precalculate call
@@ -8717,41 +9499,50 @@ pub(crate) fn is_keymap(i: &Interp, v: &Value) -> bool {
     }
 }
 
-/// Resolve DEF to a keymap when it is a keymap cons or a symbol whose
-/// function cell holds one (prefix commands like `Control-X-prefix',
-/// `ESC-prefix', `mode-specific-command-prefix'). Autoload keymaps
-/// (`(autoload FILE ... keymap)') trigger their file load, as in GNU.
-/// Otherwise returns DEF unchanged.
-pub(crate) fn keymap_def(i: &mut Interp, def: Value) -> EvalResult {
-    if let Value::Sym(s) = &def {
-        if let f @ Value::Cons(_) = i.indirect_function_value(&Value::Sym(*s)) {
-            if is_keymap(i, &f) {
-                return Ok(f);
-            }
-            // (autoload "file" ... keymap): load, then recheck.
-            if is_autoload_keymap(i, &f) {
-                let newf = crate::lisp::builtins::evalfn::autoload_do_load(i, f.clone(), false)?;
-                if is_keymap(i, &newf) {
-                    return Ok(newf);
-                }
-            }
-        }
+/// GNU KEYMAPP recognizes a keymap autoload through a symbol or alias.
+/// A bare autoload form is not itself a keymap.
+pub(crate) fn keymap_definition(i: &Interp, object: &Value) -> Option<Value> {
+    if matches!(object, Value::Cons(_)) {
+        return is_keymap(i, object).then(|| object.clone());
     }
-    Ok(def)
+    let id = i.sym_id(object).filter(|&id| id != sym::NIL)?;
+    let mut definition = i.symbol_function(id);
+    if matches!(&definition, Value::Sym(next) if *next != sym::UNBOUND) {
+        definition = i.indirect_function_value(&definition);
+    }
+    (is_keymap(i, &definition) || is_autoload_keymap(i, &definition)).then_some(definition)
 }
 
-/// GNU `get_keymap (m, 0, 0)' — resolves a symbol's function cell to
-/// its keymap, but never loads an autoload (KEYMAPP's check inside
-/// `access_keymap_1' passes autoload=false).
-pub(crate) fn keymap_def_noautoload(i: &Interp, def: &Value) -> Value {
-    if let Value::Sym(s) = def {
-        if let f @ Value::Cons(_) = i.symbol_function(*s) {
-            if is_keymap(i, &f) {
-                return f;
-            }
+/// Resolve symbolic keymaps, following any new alias installed by an autoload.
+/// Existing lookup callers also use this on ordinary command definitions.
+pub(crate) fn keymap_def(i: &mut Interp, object: Value) -> EvalResult {
+    let mut loaded = Vec::new();
+    while let Some(definition) = keymap_definition(i, &object) {
+        if is_keymap(i, &definition) {
+            return Ok(definition);
         }
+        if loaded.iter().any(|old| crate::lisp::builtins::eq_values(old, &definition)) {
+            break;
+        }
+        loaded.push(definition.clone());
+        crate::lisp::builtins::evalfn::autoload_do_load(i, definition, false)?;
     }
-    def.clone()
+    Ok(object)
+}
+
+pub(crate) fn keymap_def_noautoload(i: &Interp, object: &Value) -> Value {
+    keymap_definition(i, object)
+        .filter(|value| is_keymap(i, value))
+        .unwrap_or_else(|| object.clone())
+}
+
+pub(crate) fn require_keymap(i: &mut Interp, object: &Value) -> EvalResult {
+    let map = keymap_def(i, object.clone())?;
+    if is_keymap(i, &map) {
+        Ok(map)
+    } else {
+        Err(i.wrong_type_mut("keymapp", object))
+    }
 }
 
 /// Push MAP onto `keymap--builtin-maps' so the prelude's keymap-order
@@ -8804,16 +9595,7 @@ fn f_make_sparse_keymap(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(km)
 }
 fn f_keymapp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: a cons keymap, or a symbol whose function cell is a keymap
-    // or an (autoload ... keymap) form (checked without loading).
-    let ok = match &a[0] {
-        Value::Sym(s) => match i.symbol_function(*s) {
-            f @ Value::Cons(_) => is_keymap(i, &f) || is_autoload_keymap(i, &f),
-            _ => false,
-        },
-        _ => is_keymap(i, &a[0]),
-    };
-    Ok(Value::from_bool(ok))
+    Ok(Value::from_bool(keymap_definition(i, &a[0]).is_some()))
 }
 
 /// `(autoload FILE DOC INTERACTIVE keymap)' form check (no load).
@@ -8825,11 +9607,10 @@ pub(crate) fn is_autoload_keymap(i: &Interp, v: &Value) -> bool {
         ) {
             return false;
         }
-        v.list_to_vec()
-            .ok()
-            .and_then(|l| l.get(4).cloned())
-            .map(|t| i.sym_is(&t, i.q_soft("keymap").unwrap_or(u32::MAX)))
-            .unwrap_or(false)
+        matches!(
+            crate::lisp::builtins::listfn::nthcdr_of(v, 4),
+            Value::Cons(tail) if i.sym_is(&tail.borrow().car, i.q_soft("keymap").unwrap_or(u32::MAX))
+        )
     } else {
         false
     }
@@ -9191,99 +9972,63 @@ pub(crate) fn keymap_all_bindings(i: &Interp, km: &Value) -> Vec<(Value, Value)>
     out
 }
 
-/// Split a keymap's cdr into its own elements and the parent tail
-/// (the first spine cons that is itself a keymap, or nil).
-pub(crate) fn keymap_parts(i: &Interp, km: &Value) -> (Vec<Value>, Value) {
-    let mut elems = Vec::new();
-    let mut tail = Value::Nil;
-    if let Value::Cons(c) = km {
-        let mut cur = c.borrow().cdr.clone();
-        loop {
-            match cur.clone() {
-                Value::Cons(cc) => {
-                    if is_keymap(i, &cur) {
-                        tail = cur;
-                        break;
-                    }
-                    let (car, next) = {
-                        let b = cc.borrow();
-                        (b.car.clone(), b.cdr.clone())
-                    };
-                    elems.push(car);
-                    cur = next;
-                }
-                t => {
-                    tail = t;
-                    break;
-                }
-            }
+/// Find the cons whose cdr holds the parent. Embedded maps are elements
+/// of the binding list and do not end this walk.
+fn keymap_parent_slot(
+    i: &mut Interp,
+    map: &Value,
+) -> Result<crate::lisp::value::ConsRef, Flow> {
+    let Value::Cons(head) = map else {
+        return Err(i.wrong_type_mut("keymapp", map));
+    };
+    let mut cell = head.clone();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let tail = cell.borrow().cdr.clone();
+        let Value::Cons(next) = &tail else {
+            return Ok(cell);
+        };
+        if is_keymap(i, &tail) {
+            return Ok(cell);
         }
+        if !seen.insert(Rc::as_ptr(next)) {
+            return Err(i.error("Cyclic keymap inheritance"));
+        }
+        cell = next.clone();
     }
-    (elems, tail)
 }
 
 fn f_keymap_parent(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fkeymap_parent: get_keymap signals
-    // `keymapp' on non-keymaps (including nil).
-    if !is_keymap(i, &a[0]) {
-        return Err(i.wrong_type_mut("keymapp", &a[0]));
-    }
-    // GNU's `keymap-parent' reports only the improper spine tail (the
-    // slot `set-keymap-parent' writes); bare keymap ELEMENTS embedded
-    // in the alist are searched by lookup but are not the parent.  A
-    // symbol tail resolves to its keymap function cell.
-    let mut cur = match &a[0] {
-        Value::Cons(c) => c.borrow().cdr.clone(),
-        _ => return Ok(Value::Nil),
-    };
-    loop {
-        cur = match cur.clone() {
-            Value::Cons(c) => {
-                if is_keymap(i, &cur) {
-                    return Ok(cur);
-                }
-                c.borrow().cdr.clone()
-            }
-            tail => {
-                let r = keymap_def_noautoload(i, &tail);
-                return Ok(if is_keymap(i, &r) { r } else { Value::Nil });
-            }
-        };
-    }
+    let map = require_keymap(i, &a[0])?;
+    let tail = keymap_parent_slot(i, &map)?.borrow().cdr.clone();
+    let parent = keymap_def(i, tail)?;
+    Ok(if is_keymap(i, &parent) { parent } else { Value::Nil })
 }
 
 fn f_set_keymap_parent(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if !is_keymap(i, &a[0]) {
-        return Err(i.wrong_type_mut("keymapp", &a[0]));
-    }
-    let parent = a[1].clone();
+    let map = require_keymap(i, &a[0])?;
+    let parent = keymap_def_noautoload(i, &a[1]);
     if !parent.is_nil() && !is_keymap(i, &parent) {
-        return Err(i.wrong_type_mut("keymapp", &parent));
+        return Err(i.wrong_type_mut("keymapp", &a[1]));
     }
-    // Reject inheritance cycles before touching the child's spine.
-    // Embedded keymap elements are bindings, not parent links.
+    // GNU checks the new ancestry without loading a deferred parent.
     let mut ancestor = parent.clone();
     let mut seen = std::collections::HashSet::new();
     while let Value::Cons(cell) = &ancestor {
-        if crate::lisp::builtins::eq_values(&ancestor, &a[0])
-            || !seen.insert(Rc::as_ptr(cell) as usize)
+        if crate::lisp::builtins::eq_values(&ancestor, &map)
+            || !seen.insert(Rc::as_ptr(cell))
         {
             return Err(i.error("Cyclic keymap inheritance"));
         }
-        ancestor = f_keymap_parent(i, vec![ancestor].into())?;
+        let tail = keymap_parent_slot(i, &ancestor)?.borrow().cdr.clone();
+        ancestor = match keymap_definition(i, &tail) {
+            Some(map) if is_keymap(i, &map) => map,
+            Some(_) => return Err(i.wrong_type_mut("keymapp", &tail)),
+            None => Value::Nil,
+        };
     }
-    if let Value::Cons(c) = &a[0] {
-        // GNU stores the parent as the improper tail of the cdr:
-        // (keymap E1 ... En . PARENT). Own elements are preserved
-        // verbatim; only the tail is replaced.
-        let (elems, _old_tail) = keymap_parts(i, &a[0]);
-        let mut tail = parent.clone();
-        for el in elems.iter().rev() {
-            tail = Value::cons(el.clone(), tail);
-        }
-        c.borrow_mut().cdr = tail;
-    }
-    Ok(a[1].clone())
+    keymap_parent_slot(i, &map)?.borrow_mut().cdr = parent.clone();
+    Ok(parent)
 }
 
 /// One element of a key sequence.  GNU converts "Lucid-style" event
@@ -9316,48 +10061,6 @@ pub(crate) fn key_seq_elt(i: &mut Interp, x: &Value) -> Result<Option<i128>, Flo
         }
         _ => Ok(None),
     }
-}
-
-/// Return the current definition for a key emitted by `map-keymap'.  The
-/// iterator snapshots key order, but definitions must be read from the live
-/// keymap because an earlier callback can update a later binding.
-pub(crate) fn keymap_binding_for_map(
-    i: &mut Interp,
-    km: &Value,
-    key: &Value,
-    own_only: bool,
-) -> Result<Option<Value>, Flow> {
-    // String keys in menu maps are labels rather than key sequences.  They
-    // are still emitted by `map-keymap', so resolve their current definition
-    // from the live binding traversal instead of asking `key_seq_elt' for an
-    // event code.
-    if matches!(key, Value::Str(_)) {
-        let bindings = if own_only {
-            keymap_own_bindings(i, km)
-        } else {
-            keymap_all_bindings(i, km)
-        };
-        return Ok(bindings
-            .into_iter()
-            .find(|(candidate, _)| {
-                crate::lisp::builtins::eq_values_with_interp(i, candidate, key)
-            })
-            .map(|(_, definition)| definition));
-    }
-    let range_start = match key {
-        Value::Cons(cell) => {
-            let binding = cell.borrow();
-            match (&binding.car, &binding.cdr) {
-                (Value::Int(from), Value::Int(_)) => Some(*from),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    let Some(key) = range_start.or(key_seq_elt(i, key)?) else {
-        return Ok(None);
-    };
-    access_keymap(i, km, key, true, own_only)
 }
 
 fn reordered_event_code(i: &mut Interp, symbol: SymId) -> Result<i128, Flow> {
@@ -9848,10 +10551,7 @@ fn lookup_in_keymap_noinherit(
 
 fn f_define_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU resolves symbol map args via the function cell.
-    let map = keymap_def(i, a[0].clone())?;
-    if !is_keymap(i, &map) {
-        return Err(i.wrong_type_mut("keymapp", &a[0]));
-    }
+    let map = require_keymap(i, &a[0])?;
     // GNU checks KEY after resolving KEYMAP, before interpreting events
     // or changing any binding.  General sequences are not sufficient.
     if !matches!(a[1], Value::Str(_) | Value::Vec(_)) {
@@ -10254,13 +10954,7 @@ fn f_lookup_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // cell (and autoload), then must be keymaps.
     let map = match &a[0] {
         Value::Cons(_) | Value::Nil => a[0].clone(),
-        _ => {
-            let m = keymap_def(i, a[0].clone())?;
-            if !is_keymap(i, &m) {
-                return Err(i.wrong_type_mut("keymapp", &a[0]));
-            }
-            m
-        }
+        _ => require_keymap(i, &a[0])?,
     };
     // GNU CHECK_VECTOR_OR_STRING: a non-array KEY (nil, numbers, ...)
     // signals wrong-type-argument rather than returning the keymap.
@@ -10477,7 +11171,7 @@ fn f_local_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 fn f_global_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let keys = key_seq(i, &a[0])?;
     let t_ok = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let gmap = i.symbol_value(i.q_soft("global-map").unwrap_or(0));
+    let gmap = i.current_global_map.clone();
     if is_keymap(i, &gmap) {
         let mut km = gmap;
         for (n, &k) in keys.iter().enumerate() {
@@ -10507,30 +11201,28 @@ fn f_current_local_map(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_current_global_map(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Ok(i.symbol_value(i.q_soft("global-map").unwrap_or(0)))
+    Ok(i.current_global_map.clone())
 }
 
 fn f_use_local_map(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let map = if a[0].is_nil() {
+        Value::Nil
+    } else {
+        require_keymap(i, &a[0])?
+    };
     let b = cur(i);
     let mut bb = b.borrow_mut();
     let km_sym = i.q_soft("local-keymap").unwrap_or(u32::MAX);
-    if a[0].is_nil() {
+    if map.is_nil() {
         bb.locals.shift_remove(&km_sym);
     } else {
-        if !is_keymap(i, &a[0]) {
-            return Err(i.wrong_type_mut("keymapp", &a[0]));
-        }
-        bb.locals.insert(km_sym, a[0].clone());
+        bb.locals.insert(km_sym, map);
     }
     Ok(Value::Nil)
 }
 
 fn f_use_global_map(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if !is_keymap(i, &a[0]) {
-        return Err(i.wrong_type_mut("keymapp", &a[0]));
-    }
-    let gm = i.q("global-map");
-    i.obarray.symbol_mut(gm).value = a[0].clone();
+    i.current_global_map = require_keymap(i, &a[0])?;
     Ok(Value::Nil)
 }
 
@@ -12271,16 +12963,20 @@ fn pop_keyboard_event(i: &mut Interp) -> Option<Value> {
 }
 
 fn pop_frontend_keyboard_event(i: &mut Interp) -> Option<Value> {
+    use crate::frontend::InputEvent;
     let index = i
         .pending_frontend_input
         .iter()
-        .position(|input| matches!(input, crate::frontend::InputEvent::Key(_)))?;
-    let crate::frontend::InputEvent::Key(code) = i.pending_frontend_input.remove(index)? else {
-        return None;
+        .position(|input| matches!(input, InputEvent::Key(_) | InputEvent::NativeToolBarCommand { .. }))?;
+    let event = match i.pending_frontend_input.remove(index)? {
+        InputEvent::Key(code) => keyboard_event_value(i, code),
+        InputEvent::NativeToolBarCommand { command, modifiers } => {
+            crate::frontend::queue_tool_bar_event(i, &command, modifiers, true)?
+        }
+        _ => return None,
     };
     let device = i.q("last-event-device");
     i.store_internal_value(device, Value::Nil);
-    let event = keyboard_event_value(i, code);
     Some(record_keyboard_event(i, event))
 }
 
@@ -12631,7 +13327,17 @@ pub(crate) fn f_read_key_sequence_vector(i: &mut Interp, a: crate::lisp::Argv) -
 }
 
 fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) -> EvalResult {
-    let prompt = keyboard_prompt(i, &arg(&a, 0));
+    use crate::frontend::{KeyTranslation, key_event_lisp_value, translate_command_sequence};
+
+    let prompt = arg(&a, 0);
+    let prompt_text = match &prompt {
+        Value::Nil => String::new(),
+        Value::Str(text) => text.borrow().to_unicode_lossy(),
+        _ => return Err(i.wrong_type_mut("stringp", &prompt)),
+    };
+    if !i.noninteractive && !prompt.is_nil() {
+        i.message(&prompt_text);
+    }
     let deadline = EventDeadline {
         numeric: false,
         end: None,
@@ -12646,12 +13352,22 @@ fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) 
     };
     i.command_raw_key_events.clear();
     let mut events = Vec::new();
+    let mut raw_events = Vec::new();
     loop {
-        events.push(read_keyboard_event(
-            i,
-            &(prompt).to_unicode_lossy(),
-            deadline,
-        )?);
+        let event = read_keyboard_event(i, &prompt_text, deadline)?;
+        raw_events.push(event.clone());
+        events.push(event);
+        if events.iter().all(|event| matches!(event, Value::Int(_) | Value::Sym(_))) {
+            let codes = key_seq(i, &Value::vector(events.clone()))?;
+            let translation = translate_command_sequence(i, &codes, &prompt)?;
+            let pending = matches!(&translation, KeyTranslation::Prefix(_));
+            if let KeyTranslation::Sequence(keys) | KeyTranslation::Prefix(keys) = translation {
+                events = keys.into_iter().map(|key| key_event_lisp_value(i, key)).collect();
+            }
+            if pending || events.is_empty() {
+                continue;
+            }
+        }
         let keys = Value::vector(events.clone());
         let binding = f_key_binding(i, vec![keys, Value::t(), Value::t()].into())?;
         let binding = keymap_def(i, binding)?;
@@ -12661,28 +13377,8 @@ fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) 
     }
     i.command_key_events.extend(events.iter().cloned());
     i.command_key_start = command_key_start;
-    i.command_raw_key_events = events.clone();
-    if vector
-        || events.iter().any(|event| {
-            !event.fixnump() || event.int().is_none_or(|code| code & ((1 << 27) - 1) >= 128)
-        })
-    {
-        return Ok(Value::vector(events));
-    }
-    // alloc.c make_event_array packs ASCII plus Meta into a unibyte string.
-    let text: String = events
-        .iter()
-        .map(|event| {
-            let code = event.int().unwrap();
-            let byte = code as u8 | if code & CHAR_META != 0 { 0x80 } else { 0 };
-            char::from(byte)
-        })
-        .collect();
-    let result = Value::string(text);
-    if let Value::Str(string) = &result {
-        i.mark_unibyte(string);
-    }
-    Ok(result)
+    i.command_raw_key_events = raw_events;
+    Ok(command_keys_array(i, &events, vector))
 }
 fn command_keys_array(i: &mut Interp, events: &[Value], force_vector: bool) -> Value {
     if force_vector
@@ -13020,13 +13716,17 @@ fn f_yank_pop(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (setq this-command 'yank)
     let tc = i.q("this-command");
     i.set_symbol(tc, Value::Sym(yk))?;
-    // (unless arg (setq arg 1))
-    let arg_v = if a.is_empty() {
-        Value::Int(1)
-    } else {
-        a[0].clone()
+    let arg_v = match arg(&a, 0) {
+        Value::Nil => Value::Int(1),
+        value => value,
     };
     // (let ((inhibit-read-only t) (before (< (point) (mark t)))) ...)
+    let point = Value::Sym(i.q("point"));
+    let mark = Value::Sym(i.q("mark"));
+    let position = i.apply(&point, vec![])?;
+    let marked = i.apply(&mark, vec![Value::t()])?;
+    let less = Value::Sym(i.q("<"));
+    let before = i.apply(&less, vec![position, marked])?.truthy();
     let iro = i.q("inhibit-read-only");
     let mark_depth = i.specbind_depth();
     if let Err(error) = i.specbind(iro, Value::t()) {
@@ -13034,18 +13734,6 @@ fn f_yank_pop(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return Err(error);
     }
     let result = (|| -> EvalResult {
-        let b = cur(i);
-        let (m, p) = {
-            let bb = b.borrow();
-            (bb.mark_position(), bb.point())
-        };
-        // GNU: `(< (point) (mark t))' with an unset mark signals
-        // wrong-type-argument number-or-marker-p nil.
-        let m = match m {
-            Some(m) => m,
-            None => return Err(i.wrong_type_mut("number-or-marker-p", &Value::Nil)),
-        };
-        let before = p < m;
         // (funcall (or yank-undo-function 'delete-region) ...)
         let yuf = i.q("yank-undo-function");
         let fn_v = match i.symbol_value(yuf) {
@@ -13055,15 +13743,20 @@ fn f_yank_pop(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
             v => v,
         };
-        let (s, e) = if before { (p, m) } else { (m, p) };
-        i.apply(&fn_v, vec![Value::Int(s as i128), Value::Int(e as i128)])?;
-        // (setq yank-undo-function nil)
+        let bounds = if before {
+            vec![i.apply(&point, vec![])?, i.apply(&mark, vec![Value::t()])?]
+        } else {
+            vec![i.apply(&mark, vec![Value::t()])?, i.apply(&point, vec![])?]
+        };
+        i.apply(&fn_v, bounds)?;
         i.set_symbol(yuf, Value::Nil)?;
-        // (set-marker (mark-marker) (point) (current-buffer))
-        {
-            let pt = b.borrow().point();
-            b.borrow_mut().set_mark(pt);
-        }
+        let mark_marker = Value::Sym(i.q("mark-marker"));
+        let set_marker = Value::Sym(i.q("set-marker"));
+        let current_buffer = Value::Sym(i.q("current-buffer"));
+        let marker = i.apply(&mark_marker, vec![])?;
+        let position = i.apply(&point, vec![])?;
+        let buffer = i.apply(&current_buffer, vec![])?;
+        i.apply(&set_marker, vec![marker, position, buffer])?;
         // (insert-for-yank (current-kill arg))
         let ck = i.q("current-kill");
         let killed = i.apply(&Value::Sym(ck), vec![arg_v])?;
@@ -13071,17 +13764,18 @@ fn f_yank_pop(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         i.apply(&Value::Sym(ify), vec![killed])?;
         // (set-window-start (selected-window) yank-window-start t)
         let yws = i.q("yank-window-start");
-        let ws = i.symbol_value(yws);
         let sws = i.q("set-window-start");
         let sw = i.q("selected-window");
         let window = i.apply(&Value::Sym(sw), vec![])?;
+        let ws = i.symbol_value(yws);
         i.apply(&Value::Sym(sws), vec![window, ws, Value::t()])?;
-        // (goto-char (prog1 (mark t) (set-marker (mark-marker) (point))))
         if before {
-            let np = b.borrow().point();
-            b.borrow_mut().set_point(np);
-            let mp = b.borrow().mark_position().unwrap_or(np);
-            b.borrow_mut().set_point(mp);
+            let new_point = i.apply(&mark, vec![Value::t()])?;
+            let marker = i.apply(&mark_marker, vec![])?;
+            let new_mark = i.apply(&point, vec![])?;
+            i.apply(&set_marker, vec![marker, new_mark])?;
+            let goto = Value::Sym(i.q("goto-char"));
+            i.apply(&goto, vec![new_point])?;
         }
         Ok(Value::Nil)
     })();
@@ -13321,7 +14015,10 @@ fn expand_file_name_raw_opt<T: TextSource + ?Sized>(i: &Interp, name: &T) -> Opt
     })
 }
 
-fn expand_file_name_opt<T: TextSource + ?Sized>(i: &Interp, name: &T) -> Option<EmacsText> {
+pub(crate) fn expand_file_name_opt<T: TextSource + ?Sized>(
+    i: &Interp,
+    name: &T,
+) -> Option<EmacsText> {
     expand_file_name_raw_opt(i, name).map(|text| normalize_path(&text))
 }
 
@@ -14475,16 +15172,6 @@ fn f_file_relative_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 
-/// `expand-file-name' on an already-decoerced string, honoring the
-/// "" → drop-separator rule the subr applies ("" "" is "", not "./").
-fn expand_string_arg<T: TextSource + ?Sized>(i: &mut Interp, text: &T) -> Result<EmacsText, Flow> {
-    text.with_text(|text| match expand_file_name_opt(i, text) {
-        Some(expanded) if text.starts_with('~') || text.starts_with('/') => Ok(expanded),
-        _ if text.is_empty() => Ok(default_directory(i).trim_end_matches('/').to_string()),
-        _ => Ok(normalize_path(&directory_join(&default_directory(i), text))),
-    })
-}
-
 /// `(file-name-as-directory S)': append '/' unless S already ends in
 /// one; empty S is "./".
 fn file_name_as_directory_str<T: TextSource + ?Sized>(text: &T) -> EmacsText {
@@ -14500,6 +15187,7 @@ fn file_name_as_directory_str<T: TextSource + ?Sized>(text: &T) -> EmacsText {
     })
 }
 
+#[cfg(test)]
 fn file_name_directory_str<T: TextSource + ?Sized>(text: &T) -> Option<EmacsText> {
     text.with_text(|text| {
         text.rfind('/')
@@ -14526,6 +15214,12 @@ fn string_prefix_p(
         ],
     )?;
     Ok(result.truthy())
+}
+
+pub(crate) fn abbreviate_visited_name(i: &mut Interp, name: &EmacsStr) -> Result<EmacsText, Flow> {
+    let function = Value::Sym(i.q("abbreviate-file-name"));
+    let result = i.apply(&function, vec![Value::string(name)])?;
+    want_str(i, &result)
 }
 
 fn f_abbreviate_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -14569,16 +15263,21 @@ fn f_abbreviate_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Ok(Value::string(out));
         }
     }
-    let home = lisp_getenv(i, "HOME")
+    let mut home = lisp_getenv(i, "HOME")
         .or_else(|| std::env::var_os("HOME").map(|v| EmacsText::from_os_str(&v)))
         .unwrap_or_default();
-    if !home.is_empty() && name.starts_with(&home) {
-        let mut result = EmacsText::from("~");
-        result.push_str(&name[home.len()..]);
-        Ok(Value::string(result))
-    } else {
-        Ok(Value::string(name))
+    while home.ends_with('/') {
+        home.truncate(home.len() - 1);
     }
+    if !home.is_empty() && name.starts_with(&home) {
+        let suffix = &name[home.len()..];
+        if suffix.is_empty() || suffix.starts_with('/') {
+            let mut result = EmacsText::from("~");
+            result.push_str(suffix);
+            return Ok(Value::string(result));
+        }
+    }
+    Ok(Value::string(name))
 }
 /// GNU env-var substitution in filenames: `$VAR' and `${VAR}' expand to the
 /// variable's value, `$$' becomes `$', and unset variables stay literal.
@@ -14981,20 +15680,7 @@ fn f_file_name_all_completions(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     ))
 }
 
-/// Signal the GNU-matching error for a failed mkdir: EEXIST maps to
-/// strerror(3) text for an io::Error — GNU reports errno strings
-/// like "No such file or directory" without Rust's "(os error N)"
-/// suffix.
-pub(crate) fn file_error_string(e: &std::io::Error) -> String {
-    if let Some(code) = e.raw_os_error() {
-        unsafe {
-            return std::ffi::CStr::from_ptr(libc::strerror(code))
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
-    e.to_string()
-}
+pub(crate) use crate::lifecycle::os_error_message as file_error_string;
 
 /// GNU fileio.c `report_file_errno': signals
 ///   (file-missing|permission-denied|file-error STRING strerror . NAMES)
@@ -17022,7 +17708,7 @@ fn find_file_wildcards_p(i: &Interp, filename: &EmacsStr, a: &[Value]) -> bool {
         .q_soft("find-file-wildcards")
         .map(|id| i.symbol_value(id).truthy())
         .unwrap_or(true);
-    ffw && filename.chars().any(|c| (c == '*' || c == '?' || c == '['))
+    ffw && filename.chars().any(|c| c == '*' || c == '?' || c == '[')
 }
 
 fn f_find_file_noselect(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -17120,26 +17806,21 @@ fn f_find_file_noselect(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // `query-about-changed-file' nil → message only; otherwise GNU
     // calls `yes-or-no-p', which in batch reads EOF off /dev/null.
     let truename = crate::buffer::file_truename(&path);
-    let mut existing: Option<std::rc::Rc<std::cell::RefCell<crate::buffer::Buffer>>> = None;
-    for id in i.buffers.list() {
-        if let Some(b) = i.buffers.get(id) {
-            let bb = b.borrow();
-            if bb.file_name.as_deref() == Some(path.as_str())
-                || bb.file_name.as_deref() == Some(truename.as_str())
-            {
-                existing = Some(b.clone());
-                break;
-            }
-            let bft = i.q_soft("buffer-file-truename").unwrap_or(u32::MAX);
-            if let Some(Value::Str(tn)) = bb.locals.get(&bft) {
-                if *tn.borrow() == truename {
-                    existing = Some(b.clone());
-                    break;
-                }
-            }
-        }
+    let get_file_buffer = Value::Sym(i.q("get-file-buffer"));
+    let mut existing = i.apply(&get_file_buffer, vec![Value::string(&path)])?;
+    let visit_truename = i.q("find-file-visit-truename");
+    let reuse_alias = i
+        .q_soft("find-file-existing-other-name")
+        .is_none_or(|option| i.symbol_value(option).truthy());
+    if !matches!(existing, Value::Buffer(_)) && (reuse_alias || i.symbol_value(visit_truename).truthy()) {
+        let (still_visits_file, _) = i.read_from_string(
+            "(lambda (buffer) (let ((file (buffer-file-name buffer))) (and file (file-exists-p file))))",
+            0,
+        )?;
+        let visiting = Value::Sym(i.q("find-buffer-visiting"));
+        existing = i.apply(&visiting, vec![Value::string(&path), still_visits_file])?;
     }
-    if let Some(b) = existing {
+    if let Value::Buffer(b) = existing {
         if !arg(&a, 1).truthy() {
             let bv = Value::Buffer(b.clone());
             let fresh =
@@ -17277,14 +17958,34 @@ fn f_find_file_noselect(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let nm = i.q("normal-mode");
     let rh = i.q("run-hooks");
     let ffh = i.q("find-file-hook");
-    let r1 = if raw {
-        Ok(Value::Nil)
-    } else {
-        i.apply(&Value::Sym(nm), vec![Value::t()])
-    };
-    let r2 = r1.and_then(|_| i.apply(&Value::Sym(rh), vec![Value::Sym(ffh)]));
+    let result = (|| {
+        let visited = cur(i).borrow().file_name.clone();
+        if let Some(visited) = visited {
+            let truename = if visited == path {
+                truename
+            } else {
+                crate::buffer::file_truename(&visited)
+            };
+            let abbreviated = abbreviate_visited_name(i, &truename)?;
+            let bft = i.q("buffer-file-truename");
+            i.set_symbol(bft, Value::string(&abbreviated))?;
+            if i.symbol_value(visit_truename).truthy() {
+                let filename = expand_file_name_str(i, &abbreviated);
+                let bfn = i.q("buffer-file-name");
+                i.set_symbol(bfn, Value::string(&filename))?;
+                if let Some(end) = filename.rfind('/') {
+                    let default_directory = i.q("default-directory");
+                    i.set_symbol(default_directory, Value::string(&filename[..=end]))?;
+                }
+            }
+        }
+        if !raw {
+            i.apply(&Value::Sym(nm), vec![Value::t()])?;
+        }
+        i.apply(&Value::Sym(rh), vec![Value::Sym(ffh)])
+    })();
     i.set_current_buffer(prev_buf);
-    r2?;
+    result?;
     Ok(i.buffer_value(bid).unwrap_or(Value::Nil))
 }
 
@@ -17722,6 +18423,7 @@ fn f_unhandled_dir(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// message — `(error ...)' does not translate to curly quotes.
 fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let modes = want_str(i, &a[0])?;
+    let directory = a.get(2).is_some_and(Value::truthy);
     // GNU `(or from 0)': FROM is never type-checked — an empty MODES
     // returns it verbatim; a bad type only errors when a clause's
     // logand/logior touches it.
@@ -17739,7 +18441,7 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
     }
     // file-modes-char-to-right; FROM is the running num-rights.
-    fn right_bits(c: u8, from: i128) -> i128 {
+    fn right_bits(c: u8, from: i128, directory: bool) -> i128 {
         match c {
             b'r' => 0o444,
             b'w' => 0o222,
@@ -17747,19 +18449,19 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             b's' => 0o6000,
             b't' => 0o1000,
             b'X' => {
-                if from & 0o111 == 0 {
-                    0
-                } else {
+                if directory || from & 0o111 != 0 {
                     0o111
+                } else {
+                    0
                 }
             }
-            // GNU's literal (FIXME-tagged) expressions — port as written.
+            // Copy access bits from the requested class.
             b'u' => {
-                let ur = from & 0o4700;
+                let ur = from & 0o0700;
                 ur + ur / 0o10 + ur / 0o100
             }
             b'g' => {
-                let gr = from & 0o2070;
+                let gr = from & 0o0070;
                 gr + gr / 0o10 + gr * 0o10
             }
             b'o' => {
@@ -17772,7 +18474,7 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // file-modes-rights-to-number on a span of `([+=-][rwxXstugo]*)+'.
     // num_rights stays i128: GNU `lognot' is infinite-precision, so a
     // bignum FROM must survive `& !who_mask' intact.
-    fn rights_to_number(rights: &[u8], who_mask: i64, from: i128) -> i128 {
+    fn rights_to_number(rights: &[u8], who_mask: i64, from: i128, directory: bool) -> i128 {
         let mut num_rights = from;
         let mut p = 0usize;
         while p < rights.len() && matches!(rights[p], b'+' | b'-' | b'=') {
@@ -17785,7 +18487,7 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                     b'r' | b'w' | b'x' | b'X' | b's' | b't' | b'u' | b'g' | b'o'
                 )
             {
-                num_right |= right_bits(rights[p], num_rights);
+                num_right |= right_bits(rights[p], num_rights, directory);
                 p += 1;
             }
             num_right &= who_mask as i128;
@@ -17801,6 +18503,9 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // "^\\([ugoa]*\\)\\([+=-][rwxXstugo]*\\)+\\(,\\|\\)": optional who,
     // then one or more op-groups, ending at ',' or end of string.
     let b = modes.to_external_bytes();
+    if b.ends_with(b",") {
+        return Err(i.error("Parse error in modes near `,'"));
+    }
     let end = b.len();
     let mut cstart = 0usize;
     while cstart < end {
@@ -17840,12 +18545,12 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             who = 0o7000 | default_file_modes();
         }
         num_modes = match &num_modes {
-            Value::Int(n) => Value::Int(rights_to_number(&b[ops_start..p], who, *n)),
+            Value::Int(n) => Value::Int(rights_to_number(&b[ops_start..p], who, *n, directory)),
             // GNU `(or from 0)' never checks FROM: the first logand inside
             // file-modes-rights-to-number signals integerp on it.
             other => return Err(i.wrong_type_mut("integerp", other)),
         };
-        cstart = p + 1; // skip ',' — a trailing comma ends the loop
+        cstart = p + 1; // Skip the comma between clauses.
     }
     Ok(num_modes)
 }
@@ -18023,22 +18728,20 @@ pub(crate) fn dif_resolve_program<P: TextSource + ?Sized, D: TextSource + ?Sized
     })
 }
 
-/// A private, uniquely-created capture file. Duplicated descriptors share
-/// its offset, preserving the child's stdout/stderr write order. Keep the
-/// file open for reading and remove it on every success/error exit.
-struct SyncOutputCapture {
+/// A private, uniquely-created file for encoded call-process-region input.
+struct SyncProcessFile {
     file: Option<std::fs::File>,
     path: std::path::PathBuf,
 }
 
-impl Drop for SyncOutputCapture {
+impl Drop for SyncProcessFile {
     fn drop(&mut self) {
         self.file.take();
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
-impl SyncOutputCapture {
+impl SyncProcessFile {
     fn new() -> std::io::Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -18068,21 +18771,32 @@ impl SyncOutputCapture {
         }
     }
 
-    fn read(&mut self) -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
+    fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
         let file = self.file.as_mut().unwrap();
+        file.write_all(bytes)?;
         file.seek(SeekFrom::Start(0))?;
-        let mut output = Vec::new();
-        file.read_to_end(&mut output)?;
-        Ok(output)
+        Ok(())
     }
+}
+
+fn open_process_output_file(
+    i: &mut Interp,
+    path: &EmacsStr,
+    operation: &str,
+) -> Result<std::fs::File, Flow> {
+    let path = expand_file_name_str(i, path);
+    std::fs::File::create(native_path(i, &path)?).map_err(|error| {
+        report_file_errno(i, operation, vec![Value::string(path)], &error)
+    })
 }
 
 fn sync_process_destination(
     i: &mut Interp,
     command: &mut std::process::Command,
     destination: &Value,
-) -> Result<(Value, Option<SyncOutputCapture>), Flow> {
+) -> Result<(Value, Option<std::io::PipeReader>), Flow> {
     let file_keyword = i.q(":file");
     let (real_destination, stderr) = match destination {
         Value::Cons(cell) if !matches!(&cell.borrow().car, Value::Sym(s) if *s == file_keyword) => {
@@ -18097,96 +18811,78 @@ fn sync_process_destination(
         }
         other => (other.clone(), Value::t()),
     };
-    command.stdout(std::process::Stdio::piped());
-    match stderr {
-        Value::Nil => {
-            command.stderr(std::process::Stdio::null());
-            Ok((real_destination, None))
-        }
-        Value::Str(path) => {
-            let path = expand_file_name_str(i, &path.borrow());
-            let file = std::fs::File::create(native_path(i, &path)?).map_err(|error| {
-                report_file_errno(
-                    i,
-                    "Opening process output file",
-                    vec![Value::string(&path)],
-                    &error,
-                )
-            })?;
-            command.stderr(std::process::Stdio::from(file));
-            Ok((real_destination, None))
-        }
-        _ => {
-            let capture = SyncOutputCapture::new().map_err(|error| {
-                i.error(format!("Cannot create process output capture: {error}"))
-            })?;
-            let file = capture.file.as_ref().unwrap();
-            let stdout = file
-                .try_clone()
-                .map_err(|error| i.error(error.to_string()))?;
-            let stderr = file
-                .try_clone()
-                .map_err(|error| i.error(error.to_string()))?;
-            command.stdout(std::process::Stdio::from(stdout));
-            command.stderr(std::process::Stdio::from(stderr));
-            Ok((real_destination, Some(capture)))
-        }
-    }
-}
-
-fn sync_process_output(
-    i: &mut Interp,
-    output: &[u8],
-    capture: &mut Option<SyncOutputCapture>,
-) -> Result<String, Flow> {
-    let bytes = match capture {
-        Some(capture) => capture.read().map_err(|error| i.error(error.to_string()))?,
-        None => output.to_vec(),
-    };
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn deliver_sync_output(i: &mut Interp, destination: &Value, output: &str) -> Result<(), Flow> {
-    if let Value::Cons(cell) = destination {
-        let cell = cell.borrow();
-        if matches!(&cell.car, Value::Sym(s) if i.symbol_name(*s) == ":file") {
+    let mut real_destination = real_destination;
+    let mut file_output = None;
+    if let Value::Cons(cell) = &real_destination {
+        let path = {
+            let cell = cell.borrow();
             let path = match &cell.cdr {
                 Value::Cons(file) => file.borrow().car.clone(),
                 other => other.clone(),
             };
-            let path = want_str(i, &path)?;
-            let path = expand_file_name_str(i, &path);
-            return std::fs::write(native_path(i, &path)?, output).map_err(|error| {
-                report_file_errno(
-                    i,
-                    "Opening process output file",
-                    vec![Value::string(path)],
-                    &error,
-                )
-            });
+            want_str(i, &path)?
+        };
+        file_output = Some(open_process_output_file(i, &path, "Opening process output file")?);
+        real_destination = Value::Nil;
+    }
+    use std::process::Stdio;
+    let merged = matches!(&stderr, Value::Sym(s) if *s == sym::T);
+    let mut reader = None;
+    let stdout = if let Some(file) = file_output {
+        if merged {
+            let duplicate = file.try_clone().map_err(|error| i.error(error.to_string()))?;
+            command.stderr(Stdio::from(duplicate));
         }
-    }
-    if destination.is_nil() || destination.int().is_some() {
-        return Ok(());
-    }
-    let bid = if matches!(destination, Value::Sym(s) if *s == sym::T) {
-        i.current_buffer
+        Stdio::from(file)
+    } else if !real_destination.is_nil() && !real_destination.fixnump() {
+        let (read, write) = std::io::pipe()
+            .map_err(|error| report_file_errno(i, "Creating process pipe", vec![], &error))?;
+        if merged {
+            // Both descriptors write to the same pipe in the child's
+            // original order. The parent can read without waiting for exit.
+            let duplicate = write.try_clone().map_err(|error| i.error(error.to_string()))?;
+            command.stderr(Stdio::from(duplicate));
+        }
+        reader = Some(read);
+        Stdio::from(write)
     } else {
-        match i.buffer_id_of(destination) {
-            Some(buffer) => buffer,
-            None => match destination {
-                Value::Str(name) => i.create_buffer(&name.borrow()),
-                _ => i.current_buffer,
-            },
-        }
+        command.stderr(Stdio::null());
+        Stdio::null()
     };
-    crate::buffer::primitives::chg_with_buffer(i, bid, |i| {
-        crate::buffer::primitives::chg_insert_pt(i, output, false)
-    })?;
-    Ok(())
+    command.stdout(stdout);
+    match stderr {
+        Value::Nil => {
+            command.stderr(Stdio::null());
+        }
+        Value::Str(path) => {
+            let file = open_process_output_file(i, &path.borrow(), "Cannot redirect stderr")?;
+            command.stderr(Stdio::from(file));
+        }
+        Value::Sym(s) if s == sym::T => {}
+        other => {
+            return Err(i.wrong_type_mut("stringp", &other));
+        }
+    }
+    Ok((real_destination, reader))
+}
+
+fn sync_output_buffer(i: &mut Interp, destination: &Value) -> Result<Option<usize>, Flow> {
+    if destination.is_nil() || destination.fixnump() {
+        return Ok(None);
+    }
+    if matches!(destination, Value::Sym(s) if *s == sym::T) {
+        return Ok(Some(i.current_buffer));
+    }
+    let buffer = crate::lisp::builtins::call_canonical_builtin(
+        i,
+        "get-buffer-create",
+        vec![destination.clone()],
+    )?;
+    Ok(i.buffer_id_of(&buffer))
 }
 
 fn f_call_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    crate::lisp::process::synchronous::check_available(i)?;
     let prog = want_str(i, &a[0])?;
     // (call-process PROGRAM &optional INFILE DESTINATION DISPLAY &rest ARGS)
     // GNU arg checks, in order: PROGRAM string; INFILE (nil-or-string);
@@ -18240,36 +18936,36 @@ fn f_call_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     } else {
         None
     };
+    let mut coding = sync_coding::CallCoding::new(a.to_vec());
+    let arguments = coding.arguments(i)?;
     let resolved = dif_resolve_program(i, &prog, &directory, false)?;
     let mut cmd = std::process::Command::new(native_path(i, &resolved)?);
     cmd.current_dir(native_path(i, &directory)?);
     crate::lisp::process::environment::apply(i, &mut cmd)?;
-    for v in a.get(4..).unwrap_or(&[]) {
-        let argument = want_str(i, v)?;
-        cmd.arg(native_path(i, &argument)?);
-    }
-    let (real_dest, mut capture) = sync_process_destination(i, &mut cmd, &arg(&a, 2))?;
-    if let Some(fh) = infile_handle {
-        cmd.stdin(std::process::Stdio::from(fh));
-    }
+    cmd.args(arguments);
+    let (real_dest, reader) = sync_process_destination(i, &mut cmd, &arg(&a, 2))?;
+    let destination = sync_output_buffer(i, &real_dest)?;
+    let mut output = sync_coding::CallOutput::new(!i.noninteractive && arg(&a, 3).truthy());
+    cmd.stdin(infile_handle.map_or_else(std::process::Stdio::null, std::process::Stdio::from));
     let file_err = i.q("file-error");
-    let output = cmd.output();
-    drop(cmd);
-    let output = output.map_err(|e| {
-        i.signal_data(
+    use crate::lisp::process::synchronous::{self, Error};
+    let result = synchronous::run(i, cmd, reader, real_dest.fixnump(), |i, event| {
+        output.receive(i, destination, &mut coding, event)
+    });
+    let status = result.map_err(|error| match error {
+        Error::Lisp(flow) => flow,
+        Error::Spawn(error) | Error::Wait(error) => i.signal_data(
             file_err,
             vec![
                 Value::string(format!("Running {resolved}")),
-                Value::string(file_error_string(&e)),
+                Value::string(file_error_string(&error)),
             ],
-        )
+        ),
     })?;
-    let stdout = sync_process_output(i, &output.stdout, &mut capture)?;
-    if real_dest.int().is_some() {
+    let Some(status) = status else {
         return Ok(Value::Nil);
-    }
-    deliver_sync_output(i, &real_dest, &stdout)?;
-    Ok(Value::Int(output.status.code().unwrap_or(1) as i128))
+    };
+    synchronous::result(i, status)
 }
 
 /// GNU call-process-region destination acceptance (callproc.c):
@@ -18278,7 +18974,8 @@ fn f_call_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// must be a string.
 fn dest_ok_tib(v: &Value) -> bool {
     match v {
-        Value::Nil | Value::Int(_) | Value::Str(_) | Value::Buffer(_) => true,
+        Value::Nil | Value::Str(_) | Value::Buffer(_) => true,
+        Value::Int(_) => v.fixnump(),
         Value::Sym(s) => *s == sym::T,
         _ => false,
     }
@@ -18332,6 +19029,7 @@ fn dest_check(i: &mut Interp, dest: &Value) -> Result<(), Flow> {
 }
 
 fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    crate::lisp::process::synchronous::check_available(i)?;
     // (call-process-region START END PROGRAM &optional DELETE DESTINATION
     //  DISPLAY &rest ARGS)
     // GNU order (callproc.c Fcall_process_region): START may be a
@@ -18370,19 +19068,38 @@ fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // delete the region.  Bounds for the delete are validated while the
     // text is extracted — re-checking them post-delete would compare
     // against the already-emptied buffer.
-    let text = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        Value::Nil => {
-            let b = cur(i);
-            b.borrow().text.text()
-        }
-        _ => {
-            let b = cur(i);
-            let bb = b.borrow();
-            let len = bb.text.len();
-            let (s, e) = region_bounds(i, &a[0], &a[1], len)?;
-            bb.text.substring(s.min(e), s.max(e))
-        }
+    let mut input = if empty_input {
+        None
+    } else {
+        let source = match &a[0] {
+            Value::Str(_) => a[0].clone(),
+            Value::Nil => {
+                let multibyte = i.q("enable-multibyte-characters");
+                let buffer = cur(i);
+                let buffer = buffer.borrow();
+                let source = Value::string_with_kind(
+                    buffer.text.text(),
+                    i.symbol_value(multibyte).truthy(),
+                );
+                if let Value::Str(text) = &source {
+                    i.set_str_props(text, buffer.text.props.borrow().slice(0, buffer.text.len()));
+                }
+                source
+            }
+            _ => crate::lisp::builtins::call_canonical_builtin(
+                i,
+                "buffer-substring",
+                vec![a[0].clone(), a[1].clone()],
+            )?,
+        };
+        let bytes = sync_coding::region_input(i, &a, source)?;
+        // A file-backed stdin lets the child emit output while reading
+        // arbitrarily large input without blocking the parent on a pipe.
+        let mut input = SyncProcessFile::new()
+            .map_err(|error| i.error(format!("Cannot create process input file: {error}")))?;
+        input.write_input(&bytes)
+            .map_err(|error| i.error(format!("Writing process input file: {error}")))?;
+        Some(input)
     };
     if a.get(3).map(|v| v.truthy()).unwrap_or(false) {
         match &a[0] {
@@ -18415,22 +19132,37 @@ fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     for v in a.get(6..).unwrap_or(&[]) {
         want_str(i, v)?;
     }
+    let mut call_args = a[2..].to_vec();
+    if call_args.len() < 2 {
+        call_args.push(Value::Nil);
+    }
+    call_args[1] = input.as_ref().map_or(Value::Nil, |input| {
+        Value::string(EmacsText::from_os_str(input.path.as_os_str()))
+    });
+    let mut coding = sync_coding::CallCoding::new(call_args);
+    let arguments = coding.arguments(i)?;
     let directory = process_directory(i)?;
     let prog = dif_resolve_program(i, &prog, &directory, false)?;
     let mut cmd = std::process::Command::new(native_path(i, &prog)?);
     cmd.current_dir(native_path(i, &directory)?);
     crate::lisp::process::environment::apply(i, &mut cmd)?;
-    cmd.stdin(std::process::Stdio::piped());
-    let (real_dest, mut capture) = sync_process_destination(i, &mut cmd, &arg(&a, 4))?;
-    for v in a.get(6..).unwrap_or(&[]) {
-        let argument = want_str(i, v)?;
-        cmd.arg(native_path(i, &argument)?);
-    }
-    let spawned = cmd.spawn();
-    drop(cmd);
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(e) => {
+    cmd.stdin(input.as_mut()
+        .and_then(|input| input.file.take())
+        .map_or_else(std::process::Stdio::null, std::process::Stdio::from));
+    let (real_dest, reader) = sync_process_destination(i, &mut cmd, &arg(&a, 4))?;
+    let destination = sync_output_buffer(i, &real_dest)?;
+    let mut output = sync_coding::CallOutput::new(!i.noninteractive && arg(&a, 5).truthy());
+    cmd.args(arguments);
+    use crate::lisp::process::synchronous::{self, Error};
+    let status = match synchronous::run(i, cmd, reader, real_dest.fixnump(), |i, event| {
+        output.receive(i, destination, &mut coding, event)
+    }) {
+        Ok(status) => status,
+        Err(Error::Lisp(flow)) => return Err(flow),
+        Err(Error::Wait(error)) => {
+            return Err(i.signal_data(sym::FILE_ERROR, vec![Value::string(error.to_string())]));
+        }
+        Err(Error::Spawn(e)) => {
             let data = if e.kind() == std::io::ErrorKind::NotFound {
                 vec![
                     Value::string("Searching for program"),
@@ -18448,58 +19180,52 @@ fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Err(i.signal_data(sym_id, data));
         }
     };
-    {
-        use std::io::Write;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.to_external_bytes().as_slice());
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| i.signal_data(sym::FILE_ERROR, vec![Value::string(e.to_string())]))?;
-    let stdout = sync_process_output(i, &output.stdout, &mut capture)?;
-    // (The DELETE delete happened above, before spawn — GNU order.)
-    if real_dest.int().is_some() {
+    let Some(status) = status else {
+        // A detached child owns an open stdin descriptor. Unlinking the
+        // input file here leaves that descriptor readable through EOF.
         return Ok(Value::Nil);
-    }
-    deliver_sync_output(i, &real_dest, &stdout)?;
-    Ok(Value::Int(output.status.code().unwrap_or(1) as i128))
+    };
+    synchronous::result(i, status)
 }
 
-/// Build a shell invocation from the current Lisp bindings, like the
-/// call-process-shell-command wrappers. Keep exec-path and child-directory
-/// lookup consistent with other synchronous processes (#295).
-fn shell_process_command(i: &mut Interp, cmdline: &str) -> Result<std::process::Command, Flow> {
+fn shell_process_arguments(
+    i: &mut Interp,
+    command: &Value,
+    destination: Value,
+) -> Result<Vec<Value>, Flow> {
+    want_str(i, command)?;
     let shell_symbol = i.q("shell-file-name");
     let shell_value = i.eval(&Value::Sym(shell_symbol))?;
-    let shell = want_str(i, &shell_value)?;
+    want_str(i, &shell_value)?;
     let switch_symbol = i.q("shell-command-switch");
     let switch_value = i.eval(&Value::Sym(switch_symbol))?;
-    let switch = want_str(i, &switch_value)?;
-    let directory = process_directory(i)?;
-    let shell = dif_resolve_program(i, &shell, &directory, false)?;
-    let mut command = std::process::Command::new(native_path(i, &shell)?);
-    command.current_dir(native_path(i, &directory)?);
-    crate::lisp::process::environment::apply(i, &mut command)?;
-    command.arg(native_path(i, &switch)?).arg(cmdline);
-    Ok(command)
+    want_str(i, &switch_value)?;
+    Ok(vec![
+        shell_value, Value::Nil, destination, Value::Nil, switch_value, command.clone(),
+    ])
 }
 
 fn f_shell_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let cmdline = want_str(i, &a[0])?;
-    let mut command = shell_process_command(i, &(cmdline).to_unicode_lossy())?;
-    let mut capture = if arg(&a, 2).is_nil() {
-        sync_process_destination(i, &mut command, &Value::t())?.1
-    } else {
-        None
-    };
-    let out = command.output();
-    drop(command);
+    crate::lisp::process::synchronous::check_available(i)?;
+    let dest = arg(&a, 1);
+    let args = shell_process_arguments(i, &a[0], dest.clone())?;
+    let shell = want_str(i, &args[0])?;
+    let mut coding = sync_coding::CallCoding::new(args);
+    let arguments = coding.arguments(i)?;
+    let directory = process_directory(i)?;
+    let shell = dif_resolve_program(i, &shell, &directory, false)?;
+    let mut command = std::process::Command::new(native_path(i, &shell)?);
+    command.current_dir(native_path(i, &directory)?).args(arguments);
+    crate::lisp::process::environment::apply(i, &mut command)?;
+    command.stdin(std::process::Stdio::null());
+    let (_, reader) = sync_process_destination(i, &mut command, &Value::t())?;
+    if arg(&a, 2).truthy() {
+        command.stderr(std::process::Stdio::piped());
+    }
+    use crate::lisp::process::synchronous::{self, Error};
+    let out = synchronous::foreground_output(i, command, reader);
     match out {
         Ok(o) => {
-            let stdout = sync_process_output(i, &o.stdout, &mut capture)?;
-            let stderr = String::from_utf8_lossy(&o.stderr).to_owned();
-            let dest = arg(&a, 1);
             let bid = if dest.truthy() && !i.sym_id(&dest).map(|s| s == sym::T).unwrap_or(false) {
                 i.buffer_id_of(&dest).unwrap_or(i.current_buffer)
             } else {
@@ -18509,72 +19235,70 @@ fn f_shell_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             };
             if i.buffers.get(bid).is_some() {
                 crate::buffer::primitives::chg_with_buffer(i, bid, |i| {
-                    let b = i.buffers.get(bid).unwrap();
-                    let old_len = b.borrow().text.len();
-                    crate::lisp::builtins::evalfn::signal_before_change(i, 1, old_len + 1)?;
-                    {
-                        let mut bb = b.borrow_mut();
-                        bb.text.set_text(&stdout);
-                        bb.zv = bb.text.len();
-                    }
-                    let new_len = stdout.chars().count();
-                    crate::lisp::builtins::evalfn::signal_after_change(
-                        i,
-                        1,
-                        new_len + 1,
-                        old_len as i128,
-                    )
+                    let (output, used) = coding.decode(i, &o.stdout)?;
+                    replace_shell_output(i, bid, output, used)
                 })?;
             }
             // ERROR-BUFFER captures stderr separately.
             let errb = arg(&a, 2);
             if errb.truthy() {
                 if let Some(eid) = i.buffer_id_of(&errb) {
-                    if i.buffers.get(eid).is_some() {
-                        let s = stderr.clone();
+                    if i.buffers.get(eid).is_some() && !o.stderr.is_empty() {
                         crate::buffer::primitives::chg_with_buffer(i, eid, |i| {
-                            let b = i.buffers.get(eid).unwrap();
-                            let old_len = b.borrow().text.len();
-                            crate::lisp::builtins::evalfn::signal_before_change(i, 1, old_len + 1)?;
-                            {
-                                let mut bb = b.borrow_mut();
-                                bb.text.set_text(&s);
-                                bb.zv = bb.text.len();
-                            }
-                            let new_len = s.chars().count();
-                            crate::lisp::builtins::evalfn::signal_after_change(
-                                i,
-                                1,
-                                new_len + 1,
-                                old_len as i128,
-                            )
+                            let read = i.q("coding-system-for-read");
+                            let requested = i.symbol_value(read);
+                            let (output, used) = crate::lisp::builtins::misc::decode_file_bytes(
+                                i, &o.stderr, &requested, false,
+                            )?;
+                            replace_shell_output(i, eid, output, used)
                         })?;
                     }
                 }
             }
-            Ok(Value::Int(o.status.code().unwrap_or(1) as i128))
+            crate::lisp::process::synchronous::result(i, o.status)
         }
-        Err(e) => Err(i.error(&e.to_string())),
+        Err(Error::Lisp(flow)) => Err(flow),
+        Err(Error::Spawn(error) | Error::Wait(error)) => Err(i.error(&error.to_string())),
     }
 }
 
-fn f_shell_command_to_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let cmdline = want_str(i, &a[0])?;
-    // GNU callproc.c: with no error-buffer argument the child's stderr
-    // is merged into stdout ("discard" would need an explicit
-    // error-file spec, which shell-command-to-string doesn't pass).
-    let mut command = shell_process_command(i, &(cmdline).to_unicode_lossy())?;
-    let (_, mut capture) = sync_process_destination(i, &mut command, &Value::t())?;
-    let result = command.output();
-    drop(command);
-    match result {
-        Ok(output) => Ok(Value::string(sync_process_output(
-            i,
-            &output.stdout,
-            &mut capture,
-        )?)),
-        Err(e) => Err(i.error(&e.to_string())),
+fn replace_shell_output(i: &mut Interp, id: usize, output: Value, used: Value) -> EvalResult {
+    let Value::Str(output) = output else {
+        return Ok(Value::Nil);
+    };
+    let text = crate::lisp::process::output_buffer_text(i, id, &output);
+    let buffer = cur(i);
+    let old_len = buffer.borrow().text.len();
+    let len = text.chars().count();
+    crate::lisp::builtins::evalfn::signal_before_change(i, 1, old_len + 1)?;
+    {
+        let mut buffer = buffer.borrow_mut();
+        buffer.text.set_text(&text);
+        buffer.zv = buffer.text.len();
     }
+    crate::buffer::primitives::copy_str_props(i, &output, 0);
+    crate::lisp::builtins::evalfn::signal_after_change(i, 1, len + 1, old_len as i128)?;
+    crate::lisp::builtins::misc::post_file_conversion(i, &used, 0, len)?;
+    let last = i.q("last-coding-system-used");
+    i.store_internal_value(last, used);
+    Ok(Value::Nil)
+}
+
+fn f_shell_command_to_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let output = crate::lisp::builtins::call_canonical_builtin(
+        i,
+        "generate-new-buffer",
+        vec![Value::string(" *shell-command-output*")],
+    )?;
+    let Some(id) = i.buffer_id_of(&output) else {
+        return Err(i.wrong_type_mut("bufferp", &output));
+    };
+    let result = shell_process_arguments(i, &a[0], output)
+        .and_then(|args| f_call_process(i, args.into()))
+        .and_then(|_| crate::buffer::primitives::chg_with_buffer(i, id, |i| {
+            crate::lisp::builtins::call_canonical_builtin(i, "buffer-string", vec![])
+        }));
+    crate::buffer::primitives::kill_buffer_keep_current(i, id).and(result)
 }
 
 // ---------- editing commands ----------
@@ -19226,15 +19950,6 @@ fn f_forward_line_cmd(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- minibuffer ----------
 
-fn f_command_line_1_stub(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fcommand_line_1 CHECK_LISTs COMMAND-LINE-ARGS
-    // before dispatching; the work itself was already done by the
-    // startup path, so a list argument just returns nil.
-    match &a[0] {
-        Value::Nil | Value::Cons(_) => Ok(Value::Nil),
-        other => Err(i.wrong_type_mut("listp", other)),
-    }
-}
 
 fn f_minibufferp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU Fminibufferp: (memq buffer Vminibuffer_list), or with
@@ -20267,38 +20982,27 @@ fn batch_eof(i: &mut Interp) -> Flow {
 /// `read-buffer' prompt (GNU Fread_buffer): when a default is given,
 /// strip a trailing ":", " ", or ": " from PROMPT and run it through
 /// `format-prompt' so "(default X)" lands before the colon.
-fn read_buffer_prompt(i: &mut Interp, prompt: &Value, default: &Value) -> Result<EmacsText, Flow> {
-    // GNU Fread_buffer: when DEF is non-nil, PROMPT (any Lisp object)
-    // is passed through format-prompt → substitute-command-keys, so a
-    // non-string errors `char-or-string-p'.  With nil DEF the prompt
-    // is used verbatim — CHECK_STRING in read_minibuf → stringp.
-    if !default.is_nil() {
-        let mut p = match prompt {
-            Value::Str(s) => s.borrow().clone(),
-            _ => EmacsText::new().into(),
-        };
-        if p.ends_with(": ") {
-            p.truncate(p.len() - 2);
-        } else if p.ends_with(':') || p.ends_with(' ') {
-            p.truncate(p.len() - 1);
-        }
-        let fp = i.q("format-prompt");
-        // Pass the ORIGINAL prompt object (not the string copy) so a
-        // non-string prompt hits substitute-command-keys' check.
-        let orig = if matches!(prompt, Value::Str(_)) {
-            Value::string(p)
-        } else {
-            prompt.clone()
-        };
-        match i.apply(&Value::Sym(fp), vec![orig, default.clone()])? {
-            Value::Str(s) => return Ok(s.borrow().clone()),
-            other => return Ok(i.prin1_to_string(&other)),
-        }
+fn read_buffer_prompt(i: &mut Interp, prompt: &Value, default: &Value) -> EvalResult {
+    if default.is_nil() {
+        return Ok(prompt.clone());
     }
-    match prompt {
-        Value::Str(s) => Ok(s.borrow().clone()),
-        other => Err(i.wrong_type_mut("stringp", other)),
-    }
+    let prompt = if let Value::Str(string) = prompt {
+        let mut prompt = string.borrow().clone();
+        if prompt.ends_with(": ") {
+            prompt.truncate(prompt.len() - 2);
+        } else if prompt.ends_with(':') || prompt.ends_with(' ') {
+            prompt.truncate(prompt.len() - 1);
+        }
+        Value::string(prompt)
+    } else {
+        prompt.clone()
+    };
+    let default = match default {
+        Value::Cons(cell) => cell.borrow().car.clone(),
+        default => default.clone(),
+    };
+    let format_prompt = Value::Sym(i.q("format-prompt"));
+    i.apply(&format_prompt, vec![prompt, default])
 }
 
 /// `read-number' prompt (GNU subr.el): when a default is given,
@@ -20338,6 +21042,9 @@ fn minibuf_or(
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
+    if i.minibuf_reader.is_none() {
+        i.check_minibuffer_initial_contents(&args.initial)?;
+    }
     if let Some(line) = i.batch_minibuf_line(&p)? {
         // GNU `read_minibuf_noninteractive' returns the raw line.
         return Ok(Some(line));
@@ -20368,49 +21075,37 @@ fn f_read_from_minibuffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(arg(&a, 5))
 }
 fn f_read_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU `read-buffer' (simple.el) is Lisp: completing-read over
-    // `internal-complete-buffer' with MUST-MATCH = REQUIRE-MATCH arg,
-    // plus `read-buffer-function' override.  In batch the raw line is
-    // returned verbatim (empty → DEF or "").
-    let d = match arg(&a, 1) {
+    let default = match arg(&a, 1) {
         Value::Buffer(b) => Value::string(b.borrow().name.clone()),
         v => v,
     };
-    let p = read_buffer_prompt(i, &a[0], &d)?;
-    if let Some(line) = i.batch_minibuf_line(&p)? {
-        if line.is_empty_string() {
-            return Ok(if d.is_nil() { Value::string("") } else { d });
+    let require_match = arg(&a, 2);
+    let predicate = arg(&a, 3);
+    let binding = i.q("completion-ignore-case");
+    let buffer_case = i.q("read-buffer-completion-ignore-case");
+    let ignore_case = Value::from_bool(i.symbol_value(buffer_case).truthy());
+    let mark = i.specbind_depth();
+    i.specbind(binding, ignore_case)?;
+    let result = (|| {
+        let variable = i.q("read-buffer-function");
+        let function = i.symbol_value(variable);
+        if function.truthy() {
+            let mut args = vec![a[0].clone(), default, require_match];
+            // Older custom readers expect only three arguments.
+            if !predicate.is_nil() {
+                args.push(predicate);
+            }
+            return i.apply(&function, args);
         }
-        return Ok(line);
-    }
-    if i.minibuf_reader.is_none() {
-        return Err(batch_eof(i));
-    }
-    let rbf = i.q("read-buffer-function");
-    if i.bound_p(rbf) {
-        let fval = i.symbol_value(rbf);
-        if fval.truthy() {
-            return i.apply(&fval, vec![Value::string(p), d, arg(&a, 2)]);
-        }
-    }
-    // (completing-read prompt internal-complete-buffer nil require-match
-    // nil 'buffer-name-history default nil)
-    let cr = i.q("completing-read");
-    let table = Value::Sym(i.q("internal-complete-buffer"));
-    let hist = Value::Sym(i.q("buffer-name-history"));
-    i.apply(
-        &Value::Sym(cr),
-        vec![
-            Value::string(p),
-            table,
-            Value::Nil,
-            arg(&a, 2),
-            Value::Nil,
-            hist,
-            d,
-            Value::Nil,
-        ],
-    )
+        let prompt = read_buffer_prompt(i, &a[0], &default)?;
+        let complete = Value::Sym(i.q("completing-read"));
+        let table = Value::Sym(i.q("internal-complete-buffer"));
+        let history = Value::Sym(i.q("buffer-name-history"));
+        i.apply(&complete, vec![
+            prompt, table, predicate, require_match, Value::Nil, history, default, Value::Nil,
+        ])
+    })();
+    i.unbind_to(mark).and(result)
 }
 fn f_read_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU `read-file-name' (minibuffer.el) is a thin wrapper over
@@ -20512,16 +21207,7 @@ fn f_read_regexp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::string(line))
 }
 fn f_completing_read(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // minibuf.c delegates all eight arguments, even in batch mode, but it
-    // validates the prompt and initial input before calling the selected
-    // implementation or attempting physical input.
-    if !matches!(a[0], Value::Str(_)) {
-        return Err(i.wrong_type_mut("stringp", &a[0]));
-    }
-    let initial = arg(&a, 4);
-    if !matches!(initial, Value::Str(_) | Value::Nil | Value::Cons(_)) {
-        return Err(i.wrong_type_mut("stringp", &initial));
-    }
+    // The delegate owns argument validation, including in batch mode.
     let variable = i.q("completing-read-function");
     let function = i.symbol_value(variable);
     let mut arguments = a;
@@ -21545,6 +22231,7 @@ fn f_commandp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
     }
     Ok(Value::from_bool(match &cmd {
+        Value::ModuleFunction(f) => f.interactive.borrow().truthy(),
         Value::Lambda(l) => {
             if l.interactive.is_some()
                 || crate::lisp::builtins::data::bc_interactive_form(i, l)?.is_some()
@@ -22740,11 +23427,19 @@ impl crate::lisp::regexp::Syntax for RegexSyntax {
 pub(crate) fn re_category(
     i: &Interp,
 ) -> impl Fn(crate::lisp::value::EmacsChar, u8) -> bool + 'static {
+    re_category_in_buffer(i, i.current_buffer)
+}
+
+pub(crate) fn re_category_in_buffer(
+    i: &Interp,
+    buffer: usize,
+) -> impl Fn(crate::lisp::value::EmacsChar, u8) -> bool + 'static {
     // try_borrow: several regexp call sites invoke us while the buffer
     // is mutably borrowed (mid-edit); fall back to the standard table
     // rather than panic.
     let cb: Option<std::rc::Rc<std::cell::RefCell<Vec<Value>>>> = i
-        .current_buffer_ref()
+        .buffers
+        .get(buffer)
         .and_then(|b| b.try_borrow().ok().and_then(|bb| bb.category_table.clone()))
         .or_else(|| i.standard_category_table.clone())
         .and_then(|v| crate::lisp::builtins::misc::char_table_vec(&v));
@@ -23388,7 +24083,7 @@ fn f_parse_partial_sexp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             Some(v) if v.truthy() => 1,
             _ => 0,
         };
-        let mut st = match a.get(4) {
+        let st = match a.get(4) {
             Some(v) if !v.is_nil() && !matches!(v, Value::Cons(_)) => {
                 return Err(i.wrong_type_mut("listp", v));
             }
@@ -23913,14 +24608,14 @@ fn documentation_reference(i: &mut Interp, reference: &Value) -> EvalResult {
     let Value::Str(file) = file else {
         return Ok(Value::Nil);
     };
-    let directory = i.q("lisp-directory");
-    let Value::Str(directory) = i.symbol_value(directory) else {
-        return Ok(Value::Nil);
-    };
     let file = file.borrow().clone();
     let path = if native_path(i, &file)?.is_absolute() {
         file.clone()
     } else {
+        let directory = i.q("lisp-directory");
+        let Value::Str(directory) = i.symbol_value(directory) else {
+            return Ok(Value::Nil);
+        };
         format!("{}{}", directory.borrow(), file).into()
     };
     let bytes = match std::fs::read(native_path(i, &path)?) {
@@ -23946,49 +24641,10 @@ fn documentation_reference(i: &mut Interp, reference: &Value) -> EvalResult {
     let Some(offset) = offset.checked_abs().and_then(|n| usize::try_from(n).ok()) else {
         return Ok(Value::Nil);
     };
-    if offset == 0 || offset > bytes.len() {
+    let Some(decoded) = crate::lisp::load::compiled_dynamic_string_bytes(i, &bytes, offset)?
+    else {
         return Ok(Value::Nil);
-    }
-    if bytes[offset - 1] != 31 {
-        if bytes[offset - 1] != b' ' {
-            return Ok(Value::Nil);
-        }
-        let mut at = offset - 1;
-        while at > 0 && bytes[at - 1].is_ascii_digit() {
-            at -= 1;
-        }
-        if at < 2 || &bytes[at - 2..at] != b"#@" {
-            return Ok(Value::Nil);
-        }
-    }
-    let end = bytes[offset..]
-        .iter()
-        .position(|b| *b == 31)
-        .map(|n| offset + n)
-        .unwrap_or(bytes.len());
-    let mut decoded = Vec::new();
-    let mut at = offset;
-    while at < end {
-        let byte = bytes[at];
-        at += 1;
-        if byte != 1 {
-            decoded.push(byte);
-            continue;
-        }
-        let escape = if at < end { bytes[at] } else { 0 };
-        at += 1;
-        decoded.push(match escape {
-            1 => 1,
-            b'0' => 0,
-            b'_' => 31,
-            value => {
-                return Err(i.error(format!(
-                    "Invalid data in documentation file -- \u{1} followed by code {:03o}",
-                    value
-                )));
-            }
-        });
-    }
+    };
     // Docstrings use Emacs's internal string bytes: C0/C1 escape raw
     // eight-bit characters and surrogate codes are valid storage chars.
     let mut text = EmacsText::new();
@@ -24124,7 +24780,7 @@ fn f_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         other => {
             if !matches!(
                 other,
-                Value::Lambda(_) | Value::Subr(_) | Value::Cons(_) | Value::Str(_) | Value::Vec(_)
+                Value::Lambda(_) | Value::Subr(_) | Value::ModuleFunction(_) | Value::Cons(_) | Value::Str(_) | Value::Vec(_)
             ) {
                 return Err(i.signal_data(crate::lisp::sym::INVALID_FUNCTION, vec![other.clone()]));
             }
@@ -24135,6 +24791,7 @@ fn f_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // a macro's docstring lives on the inner function.
     let f = crate::lisp::builtins::data::macro_inner(i, f);
     match f.as_lambda() {
+        Some(l) if l.is_bytecode() => documentation_function_value(i, &f, &arg(&a, 1)),
         Some(l) => match &l.doc {
             Some(d) => {
                 // RAW non-nil returns the docstring verbatim.  Otherwise
@@ -24283,7 +24940,7 @@ pub(crate) fn lookup_command_in_maps(
         map_list.extend(minors.into_iter().map(|(_, m)| m));
     }
     map_list.push(local);
-    map_list.push(i.symbol_value(i.q_soft("global-map").unwrap_or(0)));
+    map_list.push(i.current_global_map.clone());
     for km_v in map_list {
         if !is_keymap(i, &km_v) {
             continue;
@@ -24874,6 +25531,33 @@ fn set_face_attr_for_scope(
     }
 }
 
+fn realize_default_face_font(
+    i: &mut Interp,
+    face: SymId,
+    attr: &str,
+    scope: &Value,
+) -> Result<(), Flow> {
+    if builtin_face_name(i, face) != Some("default") || !fonts::is_face_font_attribute(attr) {
+        return Ok(());
+    }
+    for frame in native_default_face_frames(i, scope) {
+        fonts::realize_default_face_font(i, &frame)?;
+    }
+    Ok(())
+}
+
+fn native_default_face_frames(i: &Interp, scope: &Value) -> Vec<FrameRef> {
+    let frames = match scope {
+        Value::Frame(frame) => vec![frame.clone()],
+        Value::Nil | Value::Int(0) => i.frames.clone(),
+        _ => Vec::new(),
+    };
+    frames
+        .into_iter()
+        .filter(|frame| !frame.borrow().dead && ns_frame::has_native_layout(frame))
+        .collect()
+}
+
 fn f_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU decode_live_frame on FRAME wins over every other arg check:
     // t → spec layer, nil/live frame → realized value, else frame-live-p.
@@ -24993,28 +25677,7 @@ fn f_face_equal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let n1 = face_name_of(i, &a[0])?;
     let n2 = face_name_of(i, &a[1])?;
     let (frame, frame_is_t) = face_frame_context(i, &arg(&a, 2));
-    const ATTRS: &[&str] = &[
-        ":family",
-        ":foundry",
-        ":width",
-        ":height",
-        ":weight",
-        ":slant",
-        ":foreground",
-        ":distant-foreground",
-        ":background",
-        ":underline",
-        ":overline",
-        ":strike-through",
-        ":box",
-        ":inverse-video",
-        ":stipple",
-        ":font",
-        ":fontset",
-        ":extend",
-        ":inherit",
-    ];
-    for at in ATTRS {
+    for at in FACE_ATTRIBUTES {
         let v1 = face_attr_for_frame(i, &n1, at, frame.as_ref(), frame_is_t);
         let v2 = face_attr_for_frame(i, &n2, at, frame.as_ref(), frame_is_t);
         if !crate::lisp::builtins::equal_values(i, &v1, &v2)? {
@@ -25023,6 +25686,28 @@ fn f_face_equal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     Ok(Value::t())
 }
+
+const FACE_ATTRIBUTES: &[&str] = &[
+    ":family",
+    ":foundry",
+    ":width",
+    ":height",
+    ":weight",
+    ":slant",
+    ":foreground",
+    ":distant-foreground",
+    ":background",
+    ":underline",
+    ":overline",
+    ":strike-through",
+    ":box",
+    ":inverse-video",
+    ":stipple",
+    ":font",
+    ":fontset",
+    ":extend",
+    ":inherit",
+];
 
 fn set_face_attr(i: &mut Interp, name: &SymId, attr: &str, val: Value) {
     let kw = i.q(attr);
@@ -25088,49 +25773,71 @@ fn f_make_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_copy_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fcopy_face: both args are CHECK_SYMBOL, NEW_NAME
-    // checked before OLD_FACE.
-    let to = match &a[1] {
-        Value::Sym(s) => *s,
-        other => return Err(i.wrong_type_mut("symbolp", other)),
-    };
-    let from = match i.sym_id(&a[0]) {
-        Some(s) => s,
-        None => return Err(i.wrong_type_mut("symbolp", &a[0])),
-    };
-    // check_face: an unknown OLD_FACE signals `Invalid face'.
-    if !face_known(i, &from) {
-        return Err(invalid_face(i, &a[0]));
+    let frame = arg(&a, 2);
+    let new_frame = arg(&a, 3);
+    if !frame.is_nil() {
+        return copy_face_attributes(i, &a[0], &a[1], &frame, &new_frame);
     }
-    // Copy each attr into the destination face.
-    for attr in [
-        ":family",
-        ":foundry",
-        ":width",
-        ":height",
-        ":weight",
-        ":slant",
-        ":foreground",
-        ":distant-foreground",
-        ":background",
-        ":underline",
-        ":overline",
-        ":strike-through",
-        ":box",
-        ":inverse-video",
-        ":stipple",
-        ":font",
-        ":fontset",
-        ":extend",
-        ":inherit",
-    ] {
-        // GNU Fcopy_face copies each attribute's value as realized on
-        // the default frame (booting font-selection), i.e. nil frame —
-        // not the `unspecified'-padded spec layer.
-        let v = face_attr(i, &from, attr, false);
-        set_face_attr(i, &to, attr, v);
+    if !new_frame.is_nil() {
+        let from = i.princ_to_string(&a[0]);
+        return Err(i.error(&format!("Copying face {from} from all frames to one frame")));
     }
-    Ok(a[1].clone())
+    for frame in i.frames.clone() {
+        if !frame.borrow().dead {
+            copy_face_attributes(i, &a[0], &a[1], &Value::Frame(frame), &Value::Nil)?;
+        }
+    }
+    copy_face_attributes(i, &a[0], &a[1], &Value::t(), &Value::Nil)
+}
+
+pub(crate) fn copy_face_attributes(
+    i: &mut Interp,
+    from: &Value,
+    to: &Value,
+    frame: &Value,
+    new_frame: &Value,
+) -> EvalResult {
+    let from_name = want_sym(i, from)?;
+    let to_name = want_sym(i, to)?;
+    let frames = match frame {
+        Value::Sym(s) if *s == sym::T => None,
+        Value::Frame(source) if !source.borrow().dead => {
+            let destination = frame_live(i, if new_frame.is_nil() { frame } else { new_frame })?;
+            Some((source, destination))
+        }
+        other => return Err(i.wrong_type_mut("frame-live-p", other)),
+    };
+    let Some(from_name) = face_resolve(i, &from_name) else {
+        return Err(invalid_face(i, from));
+    };
+    if !face_known(i, &to_name) {
+        i.face_table.push((to_name, Value::Nil));
+        face_register_global(i, &to_name);
+    }
+    if let Some((source, destination)) = frames {
+        for attr in FACE_ATTRIBUTES {
+            let value = face_attr_for_frame(i, &from_name, attr, Some(source), false);
+            set_frame_face_attr(i, &destination, &to_name, attr, value);
+        }
+    } else {
+        let defaults = i
+            .face_t_table
+            .iter()
+            .find(|(name, _)| *name == from_name)
+            .map_or(Value::Nil, |(_, value)| {
+                Value::list(value.list_to_vec().unwrap_or_default())
+            });
+        if let Some((_, face)) = i.face_t_table.iter_mut().find(|(name, _)| *name == to_name) {
+            *face = defaults;
+        } else {
+            i.face_t_table.push((to_name, defaults));
+        }
+        for attr in FACE_ATTRIBUTES {
+            let value = face_attr(i, &from_name, attr, true);
+            face_global_update(i, &to_name, attr, value);
+        }
+    }
+    Ok(to.clone())
 }
 
 fn f_internal_set_lisp_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -25224,6 +25931,7 @@ fn f_internal_set_lisp_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> E
     if !to_t {
         set_face_attr_for_scope(i, &name, &attr, value.clone(), &arg(&a, 3));
         sync_scroll_bar_color(i, &name, &attr, &value, &arg(&a, 3))?;
+        realize_default_face_font(i, name, &attr, &arg(&a, 3))?;
     }
     if i.symbol_name(name) == "cursor" && attr == ":background" {
         if let Some(cursor) = i.q_soft("cursor") {
@@ -25235,6 +25943,14 @@ fn f_internal_set_lisp_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> E
 }
 
 pub(crate) fn f_set_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    set_face_attributes(i, a, true)
+}
+
+pub(crate) fn set_face_attributes(
+    i: &mut Interp,
+    a: crate::lisp::Argv,
+    realize_font: bool,
+) -> EvalResult {
     // GNU Fset_face_attribute1: with an empty ARGS list it returns
     // before FACE is validated at all — `(set-face-attribute "a")'
     // is nil.  With ARGS present, CHECK_SYMBOL on FACE first, then
@@ -25289,17 +26005,76 @@ pub(crate) fn f_set_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> Eval
                 v = Value::Int(1);
             }
             check_face_value(i, &name, &attr, &v)?;
-            if to_t || zero {
-                if !i.face_t_table.iter().any(|(n, _)| *n == name) {
-                    i.face_t_table.push((name.clone(), Value::Nil));
+            let default_font_attribute = realize_font
+                && builtin_face_name(i, name) == Some("default")
+                && fonts::is_face_font_attribute(&attr);
+            let default_face_font = default_font_attribute && attr == ":font";
+            let update_defaults = to_t || zero || (default_font_attribute && a[1].is_nil());
+            let mut opened_fonts = Vec::new();
+            let mut future_font = None;
+            if default_face_font && !matches!(v, Value::Sym(_)) {
+                let has_font_backend = i.font_family_list_backend.is_some();
+                let frames = native_default_face_frames(i, &a[1]);
+                if !to_t && has_font_backend && frames.is_empty() {
+                    continue;
                 }
-                if let Some((_, plist)) = i.face_t_table.iter_mut().find(|(n, _)| *n == name) {
-                    *plist = crate::lisp::eval::plist_put(plist, k, v.clone());
+                if (to_t && has_font_backend || !frames.is_empty())
+                    && !matches!(v, Value::Str(_))
+                    && font_kind(i, &v).is_none()
+                {
+                    return Err(face_value_err(i, "Invalid font or font-spec", &v));
+                }
+                if update_defaults && has_font_backend {
+                    // GNU resolves a new-frame font against the selected
+                    // graphical frame. During early init there is no such frame.
+                    if let Some(frame) = i.selected_frame.clone().filter(ns_frame::has_native_layout) {
+                        let defaults = i
+                            .face_t_table
+                            .iter()
+                            .find(|(face, _)| *face == name)
+                            .map_or(Value::Nil, |(_, defaults)| defaults.clone());
+                        future_font =
+                            Some(fonts::prepare_future_default_face_font(i, &frame, &v, &defaults)?);
+                    } else if to_t {
+                        continue;
+                    }
+                }
+                for frame in frames {
+                    let opened = fonts::prepare_default_face_font(i, &frame, &v)?;
+                    opened_fonts.push((frame, opened));
+                }
+            }
+            if update_defaults {
+                let index = i.face_t_table.iter().position(|(face, _)| *face == name);
+                let defaults = index.map_or(Value::Nil, |index| i.face_t_table[index].1.clone());
+                let defaults = if let Some(opened) = future_font {
+                    fonts::store_future_face_font(i, defaults, opened, &v)
+                } else {
+                    let defaults = if default_font_attribute && !default_face_font {
+                        fonts::clear_future_face_font_property(i, defaults, &attr)?
+                    } else {
+                        defaults
+                    };
+                    crate::lisp::eval::plist_put(&defaults, k, v.clone())
+                };
+                if let Some(index) = index {
+                    i.face_t_table[index].1 = defaults;
+                } else {
+                    i.face_t_table.push((name, defaults));
                 }
             }
             if !to_t {
                 set_face_attr_for_scope(i, &name, &attr, v.clone(), &a[1]);
                 sync_scroll_bar_color(i, &name, &attr, &v, &a[1])?;
+                if realize_font {
+                    if opened_fonts.is_empty() {
+                        realize_default_face_font(i, name, &attr, &a[1])?;
+                    } else {
+                        for (frame, opened) in opened_fonts {
+                            fonts::apply_default_face_font(i, &frame, opened, &v, true);
+                        }
+                    }
+                }
             }
         }
     }
@@ -25358,7 +26133,7 @@ fn check_face_value(i: &mut Interp, name: &SymId, attr: &str, v: &Value) -> Resu
             }
         }
         ":font" => {
-            if !matches!(v, Value::Str(_) | Value::Vec(_) | Value::Nil) {
+            if !matches!(v, Value::Str(_) | Value::Vec(_) | Value::Nil) && font_kind(i, v).is_none() {
                 return Err(face_value_err(i, "Invalid font or font-spec", v));
             }
         }
@@ -25381,6 +26156,7 @@ fn check_face_value(i: &mut Interp, name: &SymId, attr: &str, v: &Value) -> Resu
                         | "bold"
                         | "extra-bold"
                         | "ultra-bold"
+                        | "black"
                 ),
                 ":slant" => matches!(
                     n.as_str(),
@@ -25798,9 +26574,6 @@ fn f_face_underline_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- window resizing & layout ----------
 
-const WINDOW_MIN_HEIGHT: usize = 4;
-const WINDOW_MIN_WIDTH: usize = 10;
-
 /// Refresh a normal dimension after an explicit geometry change.
 pub(crate) fn update_window_normal_size(window: &WindowRef, horizontal: bool) {
     let normal = w_parent(window).map_or(1.0, |parent| {
@@ -25823,177 +26596,6 @@ pub(crate) fn update_window_normal_size(window: &WindowRef, horizontal: bool) {
     } else {
         window.normal_size.0 = normal;
     }
-}
-
-/// Adjust WINDOW's height (or width when HORIZ) by DELTA cells,
-/// taking/giving space from another window in the frame.
-fn window_resize(i: &mut Interp, w: &WindowRef, delta: i128, horiz: bool) -> Result<(), Flow> {
-    let old_size = if horiz {
-        w.borrow().width
-    } else {
-        w.borrow().height
-    };
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-    let wid = w.borrow().id;
-    let others: Vec<WindowRef> = {
-        let ff = f.borrow();
-        ff.windows
-            .iter()
-            .filter(|o| o.borrow().id != wid && !o.borrow().dead && !o.borrow().minibuffer)
-            .cloned()
-            .collect()
-    };
-    if delta != 0 && others.is_empty() {
-        return Err(i.error("Cannot resize the root window of a frame"));
-    }
-    if horiz {
-        let mut ww = w.borrow_mut();
-        let new = (ww.width as i128 + delta).max(WINDOW_MIN_WIDTH as i128) as usize;
-        let actual = new as i128 - ww.width as i128;
-        ww.width = new;
-        drop(ww);
-        if let Some(o) = others.first() {
-            let mut oo = o.borrow_mut();
-            oo.width = (oo.width as i128 - actual).max(WINDOW_MIN_WIDTH as i128) as usize;
-        }
-    } else {
-        let mut ww = w.borrow_mut();
-        let new = (ww.height as i128 + delta).max(WINDOW_MIN_HEIGHT as i128) as usize;
-        let actual = new as i128 - ww.height as i128;
-        ww.height = new;
-        drop(ww);
-        if let Some(o) = others.first() {
-            let mut oo = o.borrow_mut();
-            oo.height = (oo.height as i128 - actual).max(WINDOW_MIN_HEIGHT as i128) as usize;
-        }
-    }
-    let new_size = if horiz {
-        w.borrow().width
-    } else {
-        w.borrow().height
-    };
-    if old_size != new_size {
-        update_window_normal_size(w, horiz);
-        if let Some(other) = others.first() {
-            update_window_normal_size(other, horiz);
-        }
-    }
-    Ok(())
-}
-
-fn f_enlarge_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = sel_window(i).ok_or_else(|| i.error("No window"))?;
-    let delta = want_num_or_mark(i, &a[0])?;
-    let horiz = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    window_resize(i, &w, delta, horiz)?;
-    Ok(Value::t())
-}
-fn f_shrink_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = sel_window(i).ok_or_else(|| i.error("No window"))?;
-    let delta = want_num_or_mark(i, &a[0])?;
-    let horiz = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    window_resize(i, &w, -delta, horiz)?;
-    Ok(Value::t())
-}
-fn f_enlarge_window_horizontally(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_enlarge_window(i, vec![a[0].clone(), Value::t()].into())
-}
-fn f_shrink_window_horizontally(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_shrink_window(i, vec![a[0].clone(), Value::t()].into())
-}
-fn f_adjust_window_trailing_edge(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = win_err_valid(i, &a[0])?;
-    // GNU CHECK_NUMBER: DELTA accepts floats — the predicate is
-    // number-or-marker-p, not integer-or-marker-p.
-    let delta = crate::lisp::builtins::want_num_or_mark(i, &a[1])?;
-    let horiz = a.get(2).map(|v| v.truthy()).unwrap_or(false);
-    // GNU adjust_window_trailing_edge (window.c): with no sibling
-    // window on the trailing edge it user_errors BEFORE any resize —
-    // "No window on the right of this one" (horiz) / "No window below
-    // this one" (vertical).
-    {
-        let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-        let wid = w.borrow().id;
-        let has_sibling = f
-            .borrow()
-            .windows
-            .iter()
-            .any(|o| o.borrow().id != wid && !o.borrow().dead && !o.borrow().minibuffer);
-        if !has_sibling {
-            let ue = i.q("user-error");
-            let msg = if horiz {
-                "No window on the right of this one"
-            } else {
-                "No window below this one"
-            };
-            return Err(i.signal(ue, Value::cons(Value::string(msg), Value::Nil)));
-        }
-    }
-    window_resize(i, &w, delta, horiz)?;
-    Ok(Value::Nil)
-}
-
-fn f_balance_windows(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU
-    // Fbalance_windows decodes WINDOW with decode_valid_window —
-    // `(wrong-type-argument window-valid-p X)' on non-windows.
-    let w = win_valid(i, &arg(&a, 0))?;
-    let f = frame_of_window(i, &w)
-        .or_else(|| sel_frame(i))
-        .ok_or_else(|| i.error("No frame"))?;
-    let ff = f.borrow();
-    let wins: Vec<WindowRef> = ff
-        .windows
-        .iter()
-        .filter(|w| !w.borrow().dead && !w.borrow().minibuffer)
-        .cloned()
-        .collect();
-    if wins.len() > 1 {
-        let total: usize = wins.iter().map(|w| w.borrow().height).sum();
-        let each = total / wins.len();
-        for (k, w) in wins.iter().enumerate() {
-            // Give the remainder to the first window.
-            w.borrow_mut().height = each + if k == 0 { total % wins.len() } else { 0 };
-            update_window_normal_size(w, false);
-        }
-    }
-    Ok(Value::t())
-}
-
-fn f_maximize_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = win_err_valid(i, &arg(&a, 0))?;
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-    let fh = f.borrow().height;
-    let delta = fh as i128 - w.borrow().height as i128 - 1;
-    if delta <= 0 {
-        return Ok(Value::t());
-    }
-    window_resize(i, &w, delta, false)?;
-    Ok(Value::t())
-}
-fn f_minimize_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU window.el
-    // `minimize-window' → `window-resize': `window-normalize-window'
-    // (plain \"N is not a valid window\") then the root window can't
-    // shrink — `(error \"Cannot resize the root window of a frame\")'.
-    let w = win_err_valid(i, &arg(&a, 0))?;
-    let f = frame_of_window(i, &w);
-    let is_root = f
-        .and_then(|fr| fr.borrow().root.clone())
-        .map(|r| r.borrow().id == w.borrow().id)
-        .unwrap_or(false);
-    if is_root {
-        return Err(i.error("Cannot resize the root window of a frame"));
-    }
-    if w.borrow().minibuffer {
-        return Err(i.error("Cannot resize minibuffer window horizontally"));
-    }
-    let cur = w.borrow().height;
-    if cur <= WINDOW_MIN_HEIGHT {
-        return Ok(Value::t());
-    }
-    window_resize(i, &w, WINDOW_MIN_HEIGHT as i128 - cur as i128, false)?;
-    Ok(Value::t())
 }
 
 fn f_split_window_vertically(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -26356,31 +26958,25 @@ fn f_completing_read_default(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     // GNU `completing-read-default' (minibuffer.el): pick the base
     // keymap, compose the filename map on top when completing file
     // names, specbind the completion state, read via the minibuffer,
+    let initial = match arg(&a, 4) {
+        Value::Cons(cell) => {
+            let (text, position) = crate::lisp::eval::cons_parts(i, &cell)?;
+            let increment = Value::Sym(i.q("1+"));
+            Value::cons(text, i.apply(&increment, vec![position])?)
+        }
+        initial => initial,
+    };
     let prompt = match &a[0] {
         Value::Str(s) => s.borrow().clone(),
         // GNU read_minibuf_noninteractive CHECK_STRINGs the prompt before
         // touching stdin — order precedes the reader guard.
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
-    // Batch must take the stdin line path too: `minibuf_reader' can be
-    // installed while noninteractive (direct calls to this subr bypass
-    // f_completing_read's `noninteractive' gate).
-    // GNU read_minibuf checks INITIAL-INPUT is stringp-or-cons before
-    // any stdin/minibuffer read; the batch reader narrows it to stringp.
-    let init = arg(&a, 4);
     if i.minibuf_reader.is_none() || i.noninteractive {
-        // Batch: GNU `read_minibuf_noninteractive' — read a raw stdin line;
-        // empty input yields DEF.  INITIAL-INPUT (index 4) is stringp-
-        // checked before stdin is touched.
-        if !matches!(init, Value::Str(_) | Value::Nil) {
-            return Err(i.wrong_type_mut("stringp", &init));
-        }
+        i.check_minibuffer_initial_contents(&initial)?;
         let input = i.batch_read_line(&prompt)?;
 
         return Ok(completing_read_result(input, arg(&a, 6)));
-    }
-    if !matches!(init, Value::Str(_) | Value::Nil | Value::Cons(_)) {
-        return Err(i.wrong_type_mut("stringp", &init));
     }
     let mark = i.specbind_depth();
     let rm = arg(&a, 3);
@@ -26439,7 +27035,7 @@ fn f_completing_read_default(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         let args = crate::lisp::eval::MinibufArgs {
             hist: arg(&a, 5),
             defalt: arg(&a, 6),
-            initial: arg(&a, 4),
+            initial,
             keymap,
         };
         i.minibuf_read(&prompt, args)
@@ -26571,11 +27167,26 @@ fn f_display_message_or_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     }
 }
 
-fn f_redisplay(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+fn f_redisplay(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    crate::lisp::builtins::evalfn::timer_check(i)?;
+    let executing_macro = i.q("executing-kbd-macro");
+    if i.symbol_value(executing_macro).truthy() {
+        return Ok(Value::Nil);
+    }
+    if let Some(redisplay) = i.frontend_redisplay.clone() {
+        redisplay(i, crate::frontend::RedisplayRequest::Explicit)?;
+    }
     Ok(Value::t())
 }
 
-fn f_force_mode_line_update(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+fn f_force_mode_line_update(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let all = a.first().is_some_and(Value::truthy);
+    for frame in &i.frames {
+        let frame = frame.borrow();
+        if frame.ns_layout.is_some() && (all || frame.selected.borrow().buffer == i.current_buffer) {
+            i.native_menu_commands.invalidate_tab_bar(frame.id);
+        }
+    }
     // GNU:
     // nil/absent arg resolves to the current buffer internally but the
     // RETURN value is nil; explicit args echo back.
@@ -26858,13 +27469,53 @@ fn f_open_dribble_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-fn f_suspend_emacs(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // GNU batch: suspending on a non-tty terminal signals a plain error.
-    if i.noninteractive {
+fn f_suspend_emacs(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    if !i.attached_terminals.is_empty() {
+        return Err(i.error("There are other tty frames open; close them before suspending Emacs"));
+    }
+    if i.noninteractive || crate::lifecycle::daemon::is_active() {
+        return Err(i.error("Attempt to suspend a non-text terminal device"));
+    }
+    let stuff = arg(&a, 0);
+    if !matches!(stuff, Value::Nil | Value::Str(_)) {
+        return Err(i.wrong_type_mut("stringp", &stuff));
+    }
+    if let Some(terminal) = &i.local_terminal {
+        let suspend = terminal.suspend.clone();
+        let hooks = Value::Sym(i.q("run-hooks"));
+        let before = Value::Sym(i.q("suspend-hook"));
+        i.apply(&hooks, vec![before])?;
+        let erase_char = suspend()
+            .map_err(|error| i.error(format!("Cannot suspend terminal: {error}")))?;
+        i.set_tty_erase_char(erase_char);
+        if let (Some(terminal), Some(frame)) = (&i.local_terminal, sel_frame(i)) {
+            let (width, height) = (terminal.size)();
+            reflow_frame_windows(&frame, width, height);
+        }
+        let after = Value::Sym(i.q("suspend-resume-hook"));
+        i.apply(&hooks, vec![after])?;
+        return Ok(Value::Nil);
+    }
+    if cfg!(target_os = "macos") {
         return Err(i.error("Attempt to suspend a non-text terminal device"));
     }
     i.quit_editor = true;
     Ok(Value::Nil)
+}
+
+fn f_suspend_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    if let Some(frame) = sel_frame(i)
+        && frame_is_graphical(i, &frame)
+    {
+        let visible = frame_visibility(i, &frame) == crate::frontend::FrameVisibility::Visible;
+        set_frame_visibility(i, &frame, !visible)?;
+        return Ok(Value::Nil);
+    }
+    if attached_tty::index(i, &Value::Nil).is_some() {
+        let suspend = Value::Sym(i.q("suspend-tty"));
+        return i.apply(&suspend, vec![]);
+    }
+    f_suspend_emacs(i, a)
 }
 
 fn f_byteorder(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -26898,6 +27549,7 @@ pub fn install_primitives(i: &mut Interp) {
         .or_else(|| i.buffers.by_name(" *Minibuf-0*"))
         .unwrap_or_else(|| i.create_buffer(" *Minibuf-0*"));
     let frame = Frame::new_tty(scratch, mb, 80, 25);
+    assign_new_lisp_frame_id(i, &frame);
     let initial_windows: Vec<_> = {
         let frame = frame.borrow();
         frame
@@ -26916,6 +27568,8 @@ pub fn install_primitives(i: &mut Interp) {
     record_buffer_display(i, scratch);
     // Wire the frame's window buffer linkage.
     i.selected_frame = Some(frame.clone());
+    i.old_selected_frame = Some(frame.clone());
+    i.last_nonminibuffer_frame = Some(frame.clone());
     i.frames.push(frame);
     // GNU `Vminibuffer_list': index 0 is ` *Minibuf-0*', the
     // never-active null minibuffer.
@@ -26941,6 +27595,7 @@ pub fn install_primitives(i: &mut Interp) {
         );
         i.obarray.symbol_mut(gm).value = km;
     }
+    i.current_global_map = i.symbol_value(gm);
 }
 
 #[cfg(test)]

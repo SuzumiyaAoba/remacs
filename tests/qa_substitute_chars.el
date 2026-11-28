@@ -54,6 +54,68 @@
       (let ((table (make-translation-table '((?a . ?x)))))
         (list (translate-region 3 1 table) (buffer-string)))) '(1 "xbc"))
 
+;; GNU prepares the whole region even for a no-op. Replacements notify
+;; hooks individually and leave markers and intervals on untouched text.
+(defun qa-translate-edit (text table)
+  (with-temp-buffer
+    (buffer-enable-undo)
+    (insert text)
+    (add-text-properties (point-min) (point-max) '(tag t))
+    (goto-char (min 3 (point-max)))
+    (set-buffer-modified-p nil)
+    (setq buffer-undo-list nil)
+    (let* ((markers (mapcar #'copy-marker (number-sequence 1 (point-max))))
+           (tick (buffer-chars-modified-tick))
+           events
+           (before-change-functions (list (lambda (b e) (push (list b e) events))))
+           (after-change-functions (list (lambda (b e n) (push (list b e n) events))))
+           (count (translate-region (point-min) (point-max) table)))
+      (list count (buffer-substring-no-properties (point-min) (point-max))
+            (point) (mapcar #'marker-position markers)
+            (- (buffer-chars-modified-tick) tick)
+            (mapcar (lambda (pos) (get-text-property pos 'tag))
+                    (number-sequence 1 (1- (point-max))))
+            (nreverse events) buffer-undo-list))))
+(qa (qa-translate-edit "abc" (make-translation-table))
+    '(0 "abc" 3 (1 2 3 4) 3 (t t t) ((1 4)) ((t . 0))))
+(qa (qa-translate-edit "" (make-translation-table))
+    '(0 "" 1 (1) 1 nil ((1 1)) ((t . 0))))
+(qa (qa-translate-edit "abbc" (make-translation-table '((?b . ?X))))
+    '(2 "aXXc" 3 (1 2 3 4 5) 4 (t t t t) ((1 5) (2 3 1) (3 4 1))
+        ((3 . 4) (#("b" 0 1 (tag t)) . 3)
+         (2 . 3) (#("b" 0 1 (tag t)) . -2) (t . 0))))
+(qa (qa-translate-edit "abc" (make-translation-table '((?b . ?語))))
+    '(1 "a語c" 3 (1 2 3 4) 5 (t nil t) ((1 4) (2 3) (2 3 1))
+        ((#("b" 0 1 (tag t)) . -2) (3 . 4) (t . 0))))
+(qa (qa-translate-edit "abcde" (make-translation-table-from-alist '(([?b ?c] . [?語]))))
+    '(1 "a語de" 3 (1 2 2 3 4 5) 6 (t nil t t) ((1 6) (2 4) (2 3 2))
+        ((#("bc" 0 2 (tag t)) . 2) (4 . 5) (t . 0))))
+(qa (qa-translate-edit "abc" (make-translation-table-from-alist '((?b . []))))
+    '(0 "ac" 2 (1 2 2 3) 4 (t t) ((1 4) (2 3) (2 2 1))
+        ((#("b" 0 1 (tag t)) . -2) (3 . 3) (t . 0))))
+(qa (with-temp-buffer
+      (insert "aa")
+      (let* ((table (make-translation-table '((?a . ?b))))
+             (after-change-functions (list (lambda (&rest _) (aset table ?a ?c)))))
+        (list (translate-region 1 3 table) (buffer-string))))
+    '(2 "bc"))
+(qa (with-temp-buffer
+      (insert (string 1 2 3))
+      (list (translate-region 1 4 (unibyte-string 0 255 0 3))
+            (string-to-list (buffer-string))))
+    '(2 (#x3fffff 0 3)))
+(qa (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert (string 1 2 3))
+      (list (translate-region 1 4 (unibyte-string 0 255 0 3))
+            (string-to-list (buffer-string))))
+    '(2 (255 0 3)))
+(qa (with-temp-buffer
+      (insert (char-to-string #xd800))
+      (let ((table (make-translation-table-from-alist '((#xd800 . [#xdfff #x200000])))))
+        (list (translate-region 1 2 table) (string-to-list (buffer-string)))))
+    '(2 (#xdfff #x200000)))
+
 ;; The before hook covers the first match through END; the after hook
 ;; reports only the span actually substituted after restarting the scan.
 (qa (with-temp-buffer (insert "abbc")

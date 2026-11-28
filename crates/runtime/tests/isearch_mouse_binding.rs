@@ -100,6 +100,7 @@ fn middle_click_during_isearch_dispatches_the_mouse2_binding() {
         timestamp: 0,
     };
     let mouse = MouseInput {
+        dragged: false,
         button: MouseButton::Middle,
         click_count: 1,
         modifiers: 0,

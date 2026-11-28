@@ -264,6 +264,8 @@ fn eq_key(v: &Value) -> HashKey {
         Value::Mutex(s) => HashKey::Ptr(Rc::as_ptr(s) as usize),
         Value::CondVar(s) => HashKey::Ptr(Rc::as_ptr(s) as usize),
         Value::Finalizer(s) => HashKey::Ptr(Rc::as_ptr(s) as usize),
+        Value::ModuleFunction(f) => HashKey::Ptr(Rc::as_ptr(f) as usize),
+        Value::UserPtr(p) => HashKey::Ptr(Rc::as_ptr(p) as usize),
     }
 }
 
@@ -397,7 +399,10 @@ fn equal_key(
         ),
         // `equal' compares records elementwise — hash contents too,
         // tagged so records never collide with plain vectors.
-        Value::Record(_) if v.record_kind() == Some(crate::lisp::value::RecordKind::Obarray) => {
+        Value::Record(_)
+            if v.record_kind() == Some(crate::lisp::value::RecordKind::Obarray)
+                || super::xwidget::is_xwidget_object(v) =>
+        {
             eq_key(v)
         }
         Value::Record(r) => HashKey::Tagged(
@@ -408,6 +413,7 @@ fn equal_key(
                 Some(crate::lisp::value::RecordKind::FontSpec) => 7,
                 Some(crate::lisp::value::RecordKind::SymbolWithPos) => 8,
                 Some(crate::lisp::value::RecordKind::SubCharTable) => 9,
+                Some(crate::lisp::value::RecordKind::Xwidget | crate::lisp::value::RecordKind::XwidgetView) => unreachable!(),
                 None => 1,
             },
             r.borrow()
@@ -505,6 +511,8 @@ fn ensure_equal_key_borrowable(interp: &Interp, value: &Value) -> Result<(), Flo
             Value::Mutex(mutex) => Some(Rc::as_ptr(mutex) as usize),
             Value::CondVar(condition) => Some(Rc::as_ptr(condition) as usize),
             Value::Finalizer(finalizer) => Some(Rc::as_ptr(finalizer) as usize),
+            Value::ModuleFunction(f) => Some(Rc::as_ptr(f) as usize),
+            Value::UserPtr(p) => Some(Rc::as_ptr(p) as usize),
             _ => None,
         };
         if identity.is_some_and(|identity| !seen.insert(identity)) {

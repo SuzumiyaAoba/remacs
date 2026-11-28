@@ -318,6 +318,16 @@ fn isearch_span_invisible(i: &mut Interp, beg: usize, end: usize) -> bool {
     })
 }
 
+fn after_empty_match(i: &Interp, point: usize, backward: bool) -> Option<usize> {
+    let buffer = i.current_buffer_ref()?;
+    let buffer = buffer.borrow();
+    if backward {
+        (point > buffer.begv).then(|| point - 1)
+    } else {
+        (point < buffer.zv).then(|| point + 1)
+    }
+}
+
 fn isearch_lax_whitespace_pattern(i: &mut Interp, query: &str, regexp: bool) -> Option<String> {
     let whitespace = i
         .q_soft("search-whitespace-regexp")
@@ -699,7 +709,7 @@ pub(super) enum IsearchAction {
     /// Run a command without leaving I-search.
     RunCommand(i128),
     /// Exit and re-dispatch this key as a command.
-    ReDispatch(i128),
+    ReDispatch(Vec<i128>),
 }
 
 impl Isearch {
@@ -891,6 +901,7 @@ impl Isearch {
         {
             self.case_fold = i.symbol_value(symbol);
         }
+        self.restore_ring_properties(i, &text);
         let pointer = i.q(if self.regexp {
             "regexp-search-ring-yank-pointer"
         } else {
@@ -898,6 +909,51 @@ impl Isearch {
         });
         let _ = i.set_symbol(pointer, Value::Int(0));
         true
+    }
+
+    fn restore_ring_properties(&mut self, i: &mut Interp, text: &crate::lisp::value::StrRef) {
+        let case_fold = i.q("isearch-case-fold-search");
+        let regexp_function = i.q("isearch-regexp-function");
+        let Some((_, _, properties)) = i
+            .str_props(text)
+            .iter()
+            .find(|(start, end, _)| *start == 0 && *end > 0)
+        else {
+            return;
+        };
+        for pair in properties.chunks_exact(2) {
+            match &pair[0] {
+                Value::Sym(symbol) if *symbol == case_fold => {
+                    self.case_fold = pair[1].clone();
+                }
+                Value::Sym(symbol) if *symbol == regexp_function => {
+                    let function = &pair[1];
+                    self.word_search = i.sym_id(function).is_some_and(|id| {
+                        i.q_soft("word-search-regexp") == Some(id)
+                    });
+                    self.char_fold = i.sym_id(function).is_some_and(|id| {
+                        i.q_soft("char-fold-to-regexp") == Some(id)
+                    });
+                    self.symbol_search = i.sym_id(function).is_some_and(|id| {
+                        i.q_soft("isearch-symbol-regexp") == Some(id)
+                    });
+                    self.regexp_function = function.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn regexp_function_value(&self, i: &mut Interp) -> Value {
+        if self.word_search {
+            Value::Sym(i.q("word-search-regexp"))
+        } else if self.char_fold {
+            Value::Sym(i.q("char-fold-to-regexp"))
+        } else if self.symbol_search {
+            Value::Sym(i.q("isearch-symbol-regexp"))
+        } else {
+            self.regexp_function.clone()
+        }
     }
 
     fn complete_search_ring(
@@ -953,10 +1009,17 @@ impl Isearch {
             Value::Int(16)
         };
         let value = Value::string(self.query.clone());
+        let mut properties = vec![Value::Sym(i.q("isearch-case-fold-search")), self.case_fold.clone()];
+        if !self.regexp {
+            properties.push(Value::Sym(i.q("isearch-regexp-function")));
+            properties.push(self.regexp_function_value(i));
+        }
+        let propertize = Value::Sym(i.q("isearch-string-propertize"));
         let add_to_history = Value::Sym(i.q("add-to-history"));
         let delete_duplicates = i.q("history-delete-duplicates");
         let depth = i.specbind_depth();
         let result = i.specbind(delete_duplicates, Value::t()).and_then(|()| {
+            let value = i.apply(&propertize, vec![value, Value::list(properties)])?;
             i.apply(
                 &add_to_history,
                 vec![Value::Sym(ring), value, max, Value::t()],
@@ -1180,7 +1243,7 @@ impl Isearch {
         &mut self,
         i: &mut Interp,
         backward: bool,
-        mut from: usize,
+        mut from: Option<usize>,
         mut count: usize,
         failure_start: usize,
         case_fold_search: bool,
@@ -1189,21 +1252,24 @@ impl Isearch {
             return;
         }
         while count > 0 {
-            match isearch_search(
-                i,
-                &self.query,
-                backward,
-                self.regexp,
-                self.word_search,
-                self.char_fold,
-                self.symbol_search,
-                &self.regexp_function,
-                false,
-                self.lax_whitespace_enabled(),
-                from,
-                case_fold_search,
-                self.invisible.truthy(),
-            ) {
+            let found = from.and_then(|from| {
+                isearch_search(
+                    i,
+                    &self.query,
+                    backward,
+                    self.regexp,
+                    self.word_search,
+                    self.char_fold,
+                    self.symbol_search,
+                    &self.regexp_function,
+                    false,
+                    self.lax_whitespace_enabled(),
+                    from,
+                    case_fold_search,
+                    self.invisible.truthy(),
+                )
+            });
+            match found {
                 Some((position, beg, end, groups)) => {
                     self.positions.push(position);
                     self.spans.push((beg, end));
@@ -1212,10 +1278,10 @@ impl Isearch {
                     self.fail_pos = None;
                     self.go_to(i, position);
                     count -= 1;
-                    from = if backward {
-                        position.saturating_sub(1)
+                    from = if beg == end {
+                        after_empty_match(i, position, backward)
                     } else {
-                        position.saturating_add(1)
+                        Some(position)
                     };
                 }
                 None => {
@@ -1339,6 +1405,15 @@ impl Isearch {
         self.search_replaced_query(i, false);
     }
 
+    fn redispatch_prefix(&mut self, i: &mut Interp, prefix: &[i128], key: i128) -> IsearchAction {
+        if key == 7 {
+            return self.step(i, key);
+        }
+        let mut sequence = prefix.to_vec();
+        sequence.push(key);
+        IsearchAction::ReDispatch(sequence)
+    }
+
     /// Handle one key event; updates query/point/failing state.
     pub(super) fn step(&mut self, i: &mut Interp, key: i128) -> IsearchAction {
         let is_yank_pop = key == (CHAR_META | 'y' as i128);
@@ -1360,7 +1435,7 @@ impl Isearch {
         if self.yank_until_char {
             self.yank_until_char = false;
             let Some(delimiter) = isearch_quoted_character(key) else {
-                return IsearchAction::ReDispatch(key);
+                return IsearchAction::ReDispatch(vec![key]);
             };
             let anchor = if self.backward {
                 self.spans.last().map(|span| span.1).unwrap_or(cur)
@@ -1395,7 +1470,7 @@ impl Isearch {
                 }
                 return IsearchAction::Continue;
             }
-            return IsearchAction::ReDispatch(key);
+            return self.redispatch_prefix(i, &[24, '8' as i128, 'e' as i128], key);
         }
         if self.cx8_prefix {
             self.cx8_prefix = false;
@@ -1410,7 +1485,7 @@ impl Isearch {
                 self.cx8_emoji_prefix = true;
                 return IsearchAction::Continue;
             }
-            return IsearchAction::ReDispatch(key);
+            return self.redispatch_prefix(i, &[24, '8' as i128], key);
         }
         if self.cx_prefix {
             self.cx_prefix = false;
@@ -1422,7 +1497,7 @@ impl Isearch {
                 self.cx8_prefix = true;
                 return IsearchAction::Continue;
             }
-            return IsearchAction::ReDispatch(key);
+            return self.redispatch_prefix(i, &[24], key);
         }
         if self.help_prefix {
             self.help_prefix = false;
@@ -1433,7 +1508,7 @@ impl Isearch {
                 }
                 return IsearchAction::Continue;
             }
-            return IsearchAction::ReDispatch(key);
+            return self.redispatch_prefix(i, &[8], key);
         }
         if self.meta_s_prefix {
             self.meta_s_prefix = false;
@@ -1498,8 +1573,7 @@ impl Isearch {
                     self.search_buffer_boundary(i, true);
                     return IsearchAction::Continue;
                 }
-                7 => return self.step(i, key),
-                other => return IsearchAction::ReDispatch(other),
+                other => return self.redispatch_prefix(i, &[CHAR_META | 's' as i128], other),
             }
         }
         if self.meta_s_h_prefix {
@@ -1518,7 +1592,7 @@ impl Isearch {
                         IsearchAction::Highlight(pattern, true)
                     });
             }
-            return IsearchAction::ReDispatch(key);
+            return self.redispatch_prefix(i, &[CHAR_META | 's' as i128, 'h' as i128], key);
         }
         let isearch_allow_prefix = i
             .q_soft("isearch-allow-prefix")
@@ -1635,10 +1709,10 @@ impl Isearch {
                     self.go_to(i, point);
                     if repeat_count > 1 {
                         let case_fold_search = self.case_fold_for_search(i);
-                        let from = if back {
-                            point.saturating_sub(1)
+                        let from = if span.0 == span.1 {
+                            after_empty_match(i, point, back)
                         } else {
-                            point.saturating_add(1)
+                            Some(if back { span.0 } else { span.1 })
                         };
                         self.repeat_searches(i, back, from, repeat_count - 1, 0, case_fold_search);
                     }
@@ -1670,19 +1744,26 @@ impl Isearch {
                 if wrapped {
                     self.wrapped = true;
                 }
+                let span = self.spans.last().copied().unwrap_or((cur, cur));
                 let from = if wrapped {
-                    i.current_buffer_ref()
-                        .map(|buffer| {
-                            let buffer = buffer.borrow();
-                            if back { buffer.zv } else { buffer.begv }
-                        })
-                        .unwrap_or(cur)
-                } else if reused_previous {
-                    cur
-                } else if back {
-                    cur.saturating_sub(1)
+                    Some(
+                        i.current_buffer_ref()
+                            .map(|buffer| {
+                                let buffer = buffer.borrow();
+                                if back { buffer.zv } else { buffer.begv }
+                            })
+                            .unwrap_or(cur),
+                    )
+                } else if !same_direction {
+                    Some(if back { span.0 } else { span.1 })
+                } else if !reused_previous
+                    && !self.failing
+                    && self.spans.len() > 1
+                    && span == (cur, cur)
+                {
+                    after_empty_match(i, cur, back)
                 } else {
-                    cur + 1
+                    Some(cur)
                 };
                 let failure_start = self.fail_pos.unwrap_or(0);
                 let case_fold_search = self.case_fold_for_search(i);
@@ -1849,12 +1930,7 @@ impl Isearch {
                         self.save_history();
                         let _ = i.set_symbol(pointer_symbol, Value::Int(index));
                         self.query = text.borrow().to_unicode_lossy();
-                        if let Some(symbol) = i
-                            .q_soft("isearch-last-case-fold-search")
-                            .filter(|symbol| i.bound_p(*symbol))
-                        {
-                            self.case_fold = i.symbol_value(symbol);
-                        }
+                        self.restore_ring_properties(i, &text);
                         self.failing = false;
                         self.fail_pos = None;
                         self.search_replaced_query(i, false);
@@ -1967,7 +2043,7 @@ impl Isearch {
                     if let Some(b) = i.current_buffer_ref() {
                         b.borrow_mut().set_mark(self.start);
                     }
-                    IsearchAction::ReDispatch(other)
+                    IsearchAction::ReDispatch(vec![other])
                 }
             }
         }
@@ -2064,15 +2140,7 @@ impl Isearch {
             .last()
             .copied()
             .unwrap_or((self.start, self.start));
-        let regexp_function = if self.word_search {
-            Value::Sym(i.q("word-search-regexp"))
-        } else if self.char_fold {
-            Value::Sym(i.q("char-fold-to-regexp"))
-        } else if self.symbol_search {
-            Value::Sym(i.q("isearch-symbol-regexp"))
-        } else {
-            self.regexp_function.clone()
-        };
+        let regexp_function = self.regexp_function_value(i);
         let input_method_function = i
             .q_soft("input-method-function")
             .filter(|symbol| i.bound_p(*symbol))
@@ -2780,6 +2848,12 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 }
                 continue;
             }
+            Some(InputEvent::Xwidget(notice)) => {
+                if let Err(flow) = crate::lisp::builtins::xwidget::dispatch(i, notice) {
+                    report_flow(i, flow);
+                }
+                continue;
+            }
             Some(InputEvent::Text(text) | InputEvent::ReplaceText { text, .. }) => {
                 let mut characters = text.chars();
                 let Some(first) = characters.next() else {
@@ -2789,6 +2863,25 @@ pub(super) fn isearch_loop<T: KeyIo>(
                     term.borrow_mut().unread(character as i128);
                 }
                 first as i128
+            }
+            Some(InputEvent::TerminalPaste { frame_id, bytes }) => {
+                if frame_id.is_some_and(|frame_id| !super::select_input_frame(i, frame_id)) {
+                    continue;
+                }
+                match super::terminal_paste_text(i, bytes) {
+                    Ok(Value::Str(text)) => {
+                        let text = text.borrow().to_unicode_lossy();
+                        let text = prepare_isearch_yanked_text(i, &text, &st.case_fold, st.regexp);
+                        st.append_query_text(i, &text);
+                        st.refresh_overlays(i);
+                        message_needed = true;
+                        update_hook_needed = true;
+                        render_needed = true;
+                    }
+                    Ok(_) => {}
+                    Err(flow) => report_flow(i, flow),
+                }
+                continue;
             }
             Some(InputEvent::MouseDown(mouse)) => {
                 edit_click_pending = mouse.button == MouseButton::Left
@@ -2844,9 +2937,7 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 break;
             }
             IsearchAction::Done => {
-                if !st.failing {
-                    st.update_search_ring(i);
-                }
+                st.update_search_ring(i);
                 break;
             }
             IsearchAction::RunCommand(other) => {
@@ -2868,19 +2959,28 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 st.fail_pos = None;
                 st.refresh_overlays(i);
             }
-            IsearchAction::ReDispatch(other) => {
-                if !st.failing {
-                    st.update_search_ring(i);
-                }
+            IsearchAction::ReDispatch(sequence) => {
+                st.update_search_ring(i);
                 st.clear(i);
                 let mode_symbol = i.q("isearch-mode");
                 let _ = i.set_symbol(mode_symbol, Value::Nil);
                 st.run_end_hook(i, false);
-                let seq = Value::vector(vec![Value::Int(other)]);
-                if let LookupResult::Command(cmd) = lookup_command(i, &seq) {
-                    if i.command_execute(&cmd).is_ok() {
-                        post_command_undo_boundary(i);
+                if let [key] = sequence.as_slice() {
+                    let seq = Value::vector(vec![Value::Int(*key)]);
+                    if let LookupResult::Command(cmd) = lookup_command(i, &seq) {
+                        if i.command_execute(&cmd).is_ok() {
+                            post_command_undo_boundary(i);
+                        }
                     }
+                } else {
+                    // Keep the whole prefix for the outer
+                    // command loop, including still-incomplete prefixes.
+                    let unread = i.q("unread-command-events");
+                    let mut events = i.symbol_value(unread);
+                    for key in sequence.into_iter().rev() {
+                        events = Value::cons(super::key_event_lisp_value(i, key), events);
+                    }
+                    i.store_internal_value(unread, events);
                 }
                 return Ok(());
             }
@@ -2903,9 +3003,7 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 return Ok(());
             }
             IsearchAction::Occur(pattern) => {
-                if !st.failing {
-                    st.update_search_ring(i);
-                }
+                st.update_search_ring(i);
                 st.clear(i);
                 let mode_symbol = i.q("isearch-mode");
                 let _ = i.set_symbol(mode_symbol, Value::Nil);
@@ -2928,9 +3026,7 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 return Ok(());
             }
             IsearchAction::Highlight(pattern, lines) => {
-                if !st.failing {
-                    st.update_search_ring(i);
-                }
+                st.update_search_ring(i);
                 st.clear(i);
                 let mode_symbol = i.q("isearch-mode");
                 let _ = i.set_symbol(mode_symbol, Value::Nil);

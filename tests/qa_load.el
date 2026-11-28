@@ -263,6 +263,14 @@
              '("Cannot open load file" "No such file or directory"
                "/tmp/qa_load_no_such_xyz"))
 (qa (load "/tmp/qa_load_no_such_xyz" t t) nil)
+;; A missing absolute file does not select a bundled library by basename.
+(let* ((directory (make-temp-file "qa-load-absolute-" t))
+       (file (expand-file-name "subdirs.el" directory)))
+  (unwind-protect
+      (progn
+        (qa (load file t t t) nil)
+        (qa-err (load file nil t t) 'file-missing))
+    (delete-directory directory)))
 ;; empty file name
 (qa-err-data (load "" nil t) 'file-missing
              '("Cannot open load file" "No such file or directory" ""))

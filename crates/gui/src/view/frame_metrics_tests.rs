@@ -69,6 +69,7 @@ fn graphical_font_metrics_publish_real_proportional_glyph_advances() {
                 default_font_size,
                 cell_width,
                 window,
+                None,
             );
             (family, metrics)
         })

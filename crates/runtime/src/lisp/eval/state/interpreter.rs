@@ -14,6 +14,7 @@ use crate::lisp::{
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicUsize},
 };
@@ -60,6 +61,8 @@ pub struct Interp {
     /// object identity because ordinary records may use the same tag.
     pub(crate) special_records: Vec<(std::rc::Weak<RefCell<Vec<Value>>>, SpecialRecordKind)>,
     pub current_buffer: usize,
+    /// Keymap selected by use-global-map. Lisp's global-map variable holds the default.
+    pub(crate) current_global_map: Value,
     /// Symbols provided via `provide` (the `features` variable).
     pub features: Vec<SymId>,
     /// Output destination for princ/print/message.
@@ -76,13 +79,16 @@ pub struct Interp {
     pub gui_tip_position: Option<crate::frontend::GridTooltipPosition>,
     /// Timer that hides the active `x-show-tip'.
     pub gui_tip_timer: Option<Value>,
-    /// Popup menu requested by `x-popup-menu' for the GUI frontend.
+    /// Popup menu requested by `x-popup-menu' for the interactive frontend.
     pub gui_popup_menu: Option<Rc<crate::frontend::PopupMenu>>,
     pub(crate) native_menus: Vec<crate::frontend::GridMenu>,
     pub(crate) native_menu_commands: crate::frontend::NativeMenuCommands,
     pub(crate) preparing_native_menus: bool,
     pub(crate) popup_menu_reader: Option<
-        Rc<dyn Fn(&mut Interp, Rc<crate::frontend::PopupMenu>) -> Result<Option<usize>, Flow>>,
+        Rc<
+            dyn Fn(&mut Interp, Rc<crate::frontend::PopupMenu>)
+                -> Result<Option<crate::frontend::PopupSelection>, Flow>,
+        >,
     >,
     /// Last pointer position in window-relative pixels during mouse dispatch.
     pub gui_mouse_position: Option<(i128, i128)>,
@@ -101,6 +107,10 @@ pub struct Interp {
     pub gui_image_cache_size: Arc<AtomicUsize>,
     /// Font advances reported by graphical front-ends, keyed by frame id.
     pub(crate) frame_font_metrics: HashMap<usize, crate::frontend::FrameFontMetrics>,
+    pub(crate) fontset_opened: crate::editor::fontsets::OpenedFontsets,
+    pub(crate) display_font_objects: crate::editor::fonts::DisplayFontObjects,
+    pub(crate) glyph_strings: crate::lisp::builtins::misc::GlyphStringCache,
+    pub(crate) static_compositions: Vec<crate::lisp::builtins::misc::StaticComposition>,
     /// Read position for `read` from a buffer/stream — kept simple.
     pub max_lisp_eval_depth: usize,
     pub eval_depth: usize,
@@ -116,6 +126,7 @@ pub struct Interp {
     pub(crate) unwind_quit: Option<Value>,
     /// Values pushed by `throw` for debugging — not needed.
     pub catch_tags: Vec<Value>,
+    pub(crate) module_catch_depth: usize,
     /// `inhibit-read-only` dynamic override.
     pub standard_output_sym: SymId,
     /// SymId of `undo-inhibit-record-point' — its dynamic value is
@@ -191,6 +202,8 @@ pub struct Interp {
     /// this — GNU's "Recursive load" check and the recursion that
     /// would spin forever on self-autoloads.
     pub loads_in_progress: Vec<super::super::super::text::EmacsText>,
+    /// Source files whose compiled definitions are awaiting a late load.
+    pub(crate) deferred_native_sources: Vec<super::super::super::text::EmacsText>,
     pub(crate) load_stream: Option<Rc<RefCell<crate::lisp::load::LoadStream>>>,
     pub(crate) load_stream_symbol: Option<SymId>,
     /// Number of active compiled-equivalent frames, including ancestors.
@@ -270,8 +283,17 @@ pub struct Interp {
     pub frames: Vec<crate::editor::FrameRef>,
     /// Next unused automatic terminal frame name (the initial frame is F1).
     pub(crate) next_frame_name: u64,
+    pub(crate) next_lisp_frame_id: usize,
+    pub(crate) provisional_primary_frame_id: Option<usize>,
     /// The selected frame.
     pub selected_frame: Option<crate::editor::FrameRef>,
+    /// The frame selected at the last window-change notification.
+    pub(crate) old_selected_frame: Option<crate::editor::FrameRef>,
+    pub(crate) last_nonminibuffer_frame: Option<crate::editor::FrameRef>,
+    /// A redirect retains the target's identity until it is cleared.
+    pub(crate) frame_focus_redirects: BTreeMap<usize, crate::editor::FrameRef>,
+    /// The window-system focus can differ from the selected Lisp frame.
+    pub(crate) native_focused_frame_id: Option<usize>,
     /// GNU window_select_count, including selections of deleted windows.
     pub(crate) window_select_count: u64,
     /// Set by `kill-emacs` to exit the command loop.
@@ -279,6 +301,8 @@ pub struct Interp {
     /// A completed shutdown request is irreversible. Shared by Lisp threads;
     /// Rust stack restoration must never execute more Lisp or replace it.
     pub(crate) exit_status: Option<i128>,
+    /// True while an editor-owned synchronous child is being read or waited on.
+    pub(crate) synchronous_process_running: bool,
     /// Interactive input hook installed by the terminal front-end.
     /// Called as (interp, prompt, single_key) -> MinibufInput.
     /// `single_key` reads one event (y-or-n-p, read-char).
@@ -297,6 +321,9 @@ pub struct Interp {
     /// Nonblocking frontend poll used by `input-pending-p'. Any returned
     /// input is queued in `pending_frontend_input' for the command loop.
     pub(crate) frontend_input_pending_reader: Option<Rc<dyn Fn(&mut Interp) -> Result<bool, Flow>>>,
+    /// Repaint on request without running the command loop.
+    pub(crate) frontend_redisplay:
+        Option<Rc<dyn Fn(&mut Interp, crate::frontend::RedisplayRequest) -> Result<(), Flow>>>,
     /// Frontend hook to discard queued input for `discard-input'.
     pub(crate) frontend_input_discarder: Option<Rc<dyn Fn(&mut Interp) -> Result<(), Flow>>>,
     /// Host clipboard bridge, installed by a GUI front-end.
@@ -311,12 +338,18 @@ pub struct Interp {
     pub(crate) file_dialog_backend: Option<Rc<dyn crate::frontend::FileDialogBackend>>,
     /// Host text-system font families, installed by a graphical front-end.
     pub(crate) font_family_list_backend: Option<Rc<dyn crate::frontend::FontFamilyListBackend>>,
+    /// Native font listings and their shared entity objects for this backend.
+    pub(crate) native_font_entity_cache: Vec<(Value, Vec<Value>)>,
     /// Host image decoder/cache, installed by a graphical front-end.
     pub(crate) image_backend: Option<Rc<dyn crate::frontend::ImageBackend>>,
     /// Host font chooser, installed by a GUI front-end.
     pub(crate) font_selection_backend: Option<Rc<dyn crate::frontend::FontSelectionBackend>>,
     /// Host native window bridge, installed by a GUI front-end.
     pub(crate) frame_window_backend: Option<Rc<dyn crate::frontend::FrameWindowBackend>>,
+    pub(crate) attached_terminal_backend: Option<Rc<dyn crate::frontend::AttachedTerminalBackend>>,
+    pub(crate) local_terminal: Option<crate::frontend::LocalTerminal>,
+    pub(crate) terminal_encoder: Option<Rc<crate::frontend::TerminalEncoder>>,
+    pub(crate) poll_local_terminal_quit: bool,
     /// Host native color panel bridge, installed by a GUI front-end.
     pub(crate) color_panel_backend: Option<Rc<dyn crate::frontend::ColorPanelBackend>>,
     /// Host external drag bridge, installed by a GUI front-end.
@@ -339,6 +372,8 @@ pub struct Interp {
     /// The window selected before entering the active minibuffer, retained
     /// for GNU `minibuffer-selected-window' (across recursive reads).
     pub minibuf_selected_window: Option<crate::editor::WindowRef>,
+    /// The window hosting the innermost read, which may belong to another frame.
+    pub(crate) active_minibuffer_window: Option<crate::editor::WindowRef>,
     /// Nesting depth of active minibuffer reads (`minibuffer-depth').
     pub minibuf_level: i32,
     /// ` *Minibuf-N*' buffer ids by depth — GNU's `Vminibuffer_list'.
@@ -382,6 +417,7 @@ pub struct Interp {
     pub processes: Vec<crate::lisp::value::ProcessRef>,
     /// Tree-sitter parsers/nodes/queries/languages (`treesit-*').
     pub treesit: crate::lisp::builtins::treesit::TsState,
+    pub(crate) xwidgets: crate::lisp::builtins::xwidget::Widgets,
     /// File-notification (kqueue) watch table — GNU's `watch_list'
     /// from `src/kqueue.c'.
     pub filenotify: crate::lisp::builtins::filenotify::FnState,
@@ -445,6 +481,7 @@ pub struct Interp {
     pub coding_detection_members: HashMap<String, String>,
     /// Current `terminal-coding-system' value (nil after set-nil).
     pub terminal_coding: Value,
+    pub(crate) safe_terminal_coding: Option<crate::lisp::value::SymId>,
     /// Current `keyboard-coding-system' value (no-conversion after
     /// set-nil).
     pub keyboard_coding: Value,
@@ -571,6 +608,7 @@ pub struct Interp {
     /// Track runtime redefinitions, not artificial bootstrap cell shadows.
     pub(crate) definition_history_enabled: bool,
     pub(crate) native_trampolines: HashSet<String>,
+    pub(crate) modules: crate::lisp::module::ModuleState,
     /// Constants belonging to Rust implementations of dumped Lisp functions.
     /// Keep their object identity and mutations, as native unit literals do.
     pub(crate) native_lisp_literals: HashMap<String, Value>,
@@ -599,12 +637,17 @@ pub struct Interp {
     pub cpu_profiler: bool,
     pub(crate) profiling: crate::lisp::profiler::State,
     pub(crate) loaded_dump: Option<crate::lisp::dump::LoadedDump>,
-    /// The sole terminal object (`terminal-list', `frame-terminal'):
-    /// a lazily-created record `#s(terminal 0 "initial_terminal")'.
+    /// A lazily-created identity for the initial text terminal.
     pub terminal: Option<Value>,
+    /// The shared Nextstep display, once a graphical daemon frame is opened.
+    pub(crate) ns_terminal: Option<Value>,
     /// `terminal-parameter'/`set-terminal-parameter' alist, seeded
     /// with GNU's tty defaults.
     pub terminal_params: Vec<(Value, Value)>,
+    pub(crate) ns_terminal_params: Vec<(Value, Value)>,
+    pub(crate) attached_terminals: Vec<crate::editor::attached_tty::Terminal>,
+    pub(crate) next_attached_terminal_id: usize,
+    pub(crate) attached_keymap_symbols: Option<[SymId; 3]>,
     /// Set once `x-open-connection'/`x-close-connection' ran; GNU's
     /// `xw-*'/`x-color-values' then work even though no real X
     /// display exists.

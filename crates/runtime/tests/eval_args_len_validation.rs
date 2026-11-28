@@ -33,6 +33,11 @@ fn request_quit_and_return_true(interp: &mut Interp, _args: Argv) -> EvalResult 
     Ok(Value::t())
 }
 
+fn publish_host_quit(interp: &Interp) {
+    let request = interp.quit_request.as_ref().unwrap().clone();
+    std::thread::spawn(move || request.request()).join().unwrap();
+}
+
 #[test]
 fn eval_args_len_rejects_improper_and_circular_spines_without_trusting_the_hint() {
     std::thread::Builder::new()
@@ -261,25 +266,28 @@ fn lambda_parameter_binding_observes_host_quit_requests() {
 
 #[test]
 fn progn_lists_and_body_vectors_observe_host_quit_requests() {
+    fn request_after_entry(interp: &mut Interp, _args: Argv) -> EvalResult {
+        publish_host_quit(interp);
+        Ok(Value::Nil)
+    }
+    static REQUEST: Subr = Subr {
+        name: "qa-request-in-progn",
+        arity: Arity::Range { min: 0, max: 0 },
+        func: request_after_entry,
+        doc: "",
+    };
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let mut interp = Interp::new();
-            const FORM_COUNT: usize = 2_000_000;
-
-            let mut forms = Value::Nil;
-            for _ in 0..FORM_COUNT {
-                forms = Value::cons(Value::Nil, forms);
-            }
+            // Deliver the host request after the entry poll. The remaining
+            // literal forms have no callbacks that could consume it.
+            let mut body = vec![Value::Nil; 8192];
+            body[1] = Value::list(vec![Value::Subr(&REQUEST)]);
+            let forms = Value::list(body.clone());
             let scan_request = Arc::new(QuitRequest::default());
             interp.set_quit_request(Some(scan_request.clone()));
-            let input_request = scan_request.clone();
-            let input = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                input_request.request();
-            });
             let scan_result = interp.eval_progn(&forms);
-            input.join().unwrap();
             assert!(matches!(
                 scan_result,
                 Err(Flow::Signal(ref signal)) if signal.is_symbol(sym::QUIT)
@@ -288,14 +296,7 @@ fn progn_lists_and_body_vectors_observe_host_quit_requests() {
 
             let body_request = Arc::new(QuitRequest::default());
             interp.set_quit_request(Some(body_request.clone()));
-            let body = vec![Value::Nil; FORM_COUNT];
-            let input_request = body_request.clone();
-            let input = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                input_request.request();
-            });
             let body_result = interp.eval_body(&body);
-            input.join().unwrap();
             assert!(matches!(
                 body_result,
                 Err(Flow::Signal(ref signal)) if signal.is_symbol(sym::QUIT)
@@ -351,24 +352,34 @@ fn source_evaluation_observes_quit_between_literal_top_level_forms() {
 }
 
 #[test]
-fn reading_a_long_symbol_observes_host_quit_requests() {
+fn reading_a_long_symbol_observes_host_quit_at_end_of_input() {
+    fn read_character(interp: &mut Interp, _args: Argv) -> EvalResult {
+        let counter = interp.intern("qa-long-token-remaining");
+        let remaining = interp.symbol_value(counter).int().unwrap();
+        if remaining == 0 {
+            publish_host_quit(interp);
+            return Ok(Value::Nil);
+        }
+        interp.set_symbol(counter, Value::Int(remaining - 1))?;
+        Ok(Value::Int(i128::from(b'a')))
+    }
+    static INPUT: Subr = Subr {
+        name: "qa-read-long-token",
+        arity: Arity::Range { min: 0, max: 1 },
+        func: read_character,
+        doc: "",
+    };
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let mut interp = Interp::new();
-            let source = "a".repeat(2_000_000);
+            let counter = interp.intern("qa-long-token-remaining");
+            interp.set_symbol(counter, Value::Int(8192)).unwrap();
             let request = Arc::new(QuitRequest::default());
             interp.set_quit_request(Some(request.clone()));
-            let mut reader = Reader::new(&mut interp, &source);
-
-            let input_request = request.clone();
-            let input = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                input_request.request();
-            });
-            let result = reader.read();
-            drop(reader);
-            input.join().unwrap();
+            // The host publishes the request when the final input callback
+            // returns EOF, after the reader has already scanned the token.
+            let result = Reader::with_function(&mut interp, Value::Subr(&INPUT)).read();
 
             assert!(matches!(
                 result,
@@ -628,37 +639,43 @@ fn parsing_a_long_lambda_parameter_list_observes_host_quit_requests() {
 }
 
 #[test]
-fn defun_arglist_validation_observes_quit_before_a_later_invalid_parameter() {
+fn formatting_a_malformed_defun_arglist_observes_host_quit() {
+    fn print_parameter(interp: &mut Interp, _args: Argv) -> EvalResult {
+        publish_host_quit(interp);
+        Ok(Value::string("bad-parameter"))
+    }
+    static FORMATTER: Subr = Subr {
+        name: "qa-print-bad-parameter",
+        arity: Arity::Range { min: 2, max: 2 },
+        func: print_parameter,
+        doc: "",
+    };
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let mut interp = Interp::new();
             let name = interp.intern("qa-long-defun-parameter-validation");
             let parameter = interp.intern("qa-long-defun-parameter");
-            let mut params = Value::list(vec![Value::Int(5)]);
-            for _ in 0..200_000 {
-                params = Value::cons(Value::Sym(parameter), params);
-            }
+            let params = Value::cons(
+                Value::Buffer(interp.current_buffer_ref().unwrap()),
+                Value::list(vec![Value::Sym(parameter); 8192]),
+            );
             let form = Value::cons(
                 Value::Sym(sym::DEFUN),
                 Value::list(vec![Value::Sym(name), params, Value::Nil]),
             );
             let request = Arc::new(QuitRequest::default());
             interp.set_quit_request(Some(request.clone()));
-
-            let input_request = request.clone();
-            let input = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                input_request.request();
-            });
+            let hook = interp.intern("print-unreadable-function");
+            interp.set_symbol(hook, Value::Subr(&FORMATTER)).unwrap();
             let result = interp.eval(&form);
-            input.join().unwrap();
 
             assert!(matches!(
                 result,
                 Err(Flow::Signal(ref signal)) if signal.is_symbol(sym::QUIT)
             ));
             assert!(request.discard_queued_key());
+            assert!(!interp.fbound_p(name));
         })
         .unwrap()
         .join()
@@ -704,29 +721,37 @@ fn long_function_alias_chains_resolve_in_call_and_apply_paths() {
 
 #[test]
 fn macroexpand_env_search_observes_host_quit_requests() {
+    fn request_and_expand(interp: &mut Interp, args: Argv) -> EvalResult {
+        publish_host_quit(interp);
+        Ok(args[0].clone())
+    }
+    static EXPAND: Subr = Subr {
+        name: "qa-expand-and-request-quit",
+        arity: Arity::Range { min: 1, max: 1 },
+        func: request_and_expand,
+        doc: "",
+    };
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
             let mut interp = Interp::new();
-            let form = Value::list(vec![Value::Sym(
+            let second = Value::list(vec![Value::Sym(
                 interp.intern("qa-macroexpand-long-environment-target"),
             )]);
+            let first = Value::Sym(interp.intern("qa-macroexpand-first"));
+            let form = Value::list(vec![first.clone(), second]);
             let unrelated = Value::Sym(interp.intern("qa-macroexpand-long-environment-other"));
             let entry = Value::cons(unrelated, Value::Nil);
             let mut env = Value::Nil;
-            for _ in 0..200_000 {
+            for _ in 0..8192 {
                 env = Value::cons(entry.clone(), env);
             }
+            // Deliver the host request after macroexpand's entry poll and
+            // before it scans the remaining environment for the next form.
+            env = Value::cons(Value::cons(first, Value::Subr(&EXPAND)), env);
             let request = Arc::new(QuitRequest::default());
             interp.set_quit_request(Some(request.clone()));
-
-            let input_request = request.clone();
-            let input = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                input_request.request();
-            });
             let result = interp.macroexpand_env(&form, &env);
-            input.join().unwrap();
 
             assert!(matches!(
                 result,

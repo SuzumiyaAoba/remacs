@@ -23,6 +23,9 @@ fn standalone_expression() -> String {
       (unless (and (file-name-absolute-p directory) (file-directory-p directory))
         (error "Unusable standalone load directory: %S" directory)))
     (unless (locate-file "simple.el" load-path) (error "No core source on startup load-path"))
+    (unless (and (equal (ucs-normalize-HFS-NFD-string "が") "か\u3099")
+                 (equal (ucs-normalize-HFS-NFC-string "か\u3099") "が"))
+      (error "Standalone Unicode normalization tables are incomplete"))
     (let ((load-path nil) (electric-quote-string 'standalone))
       (let* ((boot-surface
                 (list (fboundp 'cl-loop)
@@ -102,7 +105,9 @@ fn run_standalone(no_elc: bool) {
         stderr.read_to_end(&mut bytes).unwrap();
         bytes
     });
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // Interpreting Unicode normalization and the transitive dependencies of
+    // semantic/ctxt and quail/emoji takes longer than loading compiled twins.
+    let deadline = Instant::now() + Duration::from_secs(if no_elc { 600 } else { 90 });
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break (status, false);
@@ -145,4 +150,84 @@ fn standalone_locate_paths_are_readable_and_loadable() {
 #[test]
 fn standalone_source_boot_locate_paths_are_readable_and_loadable() {
     run_standalone(true);
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[test]
+fn relocated_app_reads_its_own_libraries_manuals_and_data() {
+    let root = Sandbox(
+        std::env::temp_dir().join(format!(
+            "remacs-bundle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )),
+    );
+    let profile = root.0.join("fast-dev");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_remacs"), profile.join("remacs")).unwrap();
+    let packaged = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tools/package_macos_app.py"
+        ))
+        .env("CARGO_TARGET_DIR", &root.0)
+        .output()
+        .unwrap();
+    assert!(
+        packaged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packaged.stderr)
+    );
+
+    let relocated = root.0.join("日本語 Remacs.app");
+    std::fs::rename(profile.join("Remacs.app"), &relocated).unwrap();
+    let resources = relocated.join("Contents/Resources").canonicalize().unwrap();
+    assert_eq!(
+        std::fs::read(resources.join("include/emacs-module.h")).unwrap().as_slice(),
+        include_bytes!("../include/emacs-module.h"),
+    );
+    let output = Command::new(relocated.join("Contents/MacOS/remacs"))
+        .current_dir(&root.0)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &root.0)
+        .env("REMACS_TEST_RESOURCES", resources)
+        .env_remove("EMACSDATA")
+        .env_remove("EMACSDOC")
+        .env_remove("EMACSLOADPATH")
+        .env_remove("INFOPATH")
+        .args([
+            "-Q",
+            "--batch",
+            "--eval",
+            r#"(let* ((root (getenv "REMACS_TEST_RESOURCES"))
+                 (etc (expand-file-name "etc/" root)))
+              (require 'info)
+              (load-theme 'wombat t)
+              (prin1 (list
+                (equal data-directory etc)
+                (equal doc-directory etc)
+                (equal (locate-library "simple") (expand-file-name "lisp/simple.el" root))
+                (string-prefix-p
+                 (concat "simple-" (substring (md5 "//simple.el") 0 8) "-")
+                 (comp-el-to-eln-rel-filename (expand-file-name "lisp/simple.el" root)))
+                (equal (symbol-file 'remacs--fill-no-space-between-p 'defun)
+                       (expand-file-name "lisp/remacs-prelude.el" root))
+                (equal (Info-find-file "emacs") (expand-file-name "info/emacs" root))
+                (file-readable-p (expand-file-name "tutorials/TUTORIAL.ja" data-directory))
+                (equal (documentation-property 'buffer-read-only 'variable-documentation t)
+                       "Non-nil if this buffer is read-only.")
+                (not (null (memq 'wombat custom-enabled-themes)))
+                (equal charset-map-path (list (expand-file-name "charsets" etc))))))"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "(t t t t t t t t t t)");
 }

@@ -58,6 +58,144 @@ fn raw(b: u8) -> EmacsChar {
     }
 }
 
+/// Build the terminal's byte tables from the regular charset codec.
+fn terminal_decoder(
+    i: &mut Interp,
+    coding: &Value,
+) -> Option<crate::frontend::TerminalDecoder> {
+    use crate::frontend::{TerminalDecoder, TerminalLeadByte};
+    let (name, kind, plist) = attrs(i, coding)?;
+    if kind == "shift-jis" {
+        let single_bytes = Box::new(std::array::from_fn(|index| {
+            let byte = 128 + index as u8;
+            if (0xa1..=0xdf).contains(&byte)
+                && let Some(code) = charset::charset_decode(i, "katakana-jisx0201", (byte & 0x7f).into())
+            {
+                return code as u32;
+            }
+            raw(byte).code()
+        }));
+        let lead_bytes = (128..=u8::MAX).map(|lead| {
+            if !sjis_lead(lead) {
+                return None;
+            }
+            let mut row = Box::new([0; 256]);
+            for trailing in 0x40..=0xfc {
+                if let Some(jis) = sjis_pair_to_jis(lead, trailing)
+                    && let Some(code) = charset::charset_decode(i, "japanese-jisx0208", jis)
+                {
+                    row[usize::from(trailing)] = code as u32;
+                }
+            }
+            Some(TerminalLeadByte::Pair(row))
+        }).collect();
+        return Some(TerminalDecoder { single_bytes, lead_bytes, iso_2022_jp: None });
+    }
+    if kind == "iso-2022" && name == "japanese-iso-8bit" {
+        return Some(euc_jp_terminal_decoder(i));
+    }
+    if kind == "iso-2022" && name == "iso-2022-jp" {
+        return Some(iso_2022_jp_terminal_decoder(i));
+    }
+    if kind != "charset" {
+        return None;
+    }
+    let sets = specs(i, &plist);
+    if sets.is_empty() || sets.iter().any(|(_, width, _)| *width != 1) {
+        return None;
+    }
+    let bytes: Vec<_> = (0..=u8::MAX).collect();
+    let (text, _) = decode(i, coding, &bytes, true)?;
+    let mut characters = text.chars();
+    if characters.len() != bytes.len()
+        || (0..128).any(|code| {
+            characters.next().is_none_or(|character| character.code() != code)
+        })
+    {
+        return None;
+    }
+    let mut map = Box::new([0; 128]);
+    for (code, character) in map.iter_mut().zip(characters) {
+        *code = character.code();
+    }
+    Some(TerminalDecoder { single_bytes: map, lead_bytes: Vec::new(), iso_2022_jp: None })
+}
+
+fn euc_jp_terminal_decoder(i: &Interp) -> crate::frontend::TerminalDecoder {
+    use crate::frontend::{TerminalDecoder, TerminalLeadByte};
+
+    let single_bytes = Box::new(std::array::from_fn(|index| raw(128 + index as u8).code()));
+    let mut lead_bytes: Vec<_> = (128..=u8::MAX).map(|_| None).collect();
+    let jis_row = |charset: &str, lead: u8| {
+        let mut row = Box::new([0; 256]);
+        for second in 0xa1u8..=0xfe {
+            let code = (i64::from(lead & 0x7f) << 8) | i64::from(second & 0x7f);
+            if let Some(value) = charset::charset_decode(i, charset, code) {
+                row[usize::from(second)] = value as u32;
+            }
+        }
+        row
+    };
+    for lead in 0xa1..=0xfe {
+        let row = jis_row("japanese-jisx0208", lead);
+        lead_bytes[usize::from(lead - 128)] = Some(TerminalLeadByte::Pair(row));
+    }
+
+    // SS2 selects one JIS X 0201 katakana byte. SS3 selects two JIS X 0212 bytes.
+    let mut kana = Box::new([0; 256]);
+    for byte in 0xa1u8..=0xdf {
+        if let Some(code) = charset::charset_decode(i, "katakana-jisx0201", (byte & 0x7f).into()) {
+            kana[usize::from(byte)] = code as u32;
+        }
+    }
+    lead_bytes[0x8e - 128] = Some(TerminalLeadByte::Pair(kana));
+    let supplementary = (0..=u8::MAX).map(|byte| {
+        (0xa1..=0xfe).contains(&byte).then(|| jis_row("japanese-jisx0212", byte))
+    }).collect();
+    lead_bytes[0x8f - 128] = Some(TerminalLeadByte::Triple(supplementary));
+    TerminalDecoder { single_bytes, lead_bytes, iso_2022_jp: None }
+}
+
+fn iso_2022_jp_terminal_decoder(i: &Interp) -> crate::frontend::TerminalDecoder {
+    use crate::frontend::{Iso2022Jp, TerminalDecoder};
+
+    let roman = Box::new(std::array::from_fn(|index| {
+        charset::charset_decode(i, "latin-jisx0201", index as i64)
+            .map_or(index as u32, |code| code as u32)
+    }));
+    let jis_rows = |name: &str| {
+        (0x21..=0x7e).map(|first| {
+            Box::new(std::array::from_fn(|index| {
+                let code = (i64::from(first) << 8) | (0x21 + index as i64);
+                charset::charset_decode(i, name, code).map_or(0, |character| character as u32)
+            }))
+        }).collect()
+    };
+    TerminalDecoder {
+        single_bytes: Box::new(std::array::from_fn(|index| raw(128 + index as u8).code())),
+        lead_bytes: Vec::new(),
+        iso_2022_jp: Some(Iso2022Jp {
+            roman,
+            kanji: jis_rows("japanese-jisx0208"),
+            old_kanji: jis_rows("japanese-jisx0208-1978"),
+        }),
+    }
+}
+
+pub(crate) fn terminal_coding(
+    i: &mut Interp,
+    coding: &Value,
+    keyboard: bool,
+) -> crate::frontend::TerminalCoding {
+    use crate::frontend::TerminalCoding;
+    let decoder = terminal_decoder(i, coding);
+    if keyboard {
+        TerminalCoding::Keyboard(decoder)
+    } else {
+        TerminalCoding::Display(decoder.map(|decoder| std::rc::Rc::new(decoder.encoder())))
+    }
+}
+
 #[cfg(test)]
 mod static_symbol_identity_tests {
     use super::*;
@@ -100,6 +238,24 @@ fn sjis_encode(i: &Interp, c: i64) -> Option<Vec<u8>> {
     Some(vec![lead, trail])
 }
 
+fn sjis_lead(byte: u8) -> bool {
+    (0x81..=0x9f).contains(&byte) || (0xe0..=0xef).contains(&byte)
+}
+
+fn sjis_pair_to_jis(lead: u8, trailing: u8) -> Option<i64> {
+    if !sjis_lead(lead) || !(0x40..=0xfc).contains(&trailing) || trailing == 0x7f {
+        return None;
+    }
+    let mut row = i64::from(if lead < 0xa0 { lead - 0x81 } else { lead - 0xc1 }) * 2 + 0x21;
+    let cell = if trailing >= 0x9f {
+        row += 1;
+        i64::from(trailing) - 0x7e
+    } else {
+        i64::from(trailing) - if trailing > 0x7f { 0x20 } else { 0x1f }
+    };
+    Some((row << 8) | cell)
+}
+
 /// Complete external character prefix for a streaming charset decoder.
 /// This uses the same charset maps and ordering as decode_with_native.
 pub(crate) fn complete_prefix(i: &mut Interp, coding: &Value, bytes: &[u8]) -> Option<usize> {
@@ -112,12 +268,11 @@ pub(crate) fn complete_prefix(i: &mut Interp, coding: &Value, bytes: &[u8]) -> O
     while at < bytes.len() {
         let b = bytes[at];
         if kind == "shift-jis" {
-            if (0x81..=0x9f).contains(&b) || (0xe0..=0xef).contains(&b) {
+            if sjis_lead(b) {
                 if at + 1 == bytes.len() {
                     return Some(at);
                 }
-                let trail = bytes[at + 1];
-                if (0x40..=0xfc).contains(&trail) && trail != 0x7f {
+                if sjis_pair_to_jis(b, bytes[at + 1]).is_some() {
                     at += 2;
                     continue;
                 }
@@ -325,21 +480,10 @@ pub(super) fn decode_with_native(
             } else if (0xa1..=0xdf).contains(&b) {
                 found = charset::charset_decode(i, "katakana-jisx0201", (b & 0x7f) as i64)
                     .map(|c| (c, 1, "katakana-jisx0201".to_string()));
-            } else if ((0x81..=0x9f).contains(&b) || (0xe0..=0xef).contains(&b))
-                && at + 1 < bytes.len()
+            } else if let Some(jis) = bytes.get(at + 1).and_then(|trailing| sjis_pair_to_jis(b, *trailing))
             {
-                let t = bytes[at + 1];
-                if (0x40..=0xfc).contains(&t) && t != 0x7f {
-                    let mut row = ((if b < 0xa0 { b - 0x81 } else { b - 0xc1 }) as i64) * 2 + 0x21;
-                    let cell = if t >= 0x9f {
-                        row += 1;
-                        t as i64 - 0x7e
-                    } else {
-                        t as i64 - if t > 0x7f { 0x20 } else { 0x1f }
-                    };
-                    found = charset::charset_decode(i, "japanese-jisx0208", (row << 8) | cell)
-                        .map(|c| (c, 2, "japanese-jisx0208".to_string()));
-                }
+                found = charset::charset_decode(i, "japanese-jisx0208", jis)
+                    .map(|c| (c, 2, "japanese-jisx0208".to_string()));
             }
         } else {
             for (name, len, ranges) in &sets {
@@ -367,7 +511,7 @@ pub(super) fn decode_with_native(
         }
         if found.is_none() {
             let incomplete = if sjis {
-                at + 1 == bytes.len() && ((0x81..=0x9f).contains(&b) || (0xe0..=0xef).contains(&b))
+                at + 1 == bytes.len() && sjis_lead(b)
             } else {
                 sets.iter().any(|(_, len, ranges)| {
                     *len > bytes.len() - at

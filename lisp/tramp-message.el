@@ -418,7 +418,7 @@ FMT-STRING and ARGUMENTS."
       (signal signal
               (if (memq 'file-error (get signal 'error-conditions))
                   (cons message-text arguments)
-                (list message-text)))))
+                (list message-text))))))
 
 (defvar tramp-error-show-message-timeout 30
   "Time to show the Tramp buffer in case of an error.

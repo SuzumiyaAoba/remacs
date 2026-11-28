@@ -13,6 +13,8 @@ mod accessibility_tree;
 #[cfg(target_os = "macos")]
 mod applescript;
 #[cfg(target_os = "macos")]
+mod fonts;
+#[cfg(target_os = "macos")]
 use cocoa::appkit::{
     NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeHTML,
     NSPasteboardTypeMultipleTextSelection, NSPasteboardTypePDF, NSPasteboardTypePNG,
@@ -22,7 +24,7 @@ use cocoa::appkit::{
 #[cfg(target_os = "macos")]
 use cocoa::base::{NO, id, nil};
 #[cfg(target_os = "macos")]
-use cocoa::foundation::{NSArray, NSInteger, NSPoint, NSRect, NSSize, NSString};
+use cocoa::foundation::{NSArray, NSInteger, NSPoint, NSRect, NSSize, NSString, NSUInteger};
 #[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
@@ -66,7 +68,11 @@ use frame_visibility::{apply_frame_visibility, apply_initial_frame_visibility, n
 mod keys;
 mod logic;
 mod monitor;
+#[cfg(target_os = "macos")]
+mod native_toolbar;
 mod view;
+#[cfg(target_os = "macos")]
+mod xwidget;
 use dialog_items::dialog_prompt_items;
 #[cfg(test)]
 use dialogs::dialog_prompt_buttons;
@@ -360,6 +366,24 @@ fn appkit_string(value: id) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+fn appkit_default_fixed_pitch_font() -> Option<(String, f64)> {
+    let font: id = unsafe { msg_send![class!(NSFont), userFixedPitchFontOfSize: -1.0_f64] };
+    if font == nil {
+        return None;
+    }
+    let name: id = unsafe { msg_send![font, fontName] };
+    // GNU takes the fixed-pitch font's name, then opens it at size zero
+    // to let the native font driver choose its default size.
+    let opened: id = unsafe { msg_send![class!(NSFont), fontWithName: name size: 0.0_f64] };
+    if opened == nil {
+        return None;
+    }
+    let family = appkit_string(unsafe { msg_send![opened, familyName] })?;
+    let size: f64 = unsafe { msg_send![opened, pointSize] };
+    (size.is_finite() && size > 0.0).then_some((family, size))
+}
+
+#[cfg(target_os = "macos")]
 fn service_pasteboard_text(pasteboard: id) -> Option<String> {
     if pasteboard == nil {
         return None;
@@ -552,11 +576,62 @@ pub fn run_gui(files: &[String]) -> io::Result<()> {
     run_gui_with_dump(files, None, &[])
 }
 
+#[derive(Default)]
+struct PendingNativeRequests {
+    gui: Option<GuiRequest>,
+    clipboard: Option<ClipboardRequest>,
+    clipboard_ready: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+fn wait_for_native_request(
+    gui: &smol::channel::Receiver<GuiRequest>,
+    clipboard: &smol::channel::Receiver<ClipboardRequest>,
+) -> Option<PendingNativeRequests> {
+    enum Request {
+        Gui(GuiRequest),
+        Clipboard(ClipboardRequest),
+    }
+    smol::block_on(async {
+        let mut pending = PendingNativeRequests::default();
+        loop {
+            let request =
+                smol::future::race(async { gui.recv().await.ok().map(Request::Gui) }, async {
+                    clipboard.recv().await.ok().map(Request::Clipboard)
+                })
+                .await?;
+            match request {
+                Request::Gui(GuiRequest::FrameSnapshots(mailbox))
+                    if !mailbox.has_frames_or_clear() => {}
+                Request::Gui(GuiRequest::Bell { .. }) => {}
+                Request::Clipboard(ClipboardRequest::Ready(ready)) => {
+                    pending.clipboard_ready = Some(ready);
+                }
+                Request::Gui(request) => {
+                    pending.gui = Some(request);
+                    return Some(pending);
+                }
+                Request::Clipboard(request) => {
+                    pending.clipboard = Some(request);
+                    return Some(pending);
+                }
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn launch_document_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
 pub fn run_gui_with_dump(
     files: &[String],
     dump_file: Option<&str>,
     arguments: &[String],
 ) -> io::Result<()> {
+    let daemon = remacs_runtime::lifecycle::daemon::is_active();
     let (
         event_tx,
         quit_request,
@@ -569,6 +644,16 @@ pub fn run_gui_with_dump(
         dump_file.map(str::to_owned),
         arguments.to_vec(),
     )?;
+    // Keep the main thread available for AppKit without opening a window
+    // or registering a foreground application during headless startup.
+    let pending_native = if daemon {
+        let Some(pending) = wait_for_native_request(&gui_requests, &clipboard_requests) else {
+            return join_logic(logic_thread);
+        };
+        pending
+    } else {
+        PendingNativeRequests::default()
+    };
     // Use explicit runtime dimensions from the user's frame alists before
     // opening the native window. The first frame snapshot corrects this
     // estimate using actual font metrics.
@@ -605,14 +690,35 @@ pub fn run_gui_with_dump(
     let app_open_error = Arc::clone(&open_error);
     let application = Application::new();
     let open_file_tx = event_tx.clone();
+    // AppKit also delivers argv operands (including --eval and -l values)
+    // as document requests during launch. Emacs processes argv in order
+    // on the logic thread. Finder requests after launch are independent.
+    #[cfg(target_os = "macos")]
+    let launch_paths = std::rc::Rc::new(std::cell::RefCell::new(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| launch_document_path(arg.as_ref()))
+            .collect::<HashSet<_>>(),
+    ));
+    #[cfg(target_os = "macos")]
+    let open_launch_paths = launch_paths.clone();
     application.on_open_files(move |files| {
-        let files = files
-            .into_iter()
+        let files = files.into_iter();
+        #[cfg(target_os = "macos")]
+        let files = files.filter(|file| {
+            let arguments = open_launch_paths.borrow();
+            arguments.is_empty() || !arguments.contains(&launch_document_path(&file.path))
+        });
+        let files: Vec<_> = files
             .map(|file| (file.path.to_string_lossy().into_owned(), file.line))
             .collect();
-        let _ = open_file_tx.send(GuiEvent::OpenFiles(files));
+        if !files.is_empty() {
+            let _ = open_file_tx.send(GuiEvent::OpenFiles(files));
+        }
     });
     application.run(move |cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        launch_paths.borrow_mut().clear();
         #[cfg(target_os = "macos")]
         register_power_off_listener(event_tx.clone(), quit_request.clone());
         #[cfg(target_os = "macos")]
@@ -638,7 +744,18 @@ pub fn run_gui_with_dump(
             })
             .unwrap_or(default_initial_bounds);
         cx.spawn(async move |cx| {
-            while let Ok(request) = clipboard_requests.recv().await {
+            if let Some(ready) = pending_native.clipboard_ready {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+            }
+            let mut first_request = pending_native.clipboard;
+            loop {
+                let request = match first_request.take() {
+                    Some(request) => request,
+                    None => match clipboard_requests.recv().await {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    },
+                };
                 match request {
                     ClipboardRequest::Ready(ready) => {
                         ready.store(true, std::sync::atomic::Ordering::Release);
@@ -700,59 +817,67 @@ pub fn run_gui_with_dump(
             }
         })
         .detach();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let primary_window = match cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(initial_window_bounds)),
-                // Startup arguments can change no-focus-on-map after the
-                // initial geometry snapshot. Defer activation until the first
-                // post-startup frame snapshot supplies the final parameter.
-                focus: false,
-                window_min_size: initial_min_size,
-                position_specified: initial_frame_size
-                    .is_some_and(|frame| frame.has_position_parameter),
-                user_position: initial_frame_size.is_some_and(|frame| frame.user_position),
-                size_specified: initial_frame_size.is_some_and(|frame| frame.has_size_parameter),
-                user_size: initial_frame_size.is_some_and(|frame| frame.user_size),
-                override_redirect: initial_frame_size
-                    .is_some_and(|frame| frame.override_redirect),
-                ..Default::default()
-            },
-            |window, cx| {
-                set_native_no_accept_focus(window, initial_no_accept_focus);
-                set_native_undecorated(window, initial_undecorated);
-                update_native_skip_taskbar(window, initial_skip_taskbar);
-                update_native_sticky(window, initial_sticky);
-                update_native_shaded(window, initial_shaded);
-                update_native_minimum_size(window, initial_min_size);
-                cx.new(|cx| {
-                    let mut view = build_managed_editor_view(
-                        window,
-                        cx,
-                        event_tx.clone(),
-                        quit_request.clone(),
-                        None,
-                        None,
-                        false,
-                        initial_no_accept_focus,
-                    );
-                    view.set_minimum_cells(initial_minimum_cells.0, initial_minimum_cells.1);
-                    view
-                })
-            },
-        ) {
-            Ok(window) => window,
-            Err(error) => {
-                let message = format!("remacs: cannot open window: {error}");
-                eprintln!("{message}");
-                *app_open_error.lock().unwrap() = Some(message);
-                cx.quit();
-                return;
+        if !daemon {
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
+        let primary_window = if daemon {
+            None
+        } else {
+            match cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial_window_bounds)),
+                    // Startup arguments can change no-focus-on-map after the
+                    // initial geometry snapshot. Defer activation until the first
+                    // post-startup frame snapshot supplies the final parameter.
+                    focus: false,
+                    window_min_size: initial_min_size,
+                    position_specified: initial_frame_size
+                        .is_some_and(|frame| frame.has_position_parameter),
+                    user_position: initial_frame_size.is_some_and(|frame| frame.user_position),
+                    size_specified: initial_frame_size.is_some_and(|frame| frame.has_size_parameter),
+                    user_size: initial_frame_size.is_some_and(|frame| frame.user_size),
+                    override_redirect: initial_frame_size
+                        .is_some_and(|frame| frame.override_redirect),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    set_native_no_accept_focus(window, initial_no_accept_focus);
+                    set_native_undecorated(window, initial_undecorated);
+                    update_native_skip_taskbar(window, initial_skip_taskbar);
+                    update_native_sticky(window, initial_sticky);
+                    update_native_shaded(window, initial_shaded);
+                    update_native_minimum_size(window, initial_min_size);
+                    cx.new(|cx| {
+                        let mut view = build_managed_editor_view(
+                            window,
+                            cx,
+                            event_tx.clone(),
+                            quit_request.clone(),
+                            // The logic thread needs this view's measured geometry
+                            // before it can run startup Lisp and publish a grid.
+                            initial_frame_size.map(|frame| frame.frame_id),
+                            None,
+                            false,
+                            initial_no_accept_focus,
+                        );
+                        view.set_minimum_cells(initial_minimum_cells.0, initial_minimum_cells.1);
+                        view
+                    })
+                },
+            ) {
+                Ok(window) => Some(window),
+                Err(error) => {
+                    let message = format!("remacs: cannot open window: {error}");
+                    eprintln!("{message}");
+                    *app_open_error.lock().unwrap() = Some(message);
+                    cx.quit();
+                    return;
+                }
             }
         };
 
@@ -777,9 +902,47 @@ pub fn run_gui_with_dump(
             let mut window_visibilities = HashMap::<usize, FrameVisibility>::new();
             let mut pending_frame_visibilities = HashMap::<usize, FrameVisibility>::new();
             let mut pending_frame_orders = HashMap::<usize, bool>::new();
-            let mut primary_window = Some(primary_window);
-            while let Ok(request) = gui_requests.recv().await {
+            let mut primary_window = primary_window;
+            let mut first_request = pending_native.gui;
+            loop {
+                let request = match first_request.take() {
+                    Some(request) => request,
+                    None => match gui_requests.recv().await {
+                        Ok(request) => request,
+                        Err(_) => break,
+                    },
+                };
                 match request {
+                    GuiRequest::OpenDisplay { reply } => {
+                        let _ = reply.send(());
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::DisplayMetrics { reply } => {
+                        let _ = reply.send(monitor::display_metrics());
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::DisplayMonitors { reply } => {
+                        let initial = initial_frame_size.zip(primary_window)
+                            .map(|(frame, handle)| (frame.frame_id, handle));
+                        let mut frames = windows.iter().map(|(id, handle)| (*id, *handle))
+                            .chain(initial)
+                            .filter_map(|(frame_id, handle)| {
+                                let display = handle
+                                    .update(cx, |_view, window, cx| window.display(cx)
+                                        .map(|display| u32::from(display.id())))
+                                    .ok().flatten()?;
+                                Some((frame_id, display))
+                            }).collect::<Vec<_>>();
+                        frames.sort_unstable_by_key(|(id, _)| *id);
+                        let _ = reply.send(remacs_runtime::frontend::DisplayMonitors {
+                            monitors: monitor::appkit_monitor_geometry(),
+                            frames,
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::Xwidget { widget, operation, reply } => {
+                        let _ = reply.send(xwidget::request(widget, operation, &event_tx));
+                    }
                     GuiRequest::FrameSnapshots(mailbox) => {
                         let Some(snapshots) = mailbox.take_latest() else {
                             continue;
@@ -830,7 +993,10 @@ pub fn run_gui_with_dump(
                             let internal_border_width = snapshot.internal_border_width;
                             let background_appearance = frame_background_appearance(&snapshot);
                             let ns_appearance = snapshot.ns_appearance;
-                            let represented_file = snapshot.represented_file.clone();
+                            let represented_file = snapshot.represented_file.clone().unwrap_or_else(|| {
+                                window_represented_files.get(&frame_id).cloned().unwrap_or_default()
+                            });
+                            let document_edited = snapshot.document_edited;
                             let titlebar_appearance = (
                                 snapshot.parent_frame.is_none() && !snapshot.undecorated,
                                 snapshot.ns_transparent_titlebar,
@@ -844,6 +1010,10 @@ pub fn run_gui_with_dump(
                             );
                             let frame_width_size = snapshot.width_size;
                             let frame_height_size = snapshot.height_size;
+                            let native_viewport_managed = snapshot.native_viewport_managed;
+                            let viewport_generation = snapshot.viewport_generation;
+                            #[cfg(target_os = "macos")]
+                            let native_tool_bar = snapshot.native_tool_bar.clone();
                             let frame_left = snapshot.left;
                             let frame_top = snapshot.top;
                             let no_accept_focus = snapshot.no_accept_focus;
@@ -903,6 +1073,14 @@ pub fn run_gui_with_dump(
                                 let update_window_mode =
                                     window_modes.get(&frame_id) != Some(&fullscreen);
                                 let requested_fullscreen = fullscreen.clone();
+                                #[cfg(target_os = "macos")]
+                                let preserve_toolbar_frame = native_tool_bar.is_none()
+                                    && matches!(
+                                        (window_modes.get(&frame_id).and_then(Option::as_deref),
+                                         requested_fullscreen.as_deref()),
+                                        (Some("fullheight"), None)
+                                            | (Some("maximized"), Some("fullwidth"))
+                                    );
                                 let requested_parent_bounds = parent_bounds;
                                 let keep_ratio_parameters =
                                     FrameGeometryParameters::from_snapshot(&snapshot);
@@ -985,6 +1163,7 @@ pub fn run_gui_with_dump(
                                     if update_represented_file {
                                         window.set_represented_file(requested_represented_file);
                                     }
+                                    view.set_document_edited(window, document_edited);
                                     if view.grid != grid || grid.blink_cursor {
                                         view.set_grid(grid, window);
                                         cx.notify();
@@ -1022,6 +1201,12 @@ pub fn run_gui_with_dump(
                                             titlebar_appearance.1,
                                         );
                                     }
+                                    #[cfg(target_os = "macos")]
+                                    let preserved_toolbar_frame = view.set_native_tool_bar(
+                                        window, native_tool_bar.as_deref(), preserve_toolbar_frame, cx,
+                                    );
+                                    #[cfg(not(target_os = "macos"))]
+                                    let preserved_toolbar_frame = false;
                                     if requested_fullscreen.is_none() {
                                         if let (Some(state), Some(parent_bounds)) =
                                             (ratio_state, requested_parent_bounds)
@@ -1041,6 +1226,8 @@ pub fn run_gui_with_dump(
                                                 frame_size.1,
                                                 frame_width_size,
                                                 frame_height_size,
+                                                native_viewport_managed,
+                                                viewport_generation,
                                                 internal_border_width,
                                                 frame_left,
                                                 frame_top,
@@ -1050,8 +1237,10 @@ pub fn run_gui_with_dump(
                                     }
                                     if update_window_mode {
                                         apply_frame_window_state(
+                                            view,
                                             window,
                                             requested_fullscreen.as_deref(),
+                                            preserved_toolbar_frame,
                                             cx,
                                         );
                                     }
@@ -1190,10 +1379,15 @@ pub fn run_gui_with_dump(
                                         initial_titlebar_appearance.0,
                                         initial_titlebar_appearance.1,
                                     );
+                                    #[cfg(target_os = "macos")]
+                                    view.set_native_tool_bar(window, native_tool_bar.as_deref(), false, cx);
                                     window.set_window_appearance(initial_ns_appearance);
                                     view.set_appearance(window.appearance());
                                     window.set_represented_file(represented_file_for_window);
-                                    if initial_fullscreen.is_none() {
+                                    view.set_document_edited(window, document_edited);
+                                    let initialize_zoom = cfg!(target_os = "macos")
+                                        && zoom_frame_axes(initial_fullscreen.as_deref()) != (false, false);
+                                    if initial_fullscreen.is_none() || initialize_zoom {
                                         apply_frame_snapshot_bounds(
                                             view,
                                             window,
@@ -1202,6 +1396,8 @@ pub fn run_gui_with_dump(
                                             frame_size.1,
                                             frame_width_size,
                                             frame_height_size,
+                                            native_viewport_managed,
+                                            viewport_generation,
                                             internal_border_width,
                                             initial_left,
                                             initial_top,
@@ -1210,8 +1406,10 @@ pub fn run_gui_with_dump(
                                     }
                                     cx.notify();
                                     apply_frame_window_state(
+                                        view,
                                         window,
                                         initial_fullscreen.as_deref(),
+                                        false,
                                         cx,
                                     );
                                     view.set_frame_behavior(
@@ -1254,11 +1452,12 @@ pub fn run_gui_with_dump(
                             let alpha_background = snapshot.alpha_background;
                             let background_appearance = frame_background_appearance(&snapshot);
                             let ns_appearance = snapshot.ns_appearance;
-                            let represented_file = snapshot.represented_file.clone();
                             let represented_file_for_window = represented_file.clone();
                             let icon_name_for_window = snapshot.icon_name.clone();
                             let icon_type_for_window = snapshot.icon_type.clone();
                             let icon_position_for_window = icon_position;
+                            #[cfg(target_os = "macos")]
+                            let initial_fullscreen = fullscreen.clone();
                             let titlebar_appearance = (
                                 snapshot.parent_frame.is_none() && !snapshot.undecorated,
                                 snapshot.ns_transparent_titlebar,
@@ -1304,6 +1503,7 @@ pub fn run_gui_with_dump(
                                         no_accept_focus,
                                     );
                                     view.set_icon_name(icon_name_for_window, window);
+                                    view.set_document_edited(window, document_edited);
                                     view.update_outer_window_id(window);
                                     view.set_minimum_cells(minimum_cells.0, minimum_cells.1);
                                     view.set_frame_drag_parameters(
@@ -1312,6 +1512,14 @@ pub fn run_gui_with_dump(
                                         frame_drag_parameters.2,
                                     );
                                     view.set_modifier_mapping(modifier_mapping);
+                                    #[cfg(target_os = "macos")]
+                                    view.set_native_tool_bar(window, native_tool_bar.as_deref(), false, cx);
+                                    #[cfg(target_os = "macos")]
+                                    if zoom_frame_axes(initial_fullscreen.as_deref()) != (false, false) {
+                                        apply_frame_window_state(
+                                            &mut view, window, initial_fullscreen.as_deref(), false, cx,
+                                        );
+                                    }
                                     view.set_alpha_background(alpha_background);
                                     view.set_borders_respect_alpha_background(
                                         borders_respect_alpha_background,
@@ -1379,6 +1587,8 @@ pub fn run_gui_with_dump(
                             .copied()
                             .collect();
                         for frame_id in removed {
+                            #[cfg(target_os = "macos")]
+                            xwidget::frame_closed(frame_id);
                             if let Some(handle) = windows.remove(&frame_id) {
                                 let _ = handle.update(cx, |_view, window, _cx| {
                                     update_native_skip_taskbar(window, false);
@@ -1436,6 +1646,14 @@ pub fn run_gui_with_dump(
                     }
                     GuiRequest::FrameReady { frame_id, reply } => {
                         let _ = reply.send(Ok(windows.contains_key(&frame_id)));
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::NativeFrameGeometry { frame_id, reply } => {
+                        let geometry = windows.get(&frame_id).copied().and_then(|handle| {
+                            handle.update(cx, |_, window, _| native_toolbar::frame_geometry(window))
+                                .ok().flatten()
+                        });
+                        let _ = reply.send(geometry);
                     }
                     GuiRequest::CurrentMouseAbsolutePosition { frame_id, reply } => {
                         let position = windows
@@ -1643,19 +1861,53 @@ pub fn run_gui_with_dump(
                         };
                         let _ = reply.send(result);
                     }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::DefaultFixedPitchFont { reply } => {
+                        let _ = reply.send(appkit_default_fixed_pitch_font());
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::FontFaces { family, reply } => {
+                        let _ = reply.send(fonts::font_faces(family.as_deref()));
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::FontCoverage { name, character, reply } => {
+                        let _ = reply.send(fonts::font_has_char(&name, character));
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::FontGlyphs { name, size, characters, reply } => {
+                        let _ = reply.send(fonts::font_glyphs(&name, size, &characters));
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::FontVariations { name, character, reply } => {
+                        let _ = reply.send(fonts::font_variation_glyphs(&name, character));
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::ShapeFontGlyphs { name, size, characters, reply } => {
+                        let _ = reply.send(fonts::shape_font_glyphs(&name, size, &characters));
+                    }
                     GuiRequest::FontInfo {
                         frame_id,
                         name,
                         reply,
                     } => {
-                        let result = if let Some(handle) = windows.get(&frame_id).copied() {
+                        let handle = windows.get(&frame_id).copied().or(primary_window);
+                        let result = if let Some(handle) = handle {
                             handle
                                 .update(cx, move |view, window, _cx| {
                                     view::font_info(&view.grid, window, &name)
                                 })
                                 .map_err(|error| error.to_string())
                         } else {
-                            Err(format!("GUI frame {frame_id} is not open"))
+                            #[cfg(target_os = "macos")]
+                            {
+                                // A daemon can query an installed font before
+                                // the new frame's first native snapshot.
+                                Ok(fonts::font_info(&name, 0.0))
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                Err(format!("GUI frame {frame_id} is not open"))
+                            }
                         };
                         let _ = reply.send(result);
                     }
@@ -1666,12 +1918,47 @@ pub fn run_gui_with_dump(
                     } => {
                         let result = if let Some(handle) = windows.get(&frame_id).copied() {
                             handle
-                                .update(cx, move |_view, window, _cx| {
-                                    view::resolve_font_at(window, &style)
+                                .update(cx, move |view, window, _cx| {
+                                    view::resolve_font_at(window, &style, &view.grid)
                                 })
                                 .map_err(|error| error.to_string())
                         } else {
                             Err(format!("GUI frame {frame_id} is not open"))
+                        };
+                        let _ = reply.send(result);
+                    }
+                    GuiRequest::GlyphAdvances {
+                        frame_id, glyphs, family_alternatives, fontset_fallbacks, reply,
+                    } => {
+                        let handle = windows.get(&frame_id).copied().or(primary_window);
+                        let result = if let Some(handle) = handle {
+                            handle.update(cx, |view, window, _cx| {
+                                view::glyph_advances(&view.grid, window, &glyphs, &family_alternatives, &fontset_fallbacks)
+                            }).map_err(|error| error.to_string())
+                        } else {
+                            Ok(Vec::new())
+                        };
+                        let _ = reply.send(result);
+                    }
+                    #[cfg(target_os = "macos")]
+                    GuiRequest::NativeFontAt { frame_id, style, character, fallbacks, reply } => {
+                        let result = if let Some(handle) = windows.get(&frame_id).copied() {
+                            handle.update(cx, |view, window, _cx| {
+                                view::native_font_at(window, &style, character, &fallbacks, &view.grid)
+                            }).map_err(|error| error.to_string())
+                        } else {
+                            let default = appkit_default_fixed_pitch_font();
+                            let size = style.height.map(|height| f64::from(f32::from(view::face_font_size(height))))
+                                .or_else(|| default.as_ref().map(|(_, size)| *size))
+                                .unwrap_or(0.0);
+                            let requested = style.family.as_deref().and_then(|family| {
+                                let alias = fonts::font_family_alias(family);
+                                fonts::opened_font_at(alias.as_deref().unwrap_or(family), size,
+                                    &style, character, &fallbacks)
+                            });
+                            Ok(requested.or_else(|| default.and_then(|(family, _)| {
+                                fonts::opened_font_at(&family, size, &style, character, &fallbacks)
+                            })))
                         };
                         let _ = reply.send(result);
                     }
@@ -1769,7 +2056,7 @@ pub fn run_gui_with_dump(
                             .or(primary_window);
                         let result = if let Some(handle) = handle {
                             handle
-                                .update(cx, move |view, window, _cx| {
+                                .update(cx, move |_view, window, _cx| {
                                     let mut current = current;
                                     current.family =
                                         view::font_family(window, Some(current.family.clone()));
@@ -1783,7 +2070,6 @@ pub fn run_gui_with_dump(
                         let _ = reply.send(result);
                     }
                     GuiRequest::AboutPanel {
-                        frame_id: _,
                         version,
                         reply,
                     } => {
@@ -1836,7 +2122,8 @@ pub fn run_gui_with_dump(
                                             format!("GUI frame {frame_id} is not open")
                                         })?;
                                         handle
-                                            .update(cx, |_view, window, _cx| {
+                                            .update(cx, |view, window, _cx| {
+                                                view.focus_on_map(window, true);
                                                 window.activate_window();
                                             })
                                             .map_err(|error| error.to_string())
@@ -2084,10 +2371,14 @@ pub fn run_gui_with_dump(
     if let Some(message) = open_error.lock().unwrap().take() {
         return Err(io::Error::new(io::ErrorKind::Other, message));
     }
-    if let Err(panic) = logic_thread.join() {
-        std::panic::resume_unwind(panic);
+    join_logic(logic_thread)
+}
+
+fn join_logic(logic_thread: std::thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    match logic_thread.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
-    Ok(())
 }
 
 fn frame_minimum_size(
@@ -2137,6 +2428,7 @@ fn frame_size_dimension(
     border: Pixels,
 ) -> Pixels {
     match spec {
+        Some(FrameSizeSpec::NativePixels(pixels)) => px(pixels as f32),
         Some(FrameSizeSpec::TextPixels(pixels)) => px(pixels as f32) + border,
         Some(FrameSizeSpec::Ratio(ratio)) => workarea
             .map(|available| available * ratio as f32 + border)
@@ -2381,6 +2673,13 @@ fn frame_window_options(
         })
         .unwrap_or(display_id)
     };
+    #[cfg(target_os = "macos")]
+    let window_bounds = if frame.fullscreen.as_deref() == Some("fullboth") {
+        WindowBounds::Fullscreen(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+    #[cfg(not(target_os = "macos"))]
     let window_bounds = match frame.fullscreen.as_deref() {
         Some("maximized") => WindowBounds::Maximized(bounds),
         Some("fullboth") => WindowBounds::Fullscreen(bounds),
@@ -2619,7 +2918,20 @@ fn frame_position_in_window(
                 .find(|monitor| monitor.display_id == display_id)
         })
         .or_else(|| monitors.first());
-    let area_bounds = current_monitor
+    #[cfg(target_os = "macos")]
+    let (current_origin, positioning_monitor) = {
+        let origin = current_monitor.map_or(current_origin, |monitor| {
+            current_origin
+                + point(
+                    px(monitor.native_origin[0] as f32),
+                    px(monitor.geometry[1] as f32),
+                )
+        });
+        (origin, monitors.first().or(current_monitor))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let positioning_monitor = current_monitor;
+    let area_bounds = positioning_monitor
         .map(|monitor| {
             Bounds::new(
                 point(
@@ -2857,22 +3169,25 @@ fn apply_frame_snapshot_bounds(
     height: usize,
     width_size: Option<FrameSizeSpec>,
     height_size: Option<FrameSizeSpec>,
+    native_viewport_managed: bool,
+    viewport_generation: Option<u64>,
     internal_border_width: usize,
     left: Option<FramePosition>,
     top: Option<FramePosition>,
     parent_bounds: Option<Bounds<Pixels>>,
 ) {
-    let font_size_request = view.take_frame_font_size_request();
+    let font_size_request = if native_viewport_managed {
+        None
+    } else {
+        view.take_frame_font_size_request()
+    };
     let size_changed = view.needs_frame_size_update(
         width,
         height,
         font_size_request == Some(true),
     );
     let resize_for_font_change = font_size_request == Some(false);
-    if size_changed || resize_for_font_change {
-        view.resize_to_cells(width, height, window);
-    }
-    if width_size.is_some() || height_size.is_some() {
+    let requested_content_size = if width_size.is_some() || height_size.is_some() {
         let (_, _, cell_width, line_height) = view::frame_font_metrics(&view.grid, window);
         let default_size = frame_pixel_size(
             width,
@@ -2898,36 +3213,90 @@ fn apply_frame_snapshot_bounds(
                 border,
             ),
         );
+        #[cfg(target_os = "macos")]
+        let applied = viewport_generation.is_some_and(|generation| {
+            view.apply_native_viewport(window, desired, generation, cx)
+        });
+        #[cfg(not(target_os = "macos"))]
+        let applied = {
+            let _ = viewport_generation;
+            false
+        };
         let current = window.viewport_size();
-        if (f32::from(current.width) - f32::from(desired.width)).abs() >= 1.0
-            || (f32::from(current.height) - f32::from(desired.height)).abs() >= 1.0
-        {
-            window.resize(desired);
+        if applied {
+            Some(current)
+        } else {
+            if (f32::from(current.width) - f32::from(desired.width)).abs() >= 1.0
+                || (f32::from(current.height) - f32::from(desired.height)).abs() >= 1.0
+            {
+                window.resize(desired);
+            }
+            Some(desired)
         }
-    }
-    let position_changed = view.needs_frame_position_update(
-        left,
-        top,
-        parent_bounds.as_ref(),
-        window.bounds().size,
-    );
-    if position_changed && (left.is_some() || top.is_some())
-    {
-        let (position, display_id) = frame_position_in_window(
-            left,
-            top,
-            parent_bounds.as_ref(),
-            window.bounds().size,
-            window,
-            cx,
-        );
-        if window.bounds().origin != position {
+    } else if !native_viewport_managed {
+        (size_changed || resize_for_font_change).then(|| view.resize_to_cells(width, height, window))
+    } else {
+        None
+    };
+    let bounds = window.bounds();
+    let edge_relative = [left, top].into_iter().any(|position| match position {
+        Some(FramePosition::Pixels(offset)) => offset < 0,
+        Some(FramePosition::FromEnd(_)) => true,
+        _ => false,
+    });
+    let expected_content_size = requested_content_size.or_else(|| {
+        (edge_relative && !native_viewport_managed)
+            .then(|| view.content_size_for_cells(width, height, window))
+    });
+    let frame_size = expected_content_size.map_or(bounds.size, |requested| {
+        let viewport = window.viewport_size();
+        let width = requested.width + (bounds.size.width - viewport.width).max(px(0.0));
+        let height = requested.height + (bounds.size.height - viewport.height).max(px(0.0));
+        #[cfg(target_os = "macos")]
+        let (width, height) = (px(f32::from(width).ceil()), px(f32::from(height).ceil()));
+        size(width, height)
+    });
+    let position_changed =
+        view.needs_frame_position_update(left, top, parent_bounds.as_ref(), frame_size);
+    if position_changed && (left.is_some() || top.is_some()) {
+        let (position, display_id) =
+            frame_position_in_window(left, top, parent_bounds.as_ref(), frame_size, window, cx);
+        let current_display_id = window.display(cx).map(|display| u32::from(display.id()));
+        if bounds.origin != position || current_display_id != display_id {
             window.set_position(position, display_id);
         }
     }
 }
 
-fn apply_frame_window_state(window: &mut Window, fullscreen: Option<&str>, cx: &mut App) {
+fn zoom_frame_axes(fullscreen: Option<&str>) -> (bool, bool) {
+    match fullscreen {
+        Some("maximized") => (true, true),
+        Some("fullwidth") => (true, false),
+        Some("fullheight") => (false, true),
+        _ => (false, false),
+    }
+}
+
+fn apply_frame_window_state(
+    view: &mut EditorView,
+    window: &mut Window,
+    fullscreen: Option<&str>,
+    preserve_frame: bool,
+    cx: &mut App,
+) {
+    #[cfg(target_os = "macos")]
+    if fullscreen == Some("fullboth") {
+        if view.native_frame_zoom.is_some() {
+            apply_native_frame_zoom(window, &mut view.native_frame_zoom, None, false, cx);
+        }
+    } else if apply_native_frame_zoom(
+        window, &mut view.native_frame_zoom, fullscreen, preserve_frame, cx,
+    ) {
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (view, preserve_frame);
+
     match fullscreen {
         Some("maximized") => {
             if window.is_fullscreen() {
@@ -3750,6 +4119,110 @@ fn appkit_native_window(window: &Window) -> Option<id> {
     unsafe {
         let native_window: id = msg_send![view, window];
         (!native_window.is_null()).then_some(native_window)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct NativeFrameZoom {
+    unzoomed: NSRect,
+    axes: (bool, bool),
+}
+
+#[cfg(target_os = "macos")]
+fn apply_native_frame_zoom(
+    window: &mut Window,
+    zoom: &mut Option<NativeFrameZoom>,
+    fullscreen: Option<&str>,
+    preserve_frame: bool,
+    cx: &mut App,
+) -> bool {
+    let axes = zoom_frame_axes(fullscreen);
+    if preserve_frame {
+        *zoom = zoom.filter(|_| axes != (false, false)).map(|state| NativeFrameZoom {
+            axes,
+            ..state
+        });
+        return true;
+    }
+    if window.is_fullscreen() || zoom.is_none() && axes == (false, false) {
+        return false;
+    }
+    if zoom.is_none() && axes == (true, true) && window.is_maximized() {
+        // The native window may already have zoomed before the Lisp parameter changed.
+        return true;
+    }
+    let Some(native) = appkit_native_window(window) else {
+        return false;
+    };
+    unsafe {
+        let mut screen: id = msg_send![native, screen];
+        if screen == nil {
+            screen = msg_send![class!(NSScreen), mainScreen];
+        }
+        if screen == nil {
+            return false;
+        }
+        let workarea: NSRect = msg_send![screen, visibleFrame];
+        let mut target: NSRect = msg_send![native, frame];
+        let NativeFrameZoom { mut unzoomed, axes: previous } = zoom.unwrap_or(NativeFrameZoom {
+            unzoomed: target,
+            axes: (false, false),
+        });
+        if !previous.0 {
+            unzoomed.origin.x = target.origin.x;
+            unzoomed.size.width = target.size.width;
+        }
+        if !previous.1 {
+            unzoomed.origin.y = target.origin.y;
+            unzoomed.size.height = target.size.height;
+        }
+        let horizontal = if axes.0 { workarea } else { unzoomed };
+        let vertical = if axes.1 { workarea } else { unzoomed };
+        target.origin = NSPoint::new(horizontal.origin.x, vertical.origin.y);
+        target.size = NSSize::new(horizontal.size.width, vertical.size.height);
+        *zoom = (axes != (false, false)).then_some(NativeFrameZoom { axes, unzoomed });
+        set_native_frame_rect(native, target);
+    }
+    window.refresh_native_bounds(cx);
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn resize_native_frame_viewport(window: &mut Window, size: Size<Pixels>, cx: &mut App) -> bool {
+    let Some(native) = appkit_native_window(window) else {
+        return false;
+    };
+    unsafe {
+        let current: NSRect = msg_send![native, frame];
+        let content = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(size.width.to_f64(), size.height.to_f64()),
+        );
+        let mut target: NSRect = msg_send![native, frameRectForContentRect: content];
+        // Changing the size alone keeps the top-left corner in place.
+        target.origin.x = current.origin.x;
+        target.origin.y = current.origin.y + current.size.height - target.size.height;
+        set_native_frame_rect(native, target);
+    }
+    window.refresh_native_bounds(cx);
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn set_native_frame_rect(native: id, target: NSRect) {
+    unsafe {
+        // AppKit uses the interactive increments when it constrains a
+        // frame to a screen. Programmatic requests use exact pixel units.
+        let increments: NSSize = msg_send![native, contentResizeIncrements];
+        let use_pixel_increments = increments.width != 1.0 || increments.height != 1.0;
+        if use_pixel_increments {
+            let _: () = msg_send![native, setContentResizeIncrements:NSSize::new(1.0, 1.0)];
+        }
+        let _: () = msg_send![native, setFrame:target display:NO];
+        if use_pixel_increments {
+            let _: () = msg_send![native, setContentResizeIncrements:increments];
+        }
     }
 }
 

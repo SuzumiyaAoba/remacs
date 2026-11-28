@@ -163,7 +163,7 @@ impl Graph {
         } }; }
         managed!(
             Cons, Float, BigInt, Str, Vec, Record, Hash, Lambda, Buffer, Marker, Window, Frame,
-            Process, Thread, Mutex, CondVar, Finalizer
+            Process, Thread, Mutex, CondVar, Finalizer, ModuleFunction, UserPtr
         )
     }
 
@@ -252,12 +252,24 @@ impl Graph {
                     Mutex(weak) => Mutex,
                     CondVar(weak) => CondVar,
                     Finalizer(weak) => Finalizer,
+                    ModuleFunction(weak) => ModuleFunction,
+                    UserPtr(weak) => UserPtr,
                 );
             }
         });
     }
 
     fn roots(&mut self, i: &Interp) {
+        i.modules.visit_roots(|value| self.root(value));
+        i.glyph_strings.visit_roots(|value| self.root(value));
+        for composition in &i.static_compositions {
+            self.root(&composition.components);
+        }
+        for frame in i.old_selected_frame.iter().chain(&i.last_nonminibuffer_frame)
+            .chain(i.frame_focus_redirects.values())
+        {
+            self.root(&Value::Frame(frame.clone()));
+        }
         if let Some(env) = &i.lexenv {
             let node = self.environment(env);
             self.nodes[node].root = true;
@@ -269,9 +281,13 @@ impl Graph {
             }
         }
         self.root(&i.cur_head_form);
+        self.root(&i.current_global_map);
         self.root(&i.read_expression_history);
         self.root(&i.thread_last_error);
         self.root(&i.unread_switch_frame);
+        for value in i.xwidgets.roots() {
+            self.root(value);
+        }
         for value in i.native_lisp_literals.values() {
             self.root(value);
         }
@@ -304,9 +320,19 @@ impl Graph {
             .pending_overlay_hooks
             .iter()
             .chain(i.terminal_params.iter())
+            .chain(i.ns_terminal_params.iter())
+            .chain(i.attached_terminals.iter().flat_map(|terminal| &terminal.parameters))
         {
             self.root(a);
             self.root(b);
+        }
+        for terminal in &i.attached_terminals {
+            self.root(&terminal.token);
+            self.root(&terminal.keyboard_coding);
+            self.root(&terminal.terminal_coding);
+            for keymap in &terminal.keymaps {
+                self.root(keymap);
+            }
         }
         for (conditions, handler, _) in &i.handler_bindings {
             self.root(conditions);
@@ -317,6 +343,7 @@ impl Graph {
             &i.standard_case_table,
             &i.standard_category_table,
             &i.terminal,
+            &i.ns_terminal,
             &i.unwind_quit,
         ] {
             if let Some(value) = value {
@@ -326,6 +353,12 @@ impl Graph {
         for (face, value) in i.face_table.iter().chain(i.face_t_table.iter()) {
             self.root(&Value::Sym(*face));
             self.root(value);
+        }
+        for (spec, entities) in &i.native_font_entity_cache {
+            self.root(spec);
+            for entity in entities {
+                self.root(entity);
+            }
         }
         for (_, value) in i.charsets.iter().chain(i.char_code_prop_tables.iter()) {
             self.root(value);
@@ -540,6 +573,9 @@ impl Graph {
                     ] {
                         self.edge(owner, value, true);
                     }
+                    for string in window.formatted_lines.source_strings() {
+                        self.rc_edge(owner, string, Value::Str);
+                    }
                     for child in &window.children {
                         self.rc_edge(owner, child, Value::Window);
                     }
@@ -548,6 +584,9 @@ impl Graph {
                     let frame = borrow!(frame);
                     self.rc_edge(owner, &frame.name, Value::Str);
                     self.edge(owner, &frame.params, true);
+                    for item in frame.tty_layout.iter().flat_map(|layout| &layout.menu) {
+                        self.edge(owner, &item.key, true);
+                    }
                     for window in &frame.windows {
                         self.rc_edge(owner, window, Value::Window);
                     }
@@ -590,6 +629,10 @@ impl Graph {
                 Value::Finalizer(function) => {
                     let function = borrow!(function);
                     self.edge(owner, &*function, true);
+                }
+                Value::ModuleFunction(function) => {
+                    self.edge(owner, &function.documentation, true);
+                    self.edge(owner, &function.interactive.borrow(), true);
                 }
                 _ => {}
             },

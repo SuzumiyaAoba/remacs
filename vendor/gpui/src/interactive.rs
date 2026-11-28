@@ -541,6 +541,7 @@ impl ExternalPaths {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn from_items(items: SmallVec<[ExternalPath; 2]>) -> Self {
         let paths = items
             .iter()

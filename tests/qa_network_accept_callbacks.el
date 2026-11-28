@@ -10,6 +10,14 @@
   (setq qa219-peer peer)
   (push (list 'log peer (process-status peer) message) qa219-events)
   (cond ((eq qa219-mode 'filter) (set-process-filter peer #'qa219-new-filter) (accept-process-output peer 0.03 nil t))
+        ((eq qa219-mode 'plist)
+         (let ((same-value (eq (process-get server 'seed) (process-get peer 'seed))))
+           (process-put peer 'seed 'changed)
+           (process-put peer 'added t)
+           (push (list 'plist peer same-value
+                       (list (process-get server 'seed) (process-get server 'added)
+                             (process-get peer 'seed) (process-get peer 'added)))
+                 qa219-events)))
         ((eq qa219-mode 'sentinel-nil) (set-process-sentinel peer nil))
         ((eq qa219-mode 'server-sentinel) (set-process-sentinel server #'qa219-new-sent))
         ((eq qa219-mode 'replace) (set-process-sentinel peer #'qa219-new-sent))
@@ -22,13 +30,18 @@
   (push (list 'changed peer (process-status peer) message) qa219-events))
 (defun qa219-case (local mode &optional ipv6)
   (let ((before (process-list)) server client (qa219-peer nil) (qa219-events nil) (qa219-mode mode)
+        (plist (and (eq mode 'plist) (list 'seed (list 'shared))))
         (path (and local (make-temp-name (expand-file-name "qa219-" temporary-file-directory)))))
     (unwind-protect
         (progn
           (setq server (apply #'make-network-process
-                              (append (list :name "qa219-server" :server t :coding 'binary :noquery t
+                              (append (list :name "qa219-server" :server t :coding 'binary :noquery t :plist plist
                                             :log (unless (eq mode 'no-log) #'qa219-log) :sentinel #'qa219-sent :filter #'qa219-filter)
                                       (if local (list :family 'local :service path) (if ipv6 '(:host "::1" :family ipv6 :service 0) '(:host "127.0.0.1" :service 0))))))
+          (when plist
+            (process-put server 'seed (list 'listener))
+            (unless (equal (plist-get plist 'seed) '(shared))
+              (error "Listener mutated the caller's plist")))
           (when (eq mode 'contact)
             (let ((contact (process-contact server t)))
               (setcar (cdr (memq :log contact)) #'qa219-alt-log)))
@@ -56,6 +69,14 @@
     '((log nil t open "accept from 127.0.0.1\n") (sent nil t open "open from 127.0.0.1\n")))
 (qa (qa219-case t 'normal)
     '((log nil t open "accept from -\n") (sent nil t open "open from -\n")))
+(qa (qa219-case nil 'plist)
+    '((log nil t open "accept from 127.0.0.1\n")
+      (plist nil t t ((listener) nil changed t))
+      (sent nil t open "open from 127.0.0.1\n")))
+(qa (qa219-case t 'plist)
+    '((log nil t open "accept from -\n")
+      (plist nil t t ((listener) nil changed t))
+      (sent nil t open "open from -\n")))
 (qa (qa219-case nil 'replace)
     '((log nil t open "accept from 127.0.0.1\n") (new-sent nil t open "open from 127.0.0.1\n")))
 (qa (qa219-case t 'replace)

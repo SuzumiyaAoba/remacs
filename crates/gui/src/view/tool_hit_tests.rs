@@ -62,7 +62,7 @@ fn adjacent_tool_buttons_use_their_native_painted_glyph_bounds() {
         .update(&mut app, |view, _, _| {
             (
                 view.tool_hit_regions.borrow().clone(),
-                view.geometry.as_ref().unwrap().char_width as f32,
+                f32::from(view.cell_width),
             )
         })
         .unwrap();

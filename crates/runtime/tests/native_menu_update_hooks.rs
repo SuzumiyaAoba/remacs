@@ -42,6 +42,7 @@ fn hooks_update_native_menus_before_the_readonly_snapshot() {
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap) activate-menubar-hook nil
                 menu-bar-update-hook nil qa-menu-update-called nil)
+          (use-global-map global-map)
           (menu-bar-mode 1)
           (add-hook 'menu-bar-update-hook
             (lambda ()

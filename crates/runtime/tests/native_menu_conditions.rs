@@ -49,6 +49,7 @@ fn native_menu_conditions_are_prepared_before_the_readonly_snapshot() {
           (setq pre-redisplay-function nil)
           (setq-local fontification-functions nil)
           (setq global-map (make-sparse-keymap))
+          (use-global-map global-map)
           (let ((map (make-sparse-keymap)))
             (define-key map [disabled] '(menu-item "Disabled" ignore :enable nil))
             (define-key map [hidden] '(menu-item "Hidden" ignore :visible nil))

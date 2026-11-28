@@ -127,26 +127,26 @@ impl Interp {
             return Err(self.wrong_type_mut("commandp", cmd));
         }
         self.interactive_call_depth += 1;
-        let result = (|| {
+        let result = self.with_local_terminal_quit_poll(true, |i| {
             let events = match keys {
                 Value::Vec(events) => events
                     .try_borrow()
                     .map(|events| events.clone())
-                    .map_err(|_| self.error("Cannot inspect a mutably borrowed command key vector"))?,
-                _ => self.command_key_events.clone(),
+                    .map_err(|_| i.error("Cannot inspect a mutably borrowed command key vector"))?,
+                _ => i.command_key_events.clone(),
             };
-            let argv = self.eval_interactive_spec_for(&spec, cmd, &events)?;
+            let argv = i.eval_interactive_spec_for(&spec, cmd, &events)?;
             for (symbol, value) in saved_commands {
-                self.store_internal_value(symbol, value);
+                i.store_internal_value(symbol, value);
             }
             // GNU dispatches through this symbol, preserving its real frame
             // and honoring a function-cell redefinition.
             let mut arguments = Vec::with_capacity(argv.len() + 1);
             arguments.push(cmd.clone());
             arguments.extend(argv);
-            let dispatcher = Value::Sym(self.q("funcall-interactively"));
-            self.apply(&dispatcher, arguments)
-        })();
+            let dispatcher = Value::Sym(i.q("funcall-interactively"));
+            i.apply(&dispatcher, arguments)
+        });
         self.interactive_call_depth = self.interactive_call_depth.saturating_sub(1);
         result
     }

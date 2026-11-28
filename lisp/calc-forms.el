@@ -43,7 +43,7 @@
     (let ((ticks (time-convert time t)))
       (if (and (consp ticks) (integerp (car ticks)) (integerp (cdr ticks)))
           (math-div (car ticks) (cdr ticks))
-        ticks))))
+        ticks)))))
 
 
 (defun calc-time ()

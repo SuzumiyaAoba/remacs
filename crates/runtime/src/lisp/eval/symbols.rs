@@ -177,6 +177,9 @@ impl Interp {
         if self.quit_flag && self.q_soft("quit-flag") == Some(id) {
             return Value::t();
         }
+        if let Some(value) = crate::editor::attached_tty::keymap_value(self, id) {
+            return value.clone();
+        }
         if let Some(b) = self.buffers.get(buffer) {
             if let Ok(bb) = b.try_borrow() {
                 if let Some(v) = bb.locals.get(&id) {
@@ -209,6 +212,13 @@ impl Interp {
         v.clone()
     }
 
+    /// The default cell after variable alias resolution. Terminal-local
+    /// keymaps use the keyboard belonging to the selected frame.
+    pub(crate) fn default_symbol_value(&self, id: SymId) -> &Value {
+        crate::editor::attached_tty::keymap_value(self, id)
+            .unwrap_or(&self.obarray.symbol(id).value)
+    }
+
     /// Hidden dump-time value for SYM, if it was stashed while the
     /// public value cell was voided for GNU -Q compatibility.
     fn dumped_variable(&self, id: SymId) -> Option<Value> {
@@ -225,6 +235,9 @@ impl Interp {
         if self.obarray.symbol(id).constant {
             return true;
         }
+        if let Some(value) = crate::editor::attached_tty::keymap_value(self, id) {
+            return !matches!(value, Value::Sym(s) if *s == sym::UNBOUND);
+        }
         if let Some(b) = self.buffers.get(self.current_buffer) {
             if let Ok(bb) = b.try_borrow() {
                 if let Some(v) = bb.locals.get(&id) {
@@ -234,10 +247,7 @@ impl Interp {
                 }
             }
         }
-        !matches!(
-            self.obarray.symbol(id).value,
-            Value::Sym(s) if s == sym::UNBOUND
-        )
+        !matches!(self.obarray.symbol(id).value, Value::Sym(s) if s == sym::UNBOUND)
     }
 
     /// Set a variable the way `set`/`setq` does: local binding if the
@@ -319,6 +329,13 @@ impl Interp {
                 sym::SETTING_CONSTANT,
                 vec![reported_symbol.clone()],
             ));
+        }
+        if let Some(binding) = crate::editor::attached_tty::keymap_binding(self, id) {
+            if notify_watchers {
+                self.fire_var_watchers(id, &val, "set", None)?;
+            }
+            binding.set(self, val);
+            return Ok(());
         }
         let sym = self.obarray.symbol(id);
         let automatic = sym.make_local_if_set;
@@ -446,6 +463,13 @@ impl Interp {
                 sym::SETTING_CONSTANT,
                 vec![reported_symbol.clone()],
             ));
+        }
+        if let Some(binding) = crate::editor::attached_tty::keymap_binding(self, id) {
+            if notify_watchers {
+                self.fire_var_watchers(id, &val, "set", None)?;
+            }
+            binding.set(self, val);
+            return Ok(());
         }
         if self.dbg_flags & 0x40000 != 0 && self.symbol_name(id) == "default-terminal-coding-system"
         {

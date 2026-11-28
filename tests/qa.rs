@@ -293,6 +293,7 @@ qa!(qa_clprint, "qa_clprint.el");
 qa!(qa_clseq, "qa_clseq.el");
 qa!(qa_clseq2, "qa_clseq2.el");
 qa!(qa_cmds, "qa_cmds.el");
+qa!(qa_command_modes, "qa_command_modes.el");
 qa!(qa_whitespace_narrowing, "qa_whitespace_narrowing.el");
 qa!(qa_blank_line_characters, "qa_blank_line_characters.el");
 qa!(qa_legacy_codecs, "qa_legacy_codecs.el");
@@ -773,6 +774,8 @@ qa!(qa_accept_process_output, "qa_accept_process_output.el");
 qa!(qa_accept_process_wait, "qa_accept_process_wait.el");
 qa!(qa_process_connection, "qa_process_connection.el");
 qa!(qa_process_coding, "qa_process_coding.el");
+qa!(qa_sync_process_coding, "qa_sync_process_coding.el");
+qa!(qa_sync_process_control, "qa_sync_process_control.el");
 qa!(qa_process_utf8_chunks, "qa_process_utf8_chunks.el");
 qa!(qa_process_environment, "qa_process_environment.el");
 qa!(qa_process_directory, "qa_process_directory.el");
@@ -1036,6 +1039,7 @@ qa!(qa_clear_string, "qa_clear_string.el");
 qa!(qa_reverse_strings, "qa_reverse_strings.el");
 qa!(qa_string_width_tabs, "qa_string_width_tabs.el");
 qa!(qa_string_glyph_split, "qa_string_glyph_split.el");
+qa!(qa_static_composition_query, "qa_static_composition_query.el");
 qa!(qa_outline_arg_zero, "qa_outline_arg_zero.el");
 qa!(qa_outline_subtree, "qa_outline_subtree.el");
 qa!(qa_window, "qa_window.el");
@@ -1043,6 +1047,7 @@ qa!(qa_window_end_not_height, "qa_window_end_not_height.el");
 qa!(qa_window_configuration, "qa_window_configuration.el");
 qa!(qa_window_scroll_hooks, "qa_window_scroll_hooks.el");
 qa!(qa_winstate, "qa_winstate.el");
+qa!(qa_compute_motion, "qa_compute_motion.el");
 qa!(qa_window_state_minimum, "qa_window_state_minimum.el");
 qa!(qa_xref, "qa_xref.el");
 
@@ -1103,6 +1108,22 @@ fn qa_native_comp_load() {
         return;
     }
     run("qa_native_comp_load.el");
+}
+
+#[test]
+fn qa_native_dry_run() {
+    if ev("(native-comp-available-p)") != "t" {
+        return;
+    }
+    run("qa_native_dry_run.el");
+}
+
+#[test]
+fn qa_native_compile_phase() {
+    if ev("(native-comp-available-p)") != "t" {
+        return;
+    }
+    run("qa_native_compile_phase.el");
 }
 
 #[test]
@@ -1399,6 +1420,8 @@ qa!(qa_native_relative_output, "qa_native_relative_output.el");
 qa!(qa_native_cache_input_names, "qa_native_cache_input_names.el");
 
 qa!(qa_native_cache_canonical, "qa_native_cache_canonical.el");
+qa!(qa_native_cache_loading, "qa_native_cache_loading.el");
+qa!(qa_native_cache_prune, "qa_native_cache_prune.el");
 
 qa!(qa_native_source_coding, "qa_native_source_coding.el");
 

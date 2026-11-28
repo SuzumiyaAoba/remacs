@@ -18,26 +18,39 @@ pub use command::CommandLineLoadPath;
 use compat::{eval_gnu_subr_x, keep_live_definitions, live_definitions};
 use file::eval_file_lex_dumped;
 pub use file::{eval_file, eval_file_script};
+pub(crate) use file::{compiled_dynamic_string_bytes, eval_native_bytecode};
 pub(crate) use history::{build_history, record_prelude_load_history};
 pub(crate) use lexical::{lexical_binding_value, lexical_cookie};
 pub(crate) use locate::{
-    Found, builtin_dirs, bundled_history_path, dump_source_file, dump_source_identity, embedded,
-    filename_text, finish_load_path, load_key, locate_bundled_source, locate_cache_source,
-    locate_full, located_source, unicode_name,
+    Found, builtin_dirs, bundle_resources, bundled_history_path, bundled_relative_path, load_suffixes, dump_source_file,
+    dump_source_identity, embedded, filename_text, finish_load_path, load_key,
+    locate_bundled_source, locate_cache_source, locate_full, located_source, unicode_name,
 };
 use locate::{embedded_entry, path_is_bundled_source};
-use policy::{POSTBOOT_AOT_LIBRARIES, STANDALONE_POSTBOOT_AOT_LIBRARIES};
+use policy::{
+    NATIVE_COMPILER_AOT_LIBRARIES, POSTBOOT_AOT_LIBRARIES, STANDALONE_POSTBOOT_AOT_LIBRARIES,
+};
 use source::{eval_src, eval_src_opts};
 
 fn is_org_load_modules_maybe(i: &Interp, function: &Value) -> bool {
     matches!(function, Value::Sym(id) if i.q_soft("org-load-modules-maybe") == Some(*id))
 }
 
+fn bundled_source_matches(i: &mut Interp, path: &super::text::EmacsStr) -> bool {
+    let Some((_, expected)) = embedded_entry(path) else {
+        return false;
+    };
+    crate::editor::native_path(i, path)
+        .ok()
+        .and_then(|file| std::fs::read(file).ok())
+        .is_some_and(|source| source == expected.as_bytes())
+}
+
 /// Consuming input for direct/compiled loads, exposed as GNU's private
 /// `get-file-char' stream symbol. Source loads use their real buffer.
 pub(crate) struct LoadStream {
     pub chars: Rc<Vec<super::text::EmacsChar>>,
-    pub oversized_codes: Option<super::reader::OversizedCodes>,
+    pub file_layout: Option<super::reader::FileReadLayout>,
     pub position: usize,
 }
 
@@ -52,6 +65,59 @@ pub(crate) enum LoadOutcome {
     /// fstat's it into a file-error "Is a directory".  Kept out of the
     /// `Err' channel so `load' NOERROR can suppress just this class.
     Dir(crate::lisp::text::EmacsText),
+}
+
+/// Both binary loaders publish definitions and run hooks under the effective
+/// Lisp filename. The actual library path remains visible to native init.
+fn load_binary_file(
+    i: &mut Interp,
+    path: &crate::lisp::text::EmacsStr,
+) -> Result<LoadOutcome, crate::lisp::Flow> {
+    let path = crate::editor::expand_file_name_str(i, path);
+    let filename = Value::string(&path);
+    let module = crate::lisp::module::is_module_file(&path);
+    let effective = if module {
+        path.clone()
+    } else {
+        crate::lisp::builtins::comp::effective_eln_filename(i, &path)?
+    };
+    let history = if effective == path {
+        filename.clone()
+    } else {
+        Value::string(&effective)
+    };
+    if i.loads_in_progress.iter().filter(|p| **p == path).count() >= 3 {
+        let mut data = vec![Value::string("Recursive load"), filename.clone()];
+        data.extend(i.loads_in_progress.iter().rev().map(Value::string));
+        return Err(i.signal_data(crate::lisp::sym::ERROR, data));
+    }
+    let depth = i.specbind_depth();
+    i.loads_in_progress.push(path.clone());
+    let result = (|| {
+        for (key, value) in [
+            ("lexical-binding", Value::Nil),
+            ("load-file-name", history.clone()),
+            ("load-true-file-name", filename.clone()),
+            ("load-in-progress", Value::t()),
+            ("inhibit-file-name-operation", Value::Nil),
+            ("current-load-list", Value::list(vec![history.clone()])),
+        ] {
+            let key = i.q(key);
+            i.specbind(key, value)?;
+        }
+        if module {
+            crate::lisp::module::load(i, &filename)?;
+        } else {
+            crate::lisp::builtins::comp::native_load_file(i, &filename)?;
+        }
+        build_history(i, history, true)
+    })();
+    let result = i.offer_flow(result);
+    i.loads_in_progress.pop();
+    i.unbind_to(depth)?;
+    result?;
+    source::run_after_load(i, &effective)?;
+    Ok(LoadOutcome::Loaded(effective))
 }
 
 /// Load library NAME; returns Ok(Loaded(resolved-path)) on success.
@@ -88,20 +154,30 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
 ) -> Result<LoadOutcome, crate::lisp::Flow> {
     let name = name.with_text(|text| text.to_owned());
     let t0 = std::time::Instant::now();
+    let force_messages = i.q("force-load-messages");
+    let nomessage = nomessage && !i.symbol_value(force_messages).truthy();
     let announce = |i: &mut Interp, file: &crate::lisp::text::EmacsStr| {
         // Boot-library loads stand in for GNU's loadup.el, which runs at
         // dump time — `emacs -Q --batch' echoes none of them.
         if nomessage || i.boot_loading {
             return;
         }
-        let msg = if file.ends_with(".el") {
+        let msg = if crate::lisp::module::is_module_file(file) {
+            format!("Loading {name} (module)...")
+        } else if file.ends_with(".eln") {
+            format!("Loading {name} (native-compiled elisp)...")
+        } else if file.ends_with(".el") {
             format!("Loading {file} (source)...")
         } else {
             format!("Loading {file}...")
         };
         // GNU Fload uses the C `message_with_string' path; it does not call
         // the Lisp `message' function or its `set-message-function'.
-        i.message(&msg);
+        if file.ends_with(".eln") || crate::lisp::module::is_module_file(file) {
+            i.message_with_string(&msg);
+        } else {
+            i.message(&msg);
+        }
     };
     // A bundled library stands in for GNU's shipped .elc: its
     // macroexpansion ran at byte-compile time, so the `gensym-counter'
@@ -138,13 +214,38 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
         && (matches!(registry_stem, "org" | "org-element")
             || org_aot_parent
             || org_modules_loading);
-    let standalone_postboot_aot =
-        STANDALONE_POSTBOOT_AOT_LIBRARIES.contains(&registry_stem) && !name.ends_with(".el");
+    let native_compiler_aot = NATIVE_COMPILER_AOT_LIBRARIES.contains(&registry_stem);
+    let standalone_postboot_aot = (STANDALONE_POSTBOOT_AOT_LIBRARIES.contains(&registry_stem)
+        || native_compiler_aot)
+        && !name.ends_with(".el");
     let compiled_twin_allowed = i.boot_loading
         || (stem == "shortdoc-doc" && !name.ends_with(".el"))
         || postboot_org_aot
         || standalone_postboot_aot;
-    let found = locate_full(i, &name, nosuffix, mustsuffix)?;
+    let mut found = locate_full(i, &name, nosuffix, mustsuffix)?;
+    // An explicit path identifies one file. The embedded registry can
+    // supply a library by name, but cannot stand in for a missing file
+    // in another directory (notably startup's per-directory subdirs.el).
+    if found.is_none()
+        && (name.starts_with('~')
+            || name
+                .to_os_string()
+                .is_ok_and(|path| std::path::Path::new(&path).is_absolute()))
+    {
+        return Ok(LoadOutcome::Missing);
+    }
+    if let Some(Found::File(path)) = &mut found {
+        if can_elc && !i.boot_loading
+            && let Some(native) = crate::lisp::builtins::comp::cached_eln_for_load(i, &name, path)?
+        {
+            *path = native;
+        }
+        let init = i.q("user-init-file");
+        if i.sym_is(&i.symbol_value(init), crate::lisp::sym::T) {
+            let file = crate::editor::expand_file_name_str(i, path);
+            i.set_symbol(init, Value::string(file))?;
+        }
+    }
     let bundled = match &found {
         Some(Found::File(path)) => path_is_bundled_source(path) && embedded(path).is_some(),
         Some(Found::Dir(_)) => false,
@@ -204,14 +305,17 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
                 && !name.ends_with(".el")
                 && path_is_bundled_source(&path)
                 && embedded_elc(registry_stem).is_some()
+                && (!native_compiler_aot || bundled_source_matches(i, &path))
                 && !i
                     .symbol_value(i.q_soft("load-prefer-newer").unwrap_or(0))
                     .truthy();
             if use_elc {
                 let src = embedded_elc(registry_stem).unwrap();
-                // Post-boot Org AOT twins replace the bundled source only;
-                // keep its real path as the public load/symbol identity.
-                let virtual_path = if POSTBOOT_AOT_LIBRARIES.contains(&registry_stem) {
+                // Keep the installed source path in load-history and
+                // symbol-file when an on-demand library uses its twin.
+                let virtual_path = if POSTBOOT_AOT_LIBRARIES.contains(&registry_stem)
+                    || (!i.boot_loading && standalone_postboot_aot)
+                {
                     path.clone()
                 } else {
                     crate::lisp::text::EmacsText::from(format!("builtin:{}", stem))
@@ -253,23 +357,23 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
                             );
                         }
                         announce(i, &path);
-                        eval_file_lex_dumped(i, &path, false, bundled)
+                        eval_file_lex_dumped(i, &path, false, bundled, None)
                             .map(|_| LoadOutcome::Loaded(path))
                     }
                 }
             } else {
-                announce(i, &path);
-                if can_elc && path.ends_with(".eln") {
-                    // Native-compiled unit: register via dlopen instead of
-                    // evaluating source.  GNU pushes `found' onto
-                    // Vloads_in_progress for these loads too.
-                    i.loads_in_progress.push(path.clone());
-                    let r = crate::lisp::builtins::comp::native_load_file(i, &path)
-                        .map(|_| LoadOutcome::Loaded(path.clone()));
-                    i.loads_in_progress.pop();
-                    r
+                if !path.ends_with(".elc") {
+                    announce(i, &path);
+                }
+                if can_elc && (path.ends_with(".eln") || crate::lisp::module::is_module_file(&path)) {
+                    let result = load_binary_file(i, &path);
+                    if result.is_ok() && !nomessage && !i.noninteractive && !i.boot_loading {
+                        let kind = if path.ends_with(".eln") { "native-compiled elisp" } else { "module" };
+                        i.message(&format!("Loading {name} ({kind})...done"));
+                    }
+                    result
                 } else {
-                    eval_file_lex_dumped(i, &path, false, bundled)
+                    eval_file_lex_dumped(i, &path, false, bundled, Some((&name, nomessage)))
                         .map(|_| LoadOutcome::Loaded(path))
                 }
             }

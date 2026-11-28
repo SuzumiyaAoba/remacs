@@ -7,7 +7,7 @@ pub(crate) fn frame_windows(frame: &FrameRef) -> Vec<WindowRef> {
     frame
         .windows
         .iter()
-        .chain(frame.minibuffer.iter())
+        .chain(frame.separate_minibuffer())
         .filter(|w| !w.borrow().dead)
         .cloned()
         .collect()
@@ -150,6 +150,7 @@ fn configuration_hook(i: &mut Interp, frame: &FrameRef) -> Result<(), Flow> {
 }
 
 fn record(i: &mut Interp) {
+    i.old_selected_frame = i.selected_frame.clone();
     let frames = i.frames.clone();
     for frame in frames.iter().filter(|f| !f.borrow().dead) {
         let windows = frame_windows(frame);
@@ -258,7 +259,7 @@ pub fn run(i: &mut Interp) -> Result<bool, Flow> {
                 sizes |= size_change;
                 changed |=
                     buffer_change || size_change || selection_change || scroll_change || flag;
-                if scroll_change {
+                if scroll_change && window.borrow().start_request.is_none() {
                     winxtra::f_run_window_scroll_functions(
                         i,
                         vec![Value::Window(window.clone())].into(),

@@ -2646,6 +2646,7 @@ pub(crate) fn f_throw(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             .rev()
             .find(|tag| crate::lisp::builtins::eq_values_with_interp(i, tag, &args[0]))
             .cloned()
+            .or_else(|| (i.module_catch_depth != 0).then(|| args[0].clone()))
     };
     if let Some(target) = target {
         i.begin_quit_unwind();
@@ -4327,42 +4328,12 @@ fn locate_library_in(
 /// Suffix list GNU's `locate-library' feeds to `locate-file':
 /// `get-load-suffixes' (NOSUFFIX drops it) then `load-file-rep-suffixes'.
 fn locate_library_suffixes(i: &mut Interp, nosuffix: bool) -> Result<Vec<String>, Flow> {
-    let str_list = |i: &mut Interp, var: &str| -> Result<Vec<String>, Flow> {
-        let Some(id) = i.q_soft(var) else {
-            return Ok(Vec::new());
-        };
-        let values = i.symbol_value(id).list_to_vec().unwrap_or_default();
-        let mut strings = Vec::new();
-        for value in values {
-            if let Value::Str(string) = value {
-                let string = string
-                    .try_borrow()
-                    .map_err(|_| i.error("Cannot inspect a mutably borrowed load suffix"))?;
-                strings.push(string.to_unicode_lossy());
-            }
-        }
-        Ok(strings)
-    };
-    let mut sufs: Vec<String> = Vec::new();
-    if !nosuffix {
-        // get-load-suffixes: load-suffixes with rep-suffixes attached
-        // to the .elc/.el entries, then `load-file-rep-suffixes' (the
-        // "" entry gives the bare-name try).
-        for s in str_list(i, "load-suffixes")? {
-            if s.ends_with(".elc") || s.ends_with(".el") {
-                for rep in str_list(i, "load-file-rep-suffixes")? {
-                    sufs.push(format!("{s}{rep}"));
-                }
-            } else {
-                sufs.push(s);
-            }
-        }
+    let mut suffixes = Vec::new();
+    for suffix in crate::lisp::load::load_suffixes(i, !nosuffix, true)? {
+        suffixes.push(super::want_string(i, &suffix)?.to_unicode_lossy());
     }
-    sufs.extend(str_list(i, "load-file-rep-suffixes")?);
-    if sufs.is_empty() {
-        sufs.push(String::new());
-    }
-    Ok(sufs)
+    if suffixes.is_empty() { suffixes.push(String::new()); }
+    Ok(suffixes)
 }
 
 fn f_autoload(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -4824,28 +4795,6 @@ fn f_eval_region(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     )
 }
 
-fn read_buffer_state<T>(
-    i: &Interp,
-    buffer: &crate::lisp::value::BufferRef,
-    read: impl FnOnce(&crate::buffer::Buffer) -> T,
-) -> Result<T, Flow> {
-    let buffer = buffer
-        .try_borrow()
-        .map_err(|_| i.error("Cannot inspect a mutably borrowed buffer"))?;
-    Ok(read(&buffer))
-}
-
-fn update_buffer_state<T>(
-    i: &Interp,
-    buffer: &crate::lisp::value::BufferRef,
-    update: impl FnOnce(&mut crate::buffer::Buffer) -> T,
-) -> Result<T, Flow> {
-    let mut buffer = buffer
-        .try_borrow_mut()
-        .map_err(|_| i.error("Cannot update a mutably borrowed buffer"))?;
-    Ok(update(&mut buffer))
-}
-
 /// Read the live buffer, as in GNU lread.c's readevalloop.  In particular,
 /// START is a goto-char position, not a substring bound: it is clipped to
 /// the accessible range.  A nil START reads at point and ignores END.
@@ -5285,9 +5234,9 @@ fn f_with_no_warnings(_i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
 pub(crate) fn f_message(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // GNU Fmessage: nil or "" just clears (returning the arg); anything
     // else goes through Fformat_message, whose errors propagate.
-    match &args[0] {
-        Value::Nil => return Ok(Value::Nil),
-        _ => {}
+    if args[0].is_nil() {
+        i.clear_message();
+        return Ok(Value::Nil);
     }
     if let Value::Str(s) = &args[0] {
         let empty = s
@@ -5295,6 +5244,7 @@ pub(crate) fn f_message(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             .map(|text| text.is_empty())
             .map_err(|_| i.error("Cannot inspect a mutably borrowed message string"))?;
         if empty {
+            i.clear_message();
             return Ok(args[0].clone());
         }
     }
@@ -5318,7 +5268,7 @@ pub(crate) fn f_message(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let mut display_message = msg.clone();
     let mut display_properties = properties;
     let mut display = true;
-    if !i.boot_loading {
+    if !i.boot_loading && !i.message_inhibited() {
         let handler = i
             .q_soft("set-message-function")
             .filter(|symbol| i.bound_p(*symbol))
@@ -5387,21 +5337,21 @@ pub(crate) fn f_ding(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
 /// fires idle timers without an input loop, so `timer-idle-list' is
 /// intentionally not consulted here.
 pub(crate) fn timer_check(i: &mut Interp) -> Result<bool, Flow> {
+    let mut did_work = super::comp::run_deferred_compilations(i)?;
     let tl = i.q("timer-list");
     let list = i.symbol_value(tl);
     // Snapshot: the handler mutates `timer-list' while running.
     let timers = list.list_to_vec().unwrap_or_default();
     if timers.is_empty() {
-        return Ok(false);
+        return Ok(did_work);
     }
     let handler = i.q("timer-event-handler");
     if let Value::Sym(s) = i.symbol_function(handler) {
         if s == crate::lisp::sym::UNBOUND {
-            return Ok(false);
+            return Ok(did_work);
         }
     }
     let now = super::misc::lisp_time_to_ns(i, &Value::Nil)?;
-    let mut did_work = false;
     for timer in timers {
         // Slots: [triggered high low usec repeat function args idle psec
         //         integral-multiple]
@@ -5451,6 +5401,9 @@ pub(crate) fn timer_check(i: &mut Interp) -> Result<bool, Flow> {
 /// The next active ordinary timer bounds wait_reading_process_output's
 /// select timeout, even when the caller requested an enormous delay.
 pub(crate) fn next_timer_delay(i: &mut Interp) -> Option<f64> {
+    if !i.deferred_native_sources.is_empty() {
+        return Some(0.0);
+    }
     let symbol = i.q("timer-list");
     let timers = i.symbol_value(symbol).list_to_vec().ok()?;
     let now = super::misc::lisp_time_to_ns(i, &Value::Nil).ok()?;
@@ -5949,6 +5902,7 @@ pub(crate) fn f_kill_emacs(i: &mut Interp, args: crate::lisp::Argv) -> EvalResul
             i.apply(&runner, vec![Value::Sym(hook)])?;
         }
     }
+    crate::lisp::process::terminate_child_processes(i);
     i.quit_editor = true;
     // Both front ends stop evaluating Lisp once shutdown has been accepted.
     let code = match args.first() {

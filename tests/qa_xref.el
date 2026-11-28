@@ -7,7 +7,11 @@
 ;;   - xref-backend-* are generic methods (cl-defgeneric).
 ;;   - xref-make + xref-file-location build xref items.
 
+;; File and buffer locations have predicates as well as registered struct
+;; classes. Registering both methods must work with derived types loaded.
+(require 'cl-extra)
 (require 'xref)
+(qa (xref-location-line (xref-make-file-location "/tmp/qa-xref.el" 37 0)) 37)
 
 ;; == surface — find commands ==
 (qa (fboundp 'xref-find-definitions) t)

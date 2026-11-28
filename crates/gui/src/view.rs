@@ -9,18 +9,15 @@ use super::{
     logic::{COLOR_DROP_PREFIX, FrameEventSender, FramePosition, GuiEvent, GuiGeometry},
     monitor::monitor_geometry,
 };
-use gpui::prelude::{FluentBuilder, InteractiveElement, StatefulInteractiveElement};
+use gpui::prelude::{FluentBuilder, InteractiveElement};
 use gpui::*;
 use remacs_runtime::frontend::{
-    BoxStyle, BoxStyleKind, CellColor, CellStyle, FontAtStyle, FontGlyphKey, FrameFontMetrics,
-    Grid, GridBidiDirection, GridCursor, GridImage, GridImageConversion, GridImageSizeLimit,
-    GridImageSource, GridMenu, GridMenuItem, GUI_DEFAULT_BACKGROUND_RGB,
-    GUI_DEFAULT_FOREGROUND_RGB,
-    GridPointerShape, GridScrollBar, GridScrollBarOrientation, GridStipple, GridTooltipPosition,
-    GridVScroll, GridWindowRowHeights, MouseArea, MouseButton as RemacsMouseButton, MouseInput,
-    MousePosition,
-    NativeMenuCommandId,
-    QuitRequest, WeakNativeMenuCommandId,
+    BoxStyle, BoxStyleKind, CellColor, CellStyle, FontAtStyle, FontGlyphKey, FontsetCandidate, FrameFontMetrics,
+    GUI_DEFAULT_BACKGROUND_RGB, GUI_DEFAULT_FOREGROUND_RGB, Grid, GridBidiDirection, GridBottomDivider, GridCursor,
+    GridImage, GridImageConversion, GridImageSizeLimit, GridImageSource, GridMenu, GridMenuItem, GridModeLine,
+    GridPointerShape, GridRightDivider, GridScrollBar, GridScrollBarOrientation, GridStipple, GridTooltipPosition,
+    GridWindowRowHeights, MouseArea, MouseButton as RemacsMouseButton, MouseInput, MousePosition,
+    NativeMenuCommandId, OpenedFontsetCandidate, QuitRequest, WeakNativeMenuCommandId,
 };
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -69,14 +66,6 @@ fn external_file_drop_action(operation: ExternalDragOperation) -> &'static str {
 
 #[cfg(test)]
 mod autoselect_tests;
-#[cfg(test)]
-mod color_drop_tests;
-#[cfg(test)]
-mod external_file_drop_tests;
-#[cfg(test)]
-mod window_activation_tests;
-#[cfg(test)]
-mod frame_metrics_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod begin_key_tests;
 #[cfg(all(test, target_os = "macos"))]
@@ -87,10 +76,16 @@ mod button_release_tests;
 mod char_line_key_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod clear_line_key_tests;
+#[cfg(test)]
+mod color_drop_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod execute_key_tests;
+#[cfg(test)]
+mod external_file_drop_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod find_key_tests;
+#[cfg(test)]
+mod frame_metrics_tests;
 mod fringe;
 #[cfg(all(test, target_os = "macos"))]
 mod help_key_tests;
@@ -125,6 +120,8 @@ mod tool_command_object_tests;
 mod tool_hit_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod undo_redo_key_tests;
+#[cfg(test)]
+mod window_activation_tests;
 // The test platform uses window activation for cursor ownership on macOS.
 #[cfg(all(test, target_os = "macos"))]
 mod header_wheel_tests;
@@ -178,23 +175,32 @@ mod face_font_size_tests {
     }
 }
 
-static FONT_FAMILY_NAMES: OnceLock<Mutex<Option<HashSet<String>>>> = OnceLock::new();
+#[derive(Default)]
+struct FontFamilyNames {
+    system: std::sync::Weak<TextSystem>,
+    names: HashSet<String>,
+}
 
-fn query_font_family_names(window: &mut Window) -> HashSet<String> {
-    window
-        .text_system()
+static FONT_FAMILY_NAMES: OnceLock<Mutex<FontFamilyNames>> = OnceLock::new();
+
+fn query_font_family_names(system: &Arc<TextSystem>) -> FontFamilyNames {
+    let names = system
         .all_font_names()
         .into_iter()
         .map(|family| family.to_lowercase())
-        .collect()
+        .collect();
+    FontFamilyNames {
+        system: Arc::downgrade(system),
+        names,
+    }
 }
 
 pub(super) fn refresh_font_family_names_cache(window: &mut Window) {
     let mut cached = FONT_FAMILY_NAMES
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cached = Some(query_font_family_names(window));
+    *cached = query_font_family_names(window.text_system());
 }
 
 #[cfg(target_os = "macos")]
@@ -221,15 +227,40 @@ fn accessibility_frame_key(geometry: &GuiGeometry) -> AccessibilityFrameKey {
 }
 
 pub(super) fn font_family(window: &mut Window, requested: Option<String>) -> String {
+    font_family_with_alternatives(window, requested, &[])
+}
+
+fn font_family_with_alternatives(
+    window: &mut Window,
+    requested: Option<String>,
+    alternatives: &[Vec<String>],
+) -> String {
     let mut cached = FONT_FAMILY_NAMES
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let available = cached.get_or_insert_with(|| query_font_family_names(window));
-    if let Some(requested) = requested
-        && available.contains(&requested.to_lowercase())
-    {
-        return requested;
+    let system: &Arc<TextSystem> = window.text_system();
+    if cached.system.as_ptr() != Arc::as_ptr(system) {
+        *cached = query_font_family_names(system);
+    }
+    let available = &cached.names;
+    if let Some(requested) = requested {
+        if available.contains(&requested.to_lowercase()) {
+            return requested;
+        }
+        if let Some(family) = alternatives.iter().find_map(|names| {
+            let (family, alternatives) = names.split_first()?;
+            if !family.eq_ignore_ascii_case(&requested) {
+                return None;
+            }
+            alternatives.iter().find(|family| available.contains(&family.to_lowercase()))
+        }) {
+            return family.clone();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(alias) = super::fonts::font_family_alias(&requested) {
+            return alias;
+        }
     }
 
     let candidates: &[&str] = if cfg!(target_os = "macos") {
@@ -268,16 +299,13 @@ pub(super) fn font_family(window: &mut Window, requested: Option<String>) -> Str
         .unwrap_or_else(|| "monospace".to_owned())
 }
 
-pub(super) fn frame_font_metrics(
-    grid: &Grid,
-    window: &mut Window,
-) -> (Font, Pixels, Pixels, Pixels) {
+fn grid_base_font(grid: &Grid, window: &mut Window) -> (Font, Pixels) {
     let default_style = grid.default_style;
     let requested_family = default_style
         .font_family
         .and_then(|id| grid.font_families.get(id as usize))
         .cloned();
-    let family = font_family(window, requested_family);
+    let family = font_family_with_alternatives(window, requested_family, &grid.font_family_alternatives);
     let mut text_font = font(family);
     if let Some(weight) = default_style.font_weight {
         text_font.weight = FontWeight(weight as f32);
@@ -292,6 +320,17 @@ pub(super) fn frame_font_metrics(
         .font_height
         .map(face_font_size)
         .unwrap_or(px(FONT_SIZE));
+    (text_font, font_size)
+}
+
+pub(super) fn frame_font_metrics(
+    grid: &Grid,
+    window: &mut Window,
+) -> (Font, Pixels, Pixels, Pixels) {
+    let (text_font, font_size) = grid_base_font(grid, window);
+    if let Some((width, height)) = grid.frame_font_cell_size {
+        return (text_font, font_size, px(width as f32), px(height as f32));
+    }
     let font_id = window.text_system().resolve_font(&text_font);
     let cell_width = window
         .text_system()
@@ -318,11 +357,12 @@ fn font_style_for_grid(grid: &Grid, style: CellStyle) -> FontAtStyle {
 fn font_for_grid_style(
     default_font: &Font,
     style: &FontAtStyle,
+    alternatives: &[Vec<String>],
     window: &mut Window,
 ) -> Font {
     let mut font = default_font.clone();
     if let Some(family) = &style.family {
-        font.family = font_family(window, Some(family.clone())).into();
+        font.family = font_family_with_alternatives(window, Some(family.clone()), alternatives).into();
     }
     if let Some(weight) = style.weight {
         font.weight = FontWeight(weight as f32);
@@ -344,23 +384,134 @@ fn pixel_width_64(width: Pixels) -> u32 {
         .clamp(0.0, u32::MAX as f32) as u32
 }
 
+fn glyph_advance(
+    window: &Window, font: &Font, id: FontId, size: Pixels, glyph: &FontGlyphKey,
+    fallback: Option<&Vec<FontsetCandidate>>,
+) -> (Pixels, Option<OpenedFontsetCandidate>) {
+    let text_system = window.text_system();
+    if let Ok(advance) = text_system.advance(id, size, glyph.character) {
+        return (advance.width, None);
+    }
+    let mut font = font.clone();
+    #[cfg(target_os = "macos")]
+    let (font_name, opened) = fallback.and_then(|candidates| {
+        super::fonts::matching_fallback_face(&glyph.style, glyph.character, candidates)
+    }).map_or((None, None), |(index, face)| {
+        let name = remacs_runtime::frontend::format_font_xlfd(
+            &face.family, [&face.weight, &face.slant, &face.width],
+            Some(f32::from(size).round() as i64), None, face.fixed_pitch,
+        );
+        (Some(face.postscript_name), Some(OpenedFontsetCandidate { character: glyph.character, index, name }))
+    });
+    #[cfg(not(target_os = "macos"))]
+    let (font_name, opened) = (fallback.and_then(|candidates| fallback_font_name(glyph, candidates)), None);
+    if let Some(font_name) = font_name {
+        font.fallbacks = Some(FontFallbacks::from_fonts(vec![font_name]));
+    }
+    let text = glyph.character.to_string();
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: rgb(0).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    (text_system.shape_line(text.into(), size, &[run], None).width, opened)
+}
+
+fn native_bidi_glyph_metrics(
+    font: &Font,
+    size: Pixels,
+    glyph: &FontGlyphKey,
+    fallbacks: Option<&Vec<FontsetCandidate>>,
+) -> Option<(u32, (usize, usize))> {
+    #[cfg(target_os = "macos")]
+    {
+        if !remacs_runtime::frontend::character_uses_rtl_metrics(glyph.character) {
+            return None;
+        }
+        let size = f64::from(f32::from(size));
+        let opened = super::fonts::opened_font_at(
+            &font.family, size, &glyph.style, Some(glyph.character),
+            fallbacks.map_or(&[], Vec::as_slice),
+        )?;
+        let measured = super::fonts::font_glyphs(
+            &opened.face.postscript_name, size, &[glyph.character as u32],
+        )?.into_iter().next().flatten()?;
+        let width = u32::try_from(measured.width).ok()?.saturating_mul(64);
+        let ascent = usize::try_from(opened.info.ascent).ok()?;
+        let descent = usize::try_from(opened.info.descent).ok()?;
+        Some((width, (ascent, descent)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (font, size, glyph, fallbacks);
+        None
+    }
+}
+
+fn fallback_font_name(glyph: &FontGlyphKey, candidates: &[FontsetCandidate]) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        super::fonts::fallback_face(&glyph.style, glyph.character, candidates)
+            .map(|face| face.postscript_name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = glyph;
+        candidates.iter().find_map(|candidate| candidate.family.clone())
+    }
+}
+
+pub(super) fn glyph_advances(
+    grid: &Grid,
+    window: &mut Window,
+    glyphs: &[FontGlyphKey],
+    alternatives: &[Vec<String>],
+    fallbacks: &HashMap<char, Vec<FontsetCandidate>>,
+) -> Vec<Option<u32>> {
+    let (default_font, default_size) = grid_base_font(grid, window);
+    let mut fonts = HashMap::new();
+    glyphs.iter().map(|glyph| {
+        let (font, id, size) = fonts.entry(&glyph.style).or_insert_with(|| {
+            let font = font_for_grid_style(&default_font, &glyph.style, alternatives, window);
+            let size = glyph.style.height.map(face_font_size).unwrap_or(default_size);
+            let id = window.text_system().resolve_font(&font);
+            (font, id, size)
+        });
+        let fallbacks = fallbacks.get(&glyph.character);
+        Some(native_bidi_glyph_metrics(font, *size, glyph, fallbacks).map_or_else(
+            || pixel_width_64(glyph_advance(window, font, *id, *size, glyph, fallbacks).0),
+            |(width, _)| width,
+        ))
+    }).collect()
+}
+
 fn measure_frame_font_metrics(
     grid: &Grid,
     default_font: &Font,
     default_font_size: Pixels,
     default_cell_width: Pixels,
     window: &mut Window,
+    cached: Option<&FrameFontMetrics>,
 ) -> FrameFontMetrics {
     let default_style = font_style_for_grid(grid, grid.default_style);
     let mut signature = DefaultHasher::new();
-    let resolved_default_family = font_family(window, default_style.family.clone());
+    let alternatives = &grid.font_family_alternatives;
+    let resolved_default_family = font_family_with_alternatives(window, default_style.family.clone(), alternatives);
     resolved_default_family.hash(&mut signature);
     default_style.hash(&mut signature);
+    alternatives.hash(&mut signature);
+    grid.fontset_revision.hash(&mut signature);
     f32::from(default_font_size).to_bits().hash(&mut signature);
     f32::from(default_cell_width).to_bits().hash(&mut signature);
     let signature = signature.finish();
+    let cached = cached.filter(|cached| cached.signature == signature);
 
     let mut glyph_widths_64 = HashMap::new();
+    let mut glyph_line_metrics = HashMap::new();
+    let mut opened_fontset_candidates = Vec::new();
     let mut fonts = HashMap::<FontAtStyle, (Font, Pixels)>::new();
     for (row_index, row) in grid.rows.iter().enumerate() {
         let styles = grid
@@ -381,24 +532,40 @@ fn measure_frame_font_metrics(
             if glyph_widths_64.contains_key(&key) {
                 continue;
             }
+            if remacs_runtime::frontend::character_uses_rtl_metrics(character)
+                && let Some(cached) = cached
+                && let Some(&line) = cached.glyph_line_metrics.get(&key)
+                && let Some(&width) = cached.glyph_widths_64.get(&key)
+            {
+                glyph_line_metrics.insert(key.clone(), line);
+                glyph_widths_64.insert(key, width);
+                continue;
+            }
             let (font, font_size) = fonts.entry(style.clone()).or_insert_with(|| {
-                let font = font_for_grid_style(default_font, &style, window);
+                let font = font_for_grid_style(default_font, &style, alternatives, window);
                 let font_size = style.height.map(face_font_size).unwrap_or(default_font_size);
                 (font, font_size)
             }).clone();
             let font_id = window.text_system().resolve_font(&font);
-            let width = window
-                .text_system()
-                .advance(font_id, font_size, character)
-                .map(|metrics| metrics.width)
-                .unwrap_or(default_cell_width);
-            glyph_widths_64.insert(key, pixel_width_64(width));
+            let fallbacks = grid.fontset_fallbacks.get(&character);
+            let (width, opened) = glyph_advance(window, &font, font_id, font_size, &key, fallbacks);
+            opened_fontset_candidates.extend(opened);
+            let width = if let Some((width, line)) = native_bidi_glyph_metrics(&font, font_size, &key, fallbacks) {
+                glyph_line_metrics.insert(key.clone(), line);
+                width
+            } else {
+                pixel_width_64(width)
+            };
+            glyph_widths_64.insert(key, width);
         }
     }
     FrameFontMetrics {
         signature,
         default_cell_width_64: pixel_width_64(default_cell_width).max(1),
         glyph_widths_64,
+        glyph_line_metrics,
+        fontset_revision: grid.fontset_revision,
+        opened_fontset_candidates,
     }
 }
 
@@ -407,18 +574,50 @@ pub(super) fn font_info(
     window: &mut Window,
     name: &str,
 ) -> Option<remacs_runtime::frontend::FontInfo> {
-    let opened_name = window
-        .text_system()
-        .all_font_names()
-        .into_iter()
-        .find(|family| family.eq_ignore_ascii_case(name))?;
-    let font = font(opened_name.clone());
+    let default_size = grid.default_style.font_height.map(face_font_size).unwrap_or(px(FONT_SIZE));
+    let (family, size) = remacs_runtime::frontend::font_family_and_size(name);
+    if size.is_some_and(|size| size > f64::from(i32::MAX)) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(info) = super::fonts::font_info(name, f64::from(f32::from(default_size))) {
+        return Some(info);
+    }
+    let available = window.text_system().all_font_names();
+    let (opened_name, size) = if let Some(installed) = available.iter().find(|family| family.eq_ignore_ascii_case(name)) {
+        (installed.clone(), None)
+    } else {
+        let installed = available.iter().find(|installed| installed.eq_ignore_ascii_case(&family))?;
+        (installed.clone(), size)
+    };
+    let [weight, slant, width] = remacs_runtime::frontend::font_name_style(name);
+    let weight = weight.unwrap_or("regular");
+    let slant = slant.unwrap_or("normal");
+    let width = width.unwrap_or("normal");
+    let mut font = font(opened_name.clone());
+    font.weight = FontWeight(match weight {
+        "thin" => 100.0,
+        "extra-light" | "ultra-light" => 200.0,
+        "light" => 300.0,
+        "medium" => 500.0,
+        "semi-bold" => 600.0,
+        "bold" => 700.0,
+        "extra-bold" | "ultra-bold" => 800.0,
+        "black" => 900.0,
+        _ => 400.0,
+    });
+    if matches!(slant, "italic" | "i" | "oblique" | "o") {
+        font = font.italic();
+    }
+    font.stretch = FontStretch::from_percentage(match width {
+        "condensed" => 75,
+        "semi-condensed" => 87,
+        "semi-expanded" => 112,
+        "expanded" => 125,
+        _ => 100,
+    });
     let font_id = window.text_system().resolve_font(&font);
-    let font_size = grid
-        .default_style
-        .font_height
-        .map(face_font_size)
-        .unwrap_or(px(FONT_SIZE));
+    let font_size = size.map_or(default_size, |size| px(size as f32));
     let bounds = window.text_system().bounding_box(font_id, font_size);
     let top = f32::from(bounds.origin.y);
     let bottom = top + f32::from(bounds.size.height);
@@ -464,8 +663,10 @@ pub(super) fn font_info(
     })
 }
 
-pub(super) fn resolve_font_at(window: &mut Window, style: &FontAtStyle) -> Option<String> {
-    let mut requested = font(font_family(window, style.family.clone()));
+pub(super) fn resolve_font_at(window: &mut Window, style: &FontAtStyle, grid: &Grid) -> Option<String> {
+    let mut requested = font(font_family_with_alternatives(
+        window, style.family.clone(), &grid.font_family_alternatives,
+    ));
     if let Some(weight) = style.weight {
         requested.weight = FontWeight(weight as f32);
     } else if style.bold {
@@ -481,27 +682,25 @@ pub(super) fn resolve_font_at(window: &mut Window, style: &FontAtStyle) -> Optio
         .get_font_for_id(font_id)
         .map(|resolved| resolved.family.to_string())
 }
+
+#[cfg(target_os = "macos")]
+pub(super) fn native_font_at(
+    window: &mut Window,
+    style: &FontAtStyle,
+    character: Option<char>,
+    fallbacks: &[FontsetCandidate],
+    grid: &Grid,
+) -> Option<remacs_runtime::frontend::OpenedFont> {
+    let (default_font, default_size) = grid_base_font(grid, window);
+    let font = font_for_grid_style(&default_font, style, &grid.font_family_alternatives, window);
+    let size = style.height.map(face_font_size).unwrap_or(default_size);
+    super::fonts::opened_font_at(&font.family, f32::from(size) as f64, style, character, fallbacks)
+}
 const BIDI_PARAGRAPH_LTR_OPEN: &str = "\u{2066}";
 const BIDI_PARAGRAPH_RTL_OPEN: &str = "\u{2067}";
 const BIDI_PARAGRAPH_CLOSE: &str = "\u{2069}";
 const BIDI_DISABLED_OPEN: &str = "\u{2066}\u{202D}";
 const BIDI_DISABLED_CLOSE: &str = "\u{202C}\u{2069}";
-
-fn append_styled_piece(
-    text: &mut String,
-    spans: &mut Vec<(usize, remacs_runtime::frontend::CellStyle)>,
-    piece: &str,
-    style: remacs_runtime::frontend::CellStyle,
-) {
-    text.push_str(piece);
-    if let Some((len, previous_style)) = spans.last_mut()
-        && *previous_style == style
-    {
-        *len += piece.len();
-    } else if !piece.is_empty() {
-        spans.push((piece.len(), style));
-    }
-}
 
 fn grid_layout_index(grid: &Grid, row: usize, byte_index: usize) -> usize {
     let mut index = byte_index;
@@ -602,8 +801,63 @@ fn grid_pixelwise_x_offset(grid: &Grid, row: usize, byte_index: usize) -> i128 {
 }
 
 fn grid_line_x(grid: &Grid, row: usize, line: &ShapedLine, byte_index: usize) -> Pixels {
+    if let Some(tab_bar) = grid.tab_bar_rows.iter().find(|tab_bar| tab_bar.row == row)
+        && let Ok(index) = tab_bar.positions.binary_search_by_key(&byte_index, |(byte, _)| *byte)
+    {
+        return px(tab_bar.positions[index].1 as f32);
+    }
     line.x_for_index(grid_layout_index(grid, row, byte_index))
         + px(grid_pixelwise_x_offset(grid, row, byte_index) as f32)
+}
+
+fn place_grid_glyphs(
+    mut line: ShapedLine,
+    grid: &Grid,
+    row: usize,
+    text: &str,
+    layout_index: impl Fn(usize) -> usize,
+) -> ShapedLine {
+    let offsets = grid.text_offsets.iter().filter(|offset| offset.row == row).collect::<Vec<_>>();
+    let bidi = grid.bidi_glyph_rows.binary_search_by_key(&row, |glyphs| glyphs.row)
+        .ok().map(|index| &grid.bidi_glyph_rows[index].positions);
+    let stretches = grid.stretch_glyphs.iter().filter(|stretch| stretch.row == row)
+        .filter_map(|stretch| {
+            let start = line.x_for_index(layout_index(stretch.start));
+            let end = line.x_for_index(layout_index(stretch.end));
+            let measured = end - start;
+            (measured > px(0.0)).then_some((stretch, start, measured, px(stretch.width as f32) - measured))
+        }).collect::<Vec<_>>();
+    if stretches.is_empty() && offsets.is_empty() && bidi.is_none() {
+        return line;
+    }
+    let mut positions = Vec::new();
+    for (byte, _) in text.char_indices() {
+        let index = layout_index(byte);
+        if let Some(positions_for_row) = bidi
+            && let Ok(position) = positions_for_row.binary_search_by_key(&byte, |(byte, _)| *byte)
+        {
+            positions.push((index, px(positions_for_row[position].1 as f32)));
+            continue;
+        }
+        let x = line.x_for_index(index);
+        let mut shift = offsets.iter().find(|offset| (offset.start..offset.end).contains(&byte))
+            .map_or(px(0.0), |offset| px(offset.pixels as f32));
+        for (stretch, start, measured, delta) in &stretches {
+            if (stretch.start..stretch.text_end).contains(&byte) {
+                if byte < stretch.end {
+                    shift += *delta * (f32::from(x - *start) / f32::from(*measured));
+                } else {
+                    shift += *delta;
+                }
+            }
+        }
+        if shift != px(0.0) {
+            positions.push((index, x + shift));
+        }
+    }
+    positions.push((layout_index(text.len()), line.width));
+    line.position_glyphs(&positions);
+    line
 }
 
 pub(super) fn grid_row_top(grid: &Grid, row: usize, fallback: Pixels) -> Pixels {
@@ -728,12 +982,42 @@ fn grid_window_row_text_offset(grid: &Grid, window_id: usize, row: usize) -> Pix
         .unwrap_or(px(0.0))
 }
 
+fn native_mode_line_vertical_bounds(
+    grid: &Grid,
+    mode_line: &GridModeLine,
+    fallback: Pixels,
+) -> Option<(Pixels, Pixels)> {
+    let (_, _, _, bottom) = mode_line.native_window_edges?;
+    let bottom = px(bottom as f32);
+    let height = if grid.default_line_height > 0 {
+        px(grid.default_line_height as f32)
+    } else {
+        fallback
+    };
+    Some((bottom - height, bottom))
+}
+
+fn native_mode_line_bounds_for_cell(
+    grid: &Grid,
+    row: usize,
+    column: usize,
+    fallback: Pixels,
+) -> Option<(Pixels, Pixels)> {
+    let mode_line = grid.mode_lines.iter().find(|line| {
+        line.row == row && (line.left..line.left.saturating_add(line.width)).contains(&column)
+    })?;
+    native_mode_line_vertical_bounds(grid, mode_line, fallback)
+}
+
 fn grid_row_top_for_cell(
     grid: &Grid,
     row: usize,
     column: usize,
     fallback: Pixels,
 ) -> Pixels {
+    if let Some((top, _)) = native_mode_line_bounds_for_cell(grid, row, column, fallback) {
+        return top;
+    }
     grid.window_text_areas
         .iter()
         .find(|area| {
@@ -761,6 +1045,9 @@ fn grid_row_height_for_cell(
     column: usize,
     fallback: Pixels,
 ) -> Pixels {
+    if let Some((top, bottom)) = native_mode_line_bounds_for_cell(grid, row, column, fallback) {
+        return bottom - top;
+    }
     grid.window_text_areas
         .iter()
         .find(|area| {
@@ -820,32 +1107,10 @@ fn row_height_from_heights(
 
 fn rows_fitting_viewport(grid: &Grid, height: Pixels, fallback: Pixels) -> usize {
     let available = f32::from(height);
-    let default_height = f32::from(adjusted_row_height(
-        grid.default_row_height,
-        grid.default_line_height,
-        fallback,
-    ));
     let mut used = 0.0;
     let mut rows = 0;
     loop {
-        let row_height = grid
-            .row_heights
-            .get(rows)
-            .copied()
-            .map(|height| {
-                f32::from(adjusted_row_height(
-                    height,
-                    grid.default_line_height,
-                    fallback,
-                ))
-            })
-            .unwrap_or_else(|| {
-                if grid.row_heights.is_empty() {
-                    f32::from(fallback).max(1.0)
-                } else {
-                    default_height
-                }
-            });
+        let row_height = f32::from(frame_row_height(grid, rows, fallback));
         if used + row_height > available {
             break;
         }
@@ -853,6 +1118,14 @@ fn rows_fitting_viewport(grid: &Grid, height: Pixels, fallback: Pixels) -> usize
         rows += 1;
     }
     rows.max(3)
+}
+
+fn frame_row_height(grid: &Grid, row: usize, fallback: Pixels) -> Pixels {
+    match grid.row_heights.get(row) {
+        Some(height) => adjusted_row_height(*height, grid.default_line_height, fallback),
+        None if grid.row_heights.is_empty() => fallback.max(px(1.0)),
+        None => adjusted_row_height(grid.default_row_height, grid.default_line_height, fallback),
+    }
 }
 
 fn vscroll_pixels_for_cell(grid: &Grid, row: usize, column: usize) -> usize {
@@ -1266,6 +1539,9 @@ fn mouse_release_hit(
     cell_width: Pixels,
     window: &mut Window,
 ) -> Option<MousePosition> {
+    if let Some(position) = input::divider_mouse_position(grid, point, cell_width, window.scale_factor()) {
+        return Some(position);
+    }
     if let Some((bar, pointer_offset)) = scroll_bar_hit(grid, point) {
         return Some(scroll_bar_mouse_position(
             &bar,
@@ -1274,15 +1550,7 @@ fn mouse_release_hit(
             window.scale_factor(),
         ));
     }
-    input::mouse_position_for_point_with_cell_width(grid, point, cell_width, window).or_else(|| {
-        input::mode_line_mouse_position_with_window(
-            grid,
-            point,
-            cell_width,
-            window.scale_factor(),
-            window,
-        )
-    })
+    input::mouse_position_for_point_with_cell_width(grid, point, cell_width, window)
 }
 
 fn mouse_release_position(
@@ -1354,6 +1622,7 @@ fn append_file_uri_bytes(uri: &mut String, component: &[u8], authority: bool) {
     }
 }
 
+#[cfg(any(not(unix), test))]
 fn append_file_uri_component(uri: &mut String, component: &str, authority: bool) {
     append_file_uri_bytes(uri, component.as_bytes(), authority);
 }
@@ -1364,6 +1633,7 @@ fn file_drop_uri_from_bytes(path: &[u8]) -> String {
     uri
 }
 
+#[cfg(any(not(unix), test))]
 fn file_drop_uri_from_path(path: &str) -> String {
     if let Some(unc_path) = path.strip_prefix(r"\\") {
         let normalized = unc_path.replace('\\', "/");
@@ -1840,8 +2110,22 @@ mod runtime_frame_position_tests {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MouseDownPosition {
+    position: MousePosition,
+    viewport: Point<Pixels>,
+    last_resize_motion: Option<(Point<Pixels>, i128)>,
+}
+
 pub(super) struct EditorView {
     tx: FrameEventSender,
+    document_edited: bool,
+    #[cfg(target_os = "macos")]
+    native_tool_bar_initialized: bool,
+    #[cfg(target_os = "macos")]
+    pub(super) native_frame_zoom: Option<super::NativeFrameZoom>,
+    #[cfg(target_os = "macos")]
+    applied_viewport_generation: Option<u64>,
     image_cache_entries: Arc<Mutex<HashMap<GridImageSource, usize>>>,
     image_cache_epochs: Arc<Mutex<HashMap<GridImageSource, usize>>>,
     image_cache_size: Arc<AtomicUsize>,
@@ -1884,7 +2168,7 @@ pub(super) struct EditorView {
     drag_with_mode_line: bool,
     drag_internal_border: bool,
     follow_tooltip_drag: bool,
-    mouse_down_positions: HashMap<MouseButton, MousePosition>,
+    mouse_down_positions: HashMap<MouseButton, MouseDownPosition>,
     mouse_position_poll_started: bool,
     consumed_mouse_buttons: HashSet<MouseButton>,
     pressed_button: Option<PressedButton>,
@@ -1902,9 +2186,9 @@ pub(super) struct EditorView {
     native_close_on_alt_f4: Rc<Cell<bool>>,
     native_close_on_command_w: Rc<Cell<bool>>,
     #[cfg(target_os = "macos")]
-    accessibility_buffer_view: Option<usize>,
+    accessibility_buffer_view: Option<objc::rc::StrongPtr>,
     #[cfg(target_os = "macos")]
-    accessibility_screen_view: Option<usize>,
+    accessibility_screen_view: Option<objc::rc::StrongPtr>,
     #[cfg(target_os = "macos")]
     accessibility_snapshot: Option<(
         String,
@@ -1940,6 +2224,60 @@ fn frame_activation_update(
 }
 
 impl EditorView {
+    pub(super) fn set_document_edited(&mut self, window: &mut Window, edited: Option<bool>) {
+        if let Some(edited) = edited && self.document_edited != edited {
+            window.set_window_edited(edited);
+            self.document_edited = edited;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_native_tool_bar(
+        &mut self,
+        window: &mut Window,
+        items: Option<&[remacs_runtime::frontend::PreparedToolBarItem]>,
+        preserve_frame: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let initial_size = (!self.native_tool_bar_initialized && items.is_some())
+            .then(|| window.viewport_size());
+        self.native_tool_bar_initialized = true;
+        let changed = super::native_toolbar::update(
+            window, items, &self.tx, self.modifier_mapping, preserve_frame,
+        );
+        if changed {
+            // AppKit can resize while the view's window is already borrowed.
+            // Re-read the content bounds after the native toolbar mutation.
+            window.refresh_native_bounds(cx);
+        }
+        if let Some(size) = initial_size && size != window.viewport_size() {
+            super::resize_native_frame_viewport(window, size, cx);
+        }
+        changed && preserve_frame
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_native_viewport(
+        &mut self,
+        window: &mut Window,
+        size: Size<Pixels>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.applied_viewport_generation == Some(generation) {
+            return true;
+        }
+        // Submit each new request to AppKit. The viewport reported by GPUI
+        // can still reflect an earlier size when another resize is in flight.
+        if super::resize_native_frame_viewport(window, size, cx) || size == window.viewport_size() {
+            self.applied_viewport_generation = Some(generation);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn set_grid(&mut self, grid: Grid, window: &mut Window) {
         if self
             .input
@@ -1948,6 +2286,12 @@ impl EditorView {
             self.input.discard_stale_composition();
         }
         self.grid = grid;
+        if !self.grid.fontset_fallbacks.is_empty() {
+            // Resolve fonts for the new text even when AppKit defers painting
+            // an inactive window. Its fontset is already available to Lisp.
+            let (font, size, cell_width, _) = frame_font_metrics(&self.grid, window);
+            self.publish_frame_font_metrics(&font, size, cell_width, window);
+        }
         // Minimized windows may not render again until they are restored.
         self.update_window_title(window);
     }
@@ -2002,6 +2346,7 @@ impl EditorView {
             default_font_size,
             default_cell_width,
             window,
+            self.font_metrics_cache.as_ref(),
         );
         let mut changed = false;
         if self
@@ -2018,6 +2363,18 @@ impl EditorView {
                     changed = true;
                 }
             }
+            for (key, line) in measured.glyph_line_metrics {
+                if cached.glyph_line_metrics.get(&key) != Some(&line) {
+                    cached.glyph_line_metrics.insert(key, line);
+                    changed = true;
+                }
+            }
+            let before = cached.opened_fontset_candidates.len();
+            let mut seen = cached.opened_fontset_candidates.iter().cloned().collect::<HashSet<_>>();
+            cached.opened_fontset_candidates.extend(
+                measured.opened_fontset_candidates.into_iter().filter(|candidate| seen.insert(candidate.clone())),
+            );
+            changed |= cached.opened_fontset_candidates.len() != before;
         }
         if self.sent_font_metrics_frame_id != Some(frame_id) {
             changed = true;
@@ -2049,10 +2406,12 @@ impl EditorView {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn new(tx: Sender<GuiEvent>, cx: &mut Context<Self>) -> Self {
         Self::new_for_frame_with_quit(tx, None, None, cx)
     }
 
+    #[cfg(test)]
     pub(super) fn new_for_frame(
         tx: Sender<GuiEvent>,
         frame_id: Option<usize>,
@@ -2069,6 +2428,13 @@ impl EditorView {
     ) -> Self {
         EditorView {
             tx: FrameEventSender::new(tx, frame_id, quit_request),
+            document_edited: false,
+            #[cfg(target_os = "macos")]
+            native_tool_bar_initialized: false,
+            #[cfg(target_os = "macos")]
+            native_frame_zoom: None,
+            #[cfg(target_os = "macos")]
+            applied_viewport_generation: None,
             image_cache_entries: Arc::new(Mutex::new(HashMap::new())),
             image_cache_epochs: Arc::new(Mutex::new(HashMap::new())),
             image_cache_size: Arc::new(AtomicUsize::new(0)),
@@ -2326,32 +2692,41 @@ impl EditorView {
         )
     }
 
-    pub(super) fn resize_to_cells(&mut self, width: usize, height: usize, window: &mut Window) {
+    pub(super) fn resize_to_cells(
+        &mut self,
+        width: usize,
+        height: usize,
+        window: &mut Window,
+    ) -> Size<Pixels> {
+        let desired = self.content_size_for_cells(width, height, window);
+        let viewport = window.viewport_size();
+        if (f32::from(viewport.width) - f32::from(desired.width)).abs() >= 1.0
+            || (f32::from(viewport.height) - f32::from(desired.height)).abs() >= 1.0
+        {
+            window.resize(desired);
+        }
+        desired
+    }
+
+    pub(super) fn content_size_for_cells(
+        &mut self,
+        width: usize,
+        height: usize,
+        window: &mut Window,
+    ) -> Size<Pixels> {
         let width = width.max(super::MIN_FRAME_COLUMNS);
         let height = height.max(3);
         let (_, _, cell_width, line_height) = frame_font_metrics(&self.grid, window);
         self.cell_width = cell_width;
         self.line_height = line_height;
         let minimum = self.update_minimum_size(window, self.cell_width, self.line_height);
-        let viewport = window.viewport_size();
         let border = self.internal_border_width as f32 * 2.0;
         let pixel_height = (0..height)
-            .map(|row| {
-                f32::from(grid_row_height(
-                    &self.grid,
-                    row,
-                    px(self.grid.default_row_height.max(1) as f32),
-                ))
-            })
+            .map(|row| f32::from(frame_row_height(&self.grid, row, self.line_height)))
             .sum::<f32>();
         let desired_width = (self.cell_width * width as f32 + px(border)).max(minimum.width);
         let desired_height = px(pixel_height + border).max(minimum.height);
-        if (f32::from(viewport.width) - f32::from(desired_width)).abs() < 1.0
-            && (f32::from(viewport.height) - f32::from(desired_height)).abs() < 1.0
-        {
-            return;
-        }
-        window.resize(size(desired_width, desired_height));
+        size(desired_width, desired_height)
     }
 
     pub(super) fn set_minimum_cells(
@@ -2779,7 +3154,13 @@ impl Render for EditorView {
         let content_width = px((f32::from(vp.width) - f32::from(border_total)).max(0.0));
         let content_height = px((f32::from(vp.height) - f32::from(border_total)).max(0.0));
         let cols = (f32::from(content_width) / f32::from(cell_width)) as usize;
-        let rows = rows_fitting_viewport(&self.grid, content_height, line_height);
+        let rows = if cfg!(target_os = "macos") {
+            // AppKit reports the frame in canonical text units even when
+            // redisplay fits fewer glyph rows, for example above a tall image.
+            (f32::from(content_height) / f32::from(line_height).max(1.0)) as usize
+        } else {
+            rows_fitting_viewport(&self.grid, content_height, line_height)
+        };
         let cols = cols.max(super::MIN_FRAME_COLUMNS);
         let rows = rows.max(3);
         if self.pending_font_pixel_resize {
@@ -2794,7 +3175,13 @@ impl Render for EditorView {
             }
         }
         let scale_factor = window.scale_factor();
-        let to_pixels = |value: Pixels| device_pixels(value, scale_factor);
+        let to_pixels = |value: Pixels| {
+            if self.grid.frame_font_cell_size.is_some() {
+                f32::from(value).round() as i128
+            } else {
+                device_pixels(value, scale_factor)
+            }
+        };
         let to_screen_coordinate = |value: Pixels| f32::from(value).round() as i128;
         let bounds = window.bounds();
         let current_display_id = window.display(cx).map(|display| u32::from(display.id()));
@@ -2832,6 +3219,22 @@ impl Render for EditorView {
             .round() as i128;
         let content_top_offset =
             (f32::from(bounds.size.height) - f32::from(vp.height)).round() as i128;
+        #[cfg(target_os = "macos")]
+        let native_bars = super::native_toolbar::heights(window);
+        #[cfg(not(target_os = "macos"))]
+        let native_bars = None;
+        #[cfg(target_os = "macos")]
+        let applied_viewport_generation = self.applied_viewport_generation;
+        #[cfg(not(target_os = "macos"))]
+        let applied_viewport_generation = None;
+        #[cfg(target_os = "macos")]
+        let partial_fullscreen = self.native_frame_zoom.and_then(|zoom| match zoom.axes {
+            (true, false) => Some("fullwidth"),
+            (false, true) => Some("fullheight"),
+            _ => None,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let partial_fullscreen = None;
         let geometry = GuiGeometry {
             cols,
             rows,
@@ -2845,8 +3248,13 @@ impl Render for EditorView {
             frame_left,
             frame_top,
             content_top_offset,
-            fullscreen: window.is_fullscreen(),
-            maximized: window.is_maximized(),
+            native_bars,
+            applied_viewport_generation,
+            fullscreen_mode: if window.is_fullscreen() {
+                Some("fullboth")
+            } else {
+                partial_fullscreen.or_else(|| window.is_maximized().then_some("maximized"))
+            },
             current_display_id,
             monitors,
         };
@@ -2861,8 +3269,7 @@ impl Render for EditorView {
 
         #[cfg(target_os = "macos")]
         {
-            let accessibility_window =
-                super::appkit_native_window(window).map(|window| window as usize);
+            let accessibility_window = super::appkit_native_window(window);
             let (screen_text, screen_selection) = self
                 .input
                 .accessibility_screen_projection(&self.grid, visible_grid_selection(&self.grid));
@@ -2893,16 +3300,16 @@ impl Render for EditorView {
                 || self.accessibility_buffer_view.is_none()
                 || self.accessibility_screen_view.is_none()
             {
-                self.accessibility_buffer_view = super::accessibility::update_text_view(
-                    self.accessibility_buffer_view,
+                super::accessibility::update_text_view(
+                    &mut self.accessibility_buffer_view,
                     accessibility_window,
                     &buffer_text,
                     buffer_selection.clone(),
                     "Buffer contents",
                     "Current buffer text and input selection.",
                 );
-                self.accessibility_screen_view = super::accessibility::update_text_view(
-                    self.accessibility_screen_view,
+                super::accessibility::update_text_view(
+                    &mut self.accessibility_screen_view,
                     accessibility_window,
                     &screen_text,
                     screen_selection.clone(),
@@ -2914,11 +3321,11 @@ impl Render for EditorView {
             }
             if self.accessibility_geometry_snapshot != Some(accessibility_geometry) {
                 super::accessibility::update_text_view_frame(
-                    self.accessibility_buffer_view,
+                    self.accessibility_buffer_view.as_ref(),
                     accessibility_window,
                 );
                 super::accessibility::update_text_view_frame(
-                    self.accessibility_screen_view,
+                    self.accessibility_screen_view.as_ref(),
                     accessibility_window,
                 );
                 self.accessibility_geometry_snapshot = Some(accessibility_geometry);
@@ -3007,17 +3414,33 @@ impl Render for EditorView {
         let over_void_text_area = mouse_point.is_some_and(|point| {
             input::void_text_area_at_point(&self.grid, point, cell_width, window)
         });
-        let mouse_cursor = if self.grid.pointer_visible {
-            let shape = image_pointer.or(if over_void_text_area {
-                Some(self.grid.void_text_area_pointer)
-            } else {
-                self.grid.hover_cursor
+        let over_horizontal_resize = mouse_point
+            .and_then(|point| input::divider_mouse_position(
+                &self.grid, point, cell_width, window.scale_factor(),
+            ))
+            .is_some_and(|position| {
+                matches!(position.area, Some(MouseArea::RightDivider | MouseArea::VerticalLine))
             });
-            gpui_cursor_style(shape)
+        let mouse_cursor = if self.grid.pointer_visible {
+            if over_horizontal_resize {
+                CursorStyle::ResizeLeftRight
+            } else {
+                let shape = image_pointer.or(if over_void_text_area {
+                    Some(self.grid.void_text_area_pointer)
+                } else {
+                    self.grid.hover_cursor
+                });
+                gpui_cursor_style(shape)
+            }
         } else {
             CursorStyle::None
         };
         let mut grid = self.grid.clone();
+        #[cfg(target_os = "macos")]
+        if let Some(frame) = self.tx.frame_id() {
+            let placements = xwidget_placements(&grid, cell_width, line_height, border);
+            super::xwidget::layout(window, frame, &placements);
+        }
         let block_cursor_glyphs = prepare_block_cursor_glyphs(&mut grid, default_background);
         let canvas_grid = grid.clone();
         let images = grid.images.clone();
@@ -3056,15 +3479,12 @@ impl Render for EditorView {
             tooltip_pointer,
         );
         let tx = self.tx.clone();
-        let mouse_grid = grid.clone();
-        let scroll_grid = grid.clone();
         let scroll_tx = self.tx.clone();
         let scroll_bar_tx = self.tx.clone();
         let file_drop_tx = self.tx.clone();
         let text_drop_tx = self.tx.clone();
         let external_text_drop_tx = self.tx.clone();
         let left_mouse_down_tx = self.tx.clone();
-        let left_mouse_down_grid = mouse_grid.clone();
         let popup_hit_for_input = self.popup_hit_regions.clone();
         let popup_hit_for_shape = self.popup_hit_regions.clone();
         let popup_hit_for_scroll = self.popup_hit_regions.clone();
@@ -3073,10 +3493,8 @@ impl Render for EditorView {
         let tool_hit_for_shape = self.tool_hit_regions.clone();
         let left_mouse_down_modifiers = physical_modifier_state.clone();
         let left_mouse_up_tx = self.tx.clone();
-        let left_mouse_up_grid = mouse_grid.clone();
         let left_mouse_up_modifiers = physical_modifier_state.clone();
         let extra_mouse_tx = self.tx.clone();
-        let extra_mouse_grid = mouse_grid;
         let extra_mouse_modifiers = physical_modifier_state.clone();
         let scroll_modifiers = physical_modifier_state.clone();
         let entity = cx.entity();
@@ -3210,21 +3628,17 @@ impl Render for EditorView {
                         content_left_offset,
                         content_top_offset,
                     );
-                    let point = frame_content_point(
-                        event.position,
-                        window.viewport_size(),
-                        border,
-                    );
+                    let point = frame_content_point(event.position, window.viewport_size(), border);
                     let position = point.and_then(|point| {
                         input::mouse_position_for_text_point_with_cell_width(
-                            &left_mouse_down_grid,
+                            &this.grid,
                             point,
                             cell_width,
                             window,
                         )
                         .or_else(|| {
                             input::mode_line_mouse_position_with_window(
-                                &left_mouse_down_grid,
+                                &this.grid,
                                 point,
                                 cell_width,
                                 window.scale_factor(),
@@ -3233,7 +3647,7 @@ impl Render for EditorView {
                         })
                         .or_else(|| {
                             input::header_line_mouse_position(
-                                &left_mouse_down_grid,
+                                &this.grid,
                                 point,
                                 cell_width,
                                 window.scale_factor(),
@@ -3241,7 +3655,7 @@ impl Render for EditorView {
                         })
                         .or_else(|| {
                             input::tab_line_mouse_position(
-                                &left_mouse_down_grid,
+                                &this.grid,
                                 point,
                                 cell_width,
                                 window.scale_factor(),
@@ -3249,7 +3663,7 @@ impl Render for EditorView {
                         })
                     });
                     let text_window_id = point.and_then(|point| {
-                        input::text_window_at_point(&left_mouse_down_grid, point, cell_width)
+                        input::text_window_at_point(&this.grid, point, cell_width)
                     });
                     let modifiers = mouse_modifier_bits(
                         &event.modifiers,
@@ -3298,7 +3712,7 @@ impl Render for EditorView {
                         }
                         return;
                     };
-                    if !left_mouse_down_grid.popup_menu_items.is_empty() {
+                    if !this.grid.popup_menu_items.is_empty() {
                         this.consumed_mouse_buttons.insert(MouseButton::Left);
                         this.pressed_button = this.button_at(point);
                         if let Some(event @ GuiEvent::PopupMenuSelection { index: None, .. }) =
@@ -3323,13 +3737,22 @@ impl Render for EditorView {
                             _ => None,
                         };
                         this.consumed_mouse_buttons.insert(MouseButton::Left);
-                        this.pressed_button = Some(button);
+                        if this.tab_bar_drag.is_some() {
+                            // tab-bar-mouse-down-1 selects the source tab
+                            // before the user starts dragging it.
+                            let _ = left_mouse_down_tx.send(button.into_event());
+                        } else {
+                            this.pressed_button = Some(button);
+                        }
                         window.prevent_default();
                         cx.stop_propagation();
                         return;
                     }
-                    if let Some((bar, pointer_offset)) =
-                        scroll_bar_hit(&left_mouse_down_grid, point)
+                    let divider = input::divider_mouse_position(
+                        &this.grid, point, cell_width, window.scale_factor(),
+                    );
+                    if divider.is_none()
+                        && let Some((bar, pointer_offset)) = scroll_bar_hit(&this.grid, point)
                     {
                         if scroll_bar_thumb_contains(&bar, point) {
                             let modifiers = mouse_modifier_bits(
@@ -3367,19 +3790,9 @@ impl Render for EditorView {
                         cx.stop_propagation();
                         return;
                     }
-                    if let Some(position) = input::mouse_position_for_point_with_cell_width(
-                        &left_mouse_down_grid,
-                        point,
-                        cell_width,
-                        window,
-                    )
-                    .or_else(|| {
-                        input::mode_line_mouse_position_with_window(
-                            &left_mouse_down_grid,
-                            point,
-                            cell_width,
-                            window.scale_factor(),
-                            window,
+                    if let Some(position) = divider.or_else(|| {
+                        input::mouse_position_for_point_with_cell_width(
+                            &this.grid, point, cell_width, window,
                         )
                     }) {
                         let modifiers = mouse_modifier_bits(
@@ -3405,8 +3818,14 @@ impl Render for EditorView {
                             cx.stop_propagation();
                             return;
                         }
-                        this.mouse_down_positions
-                            .insert(MouseButton::Left, position);
+                        this.mouse_down_positions.insert(
+                            MouseButton::Left,
+                            MouseDownPosition {
+                                position,
+                                viewport: event.position,
+                                last_resize_motion: None,
+                            },
+                        );
                         let _ = left_mouse_down_tx.send(GuiEvent::MouseDown {
                             button: RemacsMouseButton::Left,
                             click_count: event.click_count,
@@ -3418,6 +3837,26 @@ impl Render for EditorView {
             )
             .on_mouse_move(
                 cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                    let modifiers = mouse_modifier_bits(
+                        &event.modifiers,
+                        modifier_mapping,
+                        mouse_move_modifier_state.get(),
+                    );
+                    if let Some(button) = event.pressed_button
+                        && let Some(down) = this.mouse_down_positions.get_mut(&button)
+                        && matches!(
+                            down.position.area,
+                            Some(MouseArea::ModeLine | MouseArea::HeaderLine | MouseArea::TabLine
+                                | MouseArea::RightDivider | MouseArea::BottomDivider | MouseArea::VerticalLine)
+                        )
+                    {
+                        // The native adapter repeats stationary motion for text autoscroll.
+                        // Resizing already handled that location on the first sample.
+                        let sample = (event.position, modifiers);
+                        if down.last_resize_motion.replace(sample) == Some(sample) {
+                            return;
+                        }
+                    }
                     let absolute_position = absolute_mouse_pixel_position(
                         event.position,
                         pointer_screen_left,
@@ -3459,11 +3898,6 @@ impl Render for EditorView {
                     let text_window_id = point.and_then(|point| {
                         input::text_window_at_point(&this.grid, point, cell_width)
                     });
-                    let modifiers = mouse_modifier_bits(
-                        &event.modifiers,
-                        modifier_mapping,
-                        mouse_move_modifier_state.get(),
-                    );
                     let target =
                         position.map(|position| (position.buffer_id, position.buffer_position));
                     let _ = this.mouse_face_position.replace(target);
@@ -3568,14 +4002,14 @@ impl Render for EditorView {
                             let hit = point
                                 .and_then(|point| {
                                     mouse_release_hit(
-                                        &left_mouse_up_grid,
+                                        &this.grid,
                                         point,
                                         cell_width,
                                         window,
                                     )
                                 });
                             if let Some(position) = mouse_release_position(
-                                &left_mouse_up_grid,
+                                &this.grid,
                                 hit,
                                 Some(down_position),
                                 release_point,
@@ -3591,6 +4025,7 @@ impl Render for EditorView {
                                 let _ = left_mouse_up_tx.send(GuiEvent::MouseUp {
                                     button: RemacsMouseButton::Left,
                                     click_count: event.click_count,
+                                    dragged: false,
                                     modifiers: mouse_modifier_bits(
                                         &event.modifiers,
                                         modifier_mapping,
@@ -3611,20 +4046,15 @@ impl Render for EditorView {
                             frame_content_point(event.position, window.viewport_size(), border)
                                 .and_then(|point| this.button_at(point));
                         if let Some(drag) = this.tab_bar_drag.take().filter(|drag| drag.dragged) {
-                            let _ = left_mouse_up_tx.send(GuiEvent::CommandArgs {
-                                command: "tab-bar-select-tab".to_owned(),
-                                args: vec![drag.from_tab],
-                            });
-                            let target_tab = current.as_ref().and_then(|button| {
-                                match &button.action {
+                            let target_tab =
+                                current.as_ref().and_then(|button| match &button.action {
                                     ButtonAction::Tab {
                                         command,
                                         command_id: None,
                                         argument: Some(tab),
                                     } if command == "tab-bar-select-tab" => Some(*tab),
                                     _ => None,
-                                }
-                            });
+                                });
                             if let Some(to_tab) = target_tab
                                 && to_tab != drag.from_tab
                             {
@@ -3669,6 +4099,7 @@ impl Render for EditorView {
                             let mouse = MouseInput {
                                 button: RemacsMouseButton::Left,
                                 click_count: drag.click_count,
+                                dragged: drag.dragged,
                                 modifiers: drag.modifiers,
                                 start: drag.start_position,
                                 end: end_position,
@@ -3692,16 +4123,16 @@ impl Render for EditorView {
                     let hit = point
                         .and_then(|point| {
                             mouse_release_hit(
-                                &left_mouse_up_grid,
+                                &this.grid,
                                 point,
                                 cell_width,
                                 window,
                             )
                         });
                     let position = mouse_release_position(
-                        &left_mouse_up_grid,
+                        &this.grid,
                         hit,
-                        down_position,
+                        down_position.map(|down| down.position),
                         release_point,
                         cell_width,
                         window.scale_factor(),
@@ -3710,6 +4141,7 @@ impl Render for EditorView {
                         let _ = left_mouse_up_tx.send(GuiEvent::MouseUp {
                             button: RemacsMouseButton::Left,
                             click_count: event.click_count,
+                            dragged: down_position.is_some_and(|down| down.viewport != event.position),
                             modifiers: mouse_modifier_bits(
                                 &event.modifiers,
                                 modifier_mapping,
@@ -3757,7 +4189,6 @@ impl Render for EditorView {
                     ),
                 ] {
                     let down_tx = extra_mouse_tx.clone();
-                    let down_grid = extra_mouse_grid.clone();
                     let down_modifiers = extra_mouse_modifiers.clone();
                     element = element.on_mouse_down(
                         button,
@@ -3766,7 +4197,7 @@ impl Render for EditorView {
                             if button == MouseButton::Middle {
                                 this.middle_tab_close_index = None;
                             }
-                            if let Some(menu) = down_grid.popup_menu_items.first() {
+                            if let Some(menu) = this.grid.popup_menu_items.first() {
                                 this.consumed_mouse_buttons.insert(button);
                                 let _ = down_tx.send(GuiEvent::PopupMenuSelection {
                                     menu_id: menu.menu_id,
@@ -3798,7 +4229,7 @@ impl Render for EditorView {
                             }
                             if button == MouseButton::Middle
                                 && let Some(point) = point
-                                && let Some((bar, pointer_offset)) = scroll_bar_hit(&down_grid, point)
+                                && let Some((bar, pointer_offset)) = scroll_bar_hit(&this.grid, point)
                                 && scroll_bar_thumb_contains(&bar, point)
                             {
                                 let modifiers = mouse_modifier_bits(
@@ -3828,11 +4259,11 @@ impl Render for EditorView {
                             }
                             if let Some(position) = point.and_then(|point| {
                                 input::mouse_position_for_point_with_cell_width(
-                                    &down_grid, point, cell_width, window,
+                                    &this.grid, point, cell_width, window,
                                 )
                                 .or_else(|| {
                                     input::mode_line_mouse_position_with_window(
-                                        &down_grid,
+                                        &this.grid,
                                         point,
                                         cell_width,
                                         window.scale_factor(),
@@ -3840,7 +4271,14 @@ impl Render for EditorView {
                                     )
                                 })
                             }) {
-                                this.mouse_down_positions.insert(button, position);
+                                this.mouse_down_positions.insert(
+                                    button,
+                                    MouseDownPosition {
+                                        position,
+                                        viewport: event.position,
+                                        last_resize_motion: None,
+                                    },
+                                );
                                 let _ = down_tx.send(GuiEvent::MouseDown {
                                     button: remacs_button,
                                     click_count: event.click_count,
@@ -3855,7 +4293,6 @@ impl Render for EditorView {
                         }),
                     );
                     let up_tx = extra_mouse_tx.clone();
-                    let up_grid = extra_mouse_grid.clone();
                     let up_modifiers = extra_mouse_modifiers.clone();
                     element = element.on_mouse_up(
                         button,
@@ -3903,12 +4340,12 @@ impl Render for EditorView {
                                 gpui::point(event.position.x - border, event.position.y - border)
                             });
                             let hit = point.and_then(|point| {
-                                mouse_release_hit(&up_grid, point, cell_width, window)
+                                mouse_release_hit(&this.grid, point, cell_width, window)
                             });
                             if let Some(position) = mouse_release_position(
-                                &up_grid,
+                                &this.grid,
                                 hit,
-                                down_position,
+                                down_position.map(|down| down.position),
                                 release_point,
                                 cell_width,
                                 window.scale_factor(),
@@ -3916,6 +4353,7 @@ impl Render for EditorView {
                                 let _ = up_tx.send(GuiEvent::MouseUp {
                                     button: remacs_button,
                                     click_count: event.click_count,
+                                    dragged: down_position.is_some_and(|down| down.viewport != event.position),
                                     modifiers: mouse_modifier_bits(
                                         &event.modifiers,
                                         modifier_mapping,
@@ -3951,8 +4389,8 @@ impl Render for EditorView {
                 }
                 element
             })
-            .on_scroll_wheel(move |event, window, cx| {
-                if let Some(menu) = scroll_grid.popup_menu_items.first() {
+            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, window, cx| {
+                if let Some(menu) = this.grid.popup_menu_items.first() {
                     let delta = event.delta.pixel_delta(line_height);
                     let delta_lines = -f32::from(delta.y) / f32::from(line_height);
                     if delta_lines != 0.0 {
@@ -3973,7 +4411,7 @@ impl Render for EditorView {
                                     .map(|item| item.parent)
                             })
                             .unwrap_or_else(|| {
-                                scroll_grid
+                                this.grid
                                     .popup_menu_items
                                     .last()
                                     .and_then(|item| item.parent)
@@ -4010,7 +4448,7 @@ impl Render for EditorView {
                         })
                         .map(|item| item.row)?;
                     input::tab_bar_mouse_position(
-                        &scroll_grid,
+                        &this.grid,
                         point,
                         cell_width,
                         window.scale_factor(),
@@ -4045,14 +4483,14 @@ impl Render for EditorView {
                 }
                 if let Some(position) = point.and_then(|point| {
                     input::mouse_position_for_point_with_cell_width(
-                        &scroll_grid,
+                        &this.grid,
                         point,
                         cell_width,
                         window,
                     )
                     .or_else(|| {
                         input::mode_line_mouse_position_with_window(
-                            &scroll_grid,
+                            &this.grid,
                             point,
                             cell_width,
                             window.scale_factor(),
@@ -4061,7 +4499,7 @@ impl Render for EditorView {
                     })
                     .or_else(|| {
                         input::header_line_mouse_position(
-                            &scroll_grid,
+                            &this.grid,
                             point,
                             cell_width,
                             window.scale_factor(),
@@ -4073,7 +4511,7 @@ impl Render for EditorView {
                     let delta_lines = wheel_delta_lines(
                         event.delta,
                         scroll_row_height(
-                            &scroll_grid,
+                            &this.grid,
                             position.window_id,
                             position.row,
                             line_height,
@@ -4125,7 +4563,7 @@ impl Render for EditorView {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
-            })
+            }))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if is_native_command_w(&event.keystroke) {
                     native_close_on_command_w.set(true);
@@ -4186,10 +4624,11 @@ impl Render for EditorView {
             .child(
                 canvas(
                     move |_bounds, window, _cx| {
-                        let mut grid = canvas_grid.clone();
+                        let grid = canvas_grid.clone();
                         // One TextRun per contiguous same-style span so
                         // face attributes (colors, bold, underline, …)
                         // land on the cells that carry them.
+                        let mut fallback_names = HashMap::<FontGlyphKey, Option<String>>::new();
                         let shaped: Vec<_> = grid
                             .rows
                             .iter()
@@ -4203,27 +4642,32 @@ impl Render for EditorView {
                                 let bidi_layout = input::bidi_shaping_text(&grid, y, row);
                                 let shaping_text = bidi_layout.text;
                                 let style_characters = bidi_layout.style_characters;
-                                let mut styled_text = String::with_capacity(shaping_text.len());
-                                let mut styled_spans = Vec::new();
+                                let mut styled_spans = Vec::<(usize, CellStyle, Option<String>)>::new();
                                 for (layout_byte, character) in shaping_text.char_indices() {
                                     let style_index = style_characters[layout_byte];
                                     let style = cells
                                         .and_then(|styles| styles.get(style_index))
                                         .copied()
                                         .unwrap_or_default();
-                                    let end = layout_byte + character.len_utf8();
-                                    append_styled_piece(
-                                        &mut styled_text,
-                                        &mut styled_spans,
-                                        &shaping_text[layout_byte..end],
-                                        style,
-                                    );
+                                    let fallback = grid.fontset_fallbacks.get(&character).and_then(|candidates| {
+                                        let glyph = FontGlyphKey { style: font_style_for_grid(&grid, style), character };
+                                        fallback_names.entry(glyph.clone())
+                                            .or_insert_with(|| fallback_font_name(&glyph, candidates))
+                                            .clone()
+                                    });
+                                    let bytes = character.len_utf8();
+                                    if let Some((length, previous, previous_fallback)) = styled_spans.last_mut()
+                                        && *previous == style && *previous_fallback == fallback
+                                    {
+                                        *length += bytes;
+                                    } else {
+                                        styled_spans.push((bytes, style, fallback));
+                                    }
                                 }
-                                debug_assert_eq!(styled_text, shaping_text);
                                 let mut runs: Vec<TextRun> = Vec::new();
                                 let mut font_sizes = Vec::new();
                                 let mut push_run =
-                                    |st: remacs_runtime::frontend::CellStyle, len: usize| {
+                                    |st: CellStyle, len: usize, fallback: Option<String>| {
                                         if len == 0 {
                                             return;
                                         }
@@ -4238,8 +4682,9 @@ impl Render for EditorView {
                                             .font_family
                                             .and_then(|id| font_families.get(id as usize))
                                         {
-                                            f.family =
-                                                font_family(window, Some(family.clone())).into();
+                                            f.family = font_family_with_alternatives(
+                                                window, Some(family.clone()), &grid.font_family_alternatives,
+                                            ).into();
                                         }
                                         if let Some(weight) = st.font_weight {
                                             f.weight = FontWeight(weight as f32);
@@ -4251,6 +4696,9 @@ impl Render for EditorView {
                                         }
                                         if st.italic {
                                             f = f.italic();
+                                        }
+                                        if let Some(font_name) = fallback {
+                                            f.fallbacks = Some(FontFallbacks::from_fonts(vec![font_name]));
                                         }
                                         runs.push(TextRun {
                                             len,
@@ -4277,8 +4725,8 @@ impl Render for EditorView {
                                         });
                                         font_sizes.push(st.font_height.map(face_font_size));
                                     };
-                                for (len, style) in styled_spans {
-                                    push_run(style, len);
+                                for (len, style, fallback) in styled_spans {
+                                    push_run(style, len, fallback);
                                 }
                                 if runs.is_empty() {
                                     runs.push(TextRun {
@@ -4292,16 +4740,24 @@ impl Render for EditorView {
                                     });
                                     font_sizes.push(None);
                                 }
-                                let line = window.text_system().shape_line_with_font_sizes(
+                                let mut line = window.text_system().shape_line_with_font_sizes(
                                     shaping_text.into(),
                                     font_size,
                                     &runs,
                                     &font_sizes,
                                     None,
                                 );
-                                align_zwj_glyph_positions(line, row, cell_width, |byte_index| {
-                                    grid_layout_index(&grid, y, byte_index)
-                                })
+                                if let Some(tab_bar) = grid.tab_bar_rows.iter().find(|bar| bar.row == y) {
+                                    let positions = tab_bar.positions.iter().map(|(byte, x)| {
+                                        (grid_layout_index(&grid, y, *byte), px(*x as f32))
+                                    }).collect::<Vec<_>>();
+                                    line.position_glyphs(&positions);
+                                    line
+                                } else {
+                                    let layout_index = |byte| grid_layout_index(&grid, y, byte);
+                                    let line = align_zwj_glyph_positions(line, row, cell_width, layout_index);
+                                    place_grid_glyphs(line, &grid, y, row, layout_index)
+                                }
                             })
                             .collect();
                         *popup_hit_for_shape.borrow_mut() =
@@ -4915,7 +5371,7 @@ impl Render for EditorView {
                         CursorStyle::None
                     })
             }))
-            .children(images.into_iter().map(|image| {
+            .children(images.into_iter().enumerate().map(|(index, image)| {
                 let cursors = image_cursors
                     .iter()
                     .copied()
@@ -4925,12 +5381,22 @@ impl Render for EditorView {
                             && (!cursor.selected || !image_blink_cursor || image_blink_visible)
                     })
                     .collect();
+                let tab_position = grid.tab_bar_rows.iter().find(|bar| bar.row == image.row)
+                    .and_then(|bar| bar.image_positions.iter().find(|(image, _)| *image == index))
+                    .map(|(_, x)| {
+                        let height = px(image.visible_dimensions().1.unwrap_or(0) as f32);
+                        let shift = (grid_row_height(&grid, image.row, line_height) - height)
+                            .max(px(0.0)) / 2.0;
+                        point(border + px(*x as f32),
+                            border + grid_row_top(&grid, image.row, line_height) + shift)
+                    });
                 grid_image_element(
                     image,
                     cell_width,
                     line_height,
                     &grid,
                     border,
+                    tab_position,
                     cursors,
                     image_gamma_exponent,
                     image_cache_entries.clone(),
@@ -5179,6 +5645,7 @@ mod native_menu_tests {
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap) menu-bar-update-hook nil
                 pre-redisplay-function nil qa-native-runs 0 qa-native-named-runs 0)
+          (use-global-map global-map)
           (setq-local fontification-functions nil)
           (defun qa-native-named () (interactive)
             (setq qa-native-named-runs (1+ qa-native-named-runs)))
@@ -5239,7 +5706,7 @@ mod native_menu_tests {
         drop(send);
         drop(grid);
         interp
-            .eval_str("(setq global-map (make-sparse-keymap))")
+            .eval_str("(use-global-map (make-sparse-keymap))")
             .unwrap();
         remacs_runtime::frontend::prepare_native_menus(&mut interp).unwrap();
         let frontend = Rc::new(RefCell::new(crate::logic::ChanIo::new_for_test(
@@ -5435,12 +5902,68 @@ mod native_menu_tests {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn xwidget_placements(
+    grid: &Grid,
+    cell_width: Pixels,
+    line_height: Pixels,
+    border: Pixels,
+) -> Vec<super::xwidget::Placement> {
+    if !grid.popup_menu_items.is_empty() {
+        return Vec::new();
+    }
+    let number = |pixels: Pixels| f64::from(f32::from(pixels));
+    grid.images
+        .iter()
+        .filter_map(|image| {
+            let GridImageSource::Xwidget(widget) = image.source else {
+                return None;
+            };
+            let area = grid.window_text_areas.iter().find(|area| {
+                image.row >= area.top
+                    && image.row < area.top.saturating_add(area.rows)
+                    && image.column >= area.text_left
+                    && image.column < area.text_left.saturating_add(area.text_width)
+            })?;
+            let segment = grid
+                .pixelwise_segments
+                .iter()
+                .find(|segment| segment.row == image.row && segment.right_column <= image.column);
+            let shift = px(segment.map_or(0, |segment| segment.x_offset) as f32);
+            let horizontal = |column: usize| number(border + cell_width * column as f32 + shift);
+            let vertical = |row: usize| {
+                number(border + grid_window_row_top(grid, area.window_id, row, line_height))
+            };
+            let scroll = grid
+                .vscrolls
+                .iter()
+                .find(|scroll| scroll.window_id == area.window_id)
+                .map_or(0., |scroll| scroll.pixels as f64);
+            let x = horizontal(image.column);
+            let y = vertical(image.row) - scroll;
+            let width = image.width? as f64;
+            let height = image.height? as f64;
+            let left = x.max(horizontal(area.text_left));
+            let right = (x + width).min(horizontal(area.text_left + area.text_width));
+            let top = y.max(vertical(area.top));
+            let bottom = (y + height).min(vertical(area.top + area.rows));
+            (right > left && bottom > top).then_some(super::xwidget::Placement {
+                widget,
+                window: area.window_id,
+                view: [x, y, width, height],
+                clip: [left, top, right - left, bottom - top],
+            })
+        })
+        .collect()
+}
+
 fn grid_image_element(
     image: GridImage,
     cell_width: Pixels,
     line_height: Pixels,
     grid: &Grid,
     border: Pixels,
+    tab_position: Option<Point<Pixels>>,
     cursors: Vec<GridCursor>,
     gamma_exponent: Option<f64>,
     image_cache_entries: Arc<Mutex<HashMap<GridImageSource, usize>>>,
@@ -5469,6 +5992,7 @@ fn grid_image_element(
         }
     });
     let source = match image.source {
+        GridImageSource::Xwidget(_) => return div().into_any_element(),
         GridImageSource::File(path) => img(std::path::PathBuf::from(path)),
         GridImageSource::FileWithSvgOptions {
             path,
@@ -5554,6 +6078,9 @@ fn grid_image_element(
         (None, None) => source,
     };
     let source = grid_image_slice_element(source.id(element_id).into_any_element(), slice);
+    if let Some(position) = tab_position {
+        return div().absolute().left(position.x).top(position.y).child(source).into_any_element();
+    }
     let pixelwise_segment = grid
         .pixelwise_segments
         .iter()
@@ -5924,6 +6451,7 @@ fn grid_data_image_source(
 
 fn grid_image_source(source: &GridImageSource) -> Option<ImageSource> {
     match source {
+        GridImageSource::Xwidget(_) => None,
         GridImageSource::File(path) => Some(ImageSource::from(std::path::PathBuf::from(path))),
         GridImageSource::FileWithSvgOptions {
             path,
@@ -5986,10 +6514,11 @@ fn image_from_data(format: &str, bytes: &[u8]) -> Result<Image, String> {
     Ok(Image::from_bytes(format, bytes.to_vec()))
 }
 
-fn image_from_grid_source(
+pub(super) fn image_from_grid_source(
     source: &GridImageSource,
 ) -> Result<(Image, Option<std::path::PathBuf>, Option<String>), String> {
     match source {
+        GridImageSource::Xwidget(_) => Err("WebKit is a native view".to_owned()),
         GridImageSource::File(path) => {
             let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
             let image = if matches!(
@@ -6090,6 +6619,7 @@ fn image_source_matches_filename(source: &GridImageSource, filename: &str) -> bo
             path == filename
         }
         GridImageSource::Data { .. }
+        | GridImageSource::Xwidget(_)
         | GridImageSource::DataWithBaseUri { .. }
         | GridImageSource::DataWithSvgOptions { .. } => false,
     }
@@ -6577,6 +7107,22 @@ fn paint_grid_row_with_window_heights(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let Some(tab_bar) = grid.tab_bar_rows.iter().find(|tab_bar| tab_bar.row == row) {
+        let top = grid_row_top(grid, row, line_height);
+        let height = grid_row_height(grid, row, line_height);
+        let width = tab_bar.positions.last().map_or(0, |(_, x)| *x);
+        let clip = Bounds {
+            origin: point(bounds.left(), bounds.top() + top),
+            size: size(px(width as f32), height),
+        };
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            paint_grid_row_at(
+                grid, row, line, bounds, top, height, px(0.0), line_height, cell_width,
+                default_background, background_alpha, window, cx,
+            );
+        });
+        return;
+    }
     let areas = grid
         .window_text_areas
         .iter()
@@ -6848,7 +7394,7 @@ fn paint_grid_compositions(
         let Some(line) = lines.get(composition.row) else {
             continue;
         };
-        if composition.components.len() < 2 {
+        if composition.layout.is_none() && composition.components.len() < 2 {
             continue;
         }
         let mut component_font = default_font.clone();
@@ -6904,6 +7450,78 @@ fn paint_grid_compositions(
             row_height,
             window,
             |window| {
+                if let Some(layout) = &composition.layout {
+                    let clip = grid.window_text_areas.iter().find_map(|area| {
+                        let in_row = (area.top..area.top.saturating_add(area.rows)).contains(&composition.row);
+                        let in_text = (area.text_left..area.text_left.saturating_add(area.text_width))
+                            .contains(&composition.column);
+                        let pixels = area.native_pixels.filter(|_| in_row && in_text)?;
+                        let (left, right) = pixels.text_edges;
+                        Some(ContentMask { bounds: Bounds {
+                            origin: point(bounds.left() + px(left as f32), bounds.top()),
+                            size: size(px((right - left) as f32), bounds.size.height),
+                        } })
+                    });
+                    window.with_content_mask(clip, |window| {
+                        if let Some(shaped) = &layout.shaped {
+                            if let Some(font) = window.text_system()
+                                .font_id_for_postscript_name(&shaped.postscript_name)
+                            {
+                                let emoji = matches!(&*shaped.postscript_name,
+                                    "AppleColorEmoji" | ".AppleColorEmojiUI");
+                                let font_size = px(shaped.size as f32);
+                                for glyph in &shaped.glyphs {
+                                    let position = point(
+                                        origin.x + px(glyph.x as f32),
+                                        origin.y + px(composition.baseline as f32 + glyph.y as f32),
+                                    );
+                                    if emoji {
+                                        let _ = window.paint_emoji(position, font, glyph.code.into(), font_size);
+                                    } else {
+                                        let _ = window.paint_glyph(position, font, glyph.code.into(), font_size, color);
+                                    }
+                                }
+                            } else {
+                                let text = &shaped.fallback_text;
+                                let glyphs = window.text_system().shape_line(
+                                    text.clone().into(),
+                                    px(shaped.size as f32),
+                                    &[TextRun {
+                                        len: text.len(), font: component_font.clone(), color,
+                                        background_color: None, underline: None, strikethrough: None,
+                                    }],
+                                    None,
+                                );
+                                let position = point(origin.x, origin.y
+                                    + px(composition.baseline as f32) - glyphs.ascent);
+                                let _ = glyphs.paint(position, glyphs.ascent + glyphs.descent, window, cx);
+                            }
+                            return;
+                        }
+                        for component in &layout.components {
+                            let mut font = component_font.clone();
+                            if let Some(family) = &component.family {
+                                font.family = font_family(window, Some(family.clone())).into();
+                            }
+                            let text = component.character.to_string();
+                            let glyph = window.text_system().shape_line(
+                                text.clone().into(),
+                                component.size.map_or(font_size, |size| px(size as f32)),
+                                &[TextRun {
+                                    len: text.len(), font, color, background_color: None,
+                                    underline: None, strikethrough: None,
+                                }],
+                                None,
+                            );
+                            let position = point(
+                                origin.x + px(component.x as f32),
+                                origin.y + px(composition.baseline as f32 - component.y as f32) - glyph.ascent,
+                            );
+                            let _ = glyph.paint(position, glyph.ascent + glyph.descent, window, cx);
+                        }
+                    });
+                    return;
+                }
                 let text = composition.components.iter().collect::<String>();
                 let composition_line = window.text_system().shape_line(
                     text.clone().into(),
@@ -7000,7 +7618,7 @@ fn grid_run_window_clip(
         let left = cell_width * segment.left_column as f32 + px(segment.x_offset as f32);
         let width = (cell_width * (segment.right_column - segment.left_column) as f32
             + px(segment.width_adjustment as f32))
-            .max(px(0.0));
+        .max(px(0.0));
         (left, left + width)
     } else {
         let left_column = area.left.saturating_sub(area.left_fringe);
@@ -7073,7 +7691,7 @@ fn grid_cell_window_clip(
         let left = cell_width * segment.left_column as f32 + px(segment.x_offset as f32);
         let width = (cell_width * (segment.right_column - segment.left_column) as f32
             + px(segment.width_adjustment as f32))
-            .max(px(0.0));
+        .max(px(0.0));
         (left, left + width)
     } else {
         let left_column = area.left.saturating_sub(area.left_fringe);
@@ -7404,21 +8022,10 @@ fn paint_right_dividers(
     window: &mut Window,
 ) {
     for divider in &grid.right_dividers {
-        if divider.thickness == 0 || divider.bottom <= divider.top {
-            continue;
-        }
-        let thickness = px(divider.thickness as f32);
-        let left = bounds.left()
-            + cell_width * divider.column_boundary as f32
-            + px(divider.width_adjustment as f32)
-            - thickness;
-        let top = bounds.top()
-            + grid_row_top(grid, divider.top, line_height)
-            + px(divider.y_offset as f32);
-        let bottom = bounds.top()
-            + grid_row_top(grid, divider.bottom, line_height)
-            + px(divider.height_adjustment as f32);
-        let height = (bottom - top).max(px(0.0));
+        let rect = right_divider_bounds(grid, divider, cell_width, line_height);
+        let left = bounds.left() + rect.left();
+        let top = bounds.top() + rect.top();
+        let height = rect.size.height;
         if height == px(0.0) {
             continue;
         }
@@ -7472,14 +8079,13 @@ fn paint_bottom_dividers(
     window: &mut Window,
 ) {
     for divider in &grid.bottom_dividers {
-        if divider.width == 0 || divider.thickness == 0 {
+        let rect = bottom_divider_bounds(grid, divider, cell_width, line_height);
+        let left = bounds.left() + rect.left();
+        let top = bounds.top() + rect.top();
+        let width = rect.size.width;
+        if width == px(0.0) {
             continue;
         }
-        let thickness = px(divider.thickness as f32);
-        let left = bounds.left() + cell_width * divider.left as f32 + px(divider.x_offset as f32);
-        let width =
-            (cell_width * divider.width as f32 + px(divider.width_adjustment as f32)).max(px(0.0));
-        let top = bounds.top() + grid_row_top(grid, divider.row_boundary, line_height) - thickness;
         let paint_line = |offset: usize, height: usize, style, window: &mut Window| {
             if height == 0 {
                 return;
@@ -7517,6 +8123,50 @@ fn paint_bottom_dividers(
                 window,
             );
         }
+    }
+}
+
+fn right_divider_bounds(
+    grid: &Grid,
+    divider: &GridRightDivider,
+    cell_width: Pixels,
+    line_height: Pixels,
+) -> Bounds<Pixels> {
+    let thickness = px(divider.thickness as f32);
+    let (right, top, bottom) = if let Some((_, top, right, bottom)) = divider.native_window_edges {
+        (px(right as f32), px(top as f32), px(bottom as f32))
+    } else {
+        (
+            cell_width * divider.column_boundary as f32 + px(divider.right_offset as f32),
+            grid_row_top(grid, divider.top, line_height) + px(divider.y_offset as f32),
+            grid_row_top(grid, divider.bottom, line_height) + px(divider.bottom_offset as f32),
+        )
+    };
+    Bounds {
+        origin: point(right - thickness, top),
+        size: size(thickness, (bottom - top).max(px(0.0))),
+    }
+}
+
+fn bottom_divider_bounds(
+    grid: &Grid,
+    divider: &GridBottomDivider,
+    cell_width: Pixels,
+    line_height: Pixels,
+) -> Bounds<Pixels> {
+    let (left, width, bottom) = if let Some((left, _, right, bottom)) = divider.native_window_edges {
+        (px(left as f32), px((right - left) as f32), px(bottom as f32))
+    } else {
+        (
+            cell_width * divider.left as f32 + px(divider.x_offset as f32),
+            cell_width * divider.width as f32 + px(divider.width_adjustment as f32),
+            grid_row_top(grid, divider.row_boundary, line_height) + px(divider.bottom_offset as f32),
+        )
+    };
+    let height = px(divider.thickness as f32);
+    Bounds {
+        origin: point(left, bottom - height),
+        size: size(width.max(px(0.0)), height),
     }
 }
 
@@ -7783,6 +8433,7 @@ mod scroll_bar_color_tests {
 /// Construct the root view: focus it for key input and spawn the
 /// pump that applies logic-thread grids to the view. Shared between
 /// `run_gui` and the headless tests.
+#[cfg(test)]
 pub(super) fn build_editor_view(
     window: &mut Window,
     cx: &mut Context<EditorView>,
@@ -7833,10 +8484,11 @@ pub(super) fn build_managed_editor_view(
     let close_events = view.tx.clone();
     let native_close_on_alt_f4 = view.native_close_on_alt_f4.clone();
     let native_close_on_command_w = view.native_close_on_command_w.clone();
+    let daemon = remacs_runtime::lifecycle::daemon::is_active();
     window.on_window_should_close(cx, move |_window, cx| {
         let alt_f4_close = native_close_on_alt_f4.replace(false);
         let command_w_close = native_close_on_command_w.replace(false);
-        if cx.windows().len() <= 1 {
+        if !daemon && cx.windows().len() <= 1 {
             if alt_f4_close || command_w_close {
                 let _ = close_events.send(GuiEvent::PowerOff);
             } else if close_events.frame_id().is_none() {
@@ -7903,8 +8555,9 @@ mod accessibility_frame_key_tests {
             frame_left: 10,
             frame_top: 20,
             content_top_offset: 20,
-            fullscreen: false,
-            maximized: false,
+            native_bars: None,
+            applied_viewport_generation: None,
+            fullscreen_mode: None,
             current_display_id: Some(1),
             monitors: Vec::new(),
         }

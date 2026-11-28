@@ -80,6 +80,156 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn gnu_startup_handles_custom_switches_positions_and_insert() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("lib/日本語 file.txt"), "one\ntwo\nabcd\n").unwrap();
+    std::fs::write(fixture.0.join("lib/insert.txt"), "X").unwrap();
+    fixture.check(
+        &[
+            "-Q", "--batch", "--module-assertions", "--kill",
+            "--eval",
+            r#"(progn (defvar argi)
+                 (setq qa-cli-seen nil
+                       command-line-functions
+                       (list (lambda () (when (equal argi "--qa-hook")
+                                          (push (pop command-line-args-left) qa-cli-seen) t)))
+                       command-switch-alist
+                       (list (cons "-qa-take" (lambda (name)
+                                                (push (list name (pop argv)) qa-cli-seen))))))"#,
+            "-qa-take", "first", "--qa-hook", "second", "--chdir=lib",
+            "+3:2", "--visit", "日本語 file.txt", "--insert=insert.txt",
+            "--eval",
+            r#"(prin1 (list (nreverse qa-cli-seen) (buffer-name) (line-number-at-pos)
+                            (current-column) (buffer-string)
+                            (member "--module-assertions" command-line-args)
+                            (member "--batch" command-line-args)))"#,
+        ],
+        "(((\"-qa-take\" \"first\") \"second\") \"日本語 file.txt\" 3 1 \"one\ntwo\naXbcd\n\" nil nil)",
+        None,
+    );
+}
+
+#[test]
+fn missing_initial_directory_fails_before_lisp_boot() {
+    let fixture = Fixture::new();
+    let gnu = std::env::var_os("GNU_EMACS");
+    let remacs = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_remacs"));
+    for executable in gnu.as_deref().into_iter().chain([remacs]) {
+        let output = Command::new(executable)
+            .current_dir(&fixture.0)
+            .args(["--batch", "--eval", "(princ 1)", "-chdir", "absent"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Can't chdir to absent: No such file or directory")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_directory_keeps_the_relative_launchers_invocation_directory() {
+    let fixture = Fixture::new();
+    let launch = fixture.0.join("launcher");
+    std::fs::create_dir(&launch).unwrap();
+    let gnu = std::env::var_os("GNU_EMACS");
+    let remacs = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_remacs"));
+    for (index, executable) in gnu.as_deref().into_iter().chain([remacs]).enumerate() {
+        let relative = PathBuf::from(format!("launcher/editor-{index}"));
+        std::os::unix::fs::symlink(executable, fixture.0.join(&relative)).unwrap();
+        let result = Command::new(relative)
+            .current_dir(&fixture.0)
+            .env("REMACS_TEST_LAUNCH", &launch)
+            .env("REMACS_TEST_WORK", fixture.0.join("lib"))
+            .args(["-Q", "--batch", "--chdir", "lib", "--eval",
+                   r#"(prin1 (list (file-equal-p invocation-directory (getenv "REMACS_TEST_LAUNCH"))
+                                   (file-equal-p command-line-default-directory (getenv "REMACS_TEST_WORK"))))"#])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.stdout, b"(t t)");
+    }
+}
+
+#[test]
+fn native_cache_uses_the_init_directory_and_environment_search_order() {
+    let fixture = Fixture::new();
+    let gnu = std::env::var_os("GNU_EMACS");
+    let remacs = std::ffi::OsStr::new(env!("CARGO_BIN_EXE_remacs"));
+    for executable in gnu.as_deref().into_iter().chain([remacs]) {
+        let result = Command::new(executable)
+            .current_dir(&fixture.0)
+            .env("EMACSNATIVELOADPATH", std::env::join_paths(["first", "", "second"]).unwrap())
+            .env_remove("LISP_PRELOADED")
+            .args(["-Q", "--batch", "--init-directory=lib", "--eval", r#"
+                (let* ((cache (expand-file-name "lib/eln-cache/"))
+                       (paths native-comp-eln-load-path)
+                       (source (expand-file-name "lib/qa230-library.el"))
+                       (output (comp-el-to-eln-filename source)))
+                  (prin1 (list (equal (butlast paths)
+                                      (list cache (expand-file-name "second") (expand-file-name "first")))
+                               (equal paths startup--original-eln-load-path)
+                               (not (eq paths startup--original-eln-load-path))
+                               (equal (file-name-directory output)
+                                      (expand-file-name (concat comp-native-version-dir "/") cache))
+                               (or (not (native-comp-available-p))
+                                   (and (equal output (native-compile source))
+                                        (file-exists-p output))))))"#,
+                   "--eval", r#"(let* ((source (expand-file-name "lib/qa230-library.el"))
+                                       (bytecode (concat source "c"))
+                                       (text-quoting-style 'straight))
+                                  (byte-compile-file source)
+                                  (set-file-times bytecode (seconds-to-time 100))
+                                  (load bytecode nil t)
+                                  (let ((force-load-messages t)) (load bytecode nil t)))"#])
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(result.stdout, b"(t t t t t)", "{executable:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("qa230-library.el' newer than byte-compiled file; using older file"), "{stderr}");
+        assert!(stderr.contains("qa230-library.elc (compiled; note, source file is newer)..."), "{stderr}");
+    }
+}
+
+#[test]
+fn invalid_module_option_is_reported_before_later_actions() {
+    Fixture::new().check(
+        &[
+            "-Q",
+            "--batch",
+            "--eval",
+            "(princ 1)",
+            "--module-assertions=x",
+            "--eval",
+            "(princ 2)",
+        ],
+        "",
+        Some("Unknown option"),
+    );
+}
+
+#[test]
+fn direct_startup_load_honors_installed_native_trampolines() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("body.el"), ";;; -*- lexical-binding: t; -*-\n(princ 'body)\n").unwrap();
+    for (enabled, expected) in [("nil", "body"), ("t", "advisedbody")] {
+        let setup = format!(
+            "(progn (setq native-comp-enable-subr-trampolines {enabled}
+                          qa-cli-original-load (symbol-function 'load))
+                    (fset 'load (lambda (&rest arguments)
+                                  (princ 'advised) (apply qa-cli-original-load arguments))))"
+        );
+        fixture.check(
+            &["--init-directory", fixture.0.to_str().unwrap(), "-Q", "--batch", "--eval", &setup,
+              "-l", "body.el"],
+            expected, None,
+        );
+    }
+}
+
+#[test]
 fn eval_and_execute_aliases_and_inline_values_read_one_object() {
     let fixture = Fixture::new();
     for flag in ["-eval", "-execute"] {

@@ -917,7 +917,6 @@ pub(crate) fn char_table_ref(i: &Interp, table: &Value, idx: usize) -> Value {
         }
         cur = parent;
     }
-    Value::Nil
 }
 
 /// Check the mutable cells that the Lisp-facing character-table accessors
@@ -1430,9 +1429,8 @@ pub(super) fn f_set_char_table_range(i: &mut Interp, a: crate::lisp::Argv) -> Ev
 
 /// Walk the raw trie in char order, producing (FROM TO VAL) spans —
 /// every character is covered by exactly one span (scalar slots
-/// report their whole block).  Used by `map-char-table' and the
-/// keymap iterators.  UNIPROP mirrors GNU's `map_sub_char_table':
-/// compressed leaf strings expand into their 128 slots in place.
+/// report their whole block). Table snapshots and keymap iterators use
+/// these spans. With UNIPROP, compressed leaves expand in place.
 fn ct_walk(
     i: &Interp,
     v: &Value,
@@ -1572,9 +1570,8 @@ fn merge_runs(spans: Vec<(u32, u32, Value)>) -> Vec<(u32, u32, Value)> {
     out
 }
 
-/// Effective (raw → defalt) runs of TABLE; nil-value regions are
-/// spliced with the parent's own runs when `with_parent' — GNU's
-/// `map_char_table' semantics (the parent's own parent is excluded).
+/// Snapshot the raw slots with their default values and, if requested,
+/// fill gaps from the direct parent.
 pub(crate) fn ct_effective_runs(
     i: &Interp,
     table: &Value,
@@ -1623,135 +1620,146 @@ pub(crate) fn ct_collect(i: &Interp, table: &Value) -> Vec<(u32, u32, Value)> {
         .collect()
 }
 
-/// Resolve one map-char-table value against the table's own default and
-/// its direct parent.  This matches `ct_effective_runs(..., true)` while
-/// reading the current slot each time a callback is about to run.
-fn ct_map_current_value(i: &Interp, table: &Value, code: usize) -> Value {
-    let own = char_table_raw(i, table, code);
-    if !own.is_nil() {
-        return own;
+/// State shared by the trie walk and any inherited spans. GNU reuses one
+/// cons for every range and updates it even when a callback takes a fixnum.
+struct CharTableMap<'a> {
+    callback: &'a mut dyn FnMut(&mut Interp, Value, Value) -> EvalResult,
+    range: crate::lisp::value::ConsRef,
+    start: i64,
+}
+
+fn uses_run_length_decoder(i: &Interp, table: &Value) -> bool {
+    is_uniprop_table(i, table)
+        && matches!(table, Value::Record(r) if matches!(r.borrow().get(4), Some(Value::Int(0))))
+}
+
+impl CharTableMap<'_> {
+    fn set_range(&self, end: i64) {
+        let mut range = self.range.borrow_mut();
+        range.car = Value::Int(self.start.into());
+        range.cdr = Value::Int(end.into());
     }
-    let default = i.char_table_defalt(table);
-    if !default.is_nil() {
-        return default;
+
+    fn emit(
+        &mut self,
+        i: &mut Interp,
+        table: &Value,
+        value: Value,
+        end: i64,
+        decode: bool,
+    ) -> EvalResult {
+        self.set_range(end);
+        let key = if self.start == end {
+            Value::Int(end.into())
+        } else {
+            Value::Cons(self.range.clone())
+        };
+        let value = if decode {
+            crate::lisp::builtins::charset::uniprop_decode_run_length(table, value)
+        } else {
+            value
+        };
+        (self.callback)(i, key, value)
     }
-    let parent = i.char_table_parent(table);
-    if parent.is_nil() {
-        return Value::Nil;
-    }
-    let inherited = char_table_raw(i, &parent, code);
-    if !inherited.is_nil() {
-        inherited
-    } else {
-        i.char_table_defalt(&parent)
+
+    /// Return the last pending value. Each slot is read immediately before
+    /// visiting it. The value that ends a run has already been fetched when
+    /// its predecessor's callback runs. Later slots are still live.
+    fn walk(
+        &mut self,
+        i: &mut Interp,
+        table: &Value,
+        node: &Value,
+        mut pending: Value,
+        end: i64,
+    ) -> EvalResult {
+        let (depth, base, slots, offset) = if is_sub_ct(i, node) {
+            let (depth, base, slots) = sub_ct_parts(node).unwrap();
+            (depth, i64::from(base), slots, 3)
+        } else if let Some(slots) = char_table_vec(node) {
+            (0, 0, slots, 1)
+        } else {
+            return Ok(pending);
+        };
+        let width = 1_i64 << CHARTAB_BITS[depth];
+        let mut from = self.start;
+        let first = ((from - base).max(0) / width) as usize;
+        let uniprop = is_uniprop_table(i, table);
+        let decode = uses_run_length_decoder(i, table);
+        for index in first..CHARTAB_SIZE[depth] {
+            let code = base + width * index as i64;
+            if code > end {
+                break;
+            }
+            let slot = offset + index;
+            let mut value = slots.borrow().get(slot).cloned().unwrap_or(Value::Nil);
+            if uniprop && uniprop_compressed(&value) {
+                let tag = i.q("sub-char-table");
+                value = uniprop_uncompress(tag, &slots, slot, code as u32);
+            }
+            if is_sub_ct(i, &value) {
+                pending = self.walk(i, table, &value, pending, end.min(code + width - 1))?;
+                continue;
+            }
+            if value.is_nil() {
+                value = i.char_table_defalt(table);
+            }
+            if crate::lisp::builtins::eq_values(&pending, &value) {
+                continue;
+            }
+            if pending.is_nil() {
+                let parent = i.char_table_parent(table);
+                if !parent.is_nil() {
+                    let inherited = ct_ref_defalt(i, &parent, from as usize);
+                    pending = self.walk(i, &parent, &parent, inherited, code - 1)?;
+                }
+            }
+            if !pending.is_nil() && !crate::lisp::builtins::eq_values(&pending, &value) {
+                self.emit(i, table, pending, code - 1, decode)?;
+            }
+            pending = value;
+            from = code;
+            self.start = code;
+        }
+        Ok(pending)
     }
 }
 
 pub(super) fn f_map_char_table(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if !is_char_table(i, &a[1]) {
-        return Err(i.wrong_type_mut("char-table-p", &a[1]));
+    map_char_table(i, &a[1], |i, key, value| i.apply(&a[0], vec![key, value]))
+}
+
+pub(super) fn map_char_table(
+    i: &mut Interp,
+    table: &Value,
+    mut callback: impl FnMut(&mut Interp, Value, Value) -> EvalResult,
+) -> EvalResult {
+    let mut table = table.clone();
+    if !is_char_table(i, &table) {
+        return Err(i.wrong_type_mut("char-table-p", &table));
     }
-    // GNU's `uniprop_get_decoder': emitted run values are decoded only
-    // when extra slot 1 is the fixnum decoder index (0 = run-length
-    // through the extra-slot-4 value vector); a Lisp-function slot
-    // (word-list tables) leaves the raw value untouched.
-    let decode = matches!(&a[1], Value::Record(r) if matches!(r.borrow().get(4), Some(Value::Int(0))))
-        && is_uniprop_table(i, &a[1]);
-    // GNU's `map_char_table' only calls the function for ranges whose
-    // effective value is non-nil — unset regions (and nil stores,
-    // which revert to the default) are skipped entirely.  GNU passes
-    // ONE shared RANGE cons it mutates between calls (a lone
-    // character is passed as a fixnum) — retained keys all end up
-    // showing the final mutation; mirror that.
-    // Freeze the set of character codes that were initially non-nil.
-    // Callbacks may change values and repartition later ranges, but they
-    // must not add newly non-nil spans to this traversal.
-    let mut eligible = Vec::<(u32, u32)>::new();
-    for (from, to, value) in ct_effective_runs(i, &a[1], true) {
-        if value.is_nil() {
-            continue;
-        }
-        if let Some((_, last_to)) = eligible.last_mut()
-            && last_to.saturating_add(1) == from
-        {
-            *last_to = to;
-        } else {
-            eligible.push((from, to));
-        }
-    }
-    let range = Value::cons(Value::Int(0), Value::Int(0));
-    let mut last: Option<(u32, u32)> = None;
-    let mut next_code = 0u32;
-    let mut eligible_index = 0usize;
-    loop {
-        let Some((eligible_from, eligible_to)) = eligible.get(eligible_index).copied() else {
-            break;
-        };
-        if next_code < eligible_from {
-            next_code = eligible_from;
-        }
-        if next_code > eligible_to {
-            eligible_index += 1;
-            continue;
-        }
-        // Recompute the remaining partition after every callback.  Lisp
-        // callbacks can change later values and merge or split their ranges.
-        let runs = ct_effective_runs(i, &a[1], true);
-        let Some((run_from, run_to, _)) = runs
-            .into_iter()
-            .find(|(_, run_to, _)| *run_to >= next_code)
-        else {
-            break;
-        };
-        let from = run_from.max(next_code);
-        if from > eligible_to {
-            eligible_index += 1;
-            continue;
-        }
-        let to = run_to.min(eligible_to);
-        let val = ct_map_current_value(i, &a[1], from as usize);
-        if val.is_nil() {
-            if to == CT_MAX_CHAR {
-                break;
-            }
-            next_code = to + 1;
-            continue;
-        }
-        last = Some((from, to));
-        // GNU updates the shared range even when this callback receives
-        // a fixnum. A previously retained cons must already show the
-        // singleton bounds while that callback is running (or exits).
-        if let Value::Cons(c) = &range {
-            let mut cc = c.borrow_mut();
-            cc.car = Value::Int(from as i128);
-            cc.cdr = Value::Int(to as i128);
-        }
-        let key = if from == to {
-            Value::Int(from as i128)
-        } else {
-            range.clone()
-        };
-        let val = if decode {
-            crate::lisp::builtins::charset::uniprop_decode_run_length(&a[1], val)
-        } else {
-            val
-        };
-        i.apply(&a[0], vec![key, val])?;
-        if to == CT_MAX_CHAR {
+    let end = i64::from(CT_MAX_CHAR);
+    let mut map = CharTableMap {
+        callback: &mut callback,
+        range: crate::lisp::value::Cons::new(Value::Int(0), Value::Int(end.into())),
+        start: 0,
+    };
+    let decode = uses_run_length_decoder(i, &table);
+    let first = char_table_raw(i, &table, 0);
+    let mut last = map.walk(i, &table, &table, first, end)?;
+    while last.is_nil() {
+        let parent = i.char_table_parent(&table);
+        if parent.is_nil() {
             break;
         }
-        next_code = to + 1;
+        table = parent;
+        let first = ct_ref_defalt(i, &table, map.start as usize);
+        last = map.walk(i, &table, &table, first, end)?;
     }
-    // GNU leaves its shared RANGE cons at `(FROM . TO)' where FROM is
-    // the block start after the last emitted run (i.e. last-to + 1,
-    // or the run's own `from' when it reached MAX_CHAR) and TO is
-    // MAX_CHAR — a callback that retains the cons sees this state.
-    if let Some((from, to)) = last {
-        if let Value::Cons(c) = &range {
-            let mut cc = c.borrow_mut();
-            cc.car = Value::Int(if to < CT_MAX_CHAR { to + 1 } else { from } as i128);
-            cc.cdr = Value::Int(CT_MAX_CHAR as i128);
-        }
+    if last.is_nil() {
+        map.set_range(end);
+    } else {
+        map.emit(i, &table, last, end, decode)?;
     }
     Ok(Value::Nil)
 }
@@ -1921,19 +1929,20 @@ pub(super) fn f_char_table_extra_slot(i: &mut Interp, a: crate::lisp::Argv) -> E
     if !is_char_table(i, &a[0]) {
         return Err(i.wrong_type_mut("char-table-p", &a[0]));
     }
-    let Value::Record(r) = &a[0] else {
-        unreachable!()
-    };
     let Value::Int(n) = &a[1] else {
         return Err(i.wrong_type_mut("fixnump", &a[1]));
     };
-    let slots = r.borrow().len().saturating_sub(3);
-    let n = usize::try_from(*n).ok().filter(|u| *u < slots);
-    let Some(n) = n else {
+    let slot = usize::try_from(*n).ok().and_then(|n| char_table_extra_slot_value(&a[0], n));
+    let Some(slot) = slot else {
         let s = i.q("args-out-of-range");
         return Err(i.signal_data(s, vec![a[0].clone(), a[1].clone()]));
     };
-    Ok(r.borrow()[3 + n].clone())
+    Ok(slot)
+}
+
+pub(crate) fn char_table_extra_slot_value(table: &Value, slot: usize) -> Option<Value> {
+    let Value::Record(record) = table else { return None };
+    record.borrow().get(slot.checked_add(3)?).cloned()
 }
 
 pub(super) fn f_set_char_table_extra_slot(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

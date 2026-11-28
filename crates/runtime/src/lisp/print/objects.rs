@@ -104,6 +104,16 @@ impl Printer<'_> {
                 }
                 return Ok(());
             }
+            if Value::Record(items.clone()).record_kind() == Some(crate::lisp::value::RecordKind::Xwidget) {
+                self.push_text(out, "#<xwidget ")?;
+                inner!(&rr[2]);
+                self.push_char(out, '>')?;
+                return Ok(());
+            }
+            if Value::Record(items.clone()).record_kind() == Some(crate::lisp::value::RecordKind::XwidgetView) {
+                self.push_text(out, "#<xwidget-view>")?;
+                return Ok(());
+            }
             if let Some(Value::Sym(_)) = rr.first() {
                 // Obarrays print `#<obarray n=COUNT>' — COUNT is
                 // the number of interned symbols.

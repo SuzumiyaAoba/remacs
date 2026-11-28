@@ -1,16 +1,6 @@
 ;;; Cookie expiry dates use UTC regardless of timezone tokens (Issue #1808).
 
-;; Load the cookie helper without unrelated URL dependencies and exercise
-;; parse-time's RFC-date fallback without loading the broken ISO parser (#1218).
-(provide 'url-util)
-(provide 'url-parse)
-(provide 'url-domsuf)
-(provide 'generate-lisp-file)
 (require 'url-cookie)
-(provide 'iso8601)
-(defun iso8601-parse (&rest _arguments)
-  (signal 'wrong-type-argument (list 'iso8601-time-string)))
-(require 'parse-time)
 
 (qa (list
      (format-time-string
@@ -48,8 +38,11 @@
   (unwind-protect
       (progn
         (set-time-zone-rule "JST-9")
-        (qa (cadr (qa-url-cookie--netscape-expiry "1462299217"))
-            "1462299217")
+        ;; Keep the imported cookie live while checking the exact Unix time.
+        (qa (let ((timestamp (number-to-string (+ (floor (float-time)) 86400))))
+              (equal (cadr (qa-url-cookie--netscape-expiry timestamp))
+                     timestamp))
+            t)
         (let* ((expiry (qa-url-cookie--netscape-expiry "0" t))
                (expected (+ (car expiry) (* 365 24 60 60)))
                (actual (string-to-number (cadr expiry))))

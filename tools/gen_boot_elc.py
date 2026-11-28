@@ -70,7 +70,7 @@ BOOT_LIBS = [
     # Rolled/secondary dumped libs.
     "abbrev", "cconv", "cus-face", "ediff-hook", "eldoc", "mouse",
     "rect", "send-to", "map", "prog-mode", "regexp-opt", "register",
-    "replace", "scroll-bar", "text-mode", "timer", "newcomment",
+    "startup", "replace", "scroll-bar", "text-mode", "timer", "newcomment",
     "ucs-normalize", "ns-win", "common-win", "fontset", "mwheel", "pcase", "help-macro",
     "inline",
 ]
@@ -82,6 +82,13 @@ DATA_LIBS = ["shortdoc-doc"]
 # compatibility requires dominate ordinary post-boot load time.  These are
 # still loaded on demand; their twins only replace the same shipped sources.
 POSTBOOT_LIBS = [
+    "bytecomp",
+    "byte-opt",
+    "comp-common",
+    "comp-cstr",
+    "comp",
+    "comp-run",
+    "generator",
     "info",
     "auth-source",
     "autorevert",
@@ -170,7 +177,10 @@ LIBRARIES = BOOT_LIBS + DATA_LIBS + POSTBOOT_LIBS
 
 ELISP = r"""
 ;; -*- lexical-binding: t -*-
-(setq byte-compile-dynamic-docstrings nil
+;; include_str! requires valid UTF-8. Escape multibyte characters so GNU
+;; codes above U+10FFFF also survive in the compiled constant pool.
+(setq print-escape-multibyte t
+      byte-compile-dynamic-docstrings nil
       byte-compile-dynamic nil
       byte-compile-warnings nil
       byte-compile-verbose nil)

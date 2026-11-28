@@ -30,6 +30,7 @@ fn native_menu_keeps_nonselectable_labels_and_their_order_while_updating() {
                     r#"(progn
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap))
+          (use-global-map global-map)
           (let ((map (make-sparse-keymap)))
             (define-key map [section] '(menu-item "Section title"))
             (define-key map [run] '(menu-item "Run" ignore))

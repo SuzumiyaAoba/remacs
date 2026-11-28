@@ -19,6 +19,7 @@ fn native_menu_help_is_constant_prepared_text_and_updates_with_the_menu() {
         interp.eval_str(r#"(progn
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap) menu-bar-update-hook nil qa-help-evals 0)
+          (use-global-map global-map)
           (defun qa-menu-help-command () (interactive) (message "ran"))
           (global-set-key (kbd "C-c h") 'qa-menu-help-command)
           (setq qa-help-map

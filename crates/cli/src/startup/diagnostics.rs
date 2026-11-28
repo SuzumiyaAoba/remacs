@@ -133,6 +133,14 @@ pub(super) fn report_startup_flow(i: &mut Interp, flow: Flow, batch: bool) -> bo
         print_batch_backtrace(i);
         batch_exit(i, 255);
     }
+    if let Err(status) = report_interactive_flow(i, flow) {
+        remacs_runtime::lifecycle::exit(status);
+    }
+    false
+}
+
+/// A live front-end must release its terminal or window before process exit.
+pub(super) fn report_interactive_flow(i: &mut Interp, flow: Flow) -> Result<(), i128> {
     let condition = match flow {
         Flow::Signal(signal) => signal.condition,
         Flow::Quit => {
@@ -144,14 +152,14 @@ pub(super) fn report_startup_flow(i: &mut Interp, flow: Flow, batch: bool) -> bo
             tag,
             value,
         ]),
-        Flow::Exit(_) => unreachable!(),
+        Flow::Exit(status) => return Err(status),
     };
     match remacs_runtime::frontend::batch_command_error(i, condition) {
-        Ok(_) => false,
-        Err(Flow::Exit(code)) => remacs_runtime::lifecycle::exit(code),
+        Ok(_) => Ok(()),
+        Err(Flow::Exit(code)) => Err(code),
         Err(flow) => {
             report_flow(i, flow);
-            false
+            Ok(())
         }
     }
 }

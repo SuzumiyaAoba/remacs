@@ -22,6 +22,7 @@ pub(crate) mod environment;
 #[cfg(target_os = "macos")]
 mod macos;
 mod wait;
+pub(crate) mod synchronous;
 
 use super::builtins::evalfn::timer_check;
 use super::builtins::{S, arg};
@@ -692,6 +693,14 @@ fn kill_child_group_and_reap(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+pub(crate) fn terminate_child_processes(i: &Interp) {
+    for process in &i.processes {
+        if let ProcIo::Child { child, .. } = &mut process.borrow_mut().io {
+            kill_child_group_and_reap(child);
+        }
+    }
+}
+
 /// A live (or finished) process object.
 pub struct Proc {
     pub name: crate::lisp::text::EmacsText,
@@ -716,6 +725,7 @@ pub struct Proc {
     pub mark: Option<MarkerRef>,
     pub filter: Value,
     pub sentinel: Value,
+    thread: Value,
     /// The constructor's accept callback, independent of contact-list copies.
     log: Value,
     pub plist: Value,
@@ -781,13 +791,14 @@ pub struct GnutlsState {
 }
 
 impl Proc {
-    pub(crate) fn gc_values(&self) -> [&Value; 13] {
+    pub(crate) fn gc_values(&self) -> [&Value; 14] {
         [
             &self.buffer_object,
             &self.command,
             &self.connect_error,
             &self.filter,
             &self.sentinel,
+            &self.thread,
             &self.log,
             &self.plist,
             &self.tty_name,
@@ -964,21 +975,7 @@ fn insert_coded_into_buffer(
     let Value::Str(source) = value else {
         return Ok(());
     };
-    let multi = buffer_multibyte(i, buffer);
-    let unibyte = i.is_unibyte_str(source);
-    let text: EmacsText = source
-        .borrow()
-        .chars()
-        .map(|c| {
-            if !multi {
-                EmacsChar::from(super::value::eight_bit_byte(c).unwrap_or(c.code() as u8) as char)
-            } else if unibyte && (128..=255).contains(&c.code()) {
-                super::value::lisp_char(0x3fff00 + (c).code() as u32).unwrap()
-            } else {
-                c
-            }
-        })
-        .collect();
+    let text = output_buffer_text(i, buffer, source);
     crate::buffer::primitives::chg_with_buffer(i, buffer, |i| {
         // GNU's read_process_output_before_insert temporarily clears the
         // buffer's C read-only slot; process output is inserted even when
@@ -998,6 +995,36 @@ fn insert_coded_into_buffer(
         result
     })?;
     Ok(())
+}
+
+pub(crate) fn output_buffer_text(
+    i: &mut Interp,
+    buffer: usize,
+    source: &crate::lisp::value::StrRef,
+) -> EmacsText {
+    let multi = buffer_multibyte(i, buffer);
+    let unibyte = i.is_unibyte_str(source);
+    if !multi && !unibyte {
+        return source
+            .borrow()
+            .to_external_bytes()
+            .into_iter()
+            .map(|byte| EmacsChar::from(char::from(byte)))
+            .collect();
+    }
+    source
+        .borrow()
+        .chars()
+        .map(|c| {
+            if !multi {
+                EmacsChar::from(super::value::eight_bit_byte(c).unwrap_or(c.code() as u8) as char)
+            } else if unibyte && (128..=255).contains(&c.code()) {
+                super::value::lisp_char(0x3fff00 + (c).code() as u32).unwrap()
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Decode-process-output hook point: raw bytes → string.
@@ -1330,6 +1357,11 @@ fn poll_proc_once(
     {
         let p = pref.borrow();
         if p.dead || p.opening || (p.reported && matches!(p.status, "exit" | "signal" | "closed")) {
+            return Ok(PollOutput::default());
+        }
+        if let Value::Thread(thread) = &p.thread
+            && !Rc::ptr_eq(thread, &i.threads[i.current_thread])
+        {
             return Ok(PollOutput::default());
         }
     }
@@ -1684,9 +1716,8 @@ fn poll_proc_once(
                     stream.local_addr().ok().map(socket_addr_value),
                 )?;
 
-                // GNU's accepted process inherits the listener's
-                // filter, sentinel and plist (server-process-filter
-                // runs on the connection, not the listener).
+                // The accepted process inherits the callbacks and gets
+                // an independent list of the listener's properties.
                 let (filter, sentinel, plist, coding, inherit_coding) = {
                     let pb = pref.borrow();
                     (
@@ -1697,6 +1728,7 @@ fn poll_proc_once(
                         pb.inherit_coding,
                     )
                 };
+                let plist = super::builtins::seq::f_copy_sequence(i, vec![plist].into())?;
                 let child_proc = crate::lisp::memory::allocate(
                     Proc {
                         // GNU names the accepted process "<host:port>".
@@ -1713,6 +1745,7 @@ fn poll_proc_once(
                         mark: Some(free_process_marker()),
                         filter,
                         sentinel,
+                        thread: Value::Thread(i.threads[i.current_thread].clone()),
                         log: Value::Nil,
                         plist,
                         query_on_exit: true,
@@ -1768,6 +1801,7 @@ fn poll_proc_once(
                         pb.inherit_coding,
                     )
                 };
+                let plist = super::builtins::seq::f_copy_sequence(i, vec![plist].into())?;
                 let child_proc = crate::lisp::memory::allocate(
                     Proc {
                         name: unique_process_name(i, &name),
@@ -1783,6 +1817,7 @@ fn poll_proc_once(
                         mark: Some(free_process_marker()),
                         filter,
                         sentinel,
+                        thread: Value::Thread(i.threads[i.current_thread].clone()),
                         log: Value::Nil,
                         plist,
                         query_on_exit: true,
@@ -2050,6 +2085,7 @@ fn base_proc(name: crate::lisp::text::EmacsText, kind: &'static str, io: ProcIo)
         mark: Some(free_process_marker()),
         filter: Value::Nil,
         sentinel: Value::Nil,
+        thread: Value::Nil,
         log: Value::Nil,
         plist: Value::Nil,
         query_on_exit: true,
@@ -2085,6 +2121,7 @@ fn finish_setup(
     want_command: bool,
 ) -> Result<ProcessRef, Flow> {
     p.coding = coding::constructor(i, args, p.kind == "pipe")?;
+    p.thread = Value::Thread(i.threads[i.current_thread].clone());
     let b = kw(i, args, ":buffer");
     if b.truthy() {
         // GNU creates the named buffer when it doesn't exist.
@@ -2113,7 +2150,8 @@ fn finish_setup(
     // GNU ignores :plist on `make-process' (child procs) but applies it
     // for pipe, network, and serial processes.
     if !want_command {
-        p.plist = kw(i, args, ":plist");
+        let plist = kw(i, args, ":plist");
+        p.plist = super::builtins::seq::f_copy_sequence(i, vec![plist].into())?;
     }
     if kw(i, args, ":noquery").truthy() {
         p.query_on_exit = false;
@@ -3704,12 +3742,51 @@ fn f_get_buffer_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- I/O ----------
 
+fn f_process_thread(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    Ok(want_proc(i, &a[0])?.borrow().thread.clone())
+}
+
+fn f_set_process_thread(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let process = want_proc(i, &a[0])?;
+    let thread = &a[1];
+    if !matches!(thread, Value::Nil | Value::Thread(_)) {
+        return Err(i.wrong_type_mut("threadp", thread));
+    }
+    process.borrow_mut().thread = thread.clone();
+    Ok(thread.clone())
+}
+
+pub(crate) fn release_thread(i: &Interp, thread: &crate::lisp::value::ThreadRef) {
+    for process in &i.processes {
+        let mut process = process.borrow_mut();
+        if matches!(&process.thread, Value::Thread(owner) if Rc::ptr_eq(owner, thread)) {
+            process.thread = Value::Nil;
+        }
+    }
+}
+
 fn f_accept_process_output(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (process &optional seconds millisec just-this-one)
     let target = match a.first().filter(|v| v.truthy()) {
         Some(v) => Some(want_proc(i, v)?),
         None => None,
     };
+    if let Some(target) = &target {
+        let target = target.borrow();
+        if let Value::Thread(thread) = &target.thread
+            && !Rc::ptr_eq(thread, &i.threads[i.current_thread])
+        {
+            let name = thread
+                .borrow()
+                .name
+                .clone()
+                .unwrap_or_else(|| i.prin1_to_string(&target.thread));
+            return Err(i.error(format!(
+                "Attempt to accept output from process {} locked to thread {name}",
+                target.name
+            )));
+        }
+    }
     // The obsolete MILLISEC convention checks it first and requires
     // a fixnum SECONDS too. Without it, SECONDS is a fixnum or float.
     let millis = match a.get(2) {
@@ -4452,8 +4529,7 @@ pub(crate) fn get_process(i: &mut Interp, v: &Value) -> Result<ProcessRef, Flow>
 /// GNU's `process_send_signal' (process.c): resolve PROCESS through
 /// `get_process', require a live real subprocess ("not a subprocess"
 /// before "not active"), and signal its process group or the pty's
-/// foreground group. `lambda' skips a foreground group headed by the
-/// process itself. Returns PROCESS (the argument, not the object).
+/// foreground group. Returns PROCESS as supplied by the caller.
 fn process_send_signal(i: &mut Interp, a: &[Value], signo: i32) -> EvalResult {
     let proc_arg = a.first().cloned().unwrap_or(Value::Nil);
     let target = get_process(i, &proc_arg)?;
@@ -4490,6 +4566,16 @@ fn process_send_signal(i: &mut Interp, a: &[Value], signo: i32) -> EvalResult {
     let mut group = pid;
     if !current_group.is_nil() {
         if tty_fd >= 0 {
+            #[cfg(target_os = "macos")]
+            if let Some(byte) = macos::terminal_signal_character(tty_fd, signo) {
+                // Darwin uses the terminal's byte before checking the foreground group.
+                prepare_process_write(i, &target)?;
+                let coding = coding_value(i, &target.borrow().coding.1);
+                let last = i.q("last-coding-system-used");
+                i.obarray.symbol_mut(last).value = coding;
+                write_child_input(i, &target, &[byte])?;
+                return Ok(proc_arg);
+            }
             let foreground = unsafe { libc::tcgetpgrp(tty_fd) };
             if foreground > 0 {
                 group = foreground;
@@ -5172,6 +5258,8 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("serial-process-configure", many 0, f_serial_process_configure, "Configure serial port parameters."),
     S!("start-process", many 3, f_start_process, "Start PROGRAM in BUFFER (returns process)."),
     S!("processp", 1, 1, f_processp, "t if OBJECT is a process."),
+    S!("process-thread", 1, 1, f_process_thread, "Return the locking thread of PROCESS."),
+    S!("set-process-thread", 2, 2, f_set_process_thread, "Lock PROCESS to THREAD, or unlock it with nil."),
     S!(
         "get-process",
         1,

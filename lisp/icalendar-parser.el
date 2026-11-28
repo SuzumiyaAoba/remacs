@@ -961,7 +961,7 @@ When printed, a date is a string of digits in YYYYMMDD format.
 When read, a date is a list (MONTH DAY YEAR), with the three
 values being integers in the appropriate ranges; see calendar.el
 for functions that work with this representation."
-   '(and (satisfies calendar-date-is-valid-p))
+   '(satisfies calendar-date-is-valid-p)
    (seq icalendar-year icalendar-month icalendar-mday)
    :reader icalendar-read-date
    :printer icalendar-print-date

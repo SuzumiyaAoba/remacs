@@ -2727,20 +2727,40 @@ Returns a pair of nodes (START RRULE)."
                              (number-sequence 1 12)
                            months))
         (first-year (max 0 diary-icalendar-recurring-start-year))
+        (cycle (make-vector (* 400 12) nil))
         recurrences)
     ;; Enumerate through iCalendar's four-digit year range.  An explicit day
     ;; can move a weekday recurrence across a month boundary, and its ordinal
     ;; can vary from year to year.
     (dolist (year (number-sequence first-year 9999))
       (dolist (month months-to-check)
-        (let ((date (calendar-nth-named-day n dow month year day)))
-          (when (and (<= 0 (calendar-extract-year date) 9999)
-                     (calendar-dlet ((date date) (entry ""))
-                       (diary-float month-selector dow n day)))
-            (push date recurrences)))))
+        (let* ((index (+ (* (% year 400) 12) (1- month)))
+               (cached (aref cycle index)))
+          (if cached
+              (when-let* ((date (cdr cached))
+                          (date-year (+ (calendar-extract-year date)
+                                        (- year (car cached))))
+                          ((<= date-year 9999)))
+                (push (list (calendar-extract-month date)
+                            (calendar-extract-day date)
+                            date-year)
+                      recurrences))
+            (let* ((date (calendar-nth-named-day n dow month year day))
+                   (date-year (calendar-extract-year date))
+                   (occurs (and (<= 0 date-year 9999)
+                                (calendar-dlet ((date date) (entry ""))
+                                  (diary-float month-selector dow n day)))))
+              ;; Gregorian dates and weekdays repeat every 400 years.
+              ;; Keep using the original calculation near the lower
+              ;; boundary of the calendar's absolute-date arithmetic.
+              (when (and (> date-year 1) (> year 1)
+                         (> (calendar-absolute-from-gregorian (list month day year)) 7))
+                (aset cycle index (cons year (and occurs date))))
+              (when occurs
+                (push date recurrences)))))))
     (setq recurrences
-          (sort (seq-uniq (nreverse recurrences) #'equal)
-                #'icalendar-date/time<))
+          (sort (seq-uniq (nreverse recurrences))
+                :key #'calendar-absolute-from-gregorian :lessp #'< :in-place t))
     (unless recurrences
       (diary-icalendar-signal-export-error
        "No recurrences in explicit-day diary-float S-expression"))

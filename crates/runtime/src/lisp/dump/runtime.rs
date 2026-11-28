@@ -86,6 +86,13 @@ impl Runtime {
     }
     pub fn capture(i: &Interp, e: &mut Encoder<'_>) -> Result<Self> {
         let mut saved = Self(BTreeMap::new());
+        saved.put("current_global_map", e.value(&i.current_global_map)?)?;
+        saved.put(
+            "static_compositions",
+            i.static_compositions.iter().map(|composition| {
+                Ok((composition.method, e.value(&composition.components)?, composition.width))
+            }).collect::<Result<Vec<_>>>()?,
+        )?;
         saved.put(
             "fixed_symbols",
             i.fixed_symbols
@@ -397,6 +404,24 @@ impl Runtime {
                 .into_iter()
                 .map(|(name, reference)| Ok((name, d.symbol(&reference)?)))
                 .collect::<Result<_>>()?;
+        }
+        i.current_global_map = if self.0.contains_key("current_global_map") {
+            d.value(i, &self.get("current_global_map")?)?
+        } else {
+            let symbol = i.q("global-map");
+            i.symbol_value(symbol)
+        };
+        i.static_compositions.clear();
+        if self.0.contains_key("static_compositions") {
+            use crate::lisp::builtins::misc::{StaticComposition, StaticCompositionMethod};
+            let compositions: Vec<(StaticCompositionMethod, Ref, usize)> = self.get("static_compositions")?;
+            for (method, components, width) in compositions {
+                let components = d.value(i, &components)?;
+                if !matches!(components, Value::Vec(_)) {
+                    return Err("Invalid dumped static composition components".to_owned());
+                }
+                i.static_compositions.push(StaticComposition { method, components, width });
+            }
         }
         i.native_lisp_literals.clear();
         if self.0.contains_key("native_lisp_literals") {

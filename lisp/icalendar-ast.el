@@ -302,6 +302,15 @@ PROPS should be a plist with any of the following keywords:
         (push c tchildren)))
     (nreverse tchildren)))
 
+(defun icalendar--value-type-p (value type)
+  "Return non-nil if VALUE satisfies the iCalendar value TYPE."
+  ;; cl-deftype supplies a predicate for types with a fixed specifier.
+  ;; Reuse it when constructing or validating large lists of values.
+  (let ((predicate (get type 'cl-deftype-satisfies)))
+    (if predicate
+        (funcall predicate value)
+      (cl-typep value type))))
+
 
 ;; A high-level API for constructing iCalendar syntax nodes in Lisp code:
 (defun icalendar-type-of (value &optional types)
@@ -321,7 +330,7 @@ TYPES defaults to all type symbols listed in `icalendar-value-types'."
         (if (icalendar-expects-list-of-values-p type)
             (when (icalendar-list-of-p value type)
               (throw 'found type))
-          (when (cl-typep value type)
+          (when (icalendar--value-type-p value type)
             (throw 'found type)))))))
 
 ;; A more flexible constructor for value nodes which can choose the
@@ -362,7 +371,7 @@ VALUE does not satisfy (any type in) TYPE."
     (if (icalendar-expects-list-of-values-p type)
         (unless (icalendar-list-of-p value type)
           (signal 'wrong-type-argument (list `(list-of ,type) value)))
-      (unless (cl-typep value type)
+      (unless (icalendar--value-type-p value type)
         (signal 'wrong-type-argument (list type value)))
       (icalendar-make-ast-node type (list :value value))))
    ((listp type)
@@ -890,7 +899,7 @@ invalid, or returns NODE."
                        (get type 'icalendar-other-types)))
                 (t nil))))
     (cond ((icalendar-value-type-symbol-p type)
-           (unless (cl-typep value type) ; see `icalendar-define-type'
+           (unless (icalendar--value-type-p value type)
              (icalendar-signal-validation-error
               (format "Invalid value for `%s' node: %s" type value)
               :node node))

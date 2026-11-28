@@ -101,6 +101,7 @@ fn explicit_bottom_horizontal_scroll_bar_is_rendered_for_minibuffer_only_inner()
     let mut arg_mode = false;
     let initial_hscroll = minibuffer.borrow().hscroll;
     let mouse = crate::frontend::MouseInput {
+        dragged: false,
         button: crate::frontend::MouseButton::Left,
         click_count: 1,
         modifiers: 0,

@@ -182,6 +182,20 @@
 (qa (copy-face 'qacu-f 'qacu-f2) 'qacu-f2)
 (qa (vectorp (facep 'qacu-f2)) t)
 (qa (face-equal 'qacu-f 'qacu-f2) t)
+(qa (let ((frame (selected-frame)))
+      (set-face-attribute 'qacu-f t :foreground "blue")
+      (set-face-attribute 'qacu-f frame :foreground "green")
+      (copy-face 'qacu-f 'qacu-f2 t)
+      (list (face-attribute 'qacu-f2 :foreground t)
+            (face-attribute 'qacu-f2 :foreground frame)))
+    '("blue" "red"))
+(qa (let ((frame (selected-frame)))
+      (set-face-attribute 'qacu-f2 t :foreground "yellow")
+      (copy-face 'qacu-f 'qacu-f2 frame)
+      (list (face-attribute 'qacu-f :foreground t)
+            (face-attribute 'qacu-f2 :foreground t)
+            (face-attribute 'qacu-f2 :foreground frame)))
+    '("blue" "yellow" "green"))
 
 ;; == obsolete machinery ==
 ;; define-obsolete-variable-alias → byte-obsolete-variable prop

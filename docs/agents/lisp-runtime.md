@@ -20,12 +20,16 @@ subdirectories — name collisions were resolved by renaming:
 - `etc/themes/*.el` — the 25 built-in themes referenced by
   `lisp/theme-loaddefs.el`.
 
-All core GNU files are now ported byte-identically — including the
-ones that used to be folded into `crates/runtime/src/lisp/prelude.el` (bindings,
-button, custom, faces, files, font-lock, frame, help, indent, isearch,
+The core GNU libraries are available as individual files, including the
+ones folded into `crates/runtime/src/lisp/prelude.el` (bindings,
+button, custom, files, font-lock, frame, help, indent, isearch,
 jit-lock, keymap, menu-bar, minibuffer, mwheel, simple, startup, subr,
 window).  The prelude's own folded definitions still drive init; the
 real files resolve `(require ...)`/`load` through EMBEDDED_LISP.
+Bootstrap evaluates the bundled `faces.el` after `custom.el` so native
+frame setup can realize the standard face declarations for the display.
+Frame-local face construction and emptiness checks read or reset the
+attributes on the requested frame.
 Skipped: `.dir-locals.el`, `ldefs-boot.el`
 (loaddefs.el is already generated for remacs).
 
@@ -33,12 +37,13 @@ Skipped: `.dir-locals.el`, `ldefs-boot.el`
 
 `crates/libraries/src/lib.rs` `EMBEDDED_LISP` covers all ported files — every
 `lisp/*.el` is now valid UTF-8, so `include_str!` embeds the lot.
-(The 13 files that used to carry GNU's emacs-mule internal encoding
-— ARRAY30, ECDICT, Punct-b5, ethio-util, ethiopic, ind-util,
-quail-ethiopic, quail-tibetan, quick-cns, tibet-util, tibetan,
-titdic-cnv, tsang-cns — were transcoded to UTF-8; private-plane
-chars Unicode can't name became U+FFFD, so they are no longer
-byte-identical to GNU.) Run
+The 13 language and Quail sources containing GNU characters above
+U+10FFFF use Lisp `\x...` escapes for those characters. When updating
+them, read the GNU originals with `utf-8-emacs` and compare their Lisp
+forms with the UTF-8 copies. The bytecode generator sets
+`print-escape-multibyte` so compiled constants also retain those codes.
+The language table and Quail checks in `qa_charset.el` exercise both
+types of data. Run
 `python3 tools/gen_embedded.py` to regenerate the entry lines — it maps
 each file to its GNU key by content hash (qualified keys like
 `semantic/ctxt` where the flat name came from a subdir) and emits
@@ -64,6 +69,10 @@ publish its source into a private process-local temporary directory
 preserve edits to the materialized file. Never return `builtin:` load
 identities as filenames. Respect NOSUFFIX and configured suffixes rather
 than inventing `.elc` files for embedded bytecode twins.
+
+`load` likewise honors absolute paths, including `~` paths after expansion.
+Startup probes each `load-path` directory for its own `subdirs.el` and
+`leim-list.el`, so a missing file must reach the caller as a miss.
 
 Flat returned filenames resolve back to their canonical registry keys
 (`semantic-ctxt.el` → `semantic/ctxt`) for recursive-load detection.
@@ -327,6 +336,13 @@ boot libraries and emits `lisp-elc/<stem>.elc' blobs plus a Rust table
 over the `.el' source while `boot_loading' (Interp::new's boot-lib
 window) is set — post-boot `(require '…)'/`load' of the same names
 reads the real `.el' so `symbol-file'/`load-history' stay right.
+On-demand loads of `generator`, `info` and `rx` use their GNU bytecode
+twins and retain the installed source path for definition lookup. The
+generator macro expansion is used by `project` and `xref`, including
+when Markdown mode loads them. Explicit source loads still evaluate Lisp.
+The byte compiler and optimizer (`bytecomp` and `byte-opt`) also use their
+GNU-compiled twins on demand. This lets cold native compilation load the
+optimizer without first macroexpanding the optimizer's own source.
 `eval_src_opts' detects the `;ELC\x1f\0\0\0' magic and sets
 `Interp::reading_elc' for that eval; `make_interpreted_closure' then
 marks `#[...]' objects `compiled' so `subrp'/`type-of'/`func-arity'
@@ -359,7 +375,11 @@ changes — stale twins silently diverge from the source.
 
 `lisp/subr-x.el' is NOT GNU's subr-x: it amalgamates the dump-time
 compatibility definitions (~2300, loaded once at boot) with GNU's
-subr-x.  Post-boot `subr-x' loads — `(require 'subr-x)', the
+subr-x. During bootstrap, evaluate `emacs-lisp-subr-x.el` to supply helpers
+such as `string-pixel-width` for the folded definitions. Roll back that
+library's temporary definitions and properties at the end of bootstrap so
+`string-reverse` is void at `-Q` and `loaddefs.el` reinstalls its autoloads.
+Post-boot `subr-x' loads — `(require 'subr-x)', the
 `string-pad'/`string-fill'/... autoloads, any `.el' source whose
 `eval-when-compile' requires it (xref, project, ...) — evaluate GNU's
 verbatim copy `lisp/emacs-lisp-subr-x.el' instead (`load_library_opts_msg'
@@ -390,6 +410,30 @@ The hook remains observable to advice and redefinition.  Compiled streams
 skip both passes.  `macroexpand--all-toplevel` uses the Rust deep walker
 after the boot amalgam is loaded, avoiding the interpreted GNU walker's
 extra Lisp depth during initialization.
+
+Compiled file readers use original byte lengths when skipping lazy
+strings marked by `#@`. With `load-force-doc-strings` enabled, a
+reference to the current file is read as a unibyte string from that
+stream. Function and variable documentation stays available after the
+compiled file is removed. Regression coverage is in
+`qa_function_alias_docs` and `qa_reader_function_stream`.
+The compiled reader also expands the legacy bytecode-and-constants
+payload before validating the function's slots. The command-line test
+`batch_loads_legacy_bytecode_with_lazy_constants` exercises both settings
+of `load-force-doc-strings`.
+
+`format-mode-line` prepares Lisp format expressions in the requested
+window and buffer, then formats them through the mode-line renderer.
+Symbol-valued strings remain literal, and the formatter carries text
+properties through truncation and padding. A numeric face argument yields
+a plain string. Percent field widths are minimum display widths. Numeric
+fields pad on the left, and text fields pad on the right. Coding mnemonics
+include the keyboard and output coding systems on terminals. The terminal
+smoke test covers formatting and text properties in a live window. In a
+Lisp format expression, `%M` expands the current `global-mode-string`,
+and an integer in a cons cell specifies the width of its cdr. Strings
+reached through ordinary local variables drop their text properties
+unless the variable is marked risky.
 
 Eager expansion does not memoize cons identities: separate occurrences
 can share reader objects while macro/compiler-macro calls still have
@@ -430,10 +474,6 @@ Regression: `qa_display_fallback` (8 GNU-verified checks) and `qa_buffmenu` (#29
 
 ## Known runtime gaps (not port defects)
 
-- The files that used to be Emacs-internal-encoding (see the
-  EMBEDDED_LISP note above) are now UTF-8 transcodes — readable by
-  `insert-file-contents`, but with U+FFFD where GNU stored
-  private-plane chars; not byte-identical to GNU.
 - `byte-opt` "lambda used as function name" warnings (stale — no
   longer emitted since the `equal`-on-`#[...]` fix; keep the note as
   a canary: if the warning returns, suspect the constant-dedup path).
@@ -504,6 +544,20 @@ resets the yank pointer, and still notifies the cut function with the
 new argument. It does not remove matching older entries. REPLACE uses
 `setcar` semantics on an existing ring, retaining the head cons and tail.
 Regression: `qa_kill_new`.
+
+## Character set discovery
+
+`find-charset-string` and `find-charset-region` apply each optional
+translation table in order before selecting a character set. Unibyte
+input classifies the translated character as ASCII or eight-bit.
+Multibyte input uses the active character set priority. An all-ASCII
+multibyte span uses the ASCII fast path, including an empty span.
+Region scans preserve the two spans on either side of the buffer gap.
+Region bounds use the accessible portion, and `charset-after` uses
+`char-after` for position and marker handling.
+For a marker from a different buffer, `char-after` and `char-before`
+use its byte offset in the source buffer to read the accessible text
+of the current buffer.
 
 ## Case conversion and symbol names
 

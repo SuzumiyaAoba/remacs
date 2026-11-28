@@ -119,6 +119,14 @@ impl Interp {
     }
 
     pub(crate) fn error_q_text(&self, fmt: &str, args: &[crate::lisp::text::EmacsText]) -> Flow {
+        self.error(self.quoted_message_text(fmt, args))
+    }
+
+    pub(crate) fn quoted_message_text(
+        &self,
+        fmt: &str,
+        args: &[crate::lisp::text::EmacsText],
+    ) -> crate::lisp::text::EmacsText {
         let fmt = crate::lisp::builtins::evalfn::translate_message_quotes(self, fmt);
         let mut args = args.iter();
         let mut out = crate::lisp::text::EmacsText::with_capacity(fmt.len());
@@ -131,7 +139,7 @@ impl Interp {
             rest = &rest[p + 2..];
         }
         out.push_str(rest);
-        self.error(out)
+        out
     }
 
     /// `wrong-type-argument` signal: pred, value.

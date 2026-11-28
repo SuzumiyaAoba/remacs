@@ -411,7 +411,7 @@ pub(crate) fn f_event_convert_list(i: &mut Interp, a: crate::lisp::Argv) -> Eval
 
 /// keyboard.c apply_modifiers: cache and kind inheritance are distinct from
 /// parse_modifiers, which must not populate this cache itself.
-fn apply_event_modifiers(i: &mut Interp, modifiers: i128, base: Value) -> EvalResult {
+pub(crate) fn apply_event_modifiers(i: &mut Interp, modifiers: i128, base: Value) -> EvalResult {
     let mods = i128::from(modifiers as i32);
     if base.fixnump() {
         return Ok(Value::Int(base.int().unwrap() | mods));
@@ -663,7 +663,7 @@ pub(crate) fn decode_popup_position(
             return Ok(current_popup_position(i));
         }
     }
-    let (window, x, y, text_area, from_event);
+    let (window, x, y, text_area, from_event, terminal_menu_bar);
     if let Value::Cons(xyc) = &pcar {
         // ((X Y) WINDOW): window = Fcar(Fcdr pos) — Fcar on an
         // atomic tail signals listp on the tail.
@@ -673,6 +673,7 @@ pub(crate) fn decode_popup_position(
         y = popup_fcar(i, &xyc.borrow().cdr)?;
         text_area = false;
         from_event = false;
+        terminal_menu_bar = false;
     } else {
         // EVENT: tem = CAR_SAFE(CDR_SAFE pos) = cadr (atomic cdr
         // → nil); then Fcar/Fcdr chains signal listp on atoms.
@@ -681,6 +682,9 @@ pub(crate) fn decode_popup_position(
         let t1 = popup_fcdr(i, &tem)?;
         let tem2 = popup_fcar(i, &t1)?;
         text_area = matches!(tem2, Value::Int(_));
+        terminal_menu_bar = matches!(&window, Value::Frame(frame) if frame.borrow().tty_layout.is_some())
+            && matches!(&tem2, Value::Cons(marker)
+                if i.q_soft("menu-bar").is_some_and(|id| i.sym_is(&marker.borrow().car, id)));
         from_event = true;
         let t2 = popup_fcdr(i, &t1)?;
         let tem3 = popup_fcar(i, &t2)?;
@@ -709,7 +713,10 @@ pub(crate) fn decode_popup_position(
     let Value::Int(y) = y else { unreachable!() };
     use crate::frontend::PopupMenuAnchor;
     let (frame, anchor) = match &window {
-        Value::Frame(frame) => (frame.clone(), PopupMenuAnchor::Frame),
+        Value::Frame(frame) => (
+            frame.clone(),
+            if terminal_menu_bar { PopupMenuAnchor::TerminalMenuBar } else { PopupMenuAnchor::Frame },
+        ),
         Value::Window(window) => {
             let frame =
                 crate::editor::frame_of_window(i, window).ok_or_else(|| i.error("No frame"))?;

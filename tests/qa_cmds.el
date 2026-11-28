@@ -405,6 +405,19 @@
 ;; visible-mode / visual-line-mode are functions
 (qa (fboundp 'visible-mode) t)
 (qa (fboundp 'visual-line-mode) t)
+(with-temp-buffer
+  (setq-local line-move-visual nil truncate-lines t
+              truncate-partial-width-windows 12 word-wrap nil)
+  (visual-line-mode 1)
+  (qa (list visual-line-mode line-move-visual truncate-lines
+            truncate-partial-width-windows word-wrap)
+      '(t t nil nil t))
+  (visual-line-mode 1)
+  (visual-line-mode -1)
+  (qa (list visual-line-mode line-move-visual truncate-lines
+            truncate-partial-width-windows word-wrap
+            (local-variable-p 'visual-line--saved-state))
+      '(nil nil t 12 nil nil)))
 (qa (fboundp 'toggle-truncate-lines) t)
 (qa (fboundp 'auto-fill-mode) t)
 

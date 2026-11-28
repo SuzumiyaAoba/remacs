@@ -3,7 +3,7 @@
 use super::render_grid;
 use super::{
     FrameVisibility, GridScrollBarOrientation, InputEvent, KeyIo, MouseArea, MouseButton,
-    MouseInput, MousePosition, MouseWheelDirection,
+    MouseInput, MousePosition, MouseWheelDirection, RedisplayRequest,
 };
 use crate::lisp::Flow;
 use crate::lisp::text::{EmacsChar, EmacsStr, EmacsText};
@@ -11,6 +11,7 @@ use crate::{
     editor::{CHAR_ALT, CHAR_CTL, CHAR_HYPER, CHAR_META, CHAR_SHIFT, CHAR_SUPER},
     lisp::{Interp, Value},
 };
+use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 mod isearch;
@@ -53,12 +54,18 @@ pub(super) fn sync_nested_frame_geometry<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) -> Result<(), crate::lisp::Flow> {
-    let (width, height) = term.borrow().size();
-    if let Some(frame) = i.selected_frame.as_ref() {
-        crate::editor::reflow_frame_windows(frame, width, height);
-    }
+    sync_frontend_window_sizes(i, term.borrow().size());
     run_frontend_changes(term, i)?;
     Ok(())
+}
+
+fn sync_frontend_window_sizes(i: &Interp, (width, height): (usize, usize)) {
+    if let Some(frame) = i.selected_frame.as_ref()
+        && !crate::editor::attached_tty::has_frame(i, frame)
+        && crate::editor::ns_frame::requested_viewport(frame).is_none()
+    {
+        crate::editor::tty_layout::sync_physical_size(frame, (width, height));
+    }
 }
 
 fn sync_frame_pixel_geometry<T: KeyIo>(term: &std::rc::Rc<std::cell::RefCell<T>>, i: &mut Interp) {
@@ -104,6 +111,7 @@ fn run_frontend_changes<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) -> Result<bool, crate::lisp::Flow> {
+    crate::editor::attached_tty::sync_sizes(i);
     sync_frame_pixel_geometry(term, i);
     crate::editor::changes::run(i)
 }
@@ -115,12 +123,49 @@ fn run_frontend_changes<T: KeyIo>(
 pub fn run_batch_editor(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
     use crate::lisp::{Flow, Value};
     let top_level = Value::Sym(i.q("top-level"));
+    match run_headless_commands(i, &top_level, false) {
+        Err(Flow::Throw(tag, _)) if crate::lisp::builtins::eq_values(&tag, &top_level) => {
+            // keyboard.c exits batch mode directly after the command-loop
+            // catch returns, even when the public function cell was replaced.
+            i.finish_quit_unwind();
+            let result = crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::t()].into());
+            i.offer_flow(result).map(|_| ())
+        }
+        other => other,
+    }
+}
+
+/// Service connections and timers before a daemon has a client frontend.
+pub fn run_daemon_editor(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
+    use crate::lisp::{Flow, Value};
+    crate::lifecycle::daemon::install_shutdown_signals()
+        .map_err(|error| i.error(&format!("Cannot handle daemon shutdown: {error}")))?;
+    let top_level = Value::Sym(i.q("top-level"));
+    loop {
+        match run_headless_commands(i, &top_level, true) {
+            Err(Flow::Throw(tag, _)) if crate::lisp::builtins::eq_values(&tag, &top_level) => {
+                i.finish_quit_unwind();
+            }
+            other => return other,
+        }
+    }
+}
+
+fn run_headless_commands(
+    i: &mut Interp,
+    top_level: &Value,
+    daemon: bool,
+) -> Result<(), crate::lisp::Flow> {
+    use crate::lisp::{Flow, Value};
     i.catch_tags.push(top_level.clone());
     let result = (|| {
         let mut keys = Vec::new();
         let mut arg_mode = false;
         crate::lisp::builtins::evalfn::safe_call_hook(i, "post-command-hook")?;
         loop {
+            if daemon {
+                check_daemon_shutdown(i)?;
+            }
             crate::lisp::eval::threads::yield_now(i)?;
             crate::lisp::builtins::evalfn::thread_wait_events(i)?;
             if let Some(code) = i.exit_status {
@@ -152,7 +197,7 @@ pub fn run_batch_editor(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
                     Flow::Signal(signal) => signal.condition,
                     Flow::Quit => Value::list(vec![Value::Sym(i.q("quit"))]),
                     Flow::Throw(tag, value)
-                        if crate::lisp::builtins::eq_values(&tag, &top_level) =>
+                        if crate::lisp::builtins::eq_values(&tag, top_level) =>
                     {
                         return Err(Flow::Throw(tag, value));
                     }
@@ -168,16 +213,14 @@ pub fn run_batch_editor(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
         }
     })();
     i.catch_tags.pop();
-    match result {
-        Err(Flow::Throw(tag, _)) if crate::lisp::builtins::eq_values(&tag, &top_level) => {
-            // keyboard.c exits batch mode directly after the command-loop
-            // catch returns, even when the public function cell was replaced.
-            i.finish_quit_unwind();
-            let result = crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::t()].into());
-            i.offer_flow(result).map(|_| ())
-        }
-        other => other,
+    result
+}
+
+fn check_daemon_shutdown(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
+    if let Some(signal) = crate::lifecycle::daemon::take_shutdown_signal() {
+        crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::Int(signal.into())].into())?;
     }
+    Ok(())
 }
 
 /// keyboard.c's cmd_error adds these scopes around cmd_error_internal.
@@ -229,7 +272,9 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
     let popup_io = term.clone();
     i.popup_menu_reader = Some(std::rc::Rc::new(move |interp, menu| {
         let previous = interp.gui_popup_menu.replace(menu.clone());
-        let result = popup_loop(&popup_io, interp, &menu);
+        let result = interp.with_local_terminal_quit_poll(false, |i| {
+            popup_loop(&popup_io, i, &menu)
+        });
         interp.gui_popup_menu = previous;
         let redraw = popup_io.borrow_mut().render_mut(interp);
         match result {
@@ -247,7 +292,9 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
         let saved_raw_keys = interp.command_raw_key_events.clone();
         let saved_key_start = interp.command_key_start;
         let saved_capture = interp.command_key_capture_active;
-        let result = minibuf_loop::<T>(&t, interp, prompt, single);
+        let result = interp.with_local_terminal_quit_poll(false, |i| {
+            minibuf_loop(&t, i, prompt, single)
+        });
         interp.command_key_events = saved_command_keys;
         interp.command_raw_key_events = saved_raw_keys;
         interp.command_key_start = saved_key_start;
@@ -310,10 +357,14 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
 
     let t = term.clone();
     i.frontend_input_pending_reader = Some(std::rc::Rc::new(move |interp| {
-        let input = t
-            .borrow_mut()
-            .poll_input(Duration::ZERO)
-            .map_err(|error| interp.error(format!("input-pending-p input: {error}")))?;
+        let input = {
+            let Ok(mut frontend) = t.try_borrow_mut() else {
+                return Ok(false);
+            };
+            frontend
+                .poll_input(Duration::ZERO)
+                .map_err(|error| interp.error(format!("input-pending-p input: {error}")))?
+        };
         apply_frame_selection(&t, interp);
         sync_mouse_absolute_pixel_position(&t, interp);
         if let Some((frame_id, left, top)) = t.borrow_mut().take_frame_moved()
@@ -327,6 +378,42 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
         } else {
             Ok(false)
         }
+    }));
+
+    let t = term.clone();
+    let redisplaying = std::cell::Cell::new(false);
+    i.frontend_redisplay = Some(std::rc::Rc::new(move |interp, request| {
+        let inhibit = interp.q("inhibit-redisplay");
+        if interp.symbol_value(inhibit).truthy() {
+            return Ok(());
+        }
+        // A Lisp redisplay callback can request another redraw directly or
+        // through subprocess output. The active redraw will pick up changes.
+        let Ok(mut frontend) = t.try_borrow_mut() else {
+            return Ok(());
+        };
+        if redisplaying.replace(true) {
+            return Ok(());
+        }
+        let result = (|| {
+            frontend.run_pre_redisplay_functions(interp)?;
+            drop(frontend);
+            let explicit = matches!(request, RedisplayRequest::Explicit);
+            if explicit {
+                super::prepare_native_menus(interp)?;
+                run_frontend_changes(&t, interp)?;
+            }
+            let mut frontend = t.borrow_mut();
+            let rendered = frontend.render_mut(interp);
+            let rendered = if explicit {
+                rendered.and_then(|()| frontend.finish_redisplay())
+            } else {
+                rendered
+            };
+            rendered.map_err(|error| interp.error(format!("redisplay: {error}")))
+        })();
+        redisplaying.set(false);
+        result
     }));
 
     let t = term.clone();
@@ -355,14 +442,51 @@ fn scroll_popup(
     menu.scroll_column(parent, rows)
 }
 
+fn terminal_popup_binding(
+    i: &mut Interp,
+    keys: &mut Vec<i128>,
+    code: i128,
+) -> Result<Option<&'static str>, Flow> {
+    keys.push(crate::editor::translate_keyboard_input_code(i, code));
+    let binding = match translate_command_sequence(i, keys, &Value::Nil)? {
+        KeyTranslation::Prefix(_) => return Ok(None),
+        KeyTranslation::Command(command) => Some(command),
+        KeyTranslation::Sequence(sequence) => {
+            let map = i.q("tty-menu-navigation-map");
+            let map = i.symbol_value(map);
+            let binding = crate::editor::lookup_keymap_sequence(i, &map, &sequence)?;
+            if binding.as_ref().is_some_and(|binding| crate::editor::is_keymap(i, binding)) {
+                return Ok(None);
+            }
+            binding
+        }
+    };
+    keys.clear();
+    let Some(Value::Sym(symbol)) = binding else {
+        return Ok(None);
+    };
+    Ok(match i.symbol_name(symbol).as_str() {
+        "tty-menu-exit" => Some("escape"),
+        "tty-menu-next-menu" => Some("right"),
+        "tty-menu-prev-menu" => Some("left"),
+        "tty-menu-next-item" => Some("down"),
+        "tty-menu-prev-item" => Some("up"),
+        "tty-menu-select" => Some("enter"),
+        _ => None,
+    })
+}
+
 fn popup_loop<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
     menu: &super::PopupMenu,
-) -> Result<Option<usize>, Flow> {
+) -> Result<Option<super::PopupSelection>, Flow> {
     if menu.entries.is_empty() {
         return Ok(None);
     }
+    let frame = i.frames.iter().find(|frame| frame.borrow().id == menu.position.frame_id).cloned();
+    let tty = frame.as_ref().is_some_and(|frame| frame.borrow().tty_layout.is_some());
+    let mut tty_keys = Vec::new();
     let mut render_needed = true;
     let mut scroll_remainders = std::collections::HashMap::<Option<usize>, f32>::new();
     loop {
@@ -395,7 +519,9 @@ fn popup_loop<T: KeyIo>(
                     return Ok(None);
                 };
                 match menu.select(index) {
-                    super::popup::PopupMenuAction::Select(index) => return Ok(Some(index)),
+                    super::popup::PopupMenuAction::Select(index) => {
+                        return Ok(Some(super::PopupSelection::Item(index)));
+                    }
                     super::popup::PopupMenuAction::Redraw => render_needed = true,
                     super::popup::PopupMenuAction::None => {}
                 }
@@ -427,24 +553,22 @@ fn popup_loop<T: KeyIo>(
                 | InputEvent::PopupMenuScrollAt { .. },
             )
             | None => {}
+            Some(InputEvent::Key(7)) if tty => return Ok(None),
             Some(InputEvent::Key(7)) => return Err(Flow::Quit),
-            Some(InputEvent::Key(27)) => {
-                if let Some(parent) = menu.opened_submenus().last().copied() {
-                    render_needed |= menu.close_submenu(parent);
-                } else {
-                    return Ok(None);
-                }
-            }
             Some(InputEvent::Key(code)) => {
-                let name = if code == 13 || code == 10 {
-                    Some("enter".to_owned())
+                let name = if tty {
+                    terminal_popup_binding(i, &mut tty_keys, code)?.map(str::to_owned)
                 } else {
-                    crate::editor::key_name_for(code)
+                    match code {
+                        13 | 10 => Some("enter".to_owned()),
+                        27 => Some("escape".to_owned()),
+                        _ => crate::editor::key_name_for(code),
+                    }
                 };
                 let Some(name) = name.filter(|name| {
                     matches!(
                         name.as_str(),
-                        "up" | "down"
+                        "escape" | "up" | "down"
                             | "home"
                             | "end"
                             | "prior"
@@ -454,10 +578,38 @@ fn popup_loop<T: KeyIo>(
                             | "enter"
                     )
                 }) else {
+                    if tty {
+                        continue;
+                    }
                     return Ok(None);
                 };
+                if name == "escape" {
+                    if tty {
+                        return Ok(None);
+                    }
+                    if let Some(parent) = menu.opened_submenus().last().copied() {
+                        render_needed |= menu.close_submenu(parent);
+                    } else {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if menu.position.anchor == super::PopupMenuAnchor::TerminalMenuBar
+                    && matches!(name.as_str(), "left" | "right")
+                    && menu.opened_submenus().is_empty()
+                    && (name == "left"
+                        || !menu.highlighted().is_some_and(|index| menu.entries[index].submenu))
+                    && let Some(frame) = frame.as_ref()
+                    && let Some(column) = crate::editor::tty_layout::adjacent_menu_column(
+                        &frame.borrow(), menu.position.x, name == "right",
+                    )
+                {
+                    return Ok(Some(super::PopupSelection::MenuBarColumn(column)));
+                }
                 match menu.key(&name) {
-                    super::popup::PopupMenuAction::Select(index) => return Ok(Some(index)),
+                    super::popup::PopupMenuAction::Select(index) => {
+                        return Ok(Some(super::PopupSelection::Item(index)));
+                    }
                     super::popup::PopupMenuAction::Redraw => render_needed = true,
                     super::popup::PopupMenuAction::None => {}
                 }
@@ -479,7 +631,7 @@ fn popup_loop<T: KeyIo>(
                 render_needed = true;
             }
             Some(InputEvent::FrameFontMetrics { frame_id, metrics }) => {
-                i.frame_font_metrics.insert(frame_id, metrics);
+                super::update_frame_font_metrics(i, frame_id, metrics);
                 render_needed = true;
             }
             Some(InputEvent::MouseMovement { .. }) => {}
@@ -492,6 +644,13 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
     term: std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) -> io::Result<()> {
+    i.with_local_terminal_quit_poll(false, |i| run_editor_input_loop(term, i))
+}
+
+fn run_editor_input_loop<T: KeyIo + 'static>(
+    term: std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+) -> io::Result<()> {
     // Install the interactive input hook so read-from-minibuffer,
     // M-x, y-or-n-p, read-char, and `interactive' spec codes can read
     // input from inside the evaluator. Startup may already have installed
@@ -501,25 +660,28 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
     }
     // Sync initial frame/window geometry, then watch for front-end resizes.
     let mut frontend_size = term.borrow().size();
-    if let Some(frame) = i.selected_frame.as_ref() {
-        crate::editor::reflow_frame_windows(frame, frontend_size.0, frontend_size.1);
-    }
+    sync_frontend_window_sizes(i, frontend_size);
     let mut frontend_frame_id = i.selected_frame.as_ref().map(|frame| frame.borrow().id);
     let mut keys: Vec<i128> = Vec::new();
     // Set while a universal/digit-argument sequence is being entered:
     // digits, `-', and further C-u keep building `prefix-arg' (Emacs's
     // `universal-argument' continuation behavior).
     let mut arg_mode = false;
+    let mut keyboard_queues = KeyboardQueues::default();
     let mut render_needed = true;
     loop {
+        if let Err(flow) = check_daemon_shutdown(i) {
+            report_flow(i, flow);
+            if i.quit_editor {
+                break;
+            }
+        }
         let current_size = term.borrow().size();
         let current_frame_id = i.selected_frame.as_ref().map(|frame| frame.borrow().id);
         if current_size != frontend_size || current_frame_id != frontend_frame_id {
             frontend_size = current_size;
             frontend_frame_id = current_frame_id;
-            if let Some(frame) = i.selected_frame.as_ref() {
-                crate::editor::reflow_frame_windows(frame, frontend_size.0, frontend_size.1);
-            }
+            sync_frontend_window_sizes(i, frontend_size);
         }
         let event_activity = match crate::lisp::eval::threads::yield_now(i).and_then(|ran_thread| {
             crate::lisp::builtins::evalfn::thread_wait_events(i)
@@ -574,6 +736,8 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
             render_needed = false;
         }
         if let Some((key, event)) = pop_unread_key_event(i) {
+            restore_command_buffer(i);
+            keyboard_queues.activate(i, &mut keys);
             dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode)?;
             render_needed = true;
             i.macro_replaying = false;
@@ -614,9 +778,27 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
                 }
             }
         };
+        if let InputEvent::TerminalPaste { frame_id: Some(frame_id), .. } = &input
+            && !select_input_frame(i, *frame_id)
+        {
+            continue;
+        }
+        // A process filter can leave the current buffer different from
+        // the selected window while the command loop waits for input.
+        restore_command_buffer(i);
+        keyboard_queues.activate(i, &mut keys);
         match input {
             InputEvent::Key(key) => dispatch_key(&term, i, key, &mut keys, &mut arg_mode)?,
             InputEvent::Text(text) => dispatch_text(&term, i, &text, &mut keys, &mut arg_mode)?,
+            InputEvent::TerminalPaste { bytes, .. } => {
+                match terminal_paste_event(i, bytes) {
+                    Ok(event) => {
+                        let key = crate::editor::event_code_for("xterm-paste");
+                        dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode)?;
+                    }
+                    Err(flow) => report_flow(i, flow),
+                }
+            }
             InputEvent::PopupMenuSelection { .. }
             | InputEvent::PopupMenuScroll { .. }
             | InputEvent::PopupMenuHover { .. }
@@ -626,6 +808,9 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
             }
             InputEvent::NativeMenuCommand(command) => {
                 dispatch_native_menu_command(i, &command, &mut keys, &mut arg_mode)
+            }
+            InputEvent::NativeToolBarCommand { command, modifiers } => {
+                dispatch_tool_bar_command(&term, i, &command, modifiers, &mut keys, &mut arg_mode)?;
             }
             InputEvent::CommandArgs { command, args } => {
                 dispatch_frontend_command_with_args(i, &command, &args, &mut keys, &mut arg_mode)
@@ -649,6 +834,11 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
             }
             InputEvent::SystemSleep { sleeping } => {
                 if let Err(flow) = dispatch_system_sleep_event(i, sleeping) {
+                    report_flow(i, flow);
+                }
+            }
+            InputEvent::Xwidget(notice) => {
+                if let Err(flow) = crate::lisp::builtins::xwidget::dispatch(i, notice) {
                     report_flow(i, flow);
                 }
             }
@@ -759,7 +949,7 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
                 outer_window_id,
             } => dispatch_frame_outer_window_id(i, frame_id, outer_window_id),
             InputEvent::FrameFontMetrics { frame_id, metrics } => {
-                i.frame_font_metrics.insert(frame_id, metrics);
+                super::update_frame_font_metrics(i, frame_id, metrics);
             }
         }
         render_needed = true;
@@ -773,6 +963,105 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
     Ok(())
 }
 
+fn restore_command_buffer(i: &mut Interp) {
+    let buffer = i
+        .selected_frame
+        .as_ref()
+        .map(|frame| frame.borrow().selected.borrow().buffer);
+    if let Some(buffer) = buffer.filter(|buffer| *buffer != i.current_buffer) {
+        i.set_current_buffer(buffer);
+    }
+}
+
+/// Resume an attached keyboard's unfinished sequence after another
+/// terminal has run a command. The command loop's universal argument
+/// still applies to the next command, including after a frame switch.
+#[derive(Default)]
+struct KeyboardQueues {
+    active: Option<usize>,
+    waiting: HashMap<Option<usize>, (Vec<i128>, Vec<Value>)>,
+}
+
+impl KeyboardQueues {
+    fn activate(&mut self, i: &mut Interp, keys: &mut Vec<i128>) {
+        use crate::editor::attached_tty;
+        let terminal = attached_tty::selected_id(i);
+        if terminal == self.active {
+            return;
+        }
+        if !keys.is_empty() {
+            self.waiting.insert(self.active, (
+                std::mem::take(keys), std::mem::take(&mut i.command_raw_key_events),
+            ));
+        }
+        self.waiting
+            .retain(|id, _| id.is_none_or(|id| attached_tty::is_live(i, id)));
+        (*keys, i.command_raw_key_events) = self.waiting.remove(&terminal).unwrap_or_default();
+        self.active = terminal;
+    }
+}
+
+fn select_input_frame(i: &mut Interp, frame_id: usize) -> bool {
+    let Some(frame) = i.frames.iter().find(|frame| {
+        let frame = frame.borrow();
+        !frame.dead && frame.id == frame_id
+    }).cloned() else {
+        return false;
+    };
+    let frame = if let Some(target) = crate::editor::frame_selection::focus_redirect(i, &frame)
+        .filter(|target| !target.borrow().dead)
+    {
+        target
+    // AppKit can deliver keystrokes to the querying frame while its prompt
+    // is displayed in another frame's minibuffer.
+    } else if crate::editor::frame_is_nextstep(i, &frame)
+        && let Some(active) = i.active_minibuffer()
+        && crate::editor::frame_minibuffer(i, &frame)
+            .is_some_and(|minibuffer| std::rc::Rc::ptr_eq(&minibuffer, active))
+        && let Some(owner) = crate::editor::frame_of_window(i, active)
+    {
+        owner
+    } else {
+        frame
+    };
+    if !i.selected_frame.as_ref().is_some_and(|selected| std::rc::Rc::ptr_eq(selected, &frame)) {
+        let select_frame = Value::Sym(i.q("select-frame"));
+        if let Err(flow) = i.apply(&select_frame, vec![Value::Frame(frame.clone())]) {
+            report_flow(i, flow);
+            return false;
+        }
+    }
+    let last_event_frame = i.q("last-event-frame");
+    i.store_internal_value(last_event_frame, Value::Frame(frame));
+    true
+}
+
+fn terminal_paste_text(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Flow> {
+    // xterm--pasted-text converts CR to LF before decoding the terminal's
+    // byte stream, without changing last-coding-system-used.
+    let raw = bytes
+        .into_iter()
+        .map(|byte| char::from(if byte == b'\r' { b'\n' } else { byte }))
+        .collect::<String>();
+    let raw = Value::string(raw);
+    if let Value::Str(string) = &raw {
+        i.mark_unibyte(string);
+    }
+    let keyboard_coding = Value::Sym(i.q("keyboard-coding-system"));
+    let coding = i.apply(&keyboard_coding, vec![])?;
+    let decode = Value::Sym(i.q("decode-coding-string"));
+    let last_coding = i.q("last-coding-system-used");
+    let depth = i.specbind_depth();
+    i.specbind(last_coding, Value::Nil)?;
+    let text = i.apply(&decode, vec![raw, coding]);
+    i.unbind_to(depth).and(text)
+}
+
+fn terminal_paste_event(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Flow> {
+    let text = terminal_paste_text(i, bytes)?;
+    Ok(Value::list(vec![Value::Sym(i.q("xterm-paste")), text]))
+}
+
 /// Apply the frame selected by a native window before dispatching its event.
 /// The runtime stays independent of GPUI; front-ends communicate only the
 /// stable frame id through `KeyIo`.
@@ -780,21 +1069,19 @@ pub(super) fn apply_frame_selection<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) {
-    if let Some(frame_id) = term.borrow_mut().take_frame_selection()
-        && let Some(frame) = i
-            .frames
-            .iter()
-            .find(|frame| frame.borrow().id == frame_id)
-            .cloned()
-        && !i
-            .selected_frame
-            .as_ref()
-            .is_some_and(|selected| std::rc::Rc::ptr_eq(selected, &frame))
-    {
-        let select_frame = Value::Sym(i.q("select-frame"));
-        if let Err(flow) = i.apply(&select_frame, vec![Value::Frame(frame)]) {
-            report_flow(i, flow);
+    let focus = term.borrow_mut().take_frame_focus_update();
+    if let Some((frame_id, focused)) = focus {
+        if focused && i.frames.iter().any(|frame| {
+            let frame = frame.borrow();
+            frame.id == frame_id && !frame.dead
+        }) {
+            i.native_focused_frame_id = Some(frame_id);
+        } else if i.native_focused_frame_id == Some(frame_id) {
+            i.native_focused_frame_id = None;
         }
+    }
+    if let Some(frame_id) = term.borrow_mut().take_frame_selection() {
+        select_input_frame(i, frame_id);
     }
 
     if let Some((frame_id, frame_visibility)) = term.borrow_mut().take_frame_visibility_update()
@@ -818,7 +1105,7 @@ pub(super) fn apply_frame_selection<T: KeyIo>(
         apply_native_fullscreen_update(i, frame_id, fullscreen);
     }
 
-    if let Some((frame_id, focused)) = term.borrow_mut().take_frame_focus_update()
+    if let Some((frame_id, focused)) = focus
         && let Some(frame) = i
             .frames
             .iter()
@@ -915,10 +1202,10 @@ mod native_fullscreen_parameter_tests {
 
 #[cfg(test)]
 mod native_visibility_update_tests {
-    use super::apply_frame_selection;
+    use super::{apply_frame_selection, select_input_frame};
     use crate::{
         frontend::{FrameVisibility, KeyIo},
-        lisp::Interp,
+        lisp::{Interp, Value},
     };
     use std::{cell::RefCell, io, rc::Rc, time::Duration};
 
@@ -1042,6 +1329,38 @@ mod native_visibility_update_tests {
     }
 
     #[test]
+    fn native_frame_input_follows_focus_redirection() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let source = interp.selected_frame.clone().unwrap();
+                let source_id = source.borrow().id;
+                let target = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                interp.frames.push(target.clone());
+                let redirect = Value::Sym(interp.q("redirect-frame-focus"));
+                interp.apply(&redirect, vec![Value::Frame(source.clone()), Value::Frame(target.clone())])
+                    .unwrap();
+
+                assert!(select_input_frame(&mut interp, source_id));
+                assert!(Rc::ptr_eq(interp.selected_frame.as_ref().unwrap(), &target));
+                let last_event_frame = interp.q("last-event-frame");
+                assert!(matches!(interp.symbol_value(last_event_frame), Value::Frame(frame)
+                    if Rc::ptr_eq(&frame, &target)));
+
+                let delete = Value::Sym(interp.q("delete-frame"));
+                interp.apply(&delete, vec![Value::Frame(target), Value::t()]).unwrap();
+                assert!(select_input_frame(&mut interp, source_id));
+                assert!(Rc::ptr_eq(interp.selected_frame.as_ref().unwrap(), &source));
+                assert!(matches!(interp.symbol_value(last_event_frame), Value::Frame(frame)
+                    if Rc::ptr_eq(&frame, &source)));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn native_frame_deletion_keeps_delete_frame_identity_after_unintern() {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
@@ -1092,7 +1411,7 @@ pub fn dispatch_key_core(
     dispatch_key_core_inner(i, key, keys, arg_mode, isearch, None, None)
 }
 
-fn key_event_lisp_value(i: &mut Interp, code: i128) -> Value {
+pub(crate) fn key_event_lisp_value(i: &mut Interp, code: i128) -> Value {
     crate::editor::key_name_for(code)
         .map(|name| {
             let event = Value::Sym(i.intern(&name));
@@ -1159,6 +1478,10 @@ fn dispatch_key_core_inner(
                 let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
                 match i.command_execute(&Value::Sym(id)) {
                     Ok(_) => post_command_undo_boundary(i),
+                    Err(flow) if flow.is_quit() => {
+                        *arg_mode = false;
+                        command_quit(i, flow);
+                    }
                     Err(flow) if i.macro_replaying || i.macro_strict => {
                         i.macro_replay.clear();
                         i.macro_pending_flow = Some(flow);
@@ -1184,28 +1507,44 @@ fn dispatch_key_core_inner(
             i.store_internal_value(shift_translated, Value::t());
         }
         keys.push(key);
-        let raw_events = keys
-            .iter()
-            .copied()
-            .map(|code| key_event_lisp_value(i, code))
-            .collect::<Vec<_>>();
-        i.command_raw_key_events = raw_events;
-        if let Some(last) = i.command_raw_key_events.last_mut()
-            && command_event.is_some()
-        {
-            *last = input_event.clone();
+        if i.command_raw_key_events.is_empty() && keys.len() > 1 {
+            i.command_raw_key_events = keys[..keys.len() - 1]
+                .iter()
+                .copied()
+                .map(|code| key_event_lisp_value(i, code))
+                .collect();
         }
+        i.command_raw_key_events.push(input_event.clone());
         let seq = Value::vector(keys.iter().map(|k| Value::Int(*k)).collect());
         // Look up the key sequence and retain the translated sequence
         // separately from the raw events used to produce it.
-        let (binding, logical_keys) = match command_event {
+        let lookup = match command_event {
             Some(event) if mouse_event_position(event).is_some() => {
-                (lookup_command_at_event(i, &seq, event), keys.clone())
+                Ok((lookup_command_at_event(i, &seq, event), keys.clone()))
             }
             _ => lookup_command_with_sequence(i, &seq),
         };
-        let logical_events = logical_keys
-            .into_iter()
+        let (binding, logical_keys) = match lookup {
+            Ok(result) => result,
+            Err(flow) => {
+                if let Some(slot) = command_flow.as_mut() {
+                    **slot = Some(flow);
+                } else if flow.is_quit() {
+                    command_quit(i, flow);
+                } else {
+                    report_flow(i, flow);
+                }
+                keys.clear();
+                i.command_key_events.clear();
+                i.command_raw_key_events.clear();
+                i.command_key_start = 0;
+                return Ok(());
+            }
+        };
+        *keys = logical_keys;
+        let logical_events = keys
+            .iter()
+            .copied()
             .map(|code| key_event_lisp_value(i, code))
             .collect();
         i.command_key_events = logical_events;
@@ -1215,6 +1554,10 @@ fn dispatch_key_core_inner(
             *last = input_event.clone();
         }
         i.command_key_start = 0;
+        if keys.is_empty() {
+            i.command_raw_key_events.clear();
+            return Ok(());
+        }
         match binding {
             LookupResult::Command(raw_cmd) => {
                 // GNU command_loop_1: a symbol binding is checked
@@ -1231,7 +1574,8 @@ fn dispatch_key_core_inner(
                 crate::editor::record_recent_command(i, cmd.clone());
                 keys.clear();
                 let lce = i.q("last-command-event");
-                i.store_internal_value(lce, input_event.clone());
+                let command_input = i.command_key_events.last().cloned().unwrap_or(input_event);
+                i.store_internal_value(lce, command_input);
                 let this_cmd = i.q("this-command");
                 let prev = i.symbol_value(this_cmd);
                 let lc = i.q("last-command");
@@ -1304,6 +1648,7 @@ fn dispatch_key_core_inner(
                 } else {
                     i.command_execute(&cmd)
                 };
+                let command_succeeded = result.is_ok();
                 match result {
                     Ok(_) => {
                         boundary = !skip_command;
@@ -1396,7 +1741,7 @@ fn dispatch_key_core_inner(
                 // Continue arg entry after C-u / M-digit / M--.
                 if let Value::Sym(id) = &cmd {
                     let n = i.symbol_name(*id);
-                    *arg_mode = matches!(
+                    *arg_mode = command_succeeded && matches!(
                         n.as_str(),
                         "universal-argument" | "digit-argument" | "negative-argument"
                     );
@@ -1530,6 +1875,8 @@ pub fn replay_macro_events(i: &mut Interp, stop: usize) {
 }
 
 fn command_quit(i: &mut Interp, flow: crate::lisp::error::Flow) {
+    let prefix = i.q("prefix-arg");
+    i.store_internal_value(prefix, Value::Nil);
     if i.minibuf_catching_exit {
         i.minibuf_pending_flow = Some(flow);
     } else if i.macro_replaying || i.macro_strict {
@@ -1621,6 +1968,60 @@ fn dispatch_native_menu_command(
         }
         dispatch_frontend_command_value(i, binding.command, &[], keys, arg_mode, &events);
     }
+}
+
+fn tool_bar_event(
+    i: &mut Interp,
+    token: &super::NativeMenuCommandId,
+    modifiers: i128,
+) -> Option<(Value, Value)> {
+    let binding = i.native_menu_commands.resolve(token)?;
+    let [area, key, frame @ Value::Frame(_)] = binding.keys.as_slice() else {
+        return None;
+    };
+    let key = if modifiers != 0 && i.sym_id(key).is_some() {
+        crate::lisp::builtins::misc::apply_event_modifiers(i, modifiers, key.clone()).ok()?
+    } else {
+        key.clone()
+    };
+    let position = Value::list(vec![frame.clone(), Value::list(vec![area.clone()])]);
+    Some((area.clone(), Value::list(vec![key, position])))
+}
+
+pub(crate) fn queue_tool_bar_event(
+    i: &mut Interp,
+    token: &super::NativeMenuCommandId,
+    modifiers: i128,
+    timed: bool,
+) -> Option<Value> {
+    let (prefix, event) = tool_bar_event(i, token, modifiers)?;
+    let unread = i.q("unread-command-events");
+    let queued = if timed { Value::cons(Value::t(), event) } else { event };
+    i.store_internal_value(unread, Value::cons(queued, i.symbol_value(unread)));
+    Some(prefix)
+}
+
+fn dispatch_tool_bar_command<T: KeyIo>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+    command: &super::NativeMenuCommandId,
+    modifiers: i128,
+    keys: &mut Vec<i128>,
+    arg_mode: &mut bool,
+) -> io::Result<()> {
+    if modifiers == 0 {
+        dispatch_native_menu_command(i, command, keys, arg_mode);
+    } else if let Some((prefix, event)) = tool_bar_event(i, command, modifiers)
+        && let Some(key) = event_key_code(i, &event)
+    {
+        // The command loop sees the prefix first, then rereads the click
+        // with its area marked as consumed.
+        crate::editor::record_recent_input_event(i, prefix);
+        crate::editor::record_recent_input_event(i, event.clone());
+        keys.push(crate::editor::event_code_for("tool-bar"));
+        dispatch_unread_event(term, i, key, &event, keys, arg_mode)?;
+    }
+    Ok(())
 }
 
 fn dispatch_ns_open_files(
@@ -2196,6 +2597,15 @@ fn dispatch_mouse<T: KeyIo>(
         Some(super::MouseArea::RightFringe) => {
             keys.push(crate::editor::event_code_for("right-fringe"));
         }
+        Some(super::MouseArea::RightDivider) => {
+            keys.push(crate::editor::event_code_for("right-divider"));
+        }
+        Some(super::MouseArea::BottomDivider) => {
+            keys.push(crate::editor::event_code_for("bottom-divider"));
+        }
+        Some(super::MouseArea::VerticalLine) => {
+            keys.push(crate::editor::event_code_for("vertical-line"));
+        }
         Some(super::MouseArea::VerticalScrollBar) => {
             keys.push(crate::editor::event_code_for("vertical-scroll-bar"));
         }
@@ -2316,6 +2726,15 @@ fn dispatch_touch_end<T: KeyIo>(
             Some(super::MouseArea::RightFringe) => {
                 keys.push(crate::editor::event_code_for("right-fringe"));
             }
+            Some(super::MouseArea::RightDivider) => {
+                keys.push(crate::editor::event_code_for("right-divider"));
+            }
+            Some(super::MouseArea::BottomDivider) => {
+                keys.push(crate::editor::event_code_for("bottom-divider"));
+            }
+            Some(super::MouseArea::VerticalLine) => {
+                keys.push(crate::editor::event_code_for("vertical-line"));
+            }
             Some(
                 super::MouseArea::VerticalScrollBar
                 | super::MouseArea::HorizontalScrollBar
@@ -2379,6 +2798,15 @@ fn dispatch_mouse_wheel<T: KeyIo>(
             Some(super::MouseArea::RightFringe) => {
                 keys.push(crate::editor::event_code_for("right-fringe"));
             }
+            Some(super::MouseArea::RightDivider) => {
+                keys.push(crate::editor::event_code_for("right-divider"));
+            }
+            Some(super::MouseArea::BottomDivider) => {
+                keys.push(crate::editor::event_code_for("bottom-divider"));
+            }
+            Some(super::MouseArea::VerticalLine) => {
+                keys.push(crate::editor::event_code_for("vertical-line"));
+            }
             Some(super::MouseArea::VerticalScrollBar) => {
                 keys.push(crate::editor::event_code_for("vertical-scroll-bar"));
             }
@@ -2423,14 +2851,34 @@ fn dispatch_mouse_down(
         }
     }
     let key = crate::editor::event_code_for(&name);
-    let sequence = Value::vector(vec![Value::Int(key)]);
-    if !matches!(
-        lookup_command_at_event(i, &sequence, &event),
-        LookupResult::None
-    ) {
+    let area = mouse.end.area.map(|area| mouse_area_key(i, area));
+    let sequence = Value::vector(area.into_iter().chain([key]).map(Value::Int).collect());
+    let binding = lookup_command_at_event(i, &sequence, &event);
+    if !matches!(binding, LookupResult::None) {
+        keys.extend(area);
         dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event))?;
     }
     Ok(())
+}
+
+fn mouse_area_key(i: &Interp, area: MouseArea) -> i128 {
+    let name = match area {
+        MouseArea::ModeLine => "mode-line",
+        MouseArea::HeaderLine => "header-line",
+        MouseArea::TabBar => "tab-bar",
+        MouseArea::TabLine => "tab-line",
+        MouseArea::LeftMargin => "left-margin",
+        MouseArea::RightMargin => "right-margin",
+        MouseArea::LeftFringe => "left-fringe",
+        MouseArea::RightFringe => "right-fringe",
+        MouseArea::RightDivider => "right-divider",
+        MouseArea::BottomDivider => "bottom-divider",
+        MouseArea::VerticalLine => "vertical-line",
+        MouseArea::VerticalScrollBar => "vertical-scroll-bar",
+        MouseArea::HorizontalScrollBar => "horizontal-scroll-bar",
+        MouseArea::ImageMap(area) => return crate::editor::event_code_for(&i.symbol_name(area)),
+    };
+    crate::editor::event_code_for(name)
 }
 
 fn dispatch_scroll_bar(
@@ -3025,7 +3473,8 @@ mod color_drop_tests {
 }
 
 fn mouse_input_dragged(mouse: MouseInput) -> bool {
-    mouse.start.buffer_id != mouse.end.buffer_id
+    mouse.dragged
+        || mouse.start.buffer_id != mouse.end.buffer_id
         || mouse.start.buffer_position != mouse.end.buffer_position
         || mouse.start.x != mouse.end.x
         || mouse.start.y != mouse.end.y
@@ -3193,23 +3642,7 @@ fn mouse_position_value(i: &mut Interp, position: MousePosition) -> Option<Value
         .and_then(|object| mouse_object_value(i, position.buffer_id, object));
     if let Some(area) = position.area {
         let buffer_id = window.borrow().buffer;
-        let area_symbol = match area {
-            super::MouseArea::ModeLine => Value::Sym(i.q("mode-line")),
-            super::MouseArea::HeaderLine => Value::Sym(i.q("header-line")),
-            super::MouseArea::TabBar => Value::Sym(i.q("tab-bar")),
-            super::MouseArea::TabLine => Value::Sym(i.q("tab-line")),
-            super::MouseArea::LeftMargin => Value::Sym(i.q("left-margin")),
-            super::MouseArea::RightMargin => Value::Sym(i.q("right-margin")),
-            super::MouseArea::LeftFringe => Value::Sym(i.q("left-fringe")),
-            super::MouseArea::RightFringe => Value::Sym(i.q("right-fringe")),
-            super::MouseArea::VerticalScrollBar => {
-                Value::Sym(i.q("vertical-scroll-bar"))
-            }
-            super::MouseArea::HorizontalScrollBar => {
-                Value::Sym(i.q("horizontal-scroll-bar"))
-            }
-            super::MouseArea::ImageMap(id) => Value::Sym(id),
-        };
+        let area_symbol = area.symbol(i);
         let mode_line_string = (position.mode_line_buffer_name
             && area == super::MouseArea::ModeLine)
             .then(|| i.q_soft("mode-line-buffer-identification"))
@@ -3721,9 +4154,9 @@ enum LookupResult {
     None,
 }
 
-enum KeyTranslation {
+pub(crate) enum KeyTranslation {
     Sequence(Vec<i128>),
-    Prefix,
+    Prefix(Vec<i128>),
     Command(Value),
 }
 
@@ -3738,6 +4171,7 @@ fn translation_map_binding(
     map_name: &str,
     keys: &[i128],
     allow_commands: bool,
+    prompt: &Value,
 ) -> Result<Option<KeyTranslation>, crate::lisp::Flow> {
     let Some(symbol) = i.q_soft(map_name).filter(|symbol| i.bound_p(*symbol)) else {
         return Ok(None);
@@ -3759,7 +4193,8 @@ fn translation_map_binding(
             };
             if crate::editor::is_keymap(i, &binding) {
                 if end == keys.len() {
-                    return Ok(Some(KeyTranslation::Prefix));
+                    translated.extend_from_slice(&keys[cursor..]);
+                    return Ok(Some(KeyTranslation::Prefix(translated)));
                 }
                 continue;
             }
@@ -3769,6 +4204,26 @@ fn translation_map_binding(
                     .is_ok_and(|command| command.truthy())
                 {
                     return Ok(Some(KeyTranslation::Command(binding)));
+                }
+            }
+            if crate::lisp::builtins::data::functionp_checked(i, &binding)? {
+                let events = keys[cursor..end].iter().copied()
+                    .map(|code| key_event_lisp_value(i, code)).collect();
+                let symbol = i.q("current-key-remap-sequence");
+                let depth = i.specbind_depth();
+                i.specbind(symbol, Value::vector(events))?;
+                let translated = i.apply(&binding, vec![prompt.clone()]);
+                let result = i.unbind_to(depth).and(translated)?;
+                match result {
+                    Value::Nil => continue,
+                    Value::Vec(_) | Value::Str(_) => {
+                        replacement = Some((crate::editor::key_seq(i, &result)?, end));
+                        break;
+                    }
+                    _ => return Err(i.signal_data(
+                        crate::lisp::sym::ERROR,
+                        vec![Value::string("Function returns invalid key sequence"), binding],
+                    )),
                 }
             }
             if matches!(
@@ -3791,15 +4246,19 @@ fn translation_map_binding(
     Ok(changed.then_some(KeyTranslation::Sequence(translated)))
 }
 
-fn translate_command_sequence(i: &mut Interp, keys: &[i128]) -> KeyTranslation {
+pub(crate) fn translate_command_sequence(
+    i: &mut Interp,
+    keys: &[i128],
+    prompt: &Value,
+) -> Result<KeyTranslation, Flow> {
     let mut translated = keys.to_vec();
-    match translation_map_binding(i, "input-decode-map", &translated, false) {
-        Ok(Some(KeyTranslation::Prefix)) => return KeyTranslation::Prefix,
-        Ok(Some(KeyTranslation::Sequence(sequence))) => {
+    match translation_map_binding(i, "input-decode-map", &translated, false, prompt)? {
+        Some(prefix @ KeyTranslation::Prefix(_)) => return Ok(prefix),
+        Some(KeyTranslation::Sequence(sequence)) => {
             translated = sequence;
         }
-        Ok(Some(KeyTranslation::Command(command))) => return KeyTranslation::Command(command),
-        Ok(None) | Err(_) => {}
+        Some(command @ KeyTranslation::Command(_)) => return Ok(command),
+        None => {}
     }
 
     let active = lookup_command_raw(
@@ -3813,31 +4272,25 @@ fn translate_command_sequence(i: &mut Interp, keys: &[i128]) -> KeyTranslation {
         LookupResult::Command(_) => false,
     };
     if function_translation_allowed {
-        match translation_map_binding(i, "local-function-key-map", &translated, true) {
-            Ok(Some(KeyTranslation::Prefix)) => return KeyTranslation::Prefix,
-            Ok(Some(KeyTranslation::Sequence(sequence))) => translated = sequence,
-            Ok(Some(KeyTranslation::Command(command))) => {
-                return KeyTranslation::Command(command);
-            }
-            Ok(None) | Err(_) => {}
+        match translation_map_binding(i, "local-function-key-map", &translated, true, prompt)? {
+            Some(prefix @ KeyTranslation::Prefix(_)) => return Ok(prefix),
+            Some(KeyTranslation::Sequence(sequence)) => translated = sequence,
+            Some(command @ KeyTranslation::Command(_)) => return Ok(command),
+            None => {}
         }
     }
 
-    match translation_map_binding(i, "key-translation-map", &translated, false) {
-        Ok(Some(KeyTranslation::Prefix)) => KeyTranslation::Prefix,
-        Ok(Some(KeyTranslation::Sequence(sequence))) => KeyTranslation::Sequence(sequence),
-        Ok(Some(KeyTranslation::Command(command))) => KeyTranslation::Command(command),
-        Ok(None) | Err(_) => KeyTranslation::Sequence(translated),
-    }
+    Ok(translation_map_binding(i, "key-translation-map", &translated, false, prompt)?
+        .unwrap_or(KeyTranslation::Sequence(translated)))
 }
 
-fn lookup_command_with_sequence(i: &mut Interp, seq: &Value) -> (LookupResult, Vec<i128>) {
+fn lookup_command_with_sequence(i: &mut Interp, seq: &Value) -> Result<(LookupResult, Vec<i128>), Flow> {
     let keys = match seq {
         Value::Vec(_) | Value::Str(_) => crate::editor::key_seq(i, seq).unwrap_or_default(),
-        _ => return (LookupResult::None, Vec::new()),
+        _ => return Ok((LookupResult::None, Vec::new())),
     };
-    match translate_command_sequence(i, &keys) {
-        KeyTranslation::Prefix => (LookupResult::Prefix, keys),
+    Ok(match translate_command_sequence(i, &keys, &Value::Nil)? {
+        KeyTranslation::Prefix(sequence) => (LookupResult::Prefix, sequence),
         KeyTranslation::Command(command) => (LookupResult::Command(command), keys),
         KeyTranslation::Sequence(translated) => (
             lookup_command_raw(
@@ -3846,11 +4299,17 @@ fn lookup_command_with_sequence(i: &mut Interp, seq: &Value) -> (LookupResult, V
             ),
             translated,
         ),
-    }
+    })
 }
 
 fn lookup_command(i: &mut Interp, seq: &Value) -> LookupResult {
-    lookup_command_with_sequence(i, seq).0
+    match lookup_command_with_sequence(i, seq) {
+        Ok((binding, _)) => binding,
+        Err(flow) => {
+            report_flow(i, flow);
+            LookupResult::None
+        }
+    }
 }
 
 fn lookup_command_raw(i: &mut Interp, seq: &Value) -> LookupResult {
@@ -4078,6 +4537,18 @@ fn minibuf_loop<T: KeyIo>(
                     return Err(i.error(format!("minibuffer input: {e}")));
                 }
             }
+            InputEvent::TerminalPaste { frame_id, bytes } => {
+                if frame_id.is_some_and(|frame_id| !select_input_frame(i, frame_id)) {
+                    continue;
+                }
+                let event = terminal_paste_event(i, bytes)?;
+                if single {
+                    return Ok(MinibufInput::Event(event));
+                }
+                let key = crate::editor::event_code_for("xterm-paste");
+                dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode)
+                    .map_err(|error| i.error(format!("minibuffer input: {error}")))?;
+            }
             InputEvent::PopupMenuSelection { .. }
             | InputEvent::PopupMenuScroll { .. }
             | InputEvent::PopupMenuHover { .. }
@@ -4087,6 +4558,16 @@ fn minibuf_loop<T: KeyIo>(
             }
             InputEvent::NativeMenuCommand(command) => {
                 dispatch_native_menu_command(i, &command, &mut keys, &mut arg_mode)
+            }
+            InputEvent::NativeToolBarCommand { command, modifiers } => {
+                if single {
+                    if let Some(prefix) = queue_tool_bar_event(i, &command, modifiers, false) {
+                        return Ok(MinibufInput::Event(prefix));
+                    }
+                } else {
+                    dispatch_tool_bar_command(term, i, &command, modifiers, &mut keys, &mut arg_mode)
+                        .map_err(|error| i.error(format!("minibuffer input: {error}")))?;
+                }
             }
             InputEvent::CommandArgs { command, args } => {
                 dispatch_frontend_command_with_args(i, &command, &args, &mut keys, &mut arg_mode)
@@ -4110,6 +4591,9 @@ fn minibuf_loop<T: KeyIo>(
             }
             InputEvent::SystemSleep { sleeping } => {
                 dispatch_system_sleep_event(i, sleeping)?;
+            }
+            InputEvent::Xwidget(notice) => {
+                crate::lisp::builtins::xwidget::dispatch(i, notice)?;
             }
             InputEvent::ColorDrop {
                 position,
@@ -4225,7 +4709,7 @@ fn minibuf_loop<T: KeyIo>(
                 outer_window_id,
             } => dispatch_frame_outer_window_id(i, frame_id, outer_window_id),
             InputEvent::FrameFontMetrics { frame_id, metrics } => {
-                i.frame_font_metrics.insert(frame_id, metrics);
+                super::update_frame_font_metrics(i, frame_id, metrics);
             }
         }
         render_needed = true;
@@ -4624,6 +5108,7 @@ mod image_map_mouse_tests {
             timestamp: 0,
         };
         let mouse = MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             click_count: 1,
             modifiers: 0,
@@ -4688,6 +5173,7 @@ mod image_map_mouse_tests {
                 timestamp: 0,
             };
             let mouse = MouseInput {
+                dragged: false,
                 button: MouseButton::Left,
                 click_count: 1,
                 modifiers: 0,

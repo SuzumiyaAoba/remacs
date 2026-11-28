@@ -15,6 +15,8 @@ pub(super) struct SpecBind {
     pub(super) sym: SymId,
     /// `Some(buf)` = binding is buffer-local in `buf`; `None` = global cell.
     pub(super) buf: Option<usize>,
+    /// Terminal-local destination, retained when Lisp selects another frame.
+    keymap: Option<crate::editor::attached_tty::KeymapBinding>,
     /// Origin of a buffer-local-capable variable's default binding.
     /// Only assignments made in this buffer suppress automatic locality.
     default_buf: Option<usize>,
@@ -71,6 +73,19 @@ impl Interp {
             }
             return Err(self.signal_data(sym::SETTING_CONSTANT, vec![self.sym(id)]));
         }
+        if let Some(binding) = crate::editor::attached_tty::keymap_binding(self, id) {
+            let old = binding.value(self).cloned();
+            self.specbind.push(SpecBind {
+                sym: id,
+                buf: None,
+                keymap: Some(binding),
+                default_buf: None,
+                old,
+            });
+            self.fire_var_watchers(id, &val, "let", None)?;
+            binding.set(self, val);
+            return Ok(());
+        }
         let sym = self.obarray.symbol(id);
         let can_local = sym.make_local_if_set || sym.always_local;
         let always_local = sym.always_local;
@@ -105,6 +120,7 @@ impl Interp {
             self.specbind.push(SpecBind {
                 sym: id,
                 buf: None,
+                keymap: None,
                 default_buf: Some(binding_buffer),
                 old: Some(old),
             });
@@ -125,6 +141,7 @@ impl Interp {
             self.specbind.push(SpecBind {
                 sym: id,
                 buf: None,
+                keymap: None,
                 default_buf: None,
                 old: Some(saved_global_value.clone()),
             });
@@ -135,6 +152,7 @@ impl Interp {
             self.specbind.push(SpecBind {
                 sym: id,
                 buf: Some(binding_buffer),
+                keymap: None,
                 default_buf: None,
                 old: local_old,
             });
@@ -183,6 +201,7 @@ impl Interp {
                 self.specbind.push(SpecBind {
                     sym: id,
                     buf: None,
+                    keymap: None,
                     default_buf: None,
                     old: Some(saved_global_value),
                 });
@@ -265,6 +284,14 @@ impl Interp {
                 continue;
             }
             let restored = sb.old.clone().unwrap_or(Value::Nil);
+            if let Some(binding) = sb.keymap {
+                if binding.value(self).is_some() {
+                    self.fire_var_watchers(sb.sym, &restored, "set", None)?;
+                    self.fire_var_watchers(sb.sym, &restored, "unlet", None)?;
+                    binding.set(self, restored);
+                }
+                continue;
+            }
             // GNU notifies before storing the restored value. A global
             // forwarded variable goes through set_default_internal and
             // set_internal, producing set followed by unlet notifications.
@@ -340,7 +367,7 @@ impl Interp {
                 return sb.old.clone();
             }
         }
-        match &self.obarray.symbol(id).value {
+        match self.default_symbol_value(self.var_alias_target(id)) {
             Value::Sym(s) if *s == sym::UNBOUND => None,
             v => Some(v.clone()),
         }
@@ -360,14 +387,16 @@ impl Interp {
     /// GNU `set_specpdl_old_value' on the outermost global specbind
     /// for `id` — installing a value that surfaces as the default when
     /// the shadowing `let' unwinds.
-    pub fn set_specbind_outermost_old(&mut self, id: SymId, val: Value) {
+    pub fn set_specbind_outermost_old(&mut self, id: SymId, val: Value) -> bool {
         if let Some(sb) = self
             .specbind
             .iter_mut()
             .find(|sb| sb.sym == id && sb.buf.is_none())
         {
             sb.old = Some(val);
+            return true;
         }
+        false
     }
 
     /// `buffer-local-toplevel-value': the toplevel buffer-local binding in

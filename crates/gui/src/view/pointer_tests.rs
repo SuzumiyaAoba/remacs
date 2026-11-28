@@ -26,9 +26,7 @@ fn hourglass_pointer_reaches_the_platform_and_respects_pointer_visibility() {
         .unwrap();
     app.run_until_parked();
     let line_height = handle
-        .update(&mut app, |view, _, _| {
-            view.geometry.as_ref().unwrap().char_height as f32
-        })
+        .update(&mut app, |view, _, _| f32::from(view.line_height))
         .unwrap();
     let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
     visual.simulate_mouse_move(point(px(5.0), px(5.0)), None, Modifiers::none());
@@ -97,36 +95,23 @@ fn auxiliary_pointer_regions_set_native_cursor_without_swallowing_mouse_motion()
         .unwrap();
     app.run_until_parked();
     let (cell_width, line_height) = handle
-        .update(&mut app, |view, _, _| {
-            let geometry = view.geometry.as_ref().unwrap();
-            (geometry.char_width as f32, geometry.char_height as f32)
-        })
+        .update(&mut app, |view, _, _| (f32::from(view.cell_width), f32::from(view.line_height)))
         .unwrap();
     let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
-    visual.simulate_mouse_move(
-        point(px(3.0 + cell_width * 2.0), px(8.0)),
-        None,
-        Modifiers::none(),
-    );
-    assert_eq!(app.active_cursor_style(), gpui::CursorStyle::PointingHand);
-    visual.simulate_mouse_move(
-        point(px(3.0 + cell_width * 8.0), px(8.0)),
-        None,
-        Modifiers::none(),
-    );
-    assert_eq!(app.active_cursor_style(), gpui::CursorStyle::Arrow);
-    visual.simulate_mouse_move(
-        point(px(3.0 + cell_width * 2.0), px(3.0 + line_height + 5.0)),
-        None,
-        Modifiers::none(),
-    );
-    assert_eq!(app.active_cursor_style(), gpui::CursorStyle::IBeam);
-    assert!(
-        rx.try_iter()
-            .filter(|event| matches!(event, GuiEvent::MouseMove { .. }))
-            .count()
-            >= 3
-    );
+    for (column, y, cursor) in [
+        (2.0, 8.0, gpui::CursorStyle::PointingHand),
+        (8.0, 8.0, gpui::CursorStyle::Arrow),
+        (2.0, 3.0 + line_height + 5.0, gpui::CursorStyle::IBeam),
+    ] {
+        visual.simulate_mouse_move(
+            point(px(3.0 + cell_width * column), px(y)),
+            None,
+            Modifiers::none(),
+        );
+        assert_eq!(app.active_cursor_style(), cursor);
+        assert!(rx.try_iter().filter_map(GuiEvent::resolve_mouse_move)
+            .any(|event| matches!(event, GuiEvent::MouseMove { .. })));
+    }
 
     handle
         .update(&mut app, |view, _, cx| {
@@ -166,9 +151,7 @@ fn dragging_tracking_retains_shape_across_hover_redraw_and_visibility_changes() 
         .unwrap();
     app.run_until_parked();
     let width = handle
-        .update(&mut app, |view, _, _| {
-            view.geometry.as_ref().unwrap().char_width as f32
-        })
+        .update(&mut app, |view, _, _| f32::from(view.cell_width))
         .unwrap();
     let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
     visual.simulate_mouse_move(point(px(width * 2.0), px(5.0)), None, Modifiers::none());

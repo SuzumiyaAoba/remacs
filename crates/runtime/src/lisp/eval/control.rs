@@ -265,6 +265,10 @@ impl Interp {
 
     pub(crate) fn store_internal_value(&mut self, symbol: SymId, value: Value) {
         let symbol = self.var_alias_target(symbol);
+        if let Some(binding) = crate::editor::attached_tty::keymap_binding(self, symbol) {
+            binding.set(self, value);
+            return;
+        }
         if let Some(buffer) = self.buffers.get(self.current_buffer) {
             if let Ok(mut buffer) = buffer.try_borrow_mut() {
                 if let Some(slot) = buffer.locals.get_mut(&symbol) {
@@ -342,6 +346,18 @@ impl Interp {
         }
     }
 
+    /// Leave physical quit events for the frontend while it is reading keys.
+    pub(crate) fn with_local_terminal_quit_poll<T>(
+        &mut self,
+        enabled: bool,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = std::mem::replace(&mut self.poll_local_terminal_quit, enabled);
+        let result = run(self);
+        self.poll_local_terminal_quit = previous;
+        result
+    }
+
     /// GNU maybe_quit/process_quit_flag. Clear the flag without watchers
     /// before invoking a quit observer, throwing to input's tag, or exiting.
     pub(crate) fn maybe_quit(&mut self) -> Result<(), Flow> {
@@ -356,7 +372,15 @@ impl Interp {
         let Some(symbol) = self.q_soft("quit-flag") else {
             return Ok(());
         };
-        let flag = self.symbol_value(symbol);
+        let mut flag = self.symbol_value(symbol);
+        if flag.is_nil()
+            && ((self.poll_local_terminal_quit
+                && self.local_terminal.as_ref().is_some_and(|tty| (tty.take_quit)()))
+                || crate::editor::attached_tty::take_quit(self))
+        {
+            flag = Value::t();
+            self.store_internal_value(symbol, flag.clone());
+        }
         if flag.is_nil() {
             return Ok(());
         }

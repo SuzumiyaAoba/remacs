@@ -35,6 +35,7 @@ pub(crate) mod sqlite;
 pub(crate) mod strfn;
 pub(crate) mod timefmt;
 pub(crate) mod treesit;
+pub(crate) mod xwidget;
 pub(crate) mod xml;
 
 use super::Interp;
@@ -105,6 +106,7 @@ pub(crate) fn collect() -> Vec<&'static Subr> {
     v.extend(dbus::SUBRS);
     v.extend(nsgui::SUBRS);
     v.extend(comp::SUBRS);
+    v.extend(xwidget::SUBRS);
     v.extend(crate::lisp::process::SUBRS);
     v
 }
@@ -127,7 +129,7 @@ pub(crate) fn dump_subrs() -> Vec<&'static Subr> {
 pub(crate) fn call_native_builtin(
     interp: &mut Interp,
     name: &str,
-    args: Vec<Value>,
+    args: impl Into<crate::lisp::Argv>,
 ) -> Result<Value, Flow> {
     if interp.native_trampolines.contains(name) {
         let function = Value::Sym(interp.q(name));
@@ -139,8 +141,21 @@ pub(crate) fn call_native_builtin(
 pub(crate) fn call_canonical_builtin(
     interp: &mut Interp,
     name: &str,
-    args: Vec<Value>,
+    args: impl Into<crate::lisp::Argv>,
 ) -> Result<Value, Flow> {
+    let Some(subr) = canonical_subr(name) else {
+        return Err(interp.error(format!("Unknown native primitive: {name}")));
+    };
+    let args = args.into();
+    interp.check_arity_subr(subr, &args, None)?;
+    let mut scope = interp.symbol_position_scope();
+    let result = (subr.func)(interp, args);
+    let result = interp.offer_flow(result);
+    scope.finish(interp.positioned_symbols_enabled());
+    result
+}
+
+pub(crate) fn canonical_subr(name: &str) -> Option<&'static Subr> {
     static SUBRS: std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, &'static Subr>> =
         std::sync::OnceLock::new();
     let subrs = SUBRS.get_or_init(|| {
@@ -149,14 +164,7 @@ pub(crate) fn call_canonical_builtin(
             .map(|subr| (subr.name, subr))
             .collect()
     });
-    let Some(subr) = subrs.get(name) else {
-        return Err(interp.error(format!("Unknown native primitive: {name}")));
-    };
-    let mut scope = interp.symbol_position_scope();
-    let result = (subr.func)(interp, args.into());
-    let result = interp.offer_flow(result);
-    scope.finish(interp.positioned_symbols_enabled());
-    result
+    subrs.get(name).copied()
 }
 
 /// Intern every subr name and bind its function cell.
@@ -423,21 +431,6 @@ pub(crate) fn want_int_or_mark(i: &mut Interp, v: &Value) -> Result<i128, Flow> 
     }
 }
 
-/// GNU `number_or_marker' path (count-lines & friends): ints and
-/// floats pass, live markers yield their position (detached markers
-/// signal "Marker does not point anywhere"), others signal
-/// `wrong-type-argument number-or-marker-p'.
-pub(crate) fn want_num_or_mark(i: &mut Interp, v: &Value) -> Result<i128, Flow> {
-    match v {
-        Value::Int(n) => Ok(*n),
-        Value::BigInt(_) => want_int(i, v),
-        Value::Marker(m) if m.borrow().buffer.is_some() => Ok(m.borrow().position as i128 + 1),
-        Value::Marker(_) => Err(i.error("Marker does not point anywhere")),
-        Value::Float(f) => Ok(**f as i128),
-        other => Err(i.wrong_type_mut("number-or-marker-p", other)),
-    }
-}
-
 pub(crate) fn want_num(i: &mut Interp, v: &Value) -> Result<f64, Flow> {
     match v {
         Value::Int(n) => Ok(*n as f64),
@@ -521,6 +514,8 @@ pub fn eq_values(a: &Value, b: &Value) -> bool {
         (Value::Mutex(x), Value::Mutex(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::CondVar(x), Value::CondVar(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Finalizer(x), Value::Finalizer(y)) => std::rc::Rc::ptr_eq(x, y),
+        (Value::ModuleFunction(x), Value::ModuleFunction(y)) => std::rc::Rc::ptr_eq(x, y),
+        (Value::UserPtr(x), Value::UserPtr(y)) => std::rc::Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -676,11 +671,10 @@ fn equal_values_1(
         return Ok(matches!((pa, pb), (Some(a), Some(b)) if a == b));
     }
     let left_config = crate::editor::window_configuration_object(a);
-    if matches!(a, Value::Record(_))
-        && a.record_kind() == Some(crate::lisp::value::RecordKind::Obarray)
-        || matches!(b, Value::Record(_))
-            && b.record_kind() == Some(crate::lisp::value::RecordKind::Obarray)
-    {
+    use crate::lisp::value::RecordKind;
+    let opaque = |value: &Value| matches!(value, Value::Record(_))
+        && matches!(value.record_kind(), Some(RecordKind::Obarray | RecordKind::Xwidget | RecordKind::XwidgetView));
+    if opaque(a) || opaque(b) {
         return Ok(false); // Equal identity was already handled above.
     }
     if matches!((a, b), (Value::Record(_), Value::Record(_))) && a.record_kind() != b.record_kind()

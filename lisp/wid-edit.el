@@ -1956,7 +1956,7 @@ to a given widget."
 	 (offset (if (and (<= old-from-pos old-pos) (<= old-pos old-to-pos))
 		     (if (>= old-pos (1- old-to-pos))
 			 (- old-pos old-to-pos 1)
-		       (- old-pos old-from-pos)))
+		       (- old-pos old-from-pos))))
          new-from new-to)
     (save-excursion
       ;; Insert the replacement before deleting the old contents so markers

@@ -45,6 +45,7 @@ impl Interp {
             obarray,
             specbind: Vec::new(),
             catch_tags: Vec::new(),
+            module_catch_depth: 0,
             lexenv: None,
             file_declared: RefCell::new(HashSet::default()),
             dbg_flags: {
@@ -90,6 +91,7 @@ impl Interp {
             overlay_cleanup_at: 256,
             special_records: Vec::new(),
             current_buffer: 0,
+            current_global_map: Value::Nil,
             features: feature_syms,
             output: None,
             echo_message: crate::lisp::text::EmacsText::new(),
@@ -110,6 +112,10 @@ impl Interp {
             gui_mouse_frame_pixel_position: None,
             gui_image_cache_size: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             frame_font_metrics: HashMap::default(),
+            fontset_opened: Default::default(),
+            display_font_objects: Default::default(),
+            glyph_strings: Default::default(),
+            static_compositions: Vec::new(),
             max_lisp_eval_depth: 1600,
             eval_depth: 0,
             explicit_eval_depth: 0,
@@ -145,6 +151,7 @@ impl Interp {
             runtime_started: std::time::Instant::now(),
             default_obarray: None,
             loads_in_progress: Vec::new(),
+            deferred_native_sources: Vec::new(),
             load_stream: None,
             load_stream_symbol: None,
             loading_dumped: false,
@@ -167,14 +174,22 @@ impl Interp {
             tz_rule: None,
             frames: Vec::new(),
             next_frame_name: 2,
+            next_lisp_frame_id: 1,
+            provisional_primary_frame_id: None,
             selected_frame: None,
+            old_selected_frame: None,
+            last_nonminibuffer_frame: None,
+            frame_focus_redirects: Default::default(),
+            native_focused_frame_id: None,
             window_select_count: 0,
             quit_editor: false,
+            synchronous_process_running: false,
             exit_status: None,
             minibuf_reader: None,
             sit_for_waiter: None,
             pending_frontend_input: Default::default(),
             frontend_input_pending_reader: None,
+            frontend_redisplay: None,
             frontend_input_discarder: None,
             clipboard_backend: None,
             bell_backend: None,
@@ -182,9 +197,14 @@ impl Interp {
             dialog_backend: None,
             file_dialog_backend: None,
             font_family_list_backend: None,
+            native_font_entity_cache: Vec::new(),
             image_backend: None,
             font_selection_backend: None,
             frame_window_backend: None,
+            attached_terminal_backend: None,
+            local_terminal: None,
+            terminal_encoder: None,
+            poll_local_terminal_quit: true,
             color_panel_backend: None,
             drag_backend: None,
             application_visibility_backend: None,
@@ -195,6 +215,7 @@ impl Interp {
             nsgui_selection_change_counts: HashMap::default(),
             unread_switch_frame: Value::Nil,
             minibuf_selected_window: None,
+            active_minibuffer_window: None,
             minibuf_level: 0,
             minibuf_list: Vec::new(),
             minibuf_cll: Vec::new(),
@@ -207,6 +228,7 @@ impl Interp {
             face_t_table: Vec::new(),
             processes: Vec::new(),
             treesit: crate::lisp::builtins::treesit::TsState::new(),
+            xwidgets: Default::default(),
             filenotify: crate::lisp::builtins::filenotify::FnState::new(),
             dbus: crate::lisp::builtins::dbus::DbusState::new(),
             charsets: Vec::new(),
@@ -227,6 +249,7 @@ impl Interp {
             extra_coding_alias_symbols: Vec::new(),
             coding_detection_members: HashMap::default(),
             terminal_coding: Value::Nil,
+            safe_terminal_coding: None,
             keyboard_coding: Value::Nil,
             macro_replay: std::collections::VecDeque::new(),
             macro_replaying: false,
@@ -267,6 +290,7 @@ impl Interp {
             lisp_stack: Vec::new(),
             definition_history_enabled: false,
             native_trampolines: HashSet::default(),
+            modules: Default::default(),
             native_lisp_literals: HashMap::default(),
             fixed_symbols: HashMap::default(),
             pending_frames: Vec::new(),
@@ -279,7 +303,12 @@ impl Interp {
             profiling: Default::default(),
             loaded_dump: None,
             terminal: None,
+            ns_terminal: None,
             terminal_params: Vec::new(),
+            ns_terminal_params: Vec::new(),
+            attached_terminals: Vec::new(),
+            next_attached_terminal_id: 2,
+            attached_keymap_symbols: None,
             x_display_attempted: false,
             color_db_init: false,
             unibyte_strings: HashMap::default(),
@@ -801,38 +830,23 @@ impl Interp {
                 // default-sendmail-coding-system from the locale.
                 let _ = interp.eval_str("(setq default-sendmail-coding-system 'utf-8-unix)");
             }
-            // GNU's `native-compile'/`native-compile-async' live in
-            // comp.el/comp-run.el over the LIMPLE→libgccjit pipeline.
-            // Remacs compiles through its own cc-driven emitter (see
-            // builtins/comp.rs); bind the public entry points to
-            // wrappers over `comp--remacs-*' subrs so the loaddefs
-            // autoloads for comp.el never pull the GNU pipeline in.
+            // Route compilation to the C emitter. Reuse comp-run's
+            // scheduler and let its workers enter through the same compiler.
             let _ = interp.eval_str(
                 "(progn \
+                   (put 'native-comp-speed 'safe-local-variable #'integerp) \
+                   (put 'native-comp-debug 'safe-local-variable #'natnump) \
+                   (defun comp--native-compile (function-or-file &optional late output) \
+                     (when (or (not comp-no-spawn) (bound-and-true-p comp-async-compilation)) \
+                       (comp--remacs-native-compile function-or-file output late))) \
                    (defun native-compile (function-or-file &optional output) \
                      \"Compile FUNCTION-OR-FILE into native code.\" \
-                     (comp--remacs-native-compile function-or-file output)) \
+                     (comp--native-compile function-or-file nil output)) \
                    (defun native-compile-async \
                           (files &optional recursively load selector) \
-                     \"Compile FILES asynchronously (synchronous in remacs).\" \
-                     (comp--remacs-native-compile-async \
-                      files recursively load selector)) \
-                   (defun native-compile-directory (dir) \
-                     \"Native-compile all .el files under DIR recursively.\" \
-                     (comp--remacs-native-compile-async \
-                      (list dir) t nil nil)) \
-                   (defun batch-native-compile () \
-                     \"Perform batch native compilation of remaining \
-command-line arguments.\" \
-                     (mapc #'native-compile command-line-args-left) \
-                     (kill-emacs)) \
-                   (defun batch-byte+native-compile () \
-                     \"Like `batch-native-compile', but for bootstrap.\" \
-                     (batch-native-compile)) \
-                   (defun native-compile-prune-cache () \
-                     \"Remove *.eln files unusable by this build.\" \
-                     (interactive) \
-                     nil) \
+                     \"Compile FILES asynchronously in background processes.\" \
+                     (require 'comp-run) \
+                     (native--compile-async files recursively (and load t) selector)) \
                    (defun emacs-lisp-native-compile () \
                      \"Native-compile the file visited in the current buffer.\" \
                      (interactive) \
@@ -984,7 +998,7 @@ command-line arguments.\" \
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| argv0.clone());
-                let dir = p.parent().map(|d| {
+                let dir = crate::lifecycle::invocation_directory(p.as_os_str()).map(|d| {
                     let mut s = d.to_string_lossy().into_owned();
                     if !s.ends_with('/') {
                         s.push('/');
@@ -1003,6 +1017,36 @@ command-line arguments.\" \
             }
         }
         Self::normalize_boot_session(interp, rollback);
+        // Both embedded interpreters and the launcher enter the post-loadup
+        // session here. Derive host directories only after invocation-directory
+        // and the real startup.el definitions are in place.
+        let select_directory = interp.q("startup--xdg-or-homedot");
+        if interp.fbound_p(select_directory)
+            && let Err(flow) = interp.eval_str(
+                r#"(save-match-data
+                     (let ((xdg (getenv-internal "XDG_CONFIG_HOME")))
+                       (setq startup--xdg-config-home-emacs
+                             (if xdg (concat xdg "/emacs/") startup--xdg-config-default)
+                             user-emacs-directory
+                             (startup--xdg-or-homedot startup--xdg-config-home-emacs nil)
+                             startup-init-directory user-emacs-directory))
+                     (unless (native-comp-available-p)
+                       (setq native-comp-jit-compilation nil
+                             native-comp-enable-subr-trampolines nil))
+                     (let ((dirs (list (expand-file-name (car native-comp-eln-load-path)
+                                                         invocation-directory)))
+                           (extra (getenv "EMACSNATIVELOADPATH")))
+                       (when extra
+                         (dolist (dir (split-string extra path-separator t))
+                           (push (expand-file-name dir) dirs)))
+                       (setq native-comp-eln-load-path
+                             (cons (expand-file-name "eln-cache/" user-emacs-directory) dirs)
+                             startup--original-eln-load-path
+                             (copy-sequence native-comp-eln-load-path))))"#,
+            )
+        {
+            eprintln!("[startup] initializing user and native Lisp directories: {flow:?}");
+        }
         interp.capture_special_macro_snapshots();
     }
 
@@ -1201,7 +1245,10 @@ command-line arguments.\" \
         // provides `oclosure-define', `oclosure-lambda',
         // `oclosure--copy' & the `accessor--*' OClosure accessors
         // that cl-generic's `cl--generic-nnm' relies on.
-        let _ = boot_lib(interp, "oclosure");
+        let source_only = std::env::var_os("REMACS_NO_ELC").is_some();
+        if !source_only {
+            boot_lib(interp, "oclosure");
+        }
         // GNU loadup.el:199-200 dumps obarray.el then abbrev.el
         // right after cl-preloaded/oclosure and before help.
         // obarray.el makes `obarray-size' & co ordinary functions;
@@ -1230,6 +1277,11 @@ command-line arguments.\" \
         // dump stand-ins, so install those runtime definitions explicitly.
         let _ = boot_lib(interp, "cl-lib");
         let _ = boot_lib(interp, "cl-macs");
+        // Interpreted oclosure expands cl-defstruct using both cl-macs and
+        // help's docstring quoting functions. Load it once both are ready.
+        if source_only {
+            boot_lib(interp, "oclosure");
+        }
         // Remacs marks dumped definitions as compiled for runtime parity,
         // which makes cl-generic's source probe pick `byte-compile' even
         // though the byte-compiler is unavailable during this bootstrap.
@@ -1394,6 +1446,9 @@ command-line arguments.\" \
         // calls, and cus-start's `define-minor-mode' uses need
         // custom.el first.
         let _ = boot_lib(interp, "custom");
+        // Load the standard face declarations before native frame setup
+        // applies their display-specific attributes.
+        boot_lib(interp, "faces");
         // GNU loadup only seeds defaults and safety metadata here.
         // Full customization types/groups are installed on demand.
         let preload = interp.q("cus-start--preload");
@@ -1417,11 +1472,8 @@ command-line arguments.\" \
         // `electric-indent-mode'/`electric-quote-mode' are bound
         // at -Q and elec-pair.el needs `electric-quote-chars'.
         let _ = boot_lib(interp, "electric");
-        // format.el and composite.el are in GNU's dump (loadup.el):
-        // `format-alist', `format-decode' & co. and the
-        // composition machinery are bound at -Q.
+        // format.el installs the format conversion entry points at -Q.
         let _ = boot_lib(interp, "format");
-        let _ = boot_lib(interp, "composite");
         // iso-transl.el, mule-util.el and epa-hook.el are also in
         // GNU's dump (loadup.el): `iso-transl-set-language' & co.
         // are bound at -Q.
@@ -1453,6 +1505,9 @@ command-line arguments.\" \
         let _ = interp.set_symbol(dump_mode, Value::string("dump"));
         let _ = boot_lib(interp, "characters");
         let _ = interp.set_symbol(dump_mode, Value::Nil);
+        // composite.el derives its default rules from the Unicode
+        // categories installed by characters.el, before language overrides.
+        let _ = boot_lib(interp, "composite");
         // menu-bar.el consumes `mule-menu-keymap'; load it after mule-cmds
         // has installed the multilingual menu bindings.
         let _ = boot_lib(interp, "menu-bar");
@@ -1520,6 +1575,7 @@ command-line arguments.\" \
             // minibuffer.el is dumped too (loadup.el): binds
             // `minibuffer-beginning-of-buffer' & friends at -Q.
             "minibuffer",
+            "startup",
             "replace",
             "scroll-bar",
             "text-mode",
@@ -1918,11 +1974,6 @@ command-line arguments.\" \
         // and the helper defuns to Rust subrs after every library load,
         // so prelude/Lisp redefinitions can't re-expose the cells.
         crate::lisp::builtins::backquote::install_macros(interp);
-        // GNU loadup installs the optimizer only after cconv and the other
-        // dumped libraries are ready. Earlier bootstrap closures stay raw.
-        let constructor = interp.q("internal-make-interpreted-closure-function");
-        let optimizer = interp.q("cconv-make-interpreted-closure");
-        let _ = interp.set_symbol(constructor, Value::Sym(optimizer));
         if std::env::var("REMACS_NO_PRELUDE").is_err() {
             // A compatibility wrapper, not user advice: dumped macro
             // expansion intentionally strips advice from called helpers.
@@ -1940,6 +1991,13 @@ command-line arguments.\" \
             );
             interp.loading_dumped = dumped;
         }
+        // This last bootstrap closure captures just the original function.
+        // Install cconv for user code after it, as for the other dumped
+        // closures. Optimizing it here eagerly loads macro expanders whose
+        // startup state is about to be restored.
+        let constructor = interp.q("internal-make-interpreted-closure-function");
+        let optimizer = interp.q("cconv-make-interpreted-closure");
+        let _ = interp.set_symbol(constructor, Value::Sym(optimizer));
         // GNU -Q starts a session with `gensym-counter' at 0 and no
         // interned `g<N>' symbols (its .elc boot never reads the let
         // bindings named g0.. that remacs's source boot interns).
@@ -2517,8 +2575,7 @@ command-line arguments.\" \
         // The native-comp load bridge keeps its Lisp function cells when
         // their public names are removed from the obarray.
         for symbol in [
-            "batch-byte+native-compile",
-            "batch-native-compile",
+            "comp--native-compile",
             "native-compile",
             "native-compile-async",
         ] {
@@ -2798,8 +2855,6 @@ mod static_symbol_audit {
 
     const INDIRECT_Q_SOFT_NAMES: &[&str] = &[
         "&bad-param",
-        "batch-byte+native-compile",
-        "batch-native-compile",
         "buffer-display-table",
         "case-fold-search",
         "char-width-table",

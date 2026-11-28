@@ -84,4 +84,46 @@
       (map-charset-chars (lambda (range arg) (push (list range arg) acc)) 'ascii)
       acc) '(((0 . 127) nil)))
 
+;; The slot following the pending run is fetched before its callback.
+;; Changes past that slot, including new branches, are visible to the walk.
+(qa (let ((table (make-char-table nil)) seen)
+      (aset table 97 'first)
+      (aset table 99 'last)
+      (map-char-table
+       (lambda (key value)
+         (push (list (copy-tree key) value) seen)
+         (when (eq value 'first)
+           (aset table 98 'immediate)
+           (aset table 99 'changed)
+           (aset table 101 'later)
+           (aset table 66000 'high))) table)
+      (nreverse seen))
+    '((97 first) (99 changed) (101 later) (66000 high)))
+
+;; Replacing a root slot leaves the current sub-table alive until its
+;; traversal finishes. Sibling slots come from the updated table.
+(qa (let ((table (make-char-table nil)) seen)
+      (aset table 1 'first)
+      (aset table 3 'same-leaf)
+      (aset table 65537 'other-branch)
+      (map-char-table
+       (lambda (key value)
+         (push (list key value) seen)
+         (when (eq value 'first)
+           (set-char-table-range table t nil)
+           (aset table 65538 'replacement))) table)
+      (nreverse seen))
+    '((1 first) (3 same-leaf) (65538 replacement)))
+
+;; A trailing inherited span can come from a grandparent.
+(qa (let ((table (make-char-table nil))
+          (parent (make-char-table nil))
+          (grandparent (make-char-table nil)) seen)
+      (aset grandparent 70000 'inherited)
+      (set-char-table-parent parent grandparent)
+      (set-char-table-parent table parent)
+      (map-char-table (lambda (key value) (push (list key value) seen)) table)
+      seen)
+    '((70000 inherited)))
+
 (princ (qa--done)) (terpri)

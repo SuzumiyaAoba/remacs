@@ -52,6 +52,11 @@ impl PopupMenu {
         self.navigation.borrow().highlighted
     }
 
+    pub(crate) fn highlight_first(&self) {
+        let first = self.level_entries(None).into_iter().find(|&row| self.actionable(row));
+        self.navigation.borrow_mut().highlighted = first;
+    }
+
     pub(crate) fn viewport(&self, parent: Option<usize>) -> (usize, usize) {
         match parent {
             None => (self.scroll_offset.get(), self.visible_rows.get()),

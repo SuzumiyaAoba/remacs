@@ -219,19 +219,7 @@ fn frame_title_specifier(context: &mut FrameTitleContext<'_>, specifier: char) -
                 title.push_str(MEMORY_FULL_WARNING);
             }
         }
-        '[' | ']' => {
-            // GNU decode_mode_spec uses command_loop_level, excluding
-            // minibuffer depth, and abbreviates levels above five.
-            if context.recursion_depth > 5 {
-                title.push_str(if specifier == '[' {
-                    "[[[... "
-                } else {
-                    " ...]]]"
-                });
-            } else {
-                title.extend(std::iter::repeat_n(specifier, context.recursion_depth));
-            }
-        }
+        '[' | ']' => title.push_str(&recursive_edit_indicator(context.recursion_depth, specifier)),
         '*' | '+' | '&' => title.push(buffer_state_marker(
             context.read_only,
             context.modified,
@@ -618,28 +606,9 @@ fn frame_title_context<'a>(
         )
     };
     let frame_name = frame_state.name.borrow().to_unicode_lossy();
-    let multibyte = i
-        .q_soft("enable-multibyte-characters")
-        .is_none_or(|symbol| i.symbol_value_in_buffer(symbol, buffer_id).truthy());
-    let coding = i
-        .q_soft("buffer-file-coding-system")
-        .map(|symbol| i.symbol_value_in_buffer(symbol, buffer_id))
-        .unwrap_or(Value::Nil);
-    let decode_coding = |include_eol| {
-        crate::lisp::builtins::misc::coding_mode_line(i, &coding, buffer_id, multibyte, include_eol)
-    };
-    let terminal_prefix = if graphical {
-        String::new()
-    } else {
-        [&i.keyboard_coding, &i.terminal_coding]
-            .into_iter()
-            .map(|coding| {
-                crate::lisp::builtins::misc::coding_mode_line(
-                    i, coding, buffer_id, multibyte, false,
-                )
-            })
-            .collect::<String>()
-    };
+    let attached_terminal = crate::editor::attached_tty::frame_index(i, frame);
+    let (coding, coding_with_eol) =
+        mode_line_coding_fields(i, buffer_id, graphical, attached_terminal);
     Some(FrameTitleContext {
         frame: frame.clone(),
         window: window.clone(),
@@ -665,8 +634,8 @@ fn frame_title_context<'a>(
         recursion_depth: i.recursion_depth,
         process_status: crate::lisp::process::buffer_process(i, buffer_id)
             .map_or("no process", |process| process.borrow().status),
-        coding: terminal_prefix.clone() + &decode_coding(false),
-        coding_with_eol: terminal_prefix + &decode_coding(true),
+        coding,
+        coding_with_eol,
         remote: i.q_soft("default-directory").is_some_and(|symbol| {
             buffer_directory_remote(i, buffer_id, &i.symbol_value_in_buffer(symbol, buffer_id))
         }),
@@ -697,10 +666,18 @@ fn root_title(
 ) -> RootTitle {
     let iconified = graphical
         && crate::editor::frame_visibility(i, frame) == crate::frontend::FrameVisibility::Iconified;
-    if let Some(parameter) = i.q_soft("title")
-        && let value @ Value::Str(_) =
-            crate::lisp::eval::plist_get(&frame.borrow().params, parameter)
-    {
+    let params = frame.borrow().params.clone();
+    let literal_parameter = |name| {
+        let parameter = i.q_soft(name)?;
+        let value = crate::lisp::eval::plist_get(&params, parameter);
+        matches!(value, Value::Str(_)).then_some(value)
+    };
+    let explicit_title = literal_parameter("title").or_else(|| {
+        crate::editor::frame_is_nextstep(i, frame)
+            .then(|| literal_parameter("name"))
+            .flatten()
+    });
+    if let Some(value) = explicit_title {
         let Value::Str(text) = &value else {
             unreachable!()
         };

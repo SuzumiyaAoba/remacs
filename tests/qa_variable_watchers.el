@@ -1,4 +1,6 @@
 ;;; -*- lexical-binding: t; -*-
+(require 'cl-lib)
+
 (qa (let ((v (make-symbol "qa137")))
       (add-variable-watcher v 'ignore) (add-variable-watcher v 'car)
       (get-variable-watchers v)) '(car ignore))
@@ -318,14 +320,16 @@
        (qa137-fontset-watcher-events nil))
    (add-variable-watcher 'fontset-alias-alist #'qa137-fontset-watcher)
    (unwind-protect
-       (let ((name "-*-fixed-medium-r-normal--16-*-*-*-*-*-fontset-qa"))
+       (let ((name "-*-FIXED-medium-r-normal--16-*-*-*-*-*-FONTSET-QA"))
          (list (new-fontset name nil)
+               (new-fontset "FONTSET-QA" nil)
                fontset-alias-alist
                qa137-fontset-watcher-events))
      (remove-variable-watcher 'fontset-alias-alist #'qa137-fontset-watcher)))
  '("-*-fixed-medium-r-normal--16-*-*-*-*-*-fontset-qa"
+   "fontset-qa"
    (("-*-fixed-medium-r-normal--16-*-*-*-*-*-fontset-qa"
-     . "-*-fixed-medium-r-normal--16-*-*-*-*-*-fontset-qa"))
+     . "fontset-qa"))
    nil))
 
 (qa
@@ -379,13 +383,18 @@
 
 (qa
  (with-temp-buffer
-   (let ((create-lockfiles nil)
-         (file (make-temp-name
-                (expand-file-name "qa-visited-file-number-"
-                                  temporary-file-directory))))
-     (cl-letf (((symbol-function 'file-attribute-file-identifier)
-                (lambda (&rest _)
-                  (signal 'file-error '("identifier failed")))))
+   (let* ((create-lockfiles nil)
+          (file (make-temp-name
+                 (expand-file-name "qa-visited-file-number-"
+                                   temporary-file-directory)))
+          (attributes (symbol-function 'file-attributes)))
+     ;; GNU can inline file-attribute-file-identifier. Fail at the
+     ;; file-attributes call once the visited name has been installed.
+     (cl-letf (((symbol-function 'file-attributes)
+                (lambda (name &rest args)
+                  (if (and (equal name file) (equal buffer-file-name file))
+                      (signal 'file-error '("attributes failed"))
+                    (apply attributes name args)))))
        (list (condition-case error
                  (set-visited-file-name file nil t)
                (error (car error)))

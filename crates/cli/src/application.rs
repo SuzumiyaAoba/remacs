@@ -11,8 +11,6 @@
 
 use crate::arguments as cli;
 
-use remacs_runtime::lisp::Interp;
-
 const HELP: &str = r#"Usage: remacs [OPTION...] [FILE...]
 An Emacs-compatible editor.
 
@@ -20,19 +18,31 @@ Startup options:
   --help, -help                 Display this help and exit
   --version                    Display the version and exit
   --batch                      Run without an interactive editor
+  --daemon[=NAME], --bg-daemon[=NAME]
+                               Start an Emacs server in the background
+  --fg-daemon[=NAME]            Start an Emacs server in the foreground
+  --chdir DIR                  Change working directory before startup
   -nw, --no-window-system       Use the terminal UI instead of the GUI
   -Q, --quick                   Skip init files and X resources
   -q, --no-init-file            Skip user init files
       --init-directory DIR      Set the user initialization directory
+  --debug-init                 Enter the debugger for initialization errors
+  -D, --basic-display          Use a simplified display
+  -nbc, --no-blinking-cursor   Disable cursor blinking
   --no-x-resources              Ignore X resources
   --dump-file FILE             Restore a portable Remacs image
+  --module-assertions          Check dynamic module API use
 
-Actions are processed in command-line order:
+File and evaluation actions:
   --eval EXPR, --execute EXPR   Evaluate the first Lisp object in EXPR
   -f, --funcall FUNCTION        Call FUNCTION
   -l, --load FILE               Load a Lisp file or library
   -L, --directory DIR           Add DIR to load-path; ':DIR' appends it
   --script FILE                Load FILE with lexical binding, then exit
+  --visit FILE                 Visit FILE
+  +LINE[:COLUMN]               Position point in the next visited file
+  --insert FILE                Insert FILE into the current buffer
+  --kill                       Exit after processing actions
   FILE                         Visit FILE before processing later actions
   --                           Treat all following arguments as filenames
 
@@ -46,8 +56,27 @@ pub type GuiRunner = fn(&[String], Option<&str>, &[String]) -> std::io::Result<(
 /// Run GNU-compatible startup with the available frontends.
 pub fn run(gui: Option<GuiRunner>) {
     remacs_runtime::lifecycle::initialize();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = cli::sort_initial_arguments(&raw).unwrap_or_else(|error| {
+        eprintln!("remacs: {error}");
+        remacs_runtime::lifecycle::exit(1)
+    });
     let startup = cli::StartupOptions::scan(&args);
+    let gui = gui.filter(|_| startup.daemon.is_none() || cfg!(target_os = "macos"));
+    if let Some(daemon) = startup
+        .daemon
+        .as_ref()
+        .filter(|_| !startup.version && !startup.help)
+    {
+        match remacs_runtime::lifecycle::daemon::start(daemon.name.clone(), daemon.background) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                eprintln!("remacs: {error}");
+                remacs_runtime::lifecycle::exit(1);
+            }
+        }
+    }
     // GNU sets its `noninteractive' flag during main()'s argv scan —
     // before the interpreter is initialized — so init-time code like
     // `global-font-lock-mode''s `:init-value (not noninteractive)'
@@ -125,11 +154,26 @@ mod headless_tests {
     }
 }
 
-fn real_main(args: Vec<String>, gui: Option<GuiRunner>, startup: cli::StartupOptions) {
+fn real_main(mut args: Vec<String>, gui: Option<GuiRunner>, startup: cli::StartupOptions) {
     // GNU prints the version without booting the interpreter.
     if startup.version {
         remacs_runtime::stdio::write(b"remacs 0.1 (Emacs-compatible editor in Rust)\n");
         return;
+    }
+    if let Some(directory) = cli::take_working_directory(&mut args) {
+        if let Err(error) = std::env::set_current_dir(&directory) {
+            let program = std::env::args()
+                .next()
+                .unwrap_or_else(|| "remacs".to_owned());
+            eprintln!(
+                "{program}: Can't chdir to {directory}: {}",
+                remacs_runtime::lifecycle::os_error_message(&error)
+            );
+            remacs_runtime::lifecycle::exit(1);
+        }
+    }
+    if startup.module_assertions {
+        remacs_runtime::lisp::module::enable_assertions();
     }
     // Version has GNU's priority; help still respects explicit/sidecar image
     // validation, but can skip Lisp bootstrap when there is no image.
@@ -172,22 +216,14 @@ fn real_main(args: Vec<String>, gui: Option<GuiRunner>, startup: cli::StartupOpt
         };
     }
 
-    let mut i = match dump_file {
-        None => Interp::new(),
-        Some(path) => {
-            match remacs_runtime::lisp::dump::load_with_arguments(
-                std::path::Path::new(&path),
-                Some(&args),
-            ) {
-                Ok(interpreter) => interpreter,
-                Err(remacs_runtime::lisp::dump::LoadError::Exit(code)) => {
-                    remacs_runtime::lifecycle::exit(code)
-                }
-                Err(error) => {
-                    eprintln!("remacs: {error}");
-                    remacs_runtime::lifecycle::exit(255);
-                }
-            }
+    let mut i = match crate::startup::create_interpreter(dump_file.as_deref(), &args) {
+        Ok(interpreter) => interpreter,
+        Err(remacs_runtime::lisp::dump::LoadError::Exit(code)) => {
+            remacs_runtime::lifecycle::exit(code)
+        }
+        Err(error) => {
+            eprintln!("remacs: {error}");
+            remacs_runtime::lifecycle::exit(255);
         }
     };
     if startup.help {
@@ -195,15 +231,20 @@ fn real_main(args: Vec<String>, gui: Option<GuiRunner>, startup: cli::StartupOpt
         return;
     }
 
-    // `command-line-args'/`invocation-name'/`invocation-directory' are
-    // seeded in Interp::new (GNU init_cmdargs placement).
+    if startup.daemon.is_some() {
+        let code = crate::startup::run_daemon(&mut i, &args);
+        remacs_runtime::lifecycle::exit(code);
+    }
 
-    crate::startup::run(&mut i, &args);
+    let terminal_startup = cfg!(feature = "terminal")
+        && !startup.batch
+        && !crate::startup::uses_diagnostic_queue(&mut i, &args);
+    if !terminal_startup {
+        crate::startup::run_process_arguments(&mut i, &args);
+    }
 
-    // GUI sessions were dispatched above. Startup actions have completed;
-    // the terminal session now enters its normal interactive command loop.
     #[cfg(feature = "terminal")]
-    match crate::terminal::run_editor(&mut i) {
+    match crate::terminal::run_session(&mut i, terminal_startup.then_some(&args)) {
         Ok(()) => {}
         Err(e) => {
             eprintln!("remacs: terminal error: {}", e);

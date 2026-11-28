@@ -25,7 +25,10 @@ fn test_term(w: usize, h: usize) -> (Terminal, Rc<RefCell<Vec<u8>>>) {
             width: w,
             height: h,
             out: Box::new(SharedBuf(buf.clone())),
-            pending: Vec::new(),
+            pending: Default::default(),
+            #[cfg(target_os = "macos")]
+            last_quit_probe: None,
+            active: false,
         },
         buf,
     )
@@ -91,8 +94,11 @@ fn draw_echo_pads_and_positions_cursor() {
 #[test]
 fn unread_key_is_returned_by_poll() {
     let (mut t, _) = test_term(10, 4);
+    t.pending.extend([98, 99]);
     t.unread(97);
-    assert_eq!(t.pending.pop(), Some(97));
+    for expected in 97..=99 {
+        assert_eq!(t.poll_key(Duration::ZERO).unwrap(), Some(expected));
+    }
 }
 #[test]
 fn render_handles_multi_window_frame() {
@@ -373,7 +379,10 @@ fn terminal_propagates_text_write_errors() {
         width: 20,
         height: 5,
         out: Box::new(RejectText),
-        pending: Vec::new(),
+        pending: Default::default(),
+        #[cfg(target_os = "macos")]
+        last_quit_probe: None,
+        active: false,
     };
     let i = interp_with_frame("hello");
     assert_eq!(

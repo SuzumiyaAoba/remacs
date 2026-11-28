@@ -1,5 +1,8 @@
 //! Share option/operand boundaries across startup and command execution.
 
+mod order;
+pub(crate) use order::sort as sort_initial_arguments;
+
 #[derive(Debug, PartialEq)]
 pub enum Argument<'a> {
     Option { index: usize, name: &'a str },
@@ -52,15 +55,35 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
         "--init-directory" | "-init-directory" => "--init-directory",
         "-L" => "-L",
         "--script" | "-script" => "--script",
-        "--dump-file" => "--dump-file",
+        "-chdir" => "--chdir",
+        name if name.len() >= "--ch".len() && "--chdir".starts_with(name) => "--chdir",
+        "-dump-file" => "--dump-file",
+        name if name.len() >= "--dump".len() && "--dump-file".starts_with(name) => "--dump-file",
+        "-module-assertions" => "--module-assertions",
+        "-no-comp-spawn" => "--no-comp-spawn",
+        name if name.len() >= "--no-c".len() && "--no-comp-spawn".starts_with(name) => {
+            "--no-comp-spawn"
+        }
+        name if name.len() >= "--module-assert".len()
+            && "--module-assertions".starts_with(name) =>
+        {
+            "--module-assertions"
+        }
         "--ieval" => "--ieval",
         "--batch" | "-batch" => "--batch",
+        "-daemon" | "-bg-daemon" | "--bg-daemon" | "--bg-daemo" | "--daemon" | "--daemo"
+        | "--daem" | "--dae" => "--bg-daemon",
+        "-fg-daemon" | "--fg-daemon" | "--fg-daemo" => "--fg-daemon",
         "-Q" => "-Q",
         "--quick" | "-quick" => "--quick",
         "-q" => "-q",
         "--no-init" | "--no-init-file" | "-no-init-file" => "--no-init",
+        "--no-site-file" | "-no-site-file" => "--no-site-file",
         "--no-x-resources" | "-no-x-resources" => "--no-x-resources",
-        "-nw" | "--no-window-system" => "-nw",
+        "--debug-init" | "-debug-init" => "--debug-init",
+        "-D" | "--basic-display" | "-basic-display" => "--basic-display",
+        "-nbc" | "--no-blinking-cursor" | "-no-blinking-cursor" => "--no-blinking-cursor",
+        "-nw" | "--no-window-system" | "--no-windows" => "-nw",
         "--version" | "-version" => "--version",
         "--help" | "-help" => "--help",
         _ => return None,
@@ -73,8 +96,11 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
                 | "--load"
                 | "--funcall"
                 | "--directory"
+                | "--chdir"
                 | "--init-directory"
                 | "--dump-file"
+                | "--bg-daemon"
+                | "--fg-daemon"
         )
     {
         return None;
@@ -82,28 +108,28 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
     Some(OptionForm { name, value })
 }
 
-fn needs_operand(name: &str) -> bool {
-    matches!(
-        name,
-        "--eval"
-            | "--execute"
-            | "--load"
-            | "-l"
-            | "--script"
-            | "--ieval"
-            | "-f"
-            | "--funcall"
-            | "--dump-file"
-            | "-L"
-            | "--directory"
-            | "--init-directory"
-    )
+/// GNU changes directory before loading a portable image or initializing Lisp.
+pub(crate) fn take_working_directory(args: &mut Vec<String>) -> Option<String> {
+    let (index, count, directory) = arguments(args).find_map(|argument| {
+        let Argument::Option { index, name } = argument else {
+            return None;
+        };
+        let option = normalize_option(name)?;
+        if option.name != "--chdir" {
+            return None;
+        }
+        match option.value {
+            Some(value) => Some((index, 1, value.to_owned())),
+            None => Some((index, 2, args.get(index + 1)?.clone())),
+        }
+    })?;
+    args.drain(index..index + count);
+    Some(directory)
 }
 
-/// Whether this spelling consumes the next token, rather than an inline value.
+/// Whether the initial option consumes a separate argv element.
 pub fn takes_operand(name: &str) -> bool {
-    normalize_option(name)
-        .is_some_and(|option| option.value.is_none() && needs_operand(option.name))
+    order::shape(name).is_some_and(|shape| shape.takes_operand)
 }
 
 impl<'a> Iterator for Arguments<'a> {
@@ -121,10 +147,11 @@ impl<'a> Iterator for Arguments<'a> {
                 self.options = false;
                 continue;
             }
-            if normalize_option(name).is_none() {
+            let shape = order::shape(name);
+            if shape.is_none() && normalize_option(name).is_none() {
                 return Some(Argument::File(name));
             }
-            if takes_operand(name) {
+            if shape.is_some_and(|shape| shape.takes_operand) {
                 self.index += usize::from(self.index < self.args.len());
             }
             return Some(Argument::Option {
@@ -149,17 +176,37 @@ pub(crate) struct StartupOptions {
     pub headless: bool,
     pub version: bool,
     pub help: bool,
+    pub module_assertions: bool,
+    pub daemon: Option<DaemonOption>,
+}
+
+pub(crate) struct DaemonOption {
+    pub background: bool,
+    pub name: Option<String>,
 }
 
 impl StartupOptions {
     pub(crate) fn scan(args: &[String]) -> Self {
         let mut startup = Self::default();
-        for option in options(args) {
-            match option {
+        for argument in arguments(args) {
+            let Argument::Option { name, .. } = argument else {
+                continue;
+            };
+            let Some(option) = normalize_option(name) else {
+                continue;
+            };
+            match option.name {
                 "--batch" | "--script" => startup.batch = true,
                 "--version" => startup.version = true,
                 "--help" => startup.help = true,
+                "--module-assertions" => startup.module_assertions = true,
                 "--ieval" | "-nw" => startup.headless = true,
+                "--bg-daemon" | "--fg-daemon" if startup.daemon.is_none() => {
+                    startup.daemon = Some(DaemonOption {
+                        background: option.name == "--bg-daemon",
+                        name: option.value.map(str::to_owned),
+                    });
+                }
                 _ => {}
             }
         }
@@ -168,14 +215,19 @@ impl StartupOptions {
     }
 }
 
-/// Initial image options are consumed before Lisp command-line actions.
+/// Consume image and module-diagnostic options before Lisp command-line actions.
 /// Operands and filenames following `--' retain their ordinary meaning.
 pub fn dump_file(args: &[String]) -> Result<(Vec<String>, Option<String>), String> {
     let mut removed = std::collections::HashSet::new();
     let mut image = None;
     for argument in arguments(args) {
         if let Argument::Option { index, name } = argument {
-            let option = normalize_option(name).expect("recognized option");
+            let Some(option) = normalize_option(name) else {
+                continue;
+            };
+            if option.name == "--module-assertions" {
+                removed.insert(index);
+            }
             if option.name == "--dump-file" {
                 let value = option
                     .value
@@ -199,12 +251,146 @@ pub fn dump_file(args: &[String]) -> Result<(Vec<String>, Option<String>), Strin
     ))
 }
 
+/// Startup switches already handled when Lisp starts processing actions.
+/// Preserve original action spellings, operands, and filenames after `--`.
+pub(crate) fn lisp_arguments(args: &[String]) -> Vec<String> {
+    let mut visible: Vec<_> = args.iter().map(|arg| Some(arg.as_str())).collect();
+    for argument in arguments(args) {
+        if let Argument::Option { index, name } = argument {
+            let Some(option) = normalize_option(name) else {
+                continue;
+            };
+            match option.name {
+                "-Q"
+                | "--quick"
+                | "-q"
+                | "--no-init"
+                | "--no-site-file"
+                | "--no-x-resources"
+                | "--debug-init"
+                | "--basic-display"
+                | "--no-blinking-cursor"
+                | "--batch"
+                | "-nw"
+                | "--module-assertions" => visible[index] = None,
+                "--no-comp-spawn" => visible[index] = None,
+                "--init-directory" | "--dump-file" => {
+                    visible[index] = None;
+                    if option.value.is_none() && index + 1 < visible.len() {
+                        visible[index + 1] = None;
+                    }
+                }
+                "--script" => visible[index] = Some("-scriptload"),
+                _ => {}
+            }
+        }
+    }
+    visible.into_iter().flatten().map(str::to_owned).collect()
+}
+
+/// Daemon startup runs normal-top-level, so GNU's Lisp still processes
+/// initialization switches such as -Q and --init-directory.
+pub(crate) fn daemon_arguments(args: &[String]) -> Vec<String> {
+    let mut visible = args.iter().map(|arg| Some(arg.as_str())).collect::<Vec<_>>();
+    let mut daemon_consumed = false;
+    for argument in arguments(args) {
+        if let Argument::Option { index, name } = argument {
+            match normalize_option(name).map(|form| form.name) {
+                Some("--bg-daemon" | "--fg-daemon") if !daemon_consumed => {
+                    daemon_consumed = true;
+                    visible[index] = None;
+                }
+                Some("--batch" | "-nw" | "--no-comp-spawn") => visible[index] = None,
+                Some("--script") => visible[index] = Some("-scriptload"),
+                Some("--no-init") => visible[index] = Some("-q"),
+                _ => {}
+            }
+        }
+    }
+    visible.into_iter().flatten().map(str::to_owned).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn module_assertions_are_consumed_only_as_startup_options() {
+        for flag in [
+            "--module-assertions",
+            "-module-assertions",
+            "--module-assert",
+        ] {
+            let args = strings(&["-Q", "--batch", "-L", flag, flag, "--eval=nil", "--", flag]);
+            assert!(StartupOptions::scan(&args).module_assertions);
+            let (actions, image) = dump_file(&args).unwrap();
+            assert!(image.is_none());
+            assert_eq!(
+                actions,
+                strings(&["-Q", "--batch", "-L", flag, "--eval=nil", "--", flag])
+            );
+            assert_eq!(
+                lisp_arguments(&actions),
+                strings(&["-L", flag, "--eval=nil", "--", flag])
+            );
+        }
+        for args in [
+            strings(&["--init-directory", "--module-assertions"]),
+            strings(&["--load", "--module-assertions", "--", "--module-assertions"]),
+            strings(&[
+                "--visit",
+                "--module-assertions",
+                "--insert",
+                "--module-assertions",
+            ]),
+            strings(&["--module-asser", "-module-assert", "--module-assertions=x"]),
+        ] {
+            assert!(!StartupOptions::scan(&args).module_assertions);
+        }
+    }
+
+    #[test]
+    fn initial_sort_preserves_action_groups_and_the_literal_tail() {
+        let args = strings(&[
+            "first",
+            "--kill",
+            "-eval",
+            "1",
+            "--module-assertions=x",
+            "-Q",
+            "--batch",
+            "--visit",
+            "--module-assertions",
+            "--batch",
+            "--",
+            "--version",
+            "-Q",
+        ]);
+        assert_eq!(
+            sort_initial_arguments(&args).unwrap(),
+            strings(&[
+                "--batch",
+                "--module-assertions=x",
+                "-Q",
+                "first",
+                "-eval",
+                "1",
+                "--visit",
+                "--module-assertions",
+                "--kill",
+                "--",
+                "--version",
+                "-Q",
+            ])
+        );
+        assert_eq!(
+            sort_initial_arguments(&strings(&["--version", "--eval"])).unwrap_err(),
+            "Option '--eval' requires an argument"
+        );
     }
 
     #[test]
@@ -224,6 +410,27 @@ mod tests {
         for flag in ["-Q", "-q", "--quick", "--no-init-file", "--no-x-resources"] {
             assert!(!StartupOptions::scan(&strings(&[flag])).headless, "{flag}");
         }
+    }
+
+    #[test]
+    fn daemon_options_set_the_mode_without_consuming_separate_operands() {
+        for flag in ["--daemon=名前", "--bg-daemon=名前", "--dae=名前"] {
+            let mode = StartupOptions::scan(&strings(&[flag]));
+            assert!(!mode.headless && !mode.batch);
+            let daemon = mode.daemon.unwrap();
+            assert!(daemon.background);
+            assert_eq!(daemon.name.as_deref(), Some("名前"));
+        }
+        let args = strings(&[
+            "--fg-daemon", "visit-me", "-Q", "--init-directory", "sandbox",
+            "-l", "--daemon=operand", "--", "--bg-daemon=filename",
+        ]);
+        let mode = StartupOptions::scan(&args).daemon.unwrap();
+        assert!(!mode.background && mode.name.is_none());
+        assert_eq!(daemon_arguments(&args), args[1..]);
+        assert!(StartupOptions::scan(&strings(&[
+            "--eval", "--fg-daemon", "--", "--bg-daemon",
+        ])).daemon.is_none());
     }
 
     #[test]

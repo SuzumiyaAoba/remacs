@@ -81,6 +81,10 @@ fn native_frame_options_keep_the_viewport_at_least_three_rows_high() {
         width_size: None,
         height_size: None,
         workarea_size: None,
+        native_viewport_managed: false,
+        viewport_generation: None,
+        #[cfg(target_os = "macos")]
+        native_tool_bar: None,
         internal_border_width: 0,
         left: None,
         top: None,
@@ -92,6 +96,7 @@ fn native_frame_options_keep_the_viewport_at_least_three_rows_high() {
         ns_transparent_titlebar: false,
         ns_appearance: None,
         represented_file: None,
+        document_edited: None,
         fullscreen: None,
         auto_raise: false,
         auto_lower: false,

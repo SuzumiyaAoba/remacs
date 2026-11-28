@@ -186,4 +186,30 @@
       (defalias function 'cdr (- offset))
       (equal (documentation function t) (documentation 'car t))) t)
 
+(defun qa19-compiled-docs (force)
+  (let* ((directory (make-temp-file "qa19-compiled-docs-" t))
+         (source (expand-file-name "fixture.el" directory))
+         (compiled (concat source "c"))
+         (documentation-dynamic-reload nil))
+    (unwind-protect
+        (progn
+          (with-temp-file source
+            (insert ";;; -*- lexical-binding: t; -*-\n"
+                    "(defun qa19-compiled-doc () \"日本語の説明。\" 42)\n"))
+          (let ((byte-compile-dynamic-docstrings t))
+            (byte-compile-file source))
+          (let ((load-force-doc-strings force))
+            (load compiled nil t t))
+          (let* ((function (symbol-function 'qa19-compiled-doc))
+                 (slot (aref function 4))
+                 (doc (documentation function t))
+                 (prefix (if force (encode-coding-string "日本語の説明。" 'utf-8)
+                           "日本語の説明。")))
+            (delete-file compiled)
+            (list (funcall function) (type-of slot) (multibyte-string-p slot)
+                  (string-prefix-p prefix doc) (equal doc (documentation function t)))))
+      (delete-directory directory t))))
+(qa (qa19-compiled-docs nil) '(42 cons nil t nil))
+(qa (qa19-compiled-docs t) '(42 string nil t t))
+
 (princ (qa--done))

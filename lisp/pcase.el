@@ -798,6 +798,17 @@ a specific leaf type.  Which bit represents which type is unspecified.")
           (push (cons (cdr split) code&vars) else-rest))))
     (cons (nreverse then-rest) (nreverse else-rest))))
 
+(defun pcase--stable-predicate-p (predicate)
+  (and (symbolp predicate)
+       (or (and (get predicate 'pure) (get predicate 'side-effect-free))
+           ;; These structural tests are pure before byte-opt assigns
+           ;; its properties. Check the current function cell in case
+           ;; the predicate has been redefined.
+           (when (memq predicate '(consp integerp listp null symbolp))
+             (let ((definition (symbol-function predicate)))
+               (and (subr-primitive-p definition)
+                    (string= (subr-name definition) (symbol-name predicate))))))))
+
 (defun pcase--split-equal (elem pat)
   (cond
    ;; The same match will give the same result.
@@ -810,9 +821,7 @@ a specific leaf type.  Which bit represents which type is unspecified.")
          )
     '(:pcase--fail . nil))
    ((and (eq (car-safe pat) 'pred)
-         (symbolp (cadr pat))
-         (get (cadr pat) 'pure)
-         (get (cadr pat) 'side-effect-free))
+         (pcase--stable-predicate-p (cadr pat)))
     (ignore-errors
       (if (funcall (cadr pat) elem)
 	  '(:pcase--succeed . nil)
@@ -836,9 +845,7 @@ a specific leaf type.  Which bit represents which type is unspecified.")
          )
     '(:pcase--fail . nil))
    ((and (eq (car-safe pat) 'pred)
-         (symbolp (cadr pat))
-         (get (cadr pat) 'pure)
-         (get (cadr pat) 'side-effect-free)
+         (pcase--stable-predicate-p (cadr pat))
 	 (ignore-errors
 	   (let ((p (cadr pat)) (all t))
 	     (dolist (elem elems)
@@ -859,12 +866,9 @@ A and B can be one of:
     (cond
      ((and (equal upat pat)
            ;; Repeated predicate calls may have side effects or depend on
-           ;; dynamic state.  Only consider a named predicate stable when it
-           ;; is explicitly declared pure and side-effect-free.
+           ;; dynamic state. Share only known stable predicates.
            (eq 'pred (car-safe upat))
-           (symbolp (cadr upat))
-           (get (cadr upat) 'pure)
-           (get (cadr upat) 'side-effect-free))
+           (pcase--stable-predicate-p (cadr upat)))
       '(:pcase--succeed . :pcase--fail))
      ;; In case PAT is of the form (pred (not PRED))
      ((and (eq 'pred (car-safe pat)) (eq 'not (car-safe (cadr pat))))
@@ -895,9 +899,7 @@ A and B can be one of:
             '(nil . :pcase--fail)
           '(:pcase--fail . nil))))
      ((and (eq 'quote (car-safe pat))
-           (symbolp (cadr upat))
-           (get (cadr upat) 'pure)
-           (get (cadr upat) 'side-effect-free)
+           (pcase--stable-predicate-p (cadr upat))
            (ignore-errors
              (setq test (list (funcall (cadr upat) (cadr pat))))))
       (if (car test)

@@ -1120,7 +1120,7 @@ TYPES is a list of types that OBJECT can potentially belong to."
                      (and class
                           (memq (type-of class)
                                 '(built-in-class cl-structure-class
-                                  eieio--class))))))
+                                  eieio--class)))))))
         (cdr type-spec))))
 
 (defun cl--derived-type-order-kind (generalizer)

@@ -25874,6 +25874,12 @@ This mode runs the hook `srecode-template-mode-hook', as the final or
 penultimate step during initialization.
 
 \\{srecode-template-mode-map}" t nil)
+(defsubst string-blank-p (string)
+  "Check whether STRING is either empty or only whitespace.
+The following characters count as whitespace here: space, tab, newline and
+carriage return."
+  (declare (pure t) (side-effect-free t))
+  (string-match-p "\\`[ \t\n\r]*\\'" string))
 (autoload 'string-chop-newline "subr-x" "Remove the final newline (if any) from STRING.
 
 (fn STRING)" nil nil)
@@ -25906,6 +25912,12 @@ The left edge of the rectangle specifies the column for insertion.
 This command does not delete or overwrite any existing text.
 
 (fn START END STRING)" t nil)
+(defsubst string-join (strings &optional separator)
+  "Join all STRINGS using SEPARATOR.
+Optional argument SEPARATOR must be a string, a vector, or a list of
+characters; nil stands for the empty string."
+  (declare (pure t) (side-effect-free t))
+  (mapconcat #'identity strings separator))
 (autoload 'string-limit "subr-x" "Return a substring of STRING that is (up to) LENGTH characters long.
 If STRING is shorter than or equal to LENGTH characters, return the
 entire string unchanged.

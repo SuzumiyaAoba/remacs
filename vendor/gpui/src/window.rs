@@ -1733,6 +1733,11 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Refresh content bounds after changing window decorations through a native API.
+    pub fn refresh_native_bounds(&mut self, cx: &mut App) {
+        self.bounds_changed(cx);
+    }
+
     /// Set the native content-size increments used while resizing the window.
     pub fn set_resize_increments(&self, increments: Size<Pixels>) {
         self.platform_window.set_resize_increments(increments);
@@ -1922,10 +1927,10 @@ impl Window {
         self.platform_window.set_accessibility_tree(tree);
     }
 
-    fn update_accessibility_focus_state(&mut self, is_focused: bool) {
+    fn update_accessibility_focus_state(&mut self, _is_focused: bool) {
         #[cfg(target_os = "linux")]
         if let Some(adapter) = &mut self.accessibility_adapter {
-            adapter.update_window_focus_state(is_focused);
+            adapter.update_window_focus_state(_is_focused);
         }
     }
 

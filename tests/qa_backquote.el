@@ -70,6 +70,8 @@
 (qa-err-data
  (backquote-process (list backquote-unquote-symbol 'x) (make-marker))
  'error '("Marker does not point anywhere"))
+(qa-err-data (backquote-listify nil nil)
+             'wrong-type-argument '(number-or-marker-p nil))
 
 ;; == ,x unquotes ==
 (let ((x 42))
@@ -206,17 +208,18 @@
             (macroexpand form)
           (circular-list (list (car err) (eq (cadr err) template)))))
       '(circular-list t))
+  ;; Use a valid expansion of the nil tail so traversal reaches the cycles.
   (qa (let ((items (list (list 0 'a))))
         (setcdr items items)
         (condition-case err
-            (backquote-listify items nil)
+            (backquote-listify items '(0 quote nil))
           (circular-list (list (car err) (eq (cadr err) items)))))
       '(circular-list t))
   (qa (let* ((item (list 0 'a))
              (items (list item)))
         (setcdr (cdr item) item)
         (condition-case err
-            (backquote-listify items nil)
+            (backquote-listify items '(0 quote nil))
           (circular-list (list (car err) (eq (cadr err) item)))))
       '(circular-list t)))
 

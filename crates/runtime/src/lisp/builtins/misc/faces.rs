@@ -273,17 +273,29 @@ pub(super) fn f_xw_color_defined_p(i: &mut Interp, a: crate::lisp::Argv) -> Eval
 /// the face table) and returns the fresh face vector
 /// `[face unspecified ...]' with 19 attribute slots.
 pub(super) fn f_internal_make_lisp_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let id = want_sym(i, &a[0])?;
-    let name = id;
-    if !i.face_table.iter().any(|(n, _)| *n == name) {
-        // GNU registers the NAME but creates no lface — so
-        // `internal-lisp-face-empty-p' (lface_from_face_name) still
-        // errors "Invalid face" on it, unlike `make-face' faces.
-        // The `remacs--raw-face' sentinel distinguishes the two.
+    let name = want_sym(i, &a[0])?;
+    let frame = a.get(1)
+        .filter(|frame| !frame.is_nil())
+        .map(|frame| crate::editor::frame_live(i, frame))
+        .transpose()?;
+    let new_face = !i.face_table.iter().any(|(id, _)| *id == name);
+    if new_face {
+        // The global declaration alone does not create a face in the
+        // selected frame.
         let sentinel = Value::Sym(i.q("remacs--raw-face"));
-        i.face_table.push((name.clone(), sentinel));
+        i.face_table.push((name, sentinel));
     }
-    crate::editor::face_register_global(i, &name);
+    if new_face || frame.is_none() {
+        crate::editor::face_register_global(i, &name);
+    }
+    if let Some(frame) = frame {
+        let mut frame = frame.borrow_mut();
+        if let Some((_, attributes)) = frame.face_attributes.iter_mut().find(|(id, _)| *id == name) {
+            *attributes = Value::Nil;
+        } else {
+            frame.face_attributes.push((name, Value::Nil));
+        }
+    }
     let mut v = vec![Value::Sym(i.q("face"))];
     let unspec = Value::Sym(i.q("unspecified"));
     for _ in 0..19 {
@@ -292,53 +304,8 @@ pub(super) fn f_internal_make_lisp_face(i: &mut Interp, a: crate::lisp::Argv) ->
     Ok(Value::vector(v))
 }
 
-/// `internal-copy-lisp-face' — GNU Finternal_copy_lisp_face order:
-/// CHECK_SYMBOL(FROM), CHECK_SYMBOL(TO), then FRAME: `t' copies the
-/// global definition; otherwise CHECK_LIVE_FRAME(FRAME) and
-/// CHECK_LIVE_FRAME(NEW-FRAME, defaulting to FRAME) — nil is NOT a live
-/// frame here.  Unknown FROM signals (error "Invalid face" FROM)
-/// before TO is created.
 pub(super) fn f_internal_copy_lisp_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let from = want_sym(i, &a[0])?;
-    let to = want_sym(i, &a[1])?;
-    let frame = arg(&a, 2);
-    let global = matches!(frame, Value::Sym(s) if s == sym::T);
-    if !global {
-        let nf = arg(&a, 3);
-        let nf = if nf.is_nil() { frame.clone() } else { nf };
-        match &frame {
-            Value::Frame(f) if !f.borrow().dead => {}
-            other => return Err(i.wrong_type_mut("frame-live-p", other)),
-        }
-        match &nf {
-            Value::Frame(f) if !f.borrow().dead => {}
-            other => return Err(i.wrong_type_mut("frame-live-p", other)),
-        }
-    }
-    let from_name = from;
-    if !crate::editor::face_known(i, &from_name) {
-        return Err(i.signal_data(
-            sym::ERROR,
-            vec![Value::string("Invalid face"), a[0].clone()],
-        ));
-    }
-    let to_name = to;
-    if !i.face_table.iter().any(|(n, _)| *n == to_name) {
-        i.face_table.push((to_name.clone(), Value::Nil));
-    }
-    // GNU Finternal_copy_lisp_face: TO's frame face receives FROM's
-    // attributes (our spec/realized layer = face_table plist).
-    crate::editor::face_register_global(i, &to_name);
-    let src = i
-        .face_table
-        .iter()
-        .find(|(n, _)| *n == from_name)
-        .map(|(_, p)| p.clone())
-        .unwrap_or(Value::Nil);
-    if let Some((_, dst)) = i.face_table.iter_mut().find(|(n, _)| *n == to_name) {
-        *dst = src;
-    }
-    Ok(a[1].clone())
+    crate::editor::copy_face_attributes(i, &a[0], &a[1], &a[2], &a[3])
 }
 
 /// `font-at' — GNU checks that WINDOW (default selected) displays
@@ -366,7 +333,7 @@ fn font_at_object(i: &mut Interp, style: crate::frontend::FontAtStyle, family: S
 fn resolve_font_at(
     i: &mut Interp,
     frame: Option<crate::editor::FrameRef>,
-    style: Option<crate::frontend::FontAtStyle>,
+    font: Option<crate::frontend::FontAtPosition>,
 ) -> EvalResult {
     let Some(frame) = frame else {
         return Ok(Value::Nil);
@@ -374,13 +341,35 @@ fn resolve_font_at(
     if !crate::editor::frame_is_graphical(i, &frame) {
         return Ok(Value::Nil);
     }
-    let Some(style) = style else {
+    let Some(crate::frontend::FontAtPosition { style, character, explicit_height }) = font else {
         return Ok(Value::Nil);
     };
     let Some(backend) = i.font_family_list_backend.clone() else {
         return Ok(Value::Nil);
     };
     let frame_id = frame.borrow().id;
+    let candidates = character.map(|character| {
+        crate::editor::fontsets::fallbacks_for_character(i, &frame, character)
+    }).unwrap_or_default();
+    let fallbacks = candidates.iter().map(|rule| rule.candidate.clone()).collect::<Vec<_>>();
+    if crate::editor::frame_is_nextstep(i, &frame)
+        && let Some(crate::frontend::OpenedFont { face, info, fallback_index }) =
+            backend.native_font_at(frame_id, &style, character, &fallbacks)
+            .map_err(|error| i.error(error))?
+    {
+        if let (Some(character), Some(index)) = (character, fallback_index)
+            && let Some(rule) = candidates.get(index)
+        {
+            crate::editor::fontsets::remember_opened_font(i, frame_id, character, rule, &info.opened_name);
+        }
+        let default = crate::frontend::default_face_font_style(i, &frame);
+        let default_family = default.family.as_deref().is_some_and(|family| family.eq_ignore_ascii_case(&face.family))
+            || (style.family == default.family
+                && backend.resolve_font_at(frame_id, &default).ok().flatten()
+                    .is_some_and(|family| family.eq_ignore_ascii_case(&face.family)));
+        let explicit_size = explicit_height || style.height != default.height || !default_family;
+        return Ok(crate::editor::fonts::cached_display_font_object(i, frame_id, face, info, explicit_size));
+    }
     let Some(family) = backend
         .resolve_font_at(frame_id, &style)
         .map_err(|error| i.error(error))?
@@ -388,6 +377,19 @@ fn resolve_font_at(
         return Ok(Value::Nil);
     };
     Ok(font_at_object(i, style, family))
+}
+
+pub(super) fn font_at_buffer_position(
+    i: &mut Interp,
+    window: &crate::lisp::value::WindowRef,
+    buffer: &crate::lisp::value::BufferRef,
+    position: usize,
+) -> EvalResult {
+    let frame = crate::editor::frame_of_window(i, window);
+    let style = frame.as_ref().and_then(|frame| {
+        crate::frontend::font_at_style_for_buffer_position(i, frame, window, buffer, position)
+    });
+    resolve_font_at(i, frame, style)
 }
 
 pub(super) fn f_font_at(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -420,17 +422,13 @@ pub(super) fn f_font_at(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return resolve_font_at(i, frame, style);
     }
     let wid = w.borrow().buffer;
-    let cur = i.buffers.get(i.current_buffer);
-    if cur.as_ref().map(|b| b.borrow().id) != Some(wid) {
+    let Some(cur) = i.buffers.get(i.current_buffer).filter(|buffer| buffer.borrow().id == wid) else {
         return Err(i.error("Specified window is not displaying the current buffer"));
-    }
+    };
     let pos = crate::lisp::builtins::want_int_or_mark(i, &a[0])?;
-    let (begv, zv) = match &cur {
-        Some(b) => {
-            let bb = b.borrow();
-            (bb.begv as i128 + 1, bb.text_len() as i128 + 1)
-        }
-        None => (1, 1),
+    let (begv, zv) = {
+        let buffer = cur.borrow();
+        (buffer.begv as i128 + 1, buffer.text_len() as i128 + 1)
     };
     if pos < begv || pos >= zv {
         return Err(aoor(
@@ -438,16 +436,7 @@ pub(super) fn f_font_at(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             vec![a[0].clone(), Value::Int(begv), Value::Int(zv)],
         ));
     }
-    let frame = crate::editor::frame_of_window(i, &w);
-    let style = frame.as_ref().and_then(|frame| {
-        crate::frontend::font_at_style_for_buffer_position(
-            i,
-            frame,
-            &w,
-            usize::try_from(pos - 1).ok()?,
-        )
-    });
-    resolve_font_at(i, frame, style)
+    font_at_buffer_position(i, &w, &cur, (pos - 1) as usize)
 }
 
 /// `font-info' — needs a window-system frame; GNU always errors on
@@ -468,41 +457,6 @@ pub(super) fn f_font_family_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
     Ok(Value::list(
         families.into_iter().map(Value::string).collect(),
     ))
-}
-
-pub(super) fn f_font_info(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU font.c Ffont_info:
-    // CHECK_STRING(NAME) first, then decode_window_system_frame(FRAME).
-    let name = want_string(i, &a[0])?.to_unicode_lossy();
-    let frame = crate::editor::frame_live(i, &arg(&a, 1))?;
-    if !crate::editor::frame_is_graphical(i, &frame) {
-        return Err(i.error("Window system frame should be used"));
-    }
-    let Some(backend) = i.font_family_list_backend.clone() else {
-        return Ok(Value::Nil);
-    };
-    let font_info = backend
-        .font_info(frame.borrow().id, &name)
-        .map_err(|error| i.error(error))?;
-    let Some(font_info) = font_info else {
-        return Ok(Value::Nil);
-    };
-    Ok(Value::vector(vec![
-        Value::string(font_info.opened_name),
-        Value::string(font_info.full_name),
-        Value::Int(font_info.size),
-        Value::Int(font_info.height),
-        Value::Int(font_info.baseline_offset),
-        Value::Int(font_info.relative_compose),
-        Value::Int(font_info.default_ascent),
-        Value::Int(font_info.max_width),
-        Value::Int(font_info.ascent),
-        Value::Int(font_info.descent),
-        Value::Int(font_info.space_width),
-        Value::Int(font_info.average_width),
-        font_info.filename.map(Value::string).unwrap_or(Value::Nil),
-        Value::Nil,
-    ]))
 }
 
 #[derive(Clone, Copy)]
@@ -544,6 +498,7 @@ fn font_property_value(i: &Interp, value: &Value, kind: FontValueKind, property:
             // have a Lisp type tag in that slot, so attribute indices shift by
             // one in their serialized representation.
             let index = match property {
+                ":type" => 1,
                 ":foundry" => 2,
                 ":family" => 3,
                 ":adstyle" => 4,
@@ -553,12 +508,41 @@ fn font_property_value(i: &Interp, value: &Value, kind: FontValueKind, property:
                 ":width" => 8,
                 ":size" => 9,
                 ":dpi" => 10,
+                ":spacing" => 11,
                 _ => return Value::Nil,
             };
             record.borrow().get(index).cloned().unwrap_or(Value::Nil)
         }
         _ => Value::Nil,
     }
+}
+
+pub(crate) fn font_object_property(i: &Interp, value: &Value, property: &str) -> Value {
+    font_value_kind(i, value).map_or(Value::Nil, |kind| {
+        font_property_value(i, value, kind, property)
+    })
+}
+
+pub(crate) fn font_properties_match(
+    i: &Interp,
+    specification: &Value,
+    font: &Value,
+    properties: &[&str],
+) -> bool {
+    let Some(kind) = font_value_kind(i, font) else {
+        return false;
+    };
+    properties.iter().all(|property| {
+        let requested = font_property_value(i, specification, FontValueKind::Spec, property);
+        let actual = font_property_value(i, font, kind, property);
+        if *property == ":size"
+            && matches!(kind, FontValueKind::Entity)
+            && matches!(actual, Value::Int(0))
+        {
+            return true;
+        }
+        font_attribute_matches(i, property, &requested, &actual, kind)
+    })
 }
 
 fn font_numeric_property_value(
@@ -707,34 +691,12 @@ pub(super) fn f_font_match_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     if a[0].record_kind() != Some(crate::lisp::value::RecordKind::FontSpec) {
         return Err(i.wrong_type_mut("font-spec", &a[0]));
     }
-    let Some(font_kind) = font_value_kind(i, &a[1]) else {
+    if font_value_kind(i, &a[1]).is_none() {
         return Err(i.wrong_type_mut("font", &a[1]));
-    };
-    let properties = [
-        ":foundry",
-        ":family",
-        ":adstyle",
-        ":registry",
-        ":weight",
-        ":slant",
-        ":width",
-        ":size",
-        ":dpi",
-    ];
-    for property in properties {
-        let requested = font_property_value(i, &a[0], FontValueKind::Spec, property);
-        let actual = font_property_value(i, &a[1], font_kind, property);
-        if !font_attribute_matches(i, property, &requested, &actual, font_kind) {
-            return Ok(Value::Nil);
-        }
     }
-    Ok(Value::t())
+    crate::editor::fonts::font_matches(i, &a[0], &a[1]).map(Value::from_bool)
 }
 
-/// `font-face-attributes' — GNU font.c accepts a font name string
-/// (mapped to `(:family NAME)'), a font-spec (its core properties are
-/// reported, :size → :height ×10), and other objects signal
-/// "Invalid font object OBJ".
 pub(super) fn invalid_font_object(i: &mut Interp, v: &Value) -> Flow {
     // GNU font.c: (error "Invalid font object" OBJ) — the object is a
     // separate signal datum, not part of the format string.
@@ -743,115 +705,66 @@ pub(super) fn invalid_font_object(i: &mut Interp, v: &Value) -> Flow {
 }
 
 pub(super) fn f_font_face_attributes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Ffont_face_attributes decodes FRAME (arg2) via
-    // decode_live_frame before CHECK_FONTing arg1.
-    if a.len() > 1 {
-        match &a[1] {
-            Value::Nil => {}
-            Value::Frame(f) if !f.borrow().dead => {}
-            other => return Err(i.wrong_type_mut("frame-live-p", &other)),
-        }
-    }
-    match &a[0] {
-        Value::Str(_) => {
-            return Ok(Value::list(vec![Value::Sym(i.q(":family")), a[0].clone()]));
-        }
-        Value::Record(r) => {
-            let fields = r.borrow().clone();
-            // Our font-spec stores its property plist in slot 1.
-            let is_spec = a[0].record_kind() == Some(crate::lisp::value::RecordKind::FontSpec);
-            if !is_spec {
-                return Err(invalid_font_object(i, &a[0]));
-            }
-            let plist = fields.get(1).cloned().unwrap_or(Value::Nil);
-            let mut out = Vec::new();
-            let mut cur = plist;
-            while let Value::Cons(c) = cur {
-                let (k, rest) = {
-                    let b = c.borrow();
-                    (b.car.clone(), b.cdr.clone())
-                };
-                if let Value::Cons(c2) = rest {
-                    let (v, next) = {
-                        let b = c2.borrow();
-                        (b.car.clone(), b.cdr.clone())
-                    };
-                    let kname = match &k {
-                        Value::Sym(s) => i.symbol_name(*s).to_string(),
-                        _ => String::new(),
-                    };
-                    let mapped = match kname.as_str() {
-                        ":family" => Some((":family", v)),
-                        ":weight" => Some((":weight", v)),
-                        ":slant" => Some((":slant", v)),
-                        ":width" => Some((":width", v)),
-                        ":size" => match &v {
-                            Value::Int(n) => Some((":height", Value::Int(n * 10))),
-                            Value::Float(f) => Some((":height", Value::float(**f * 10.0))),
-                            _ => None,
-                        },
-                        ":foundry" => Some((":foundry", v)),
-                        ":registry" => Some((":registry", v)),
-                        _ => None,
-                    };
-                    if let Some((k2, v2)) = mapped {
-                        // GNU interns string values of the name slots into
-                        // symbols... no: :family stays a string, as in
-                        // `(:family "a")'.  Symbols pass through.
-                        out.push(Value::Sym(i.q(k2)));
-                        out.push(v2);
-                    }
-                    cur = next;
-                } else {
-                    break;
+    use crate::editor::fonts;
+    crate::editor::frame_live(i, &arg(&a, 1))?;
+    let font = match &a[0] {
+        Value::Str(name) => {
+            let key = Value::Sym(i.q(":name"));
+            let message = format!("Invalid font name: {}", name.borrow().to_unicode_lossy());
+            match fonts::create_font_spec(i, vec![key, a[0].clone()].into()) {
+                Err(Flow::Signal(signal))
+                    if signal.condition.list_to_vec().ok().is_some_and(|data| {
+                        matches!(data.get(1), Some(Value::Str(text))
+                            if text.borrow().to_unicode_lossy() == message)
+                    }) =>
+                {
+                    let error = i.q("error");
+                    return Err(i.signal_data(
+                        error,
+                        vec![Value::string("Invalid font name"), a[0].clone()],
+                    ));
                 }
+                result => result?,
             }
-            return Ok(Value::list(out));
         }
-        _ => {}
-    }
-    Err(invalid_font_object(i, &a[0]))
-}
-
-/// `font-has-char-p' — typed `font' check, then nil (no fonts on a
-/// tty).
-pub(super) fn f_font_has_char_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if !matches!(a[0], Value::Record(_)) {
-        return Err(i.wrong_type_mut("font", &a[0]));
-    }
-    Ok(Value::Nil)
-}
-
-/// `font-get-glyphs' / `font-variation-glyphs' — GNU requires a real
-/// font object (font-spec does not qualify).
-pub(super) fn f_font_object_stub(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let fo = i.q("font-object");
-    let ok = match &a[0] {
-        Value::Record(r) => i.sym_is(&r.borrow()[0], fo),
-        _ => false,
+        font if font_value_kind(i, font).is_some() => font.clone(),
+        Value::Nil => return Err(i.error("Invalid font object")),
+        font => return Err(invalid_font_object(i, font)),
     };
-    if !ok {
-        return Err(i.wrong_type_mut("font-object", &a[0]));
+    let get = |i: &mut Interp, property| {
+        let key = Value::Sym(i.q(property));
+        fonts::f_font_get(i, vec![font.clone(), key].into())
+    };
+    let mut attributes = Vec::new();
+    if let Value::Sym(family) = get(i, ":family")? {
+        attributes.extend([Value::Sym(i.q(":family")), Value::string(i.symbol_name(family))]);
     }
-    Ok(Value::Nil)
+    let height = match get(i, ":size")? {
+        Value::Int(pixels) => {
+            // GNU uses 72.27 points per inch and truncates the AppKit
+            // display resolution to an integer before converting pixels.
+            let dpi = match get(i, ":dpi")? {
+                Value::Int(dpi) if dpi > 0 => dpi as f64,
+                _ => 72.0,
+            };
+            Some((pixels as f64 * 10.0 * 72.27 / dpi).round() as i128)
+        }
+        Value::Float(points) => Some((points.trunc() as i128).saturating_mul(10)),
+        _ => None,
+    };
+    if let Some(height) = height {
+        attributes.extend([Value::Sym(i.q(":height")), Value::Int(height)]);
+    }
+    for property in [":weight", ":slant", ":width"] {
+        let value = get(i, property)?;
+        if let Some(style) = fonts::face_style_property(i, property, &value) {
+            attributes.extend([Value::Sym(i.q(property)), style]);
+        }
+    }
+    Ok(Value::list(attributes))
 }
 
-/// `font-shape-gstring' — GNU checks a glyph-string (vector).
-pub(super) fn f_font_shape_gstring(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU font.c requires a real gstring — a vector of LGLYPH records
-    // produced by composition-get-gstring.  At -Q no lgstring can be
-    // built, so every arg is invalid (a plain vector errors too).
-    Err(i.signal_data(
-        sym::ERROR,
-        vec![
-            Value::string("Invalid glyph-string: ".to_string()),
-            a[0].clone(),
-        ],
-    ))
-}
-
-fn font_size_height(size: &str) -> Option<u16> {
-    let size = size.parse::<f64>().ok()?;
+fn font_size_height(size: f64) -> Option<u16> {
     if !size.is_finite() || size <= 0.0 {
         return None;
     }
@@ -870,36 +783,33 @@ fn font_name_family_and_height(name: &str, families: &[String]) -> (String, Opti
         return (family.clone(), None);
     }
 
-    let matching_family = families
+    let (family, size) = crate::frontend::font_family_and_size(name);
+    let family = families
         .iter()
-        .filter_map(|family| {
-            let prefix = name.get(..family.len())?;
-            if !prefix.eq_ignore_ascii_case(family) {
-                return None;
-            }
-            let size = name.get(family.len()..)?.strip_prefix('-')?;
-            Some((family.len(), family, font_size_height(size)?))
-        })
-        .max_by_key(|(length, _, _)| *length);
-    if let Some((_, family, height)) = matching_family {
-        return (family.clone(), Some(height));
-    }
-
-    // Font names without an exact family match may still use GNU's
-    // family-size form.  This also lets the GUI's fallback stack handle
-    // unavailable families while retaining the requested size.
-    if let Some((family, size)) = name.rsplit_once('-')
-        && let Some(height) = font_size_height(size)
-        && !family.is_empty()
-    {
-        return (family.to_owned(), Some(height));
-    }
-
-    (name.to_owned(), None)
+        .find(|installed| installed.eq_ignore_ascii_case(&family))
+        .cloned()
+        .unwrap_or(family);
+    (family, size.and_then(font_size_height))
 }
 
 /// `set-frame-font' — apply the selected font family to the default face.
-pub(super) fn f_set_frame_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_set_frame_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    if !matches!(&a[0], Value::Str(_)) && font_value_kind(i, &a[0]).is_none() {
+        return Ok(Value::Nil);
+    }
+    set_frame_font(i, a, Some(false))?;
+    let run_hooks = Value::Sym(i.q("run-hooks"));
+    let hook = Value::Sym(i.q("after-setting-font-hook"));
+    let legacy_hook = Value::Sym(i.q("after-setting-font-hooks"));
+    i.apply(&run_hooks, vec![hook, legacy_hook])
+}
+
+pub(crate) fn set_frame_font(
+    i: &mut Interp,
+    a: crate::lisp::Argv,
+    inherited_fontset_size: Option<bool>,
+) -> EvalResult {
+    let font = &a[0];
     let frames = arg(&a, 2);
     let all_frames = matches!(&frames, Value::Sym(symbol) if *symbol == sym::T);
     let mut target_frames = Vec::new();
@@ -929,15 +839,107 @@ pub(super) fn f_set_frame_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     }
     target_frames.retain(|frame| crate::editor::frame_is_graphical(i, frame));
 
-    let Value::Str(font_name) = &a[0] else {
-        return Ok(Value::Nil);
-    };
     if target_frames.is_empty() {
         return Ok(Value::Nil);
     }
-    let font_name = font_name.borrow().to_unicode_lossy();
-    let families = if let Some(backend) = i.font_family_list_backend.clone() {
-        let frame_id = target_frames[0].borrow().id;
+    let keep_size = a.get(1).is_some_and(Value::truthy);
+    for frame in target_frames {
+        set_font_for_frame(i, &frame, font, keep_size, inherited_fontset_size)?;
+    }
+    if !frames.is_nil()
+        && !a.get(3).is_some_and(Value::truthy)
+        && let Some(frame) = crate::editor::sel_frame(i)
+    {
+        customize_frame_font(i, Value::Frame(frame))?;
+    }
+    Ok(Value::Nil)
+}
+
+fn customize_frame_font(i: &mut Interp, frame: Value) -> EvalResult {
+    let face = i.q("default");
+    let theme_face = i.q("theme-face");
+    let user = Value::Sym(i.q("user"));
+    let existing = i.get_prop(face, theme_face);
+    let assoc = Value::Sym(i.q("assq"));
+    let user_theme = i.apply(&assoc, vec![user.clone(), existing])?;
+    let user_theme = crate::lisp::builtins::want_list(i, &user_theme)?;
+    let mut specs = crate::lisp::builtins::want_list(i, &arg(&user_theme, 1))?;
+    if specs.is_empty() {
+        specs.push(Value::list(vec![Value::t(), Value::Nil]));
+    }
+
+    let matches_display = Value::Sym(i.q("face-spec-set-match-display"));
+    let copy_tree = Value::Sym(i.q("copy-tree"));
+    let mut updated = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let entry = crate::lisp::builtins::want_list(i, &spec)?;
+        let display = entry.first().cloned().unwrap_or(Value::Nil);
+        let values = entry.get(1).cloned().unwrap_or(Value::Nil);
+        let mut values = i.apply(&copy_tree, vec![values])?;
+        if matches!(display, Value::Sym(symbol) if symbol == sym::T || symbol == face)
+            || i.apply(&matches_display, vec![display.clone(), frame.clone()])?.truthy()
+        {
+            for name in [":family", ":foundry", ":slant", ":weight", ":height", ":width"] {
+                let value = selected_face_attribute(i, &frame, name)?;
+                values = crate::lisp::eval::plist_put(&values, i.q(name), value);
+            }
+        }
+        updated.push(Value::list(vec![display, values]));
+    }
+
+    let updated = Value::list(updated);
+    let customized = i.q("customized-face");
+    let modified = i.q("face-modified");
+    let set = Value::Sym(i.q("set"));
+    let push_theme = Value::Sym(i.q("custom-push-theme"));
+    i.put_prop(face, customized, updated.clone());
+    i.apply(
+        &push_theme,
+        vec![Value::Sym(theme_face), Value::Sym(face), user, set, updated],
+    )?;
+    i.put_prop(face, modified, Value::Nil);
+    Ok(Value::Nil)
+}
+
+fn set_font_for_frame(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+    font: &Value,
+    keep_size: bool,
+    inherited_fontset_size: Option<bool>,
+) -> EvalResult {
+    use crate::editor::fonts;
+
+    let named = match font {
+        Value::Str(name) => crate::editor::fontsets::ascii_font_name(i, &name.borrow()),
+        _ => None,
+    };
+    let requested = named.as_ref().map_or_else(|| font.clone(), |name| Value::string(name.clone()));
+    let native = crate::editor::frame_is_nextstep(i, frame);
+    let (font_name, native_font) = if native && i.font_family_list_backend.is_some() {
+        let info = fonts::prepare_frame_font(i, frame, &requested)?;
+        (info.opened_name.clone(), Some(info))
+    } else {
+        let Some(name) = fonts::font_setter_name(i, frame, &requested)? else {
+            return Ok(Value::Nil);
+        };
+        (name, None)
+    };
+    let stored_name = if let Some(info) = &native_font {
+        Value::string(&info.opened_name)
+    } else if named.is_some() {
+        fonts::font_info(i, frame, font_name.clone())?
+            .map_or_else(|| requested.clone(), |info| Value::string(info.opened_name))
+    } else if matches!(font, Value::Str(_)) {
+        font.clone()
+    } else {
+        Value::string(&font_name)
+    };
+    let font_cell_size = native_font.as_ref().and_then(fonts::cell_size);
+    let families = if native_font.is_none()
+        && let Some(backend) = i.font_family_list_backend.clone()
+    {
+        let frame_id = frame.borrow().id;
         backend
             .list_families(frame_id)
             .map_err(|error| i.error(error))?
@@ -945,57 +947,110 @@ pub(super) fn f_set_frame_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
         Vec::new()
     };
     let (family, height) = font_name_family_and_height(&font_name, &families);
+    let [weight, slant, width] = crate::frontend::font_name_style(&font_name);
+    let weight = match weight {
+        Some("thin") => "ultra-light",
+        Some("extralight") => "extra-light",
+        Some("ultralight") => "ultra-light",
+        Some("semilight") => "semi-light",
+        Some("semibold" | "demibold") => "semi-bold",
+        Some("extrabold") => "extra-bold",
+        Some("ultrabold") => "ultra-bold",
+        Some("light" | "extra-light" | "ultra-light" | "semi-light" | "regular"
+            | "medium" | "semi-bold" | "bold" | "extra-bold" | "ultra-bold" | "black") => {
+            weight.unwrap_or("normal")
+        }
+        _ => "normal",
+    };
+    let slant = match slant {
+        Some("italic" | "i") => "italic",
+        Some("oblique" | "o") => "oblique",
+        _ => "normal",
+    };
+    let width = match width {
+        Some("semicondensed") => "semi-condensed",
+        Some("semiexpanded") => "semi-expanded",
+        Some("condensed" | "semi-condensed" | "semi-expanded" | "expanded") => {
+            width.unwrap_or("normal")
+        }
+        _ => "normal",
+    };
 
     let default = Value::Sym(i.q("default"));
     let family = Value::string(family);
-    let inhibit_customize = a.get(3).is_some_and(Value::truthy);
-    let face_frame = if !frames.is_nil() && !inhibit_customize {
-        Value::Int(0)
+    let opened_face = if let Some(info) = &native_font {
+        if fonts::is_font_object(i, font) {
+            font.clone()
+        } else {
+            let explicit_size = inherited_fontset_size.map_or_else(
+                || {
+                    !matches!(&requested, Value::Str(name) if
+                        crate::frontend::font_family_and_size(&name.borrow().to_unicode_lossy()).1.is_none())
+                },
+                |inherited| !inherited,
+            );
+            fonts::face_font_object(i, info.clone(), explicit_size)
+        }
     } else {
-        Value::Frame(target_frames[0].clone())
+        family.clone()
     };
     let mut attributes = vec![
         default,
-        face_frame,
+        Value::Frame(frame.clone()),
         Value::Sym(i.q(":width")),
-        Value::Sym(i.q("normal")),
+        Value::Sym(i.q(width)),
         Value::Sym(i.q(":weight")),
-        Value::Sym(i.q("normal")),
+        Value::Sym(i.q(weight)),
         Value::Sym(i.q(":slant")),
-        Value::Sym(i.q("normal")),
+        Value::Sym(i.q(slant)),
         Value::Sym(i.q(":family")),
-        family.clone(),
-        Value::Sym(i.q(":font")),
         family,
+        Value::Sym(i.q(":font")),
+        opened_face,
     ];
     if let Some(height) = height {
         attributes.push(Value::Sym(i.q(":height")));
         attributes.push(Value::Int(i128::from(height)));
     }
-    crate::editor::f_set_face_attribute(i, attributes.into())?;
+    if native_font.is_some() {
+        attributes.extend([Value::Sym(i.q(":foundry")), Value::string("nil")]);
+    }
+    crate::editor::set_face_attributes(i, attributes.into(), false)?;
 
     let font_parameter = Value::Sym(i.q("font"));
+    let requested_font_parameter = Value::Sym(i.q("font-parameter"));
     let font_size_request_parameter = Value::Sym(i.q("remacs--frame-font-size-request"));
     let font_keep_size_parameter = Value::Sym(i.q("remacs--frame-font-keep-size"));
-    let keep_size = a.get(1).is_some_and(Value::truthy);
-    for frame in target_frames {
-        let mut params = frame.borrow().params.clone();
-        let request_id = crate::lisp::eval::plist_get_v(&params, &font_size_request_parameter)
-            .int()
-            .unwrap_or(0)
-            .saturating_add(1);
-        params = crate::lisp::eval::plist_put_front(&params, &font_parameter, a[0].clone());
-        params = crate::lisp::eval::plist_put_front(
-            &params,
-            &font_size_request_parameter,
-            Value::Int(request_id),
-        );
-        params = crate::lisp::eval::plist_put_front(
-            &params,
-            &font_keep_size_parameter,
-            Value::from_bool(keep_size),
-        );
-        frame.borrow_mut().params = params;
+    if native && named.is_none() {
+        crate::editor::fontsets::clear_frame_fontset(i, frame);
+        if let (Some(inherited_size), Some(info)) = (inherited_fontset_size, &native_font) {
+            crate::editor::fontsets::select_automatic_for_frame(i, frame, &info.opened_name, inherited_size);
+        }
+    }
+    let mut params = frame.borrow().params.clone();
+    let request_id = crate::lisp::eval::plist_get_v(&params, &font_size_request_parameter)
+        .int()
+        .unwrap_or(0)
+        .saturating_add(1);
+    params = crate::lisp::eval::plist_put_front(&params, &font_parameter, stored_name);
+    if native && native_font.is_some() {
+        // The face supplies the font. Explicit frame parameter callers
+        // restore the original request after installing the face.
+        params = crate::lisp::eval::plist_put_front(&params, &requested_font_parameter, Value::Nil);
+    }
+    params = crate::lisp::eval::plist_put_front(
+        &params,
+        &font_size_request_parameter,
+        Value::Int(request_id),
+    );
+    params = crate::lisp::eval::plist_put_front(
+        &params,
+        &font_keep_size_parameter,
+        Value::from_bool(keep_size),
+    );
+    frame.borrow_mut().params = params;
+    if let Some(cell_size) = font_cell_size {
+        crate::editor::ns_frame::change_font_metrics(i, frame, cell_size, keep_size);
     }
     Ok(Value::Nil)
 }
@@ -1389,127 +1444,17 @@ pub(super) fn f_glyph_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 
-/// `font-spec` — build a font-spec record `#s(font-spec PROPS)'.
-/// GNU validates the restricted properties: :weight/:slant/:width
-/// must name a member of their enum, :size/:dpi a number.
+/// Construct a font spec from its Lisp properties.
 pub(super) fn f_font_spec(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    const WEIGHTS: &[&str] = &[
-        "thin",
-        "ultra-light",
-        "extra-light",
-        "light",
-        "semi-light",
-        "book",
-        "normal",
-        "medium",
-        "semi-bold",
-        "demi-bold",
-        "bold",
-        "extra-bold",
-        "ultra-bold",
-    ];
-    const SLANTS: &[&str] = &[
-        "normal",
-        "roman",
-        "italic",
-        "oblique",
-        "reverse-italic",
-        "reverse-oblique",
-    ];
-    const WIDTHS: &[&str] = &[
-        "ultra-condensed",
-        "extra-condensed",
-        "condensed",
-        "semi-condensed",
-        "narrow",
-        "normal",
-        "regular",
-        "medium",
-        "semi-expanded",
-        "expanded",
-        "extra-expanded",
-        "ultra-expanded",
-    ];
-    let bad = |i: &mut Interp, p: &Value, v: &Value| -> Flow {
-        let err = i.q("error");
-        let msg = Value::string("invalid font property");
-        let datum = Value::cons(p.clone(), v.clone());
-        i.signal_data(err, vec![msg, datum])
-    };
-    let mut idx = 0;
-    while idx < a.len() {
-        let prop = &a[idx];
-        // GNU: CHECK_SYMBOL(key) — non-symbol keys signal `symbolp'
-        // (the key itself is the datum), checked before the missing-value
-        // arity error for the LAST key.
-        let Some(id) = i.sym_id(prop) else {
-            return Err(i.wrong_type_mut("symbolp", prop));
-        };
-        if idx + 1 >= a.len() {
-            return Err(i.error(&format!("No value for key ‘{}’", i.symbol_name(id))));
-        }
-        let val = &a[idx + 1];
-        let name = i.symbol_name(id).to_string();
-        let invalid = match name.as_str() {
-            ":weight" => {
-                !i.sym_id(val)
-                    .map(|s| WEIGHTS.contains(&i.symbol_name(s).as_str()))
-                    .unwrap_or(false)
-                    && !matches!(val, Value::Int(_))
-            }
-            ":slant" => !i
-                .sym_id(val)
-                .map(|s| SLANTS.contains(&i.symbol_name(s).as_str()))
-                .unwrap_or(false),
-            ":width" => {
-                !i.sym_id(val)
-                    .map(|s| WIDTHS.contains(&i.symbol_name(s).as_str()))
-                    .unwrap_or(false)
-                    && !matches!(val, Value::Int(_))
-            }
-            ":size" | ":dpi" => !matches!(val, Value::Int(_) | Value::Float(_)),
-            _ => false,
-        };
-        if invalid {
-            return Err(bad(i, prop, val));
-        }
-        idx += 2;
-    }
-    Ok(Value::record_with_kind(
-        vec![
-            Value::Sym(i.q("font-spec")),
-            Value::list(a.as_slice().to_vec()),
-        ],
-        crate::lisp::value::RecordKind::FontSpec,
-    ))
+    crate::editor::fonts::create_font_spec(i, a)
 }
 
 pub(super) fn f_set_font_selection_order(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU requires a proper list of font-driver symbols.
-    // GNU: CHECK_LIST first — non-lists signal `listp'; then each member
-    // must be a font-driver symbol else "Invalid font sort order".
-    if !matches!(a[0], Value::Nil | Value::Cons(_)) {
-        return Err(i.wrong_type_mut("listp", &a[0]));
-    }
-    let ok = match a[0].list_to_vec() {
-        Ok(items) => !items.is_empty() && items.iter().all(|v| matches!(v, Value::Sym(_))),
-        Err(_) => false,
-    };
-    if ok {
-        Ok(Value::Nil)
-    } else {
-        Err(i.error("Invalid font sort order"))
-    }
+    crate::editor::fonts::set_font_selection_order(i, &a[0])
 }
 
-pub(super) fn f_query_fontset(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // GNU batch: fontsets need a window system.
-    Err(i.error("Window system is not in use or not initialized"))
-}
-
-pub(super) fn f_close_font(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // No font objects exist; GNU type-checks arg0 as font-object.
-    Err(i.wrong_type_mut("font-object", &a[0]))
+pub(super) fn f_query_fontset(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    crate::editor::fontsets::query_name(i, a)
 }
 
 pub(super) fn f_define_fringe_bitmap(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

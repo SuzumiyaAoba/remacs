@@ -1583,26 +1583,19 @@ pub(super) fn f_coding_system_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
 }
 
 pub(super) fn f_terminal_coding_system(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Optional TERMINAL is terminal-live-p-checked.
-    if let Some(v) = a.first() {
-        match v {
-            Value::Nil => {}
-            w if crate::editor::is_terminal(i, w) => {}
-            other => return Err(i.wrong_type_mut("terminal-live-p", other)),
-        }
-    }
-    Ok(i.terminal_coding.clone())
+    let terminal = arg(&a, 0);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
+    Ok(crate::editor::attached_tty::index(i, &terminal)
+        .map_or(&i.terminal_coding, |index| &i.attached_terminals[index].terminal_coding)
+        .clone())
 }
 
 pub(super) fn f_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    if let Some(v) = a.first() {
-        match v {
-            Value::Nil => {}
-            w if crate::editor::is_terminal(i, w) => {}
-            other => return Err(i.wrong_type_mut("terminal-live-p", other)),
-        }
-    }
-    Ok(i.keyboard_coding.clone())
+    let terminal = arg(&a, 0);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
+    Ok(crate::editor::attached_tty::index(i, &terminal)
+        .map_or(&i.keyboard_coding, |index| &i.attached_terminals[index].keyboard_coding)
+        .clone())
 }
 
 pub(super) fn f_unencodable_char_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -1709,7 +1702,7 @@ pub(super) fn f_compose_region_internal(i: &mut Interp, a: crate::lisp::Argv) ->
             (bb.begv as i128 + 1, bb.zv as i128 + 1, bv)
         })
         .unwrap_or((1, 1, Value::Nil));
-    if start < begv || end > zv || start > end {
+    if start.min(end) < begv || start.max(end) > zv {
         // GNU's args-out-of-range data is (BUFFER START END).
         return Err(i.signal_data(
             sym::ARGS_OUT_OF_RANGE,
@@ -1730,19 +1723,13 @@ pub(super) fn f_compose_region_internal(i: &mut Interp, a: crate::lisp::Argv) ->
             return Err(i.wrong_type_mut("vectorp", v));
         }
     }
-    let width = Value::Int(end - start);
-    let head = match a.get(2) {
-        Some(v) if v.truthy() => Value::cons(width, v.clone()),
-        _ => width,
-    };
-    let prop_val = match a.get(3) {
-        Some(v) if v.truthy() => Value::cons(head, v.clone()),
-        _ => Value::list(vec![head]),
-    };
+    let (start, end) = (start.min(end), start.max(end));
+    let head = Value::cons(Value::Int(end - start), arg(&a, 2));
+    let prop_val = Value::cons(head, arg(&a, 3));
     let comp_sym = Value::Sym(i.q("composition"));
     crate::buffer::primitives::f_put_text_property(
         i,
-        vec![a[0].clone(), a[1].clone(), comp_sym, prop_val, Value::Nil].into(),
+        vec![Value::Int(start), Value::Int(end), comp_sym, prop_val, Value::Nil].into(),
     )?;
     Ok(Value::Nil)
 }
@@ -1985,11 +1972,7 @@ pub(super) fn f_set_binary_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
 /// `set-input-meta-mode' — META arg is ignored on our model; GNU
 /// checks the optional TERMINAL with terminal-live-p.
 pub(super) fn f_set_input_meta_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match arg(&a, 1) {
-        Value::Nil => Ok(Value::Nil),
-        w if crate::editor::is_terminal(i, &w) => Ok(Value::Nil),
-        other => Err(i.wrong_type_mut("terminal-live-p", &other)),
-    }
+    crate::editor::winxtra::want_terminal_live(i, &arg(&a, 1))
 }
 
 /// Shared body for `set-terminal-coding-system' /
@@ -2002,21 +1985,19 @@ pub(super) fn set_coding_system(
     a: crate::lisp::Argv,
     ret_name: bool,
 ) -> EvalResult {
+    let terminal = arg(&a, 1);
     if !ret_name {
-        match arg(&a, 1) {
-            Value::Nil => {}
-            w if crate::editor::is_terminal(i, &w) => {}
-            other => return Err(i.wrong_type_mut("terminal-live-p", &other)),
-        }
+        crate::editor::winxtra::want_terminal_live(i, &terminal)?;
     }
     match &a[0] {
         // GNU: nil resets — terminal to nil, keyboard to no-conversion;
         // both return nil.
         Value::Nil => {
             if ret_name {
-                i.keyboard_coding = Value::Sym(i.q("no-conversion"));
+                let encoding = Value::Sym(i.q("no-conversion"));
+                store_terminal_coding(i, &terminal, encoding, true);
             } else {
-                i.terminal_coding = Value::Nil;
+                store_terminal_coding(i, &terminal, Value::Nil, false);
             }
             return Ok(Value::Nil);
         }
@@ -2031,15 +2012,11 @@ pub(super) fn set_coding_system(
         }
         other => return Err(i.wrong_type_mut("symbolp", other)),
     }
-    match arg(&a, 1) {
-        Value::Nil => {}
-        w if crate::editor::is_terminal(i, &w) => {}
-        other => return Err(i.wrong_type_mut("terminal-live-p", &other)),
-    }
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
     if !ret_name {
         // `set-terminal-coding-system' stores the given name and
         // returns nil.
-        i.terminal_coding = a[0].clone();
+        store_terminal_coding(i, &terminal, a[0].clone(), false);
         return Ok(Value::Nil);
     }
     // GNU's keyboard coding canonicalizes aliases and gains the
@@ -2058,8 +2035,48 @@ pub(super) fn set_coding_system(
         .is_some();
     let out = if bare { canon } else { format!("{canon}-unix") };
     let sym = Value::Sym(i.intern(&out));
-    i.keyboard_coding = sym.clone();
+    store_terminal_coding(i, &terminal, sym.clone(), true);
     Ok(sym)
+}
+
+pub(crate) fn store_terminal_coding(
+    i: &mut Interp,
+    terminal: &Value,
+    encoding: Value,
+    keyboard: bool,
+) {
+    use crate::{frontend::TerminalCoding, lisp::builtins::coding_legacy::terminal_coding};
+    if let Some(index) = crate::editor::attached_tty::index(i, terminal) {
+        if let Some(backend) = i.attached_terminal_backend.clone() {
+            let coding = terminal_coding(i, &encoding, keyboard);
+            let tty = &mut i.attached_terminals[index];
+            if let TerminalCoding::Display(encoder) = &coding {
+                tty.terminal_encoder = encoder.clone();
+            }
+            backend.set_coding(&tty.name, coding);
+        }
+        let tty = &mut i.attached_terminals[index];
+        if keyboard {
+            tty.keyboard_coding = encoding;
+        } else {
+            tty.terminal_coding = encoding;
+        }
+    } else {
+        if let Some(set) = crate::editor::winxtra::local_terminal(i, terminal)
+            .and_then(|tty| tty.set_coding.clone())
+        {
+            let coding = terminal_coding(i, &encoding, keyboard);
+            if let TerminalCoding::Display(encoder) = &coding {
+                i.terminal_encoder = encoder.clone();
+            }
+            set(coding);
+        }
+        if keyboard {
+            i.keyboard_coding = encoding;
+        } else {
+            i.terminal_coding = encoding;
+        }
+    }
 }
 
 pub(super) fn f_set_terminal_coding_system(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -2071,13 +2088,8 @@ pub(super) fn f_set_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv)
     // save/restore the meta-mode flag around it, change the EOL
     // conversion to unix, then run the internal setter and mirror the
     // result into the `keyboard-coding-system' variable.
-    if let Some(v) = a.get(1) {
-        match v {
-            Value::Nil => {}
-            w if crate::editor::is_terminal(i, w) => {}
-            other => return Err(i.wrong_type_mut("terminal-live-p", other)),
-        }
-    }
+    let terminal = arg(&a, 1);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
     if !matches!(a[0], Value::Sym(_) | Value::Nil) {
         return Err(i.wrong_type_mut("symbolp", &a[0]));
     }
@@ -2118,8 +2130,8 @@ pub(super) fn f_set_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv)
         return Err(i.error(format!("Unsupported coding system for keyboard: {name}")));
     };
     let pkey = i.q("keyboard-coding-saved-meta-mode");
-    let saved_meta = i
-        .terminal_params
+    let parameters = crate::editor::winxtra::terminal_params(i, &terminal);
+    let saved_meta = parameters
         .iter()
         .find(|(k, _)| matches!(k, Value::Sym(s) if *s == pkey))
         .map(|(_, v)| v.clone())
@@ -2129,21 +2141,17 @@ pub(super) fn f_set_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv)
             // Save `(nth 2 (current-input-mode))' — the meta flag —
             // under the saved-meta parameter; set meta-mode 8.
             let meta_flag = Value::t();
-            i.terminal_params
-                .retain(|(k, _)| !matches!(k, Value::Sym(s) if *s == pkey));
-            i.terminal_params
-                .push((Value::Sym(pkey), Value::list(vec![meta_flag])));
+            parameters.push((Value::Sym(pkey), Value::list(vec![meta_flag])));
         }
-        let _ = f_set_input_meta_mode(i, vec![Value::Int(8)].into());
+        f_set_input_meta_mode(i, vec![Value::Int(8), terminal.clone()].into())?;
     } else if saved_meta.truthy() {
         let meta = saved_meta
             .list_to_vec()
             .ok()
             .and_then(|v| v.first().cloned())
             .unwrap_or(Value::Nil);
-        let _ = f_set_input_meta_mode(i, vec![meta].into());
-        i.terminal_params
-            .retain(|(k, _)| !matches!(k, Value::Sym(s) if *s == pkey));
+        parameters.retain(|(k, _)| !matches!(k, Value::Sym(s) if *s == pkey));
+        f_set_input_meta_mode(i, vec![meta, terminal.clone()].into())?;
     }
     // EOL: `(coding-system-change-eol-conversion CS 'unix)' — on
     // variant-less systems this returns CS unchanged (no bogus
@@ -2151,9 +2159,11 @@ pub(super) fn f_set_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv)
     let f = i.q("coding-system-change-eol-conversion");
     let unix_id = i.q("unix");
     let set = i.apply(&Value::Sym(f), vec![cs_val, Value::Sym(unix_id)])?;
-    i.keyboard_coding = set.clone();
-    let var = i.q("keyboard-coding-system");
-    i.set_symbol_default(var, set.clone())?;
+    store_terminal_coding(i, &terminal, set.clone(), true);
+    if crate::editor::attached_tty::index(i, &terminal).is_none() {
+        let var = i.q("keyboard-coding-system");
+        i.set_symbol_default(var, set.clone())?;
+    }
     Ok(set)
 }
 
@@ -3402,133 +3412,14 @@ pub(super) fn f_define_coding_system_alias(i: &mut Interp, a: crate::lisp::Argv)
     add_coding_system_symbol_to_list(i, alias_id)
 }
 
-/// `composition-sort-rules` — GNU listp-checks RULES; nil.
-/// `composition-get-gstring' — GNU composite.c: FONT-OBJECT decodes
-/// a terminal first (`terminal-live-p' on non-nil non-font-object
-/// values), then FROM/TO must be integer-or-marker; the string path
-/// additionally bounds-checks via args-out-of-range.  Returns a
-/// shaped lgstring vector whose lglyph arrays carry (FROM TO CHAR
-/// CODE ...) tuples — enough structure for `auto-compose-chars' to
-/// call compose-gstring-for-terminal without crashing.
-pub(super) fn f_composition_get_gstring(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU decodes FONT-OBJECT's terminal before FROM/TO.
-    if !matches!(a[2], Value::Nil) {
-        let ok = match &a[2] {
-            Value::Record(r) | Value::Vec(r) => {
-                let r = r.borrow();
-                r.first()
-                    .and_then(|v| match v {
-                        Value::Sym(s) => Some(i.symbol_name(*s)),
-                        _ => None,
-                    })
-                    .map(|n| n == "font-object")
-                    .unwrap_or(false)
-            }
-            _ => false,
-        };
-        if !ok {
-            return Err(i.wrong_type_mut("terminal-live-p", &a[2]));
-        }
-    }
-    let want_int = |i: &mut Interp, v: &Value| -> Result<i128, Flow> {
-        match v {
-            Value::Int(n) => Ok(*n),
-            Value::Marker(m) => Ok(m.borrow().position as i128 + 1),
-            other => Err(i.wrong_type_mut("integer-or-marker-p", other)),
-        }
-    };
-    let from = want_int(i, &a[0])?;
-    let to = want_int(i, &a[1])?;
-    if to < from {
-        return Err(crate::buffer::primitives::err_sym(
-            i,
-            "args-out-of-range",
-            vec![a[0].clone(), a[1].clone()],
-        ));
-    }
-    if to == from {
-        return Err(crate::buffer::primitives::err_sym(
-            i,
-            "error",
-            vec![Value::string("Attempt to shape zero-length text")],
-        ));
-    }
-    // String path: bounds against the string length; buffer path:
-    // against BEGV..ZV of the current buffer.
-    let chars: Vec<u32> = match &a[3] {
-        Value::Str(s) => {
-            let v: Vec<u32> = s.borrow().chars().map(|c| (c).code() as u32).collect();
-            if from < 0 || to as usize > v.len() || from as usize > v.len() {
-                return Err(crate::buffer::primitives::err_sym(
-                    i,
-                    "args-out-of-range",
-                    vec![a[3].clone(), Value::Int(from), Value::Int(to)],
-                ));
-            }
-            v[from.max(0) as usize..(to.max(0) as usize).min(v.len())].to_vec()
-        }
-        _ => {
-            let Some(b) = i.current_buffer_ref() else {
-                return Err(crate::buffer::primitives::err_sym(i, "error", vec![]));
-            };
-            let bb = b.borrow();
-            let text = bb.text.text();
-            let zv = bb.text_len();
-            if from < 1 || to > zv as i128 {
-                return Err(crate::buffer::primitives::err_sym(
-                    i,
-                    "args-out-of-range",
-                    vec![a[0].clone(), a[1].clone()],
-                ));
-            }
-            text.chars()
-                .skip((from - 1) as usize)
-                .take((to - from) as usize)
-                .map(|c| (c).code() as u32)
-                .collect()
-        }
-    };
-    // GNU lgstring layout: header [coding-system char...] then nil,
-    // then one lglyph per character: [from to char code width lborder
-    // rborder ascent descent adjustment ...] = [0 0 ch ch 1 0 1 1 0
-    // nil] for unshaped glyphs.
-    let mut lglyphs = Vec::new();
-    for (_idx, ch) in chars.iter().enumerate() {
-        lglyphs.push(Value::vector(vec![
-            Value::Int(0),
-            Value::Int(0),
-            Value::Int(*ch as i128),
-            Value::Int(*ch as i128),
-            Value::Int(1),
-            Value::Int(0),
-            Value::Int(1),
-            Value::Int(1),
-            Value::Int(0),
-            Value::Nil,
-        ]));
-    }
-    let utf8_unix = i.q("utf-8-unix");
-    let cs = Value::Sym(utf8_unix);
-    let mut hdr = vec![cs];
-    for ch in &chars {
-        hdr.push(Value::Int(*ch as i128));
-    }
-    let mut v = vec![Value::vector(hdr), Value::Nil];
-    v.extend(lglyphs);
-    while v.len() < 10 {
-        v.push(Value::Nil);
-    }
-    Ok(Value::vector(v))
-}
-
 pub(super) fn f_composition_sort_rules(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     want_list(i, &a[0])?;
     Ok(Value::Nil)
 }
 
 /// `find-composition-internal` — GNU decodes POS/LIMIT with
-/// integer_or_marker checks. Static string properties are available without
-/// a display composition cache; automatic/detailed compositions still need it.
+/// integer_or_marker checks. Static compositions use registered component
+/// vectors, and native Arabic and Hebrew composition uses the active rules.
 pub(crate) fn f_find_composition_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (POSITION LIMIT STRING DETAIL-P)
     // GNU Ffind_composition_internal: POS via fix_position (markers
@@ -3567,85 +3458,18 @@ pub(crate) fn f_find_composition_internal(i: &mut Interp, a: crate::lisp::Argv) 
             }
         }
     }
-    if let Some(Value::Str(src)) = a.get(2) {
-        if !arg(&a, 3).truthy() {
-            let composition = Value::Sym(i.q("composition"));
-            let intervals = i.str_props(src).to_vec();
-            let mut ranges: Vec<(usize, usize, Value)> = Vec::new();
-            for (from, to, _) in intervals {
-                let value = crate::buffer::primitives::f_get_text_property(
-                    i,
-                    vec![Value::Int(from as i128), composition.clone(), a[2].clone()].into(),
-                )?;
-                if value.is_nil() {
-                    continue;
-                }
-                if let Some((_, end, previous)) = ranges.last_mut() {
-                    if *end == from && crate::lisp::builtins::eq_values(previous, &value) {
-                        *end = to;
-                        continue;
-                    }
-                }
-                ranges.push((from, to, value));
-            }
-            let found = ranges
-                .iter()
-                .find(|(from, to, _)| *from as i128 <= pos && pos < *to as i128)
-                .or_else(|| {
-                    if limit > pos {
-                        ranges
-                            .iter()
-                            .find(|(from, _, _)| pos < *from as i128 && (*from as i128) < limit)
-                    } else if limit >= 0 && limit < pos {
-                        ranges
-                            .iter()
-                            .rev()
-                            .find(|(_, to, _)| limit < *to as i128 && (*to as i128) <= pos)
-                    } else {
-                        None
-                    }
-                });
-            if let Some((from, to, property)) = found {
-                // GNU composition_valid_p accepts an unregistered
-                // ((LENGTH . COMPONENTS) . MOD-FUNC) with matching length.
-                let valid = if let Value::Cons(prop) = property {
-                    if let Value::Cons(head) = &prop.borrow().car {
-                        let head = head.borrow();
-                        head.car.int() == Some((to - from) as i128)
-                            && matches!(
-                                head.cdr,
-                                Value::Nil
-                                    | Value::Int(_)
-                                    | Value::Str(_)
-                                    | Value::Vec(_)
-                                    | Value::Cons(_)
-                            )
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                return Ok(Value::list(vec![
-                    Value::Int(*from as i128),
-                    Value::Int(*to as i128),
-                    Value::from_bool(valid),
-                ]));
-            }
-        }
-    }
-    Ok(Value::Nil)
+    let accessible_end = crate::buffer::primitives::cur(i).borrow().zv as i128 + 1;
+    super::composition::find_composition(
+        i, pos, limit.min(accessible_end), &arg(&a, 2), arg(&a, 3).truthy(),
+    )
 }
 
 /// `set-terminal-coding-system-internal` — GNU decodes TERMINAL
 /// (arg 2) with terminal-live-p FIRST, then CHECK_SYMBOLs CODING,
 /// then requires a known coding system (coding-system-error).
 pub(super) fn f_set_terminal_coding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match arg(&a, 1) {
-        Value::Nil | Value::Frame(_) => {}
-        w if crate::editor::is_terminal(i, &w) => {}
-        other => return Err(i.wrong_type_mut("terminal-live-p", &other)),
-    }
+    let terminal = arg(&a, 1);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
     if i.sym_id(&a[0]).is_none() {
         return Err(i.wrong_type_mut("symbolp", &a[0]));
     }
@@ -3653,15 +3477,19 @@ pub(super) fn f_set_terminal_coding(i: &mut Interp, a: crate::lisp::Argv) -> Eva
         let s = i.q("coding-system-error");
         return Err(i.signal_data(s, vec![a[0].clone()]));
     }
-    i.terminal_coding = a[0].clone();
+    store_terminal_coding(i, &terminal, a[0].clone(), false);
     Ok(Value::Nil)
 }
 
-/// `set-safe-terminal-coding-system-internal` — GNU CHECK_SYMBOLs its
-/// CODING-SYSTEM arg; the safe-coding result is a no-op in batch.
-/// CODING-SYSTEM arg; the safe-coding result is a no-op in batch.
 pub(super) fn f_set_safe_terminal_coding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    want_sym(i, &a[0])?;
+    let symbol = if a[0].is_nil() {
+        i.q("undecided")
+    } else {
+        let symbol = want_sym(i, &a[0])?;
+        check_coding(i, &a[0])?;
+        symbol
+    };
+    i.safe_terminal_coding = Some(symbol);
     Ok(Value::Nil)
 }
 

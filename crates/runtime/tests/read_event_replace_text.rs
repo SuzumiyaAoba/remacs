@@ -104,6 +104,7 @@ fn read_event_without_timeout_returns_mouse_click_and_position() {
         timestamp: 0,
     };
     let mouse = MouseInput {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,

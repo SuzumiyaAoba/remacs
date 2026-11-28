@@ -44,15 +44,6 @@ pub(crate) fn symbol_position_for(i: &Interp, value: &Value) -> Option<(SymId, i
         .flatten()
 }
 
-pub(crate) const SYMPOS_MAGIC: i128 = 0x5EED_CAFE_1;
-
-pub(crate) fn make_sympos(bare: SymId, pos: i128) -> Value {
-    Value::record_with_kind(
-        vec![Value::Int(SYMPOS_MAGIC), Value::Sym(bare), Value::Int(pos)],
-        crate::lisp::value::RecordKind::SymbolWithPos,
-    )
-}
-
 pub(crate) fn unpos(i: &Interp, value: &Value) -> Value {
     match symbol_position_for(i, value) {
         Some((0, _)) => Value::Nil,

@@ -56,6 +56,7 @@ fn top_level_menu_commands_are_visible_without_a_submenu() {
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap) minor-mode-map-alist nil
                 minor-mode-overriding-map-alist nil emulation-mode-map-alists nil)
+          (use-global-map global-map)
           (use-local-map nil)
           (define-key global-map [menu-bar qa-run-now] '(menu-item "Run now" ignore))
           (menu-bar-mode 1))"#,

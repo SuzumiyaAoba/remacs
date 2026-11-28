@@ -1,10 +1,11 @@
 //! Native macOS accessibility text surface for the canvas-rendered editor.
 
 use cocoa::{
+    appkit::NSWindow,
     base::{NO, YES, id, nil},
     foundation::{NSPoint, NSRange, NSRect, NSSize, NSString},
 };
-use objc::{class, msg_send, sel, sel_impl};
+use objc::{class, msg_send, rc::StrongPtr, sel, sel_impl};
 use std::ops::Range;
 
 #[link(name = "AppKit", kind = "framework")]
@@ -18,25 +19,22 @@ unsafe extern "C" {
 /// Add a non-rendering NSTextView to the native window's accessibility
 /// children, then keep its text and caret synchronized with the visible grid.
 pub(super) fn update_text_view(
-    existing: Option<usize>,
-    target_window: Option<usize>,
+    existing: &mut Option<StrongPtr>,
+    target_window: Option<id>,
     text: &str,
     selection: Range<usize>,
     label_text: &str,
     help_text: &str,
-) -> Option<usize> {
-    let window = target_window? as id;
+) {
+    let Some(window) = target_window else { return };
     unsafe {
-        if window == nil {
-            return existing;
-        }
         let content: id = msg_send![window, contentView];
         if content == nil {
-            return existing;
+            return;
         }
 
         let view = match existing {
-            Some(pointer) => pointer as id,
+            Some(pointer) => **pointer,
             None => {
                 let bounds: NSRect = msg_send![content, bounds];
                 let view_frame = NSRect::new(
@@ -46,7 +44,7 @@ pub(super) fn update_text_view(
                 let allocated: id = msg_send![class!(NSTextView), alloc];
                 let view: id = msg_send![allocated, initWithFrame: view_frame];
                 if view == nil {
-                    return None;
+                    return;
                 }
                 let _: () = msg_send![view, setEditable: NO];
                 let _: () = msg_send![view, setSelectable: YES];
@@ -61,7 +59,7 @@ pub(super) fn update_text_view(
                 let help = NSString::alloc(nil).init_str(help_text);
                 let _: () = msg_send![view, setAccessibilityHelp: help];
                 let _: () = msg_send![help, release];
-                let _: () = msg_send![view, autorelease];
+                *existing = Some(StrongPtr::new(view));
                 view
             }
         };
@@ -71,8 +69,7 @@ pub(super) fn update_text_view(
             if existing_window != nil {
                 let existing_content: id = msg_send![existing_window, contentView];
                 if existing_content != nil {
-                    let existing_children: id =
-                        msg_send![existing_content, accessibilityChildren];
+                    let existing_children: id = msg_send![existing_content, accessibilityChildren];
                     if existing_children != nil {
                         let children: id = msg_send![class!(NSMutableArray), array];
                         let count: usize = msg_send![existing_children, count];
@@ -94,9 +91,7 @@ pub(super) fn update_text_view(
             let _: () = msg_send![view, setAccessibilityParent: content];
             let _: () = msg_send![view, setAccessibilityWindow: window];
             let _: () = msg_send![view, setAccessibilityTopLevelUIElement: window];
-            let bounds: NSRect = msg_send![content, bounds];
-            let screen_frame: NSRect = msg_send![content, convertRectToScreen: bounds];
-            let _: () = msg_send![view, setAccessibilityFrame: screen_frame];
+            set_text_view_frame(view, content, window);
 
             let old_children: id = msg_send![content, accessibilityChildren];
             let children: id = msg_send![class!(NSMutableArray), array];
@@ -119,32 +114,30 @@ pub(super) fn update_text_view(
             msg_send![view, setSelectedRange: NSRange::new(start as u64, (end - start) as u64)];
         NSAccessibilityPostNotification(view, NSAccessibilityValueChangedNotification);
         NSAccessibilityPostNotification(view, NSAccessibilitySelectedTextChangedNotification);
-        Some(view as usize)
     }
 }
 
 /// Refresh the screen-space frame after the native window moves or resizes.
-pub(super) fn update_text_view_frame(existing: Option<usize>, target_window: Option<usize>) {
-    let Some(pointer) = existing else {
-        return;
-    };
-    let Some(window) = target_window.map(|window| window as id) else {
+pub(super) fn update_text_view_frame(existing: Option<&StrongPtr>, target_window: Option<id>) {
+    let (Some(view), Some(window)) = (existing, target_window) else {
         return;
     };
     unsafe {
-        let view = pointer as id;
-        if window == nil {
-            return;
-        }
         let content: id = msg_send![window, contentView];
         if content == nil {
             return;
         }
-        let bounds: NSRect = msg_send![content, bounds];
-        let _: () = msg_send![view, setFrame: bounds];
-        let screen_frame: NSRect = msg_send![content, convertRectToScreen: bounds];
-        let _: () = msg_send![view, setAccessibilityFrame: screen_frame];
-        NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
+        set_text_view_frame(**view, content, window);
+        NSAccessibilityPostNotification(**view, NSAccessibilityLayoutChangedNotification);
     }
 }
 
+fn set_text_view_frame(view: id, content: id, window: id) {
+    unsafe {
+        let bounds: NSRect = msg_send![content, bounds];
+        let _: () = msg_send![view, setFrame: bounds];
+        let in_window: NSRect = msg_send![content, convertRect: bounds toView: nil];
+        let in_screen = window.convertRectToScreen_(in_window);
+        let _: () = msg_send![view, setAccessibilityFrame: in_screen];
+    }
+}

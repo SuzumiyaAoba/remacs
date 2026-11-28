@@ -1,0 +1,210 @@
+//! Incremental decoding for an attached terminal's byte stream.
+use remacs_runtime::editor::CHAR_META;
+use remacs_runtime::frontend::{TerminalCharset, TerminalDecoder, TerminalDesignation};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    bytes: VecDeque<u8>,
+    escape_since: Option<Instant>,
+    control_string: bool,
+    control_escape: bool,
+    ansi_sequence: Option<AnsiSequence>,
+    charset: TerminalCharset,
+    paste: Option<Vec<u8>>,
+}
+
+enum AnsiSequence {
+    Prefix,
+    Body,
+}
+
+pub(super) enum Input {
+    Key { code: i128, quit: bool },
+    Paste(Vec<u8>),
+}
+
+impl Decoder {
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        self.bytes.extend(bytes);
+    }
+
+    pub(super) fn reset_charset(&mut self) {
+        self.charset = TerminalCharset::Ascii;
+        self.ansi_sequence = None;
+    }
+
+    pub(super) fn next(
+        &mut self,
+        no_more_input: bool,
+        raw_escape_prefixes: &[u8],
+        paste_enabled: bool,
+        keyboard_decoder: Option<&TerminalDecoder>,
+    ) -> Option<Input> {
+        if self.paste.is_some() {
+            return self.read_paste();
+        }
+        if let Some(decoder) = keyboard_decoder {
+            while !self.control_string && self.ansi_sequence.is_none() {
+                match decoder.designation(self.bytes.make_contiguous()) {
+                    TerminalDesignation::Unchanged => break,
+                    TerminalDesignation::Incomplete => return None,
+                    TerminalDesignation::Select(charset, length) => {
+                        self.charset = charset;
+                        self.bytes.drain(..length);
+                        self.escape_since = None;
+                    }
+                }
+            }
+        }
+        let bytes = self.bytes.make_contiguous();
+        let in_control_string = self.control_string;
+        let (code, count) = if in_control_string {
+            let (key, count) = character(bytes, keyboard_decoder, TerminalCharset::Ascii)?;
+            if key == 7 || (key == b'\\' as i128 && self.control_escape) {
+                self.control_string = false;
+            }
+            self.control_escape = key == 27;
+            (key, count)
+        } else if let Some(state) = &self.ansi_sequence {
+            let key = *bytes.first()?;
+            self.ansi_sequence = match state {
+                AnsiSequence::Prefix => Some(AnsiSequence::Body),
+                AnsiSequence::Body if (0x20..=0x3f).contains(&key) => Some(AnsiSequence::Body),
+                AnsiSequence::Body => None,
+            };
+            (i128::from(key), 1)
+        } else if bytes.first() == Some(&27) {
+            let since = self.escape_since.get_or_insert_with(Instant::now);
+            let expired = no_more_input && since.elapsed() >= Duration::from_millis(25);
+            if paste_enabled && bytes.starts_with(PASTE_START) {
+                self.bytes.drain(..PASTE_START.len());
+                self.escape_since = None;
+                self.paste = Some(Vec::new());
+                return self.read_paste();
+            }
+            if paste_enabled && PASTE_START.starts_with(bytes) && !expired {
+                return None;
+            }
+            if matches!(
+                bytes,
+                [27, b'P', b'0'..=b'?', ..] | [27, b']', b'0'..=b'9', ..]
+            ) {
+                // Preserve the string terminator ESC \\ for Lisp
+                // terminal queries as two events, rather than M-\\.
+                self.control_string = true;
+                self.control_escape = false;
+                (27, 1)
+            } else if self.charset != TerminalCharset::Ascii
+                && matches!(bytes.get(1), Some(b'[' | b'O'))
+            {
+                self.ansi_sequence = Some(AnsiSequence::Prefix);
+                (27, 1)
+            } else {
+                escape(bytes, expired, raw_escape_prefixes, keyboard_decoder)?
+            }
+        } else {
+            character(bytes, keyboard_decoder, self.charset)?
+        };
+        self.escape_since = None;
+        self.bytes.drain(..count);
+        Some(Input::Key {
+            code,
+            quit: code == 7 && !in_control_string,
+        })
+    }
+
+    fn read_paste(&mut self) -> Option<Input> {
+        let bytes = self.bytes.make_contiguous();
+        let end = bytes
+            .windows(PASTE_END.len())
+            .position(|part| part == PASTE_END);
+        let consume = end.unwrap_or_else(|| bytes.len().saturating_sub(PASTE_END.len() - 1));
+        self.paste
+            .as_mut()
+            .unwrap()
+            .extend_from_slice(&bytes[..consume]);
+        if let Some(end) = end {
+            self.bytes.drain(..end + PASTE_END.len());
+            return self.paste.take().map(Input::Paste);
+        }
+        self.bytes.drain(..consume);
+        None
+    }
+}
+
+fn character(
+    bytes: &[u8],
+    keyboard_decoder: Option<&TerminalDecoder>,
+    charset: TerminalCharset,
+) -> Option<(i128, usize)> {
+    if let Some(decoder) = keyboard_decoder {
+        return decoder
+            .character(bytes, charset)
+            .map(|(code, size)| (i128::from(code), size));
+    }
+    let first = *bytes.first()?;
+    let count = match first {
+        0x00..=0x7f => return Some((i128::from(first), 1)),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return Some((char::REPLACEMENT_CHARACTER as i128, 1)),
+    };
+    let input = &bytes[..bytes.len().min(count)];
+    match std::str::from_utf8(input) {
+        Ok(text) => Some((text.chars().next()? as i128, count)),
+        Err(error) => error
+            .error_len()
+            .map(|count| (char::REPLACEMENT_CHARACTER as i128, count)),
+    }
+}
+
+fn escape(
+    bytes: &[u8],
+    expired: bool,
+    raw_escape_prefixes: &[u8],
+    keyboard_decoder: Option<&TerminalDecoder>,
+) -> Option<(i128, usize)> {
+    let Some(&second) = bytes.get(1) else {
+        return expired.then_some((27, 1));
+    };
+    match second {
+        // The terminal's input-decode-map translates these raw keys.
+        b'O' | b'[' | 27 => Some((27, 1)),
+        b']' | b'P' if bytes.len() == 2 && !expired => None,
+        byte if raw_escape_prefixes.contains(&byte) => Some((27, 1)),
+        _ => character(&bytes[1..], keyboard_decoder, TerminalCharset::Ascii)
+            .map(|(key, count)| (key | CHAR_META, count + 1))
+            .or_else(|| expired.then_some((27, 1))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decoder, Input};
+
+    #[test]
+    fn bracketed_paste_preserves_bytes_across_reads() {
+        let mut decoder = Decoder::default();
+        decoder.extend(b"\x1b[20");
+        assert!(decoder.next(false, &[], true, None).is_none());
+        decoder.extend(b"0~\xe6\x97");
+        assert!(decoder.next(false, &[], true, None).is_none());
+        decoder.extend(b"\xa5\r\x07\x1b[201");
+        assert!(decoder.next(false, &[], true, None).is_none());
+        decoder.extend(b"~q");
+        let Some(Input::Paste(bytes)) = decoder.next(false, &[], true, None) else {
+            panic!("missing paste");
+        };
+        assert_eq!(bytes, b"\xe6\x97\xa5\r\x07");
+        assert!(matches!(
+            decoder.next(false, &[], true, None),
+            Some(Input::Key { code, quit: false }) if code == i128::from(b'q')
+        ));
+    }
+}

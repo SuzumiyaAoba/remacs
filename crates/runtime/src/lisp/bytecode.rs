@@ -37,8 +37,91 @@ const MAX_BYTECODE_STACK_SLOTS: usize = 512 * 1024;
 struct Frame {
     handlers: Vec<BcHandler>,
     unwinds: Vec<Unwind>,
-    stack: Vec<Value>,
+    stack: OperandStack,
     pc: usize,
+}
+
+impl Frame {
+    fn new(values: Vec<Value>, native_calls: bool, pc: usize) -> Self {
+        Self {
+            handlers: Vec::new(),
+            unwinds: Vec::new(),
+            stack: OperandStack {
+                values,
+                native_calls,
+                literals: Vec::new(),
+            },
+            pc,
+        }
+    }
+}
+
+/// Keep literal primitive operators distinguishable from symbols computed
+/// at run time. Ordinary bytecode and all Lisp-visible values keep their
+/// usual representation. Only a native-equivalent function records slots.
+struct OperandStack {
+    values: Vec<Value>,
+    native_calls: bool,
+    literals: Vec<(usize, &'static str)>,
+}
+
+impl std::ops::Deref for OperandStack {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.values
+    }
+}
+
+impl OperandStack {
+    fn push(&mut self, value: Value) {
+        self.values.push(value);
+    }
+
+    fn push_constant(&mut self, i: &Interp, value: Value) {
+        if self.native_calls
+            && let Some(name) = i.direct_native_primitive(&value)
+        {
+            self.literals.push((self.values.len(), name));
+        }
+        self.values.push(value);
+    }
+
+    fn literal_operator(&self) -> Option<&'static str> {
+        let (slot, name) = *self.literals.last()?;
+        (slot + 1 == self.values.len()).then_some(name)
+    }
+
+    fn forget_from(&mut self, first: usize) {
+        while self.literals.last().is_some_and(|(slot, _)| *slot >= first) {
+            self.literals.pop();
+        }
+    }
+
+    fn pop(&mut self) -> Option<Value> {
+        let value = self.values.pop();
+        self.forget_from(self.values.len());
+        value
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.forget_from(len);
+        self.values.truncate(len);
+    }
+
+    fn split_off(&mut self, at: usize) -> Vec<Value> {
+        self.forget_from(at);
+        self.values.split_off(at)
+    }
+
+    fn last_mut(&mut self) -> Option<&mut Value> {
+        self.forget_from(self.values.len().checked_sub(1)?);
+        self.values.last_mut()
+    }
+
+    fn set(&mut self, index: usize, value: Value) {
+        self.literals.retain(|(slot, _)| *slot != index);
+        self.values[index] = value;
+    }
 }
 
 /// One `specpdl'-style record pushed by varbind/save-*/unwind-protect
@@ -94,6 +177,7 @@ pub(crate) fn is_byte_code(items: &[Value]) -> bool {
 /// Decoded byte-code program cached on `Lambda::bc_prog'. The code slot
 /// is mutable through its string, so identity alone cannot validate it.
 pub(crate) struct BcProg {
+    native_calls: bool,
     /// Identity of `items[0]' (argdesc) for staleness checks.
     argdesc_key: usize,
     /// Identity of `items[1]' (byte string) for staleness checks.
@@ -228,7 +312,8 @@ pub(crate) fn exec(
         let cacheable_argdesc = matches!(&argdesc, Value::Nil | Value::Int(_));
         let hit = cacheable_argdesc
             && l.bc_prog.borrow().as_ref().is_some_and(|p| {
-                p.argdesc_key == key_a
+                p.native_calls == l.compiled
+                    && p.argdesc_key == key_a
                     && p.code_key == key_c
                     && matches!(&bytestr, Value::Str(s)
                         if s.try_borrow()
@@ -247,6 +332,7 @@ pub(crate) fn exec(
                 _ => parsed_argdesc.reported_max,
             };
             let p = Rc::new(BcProg {
+                native_calls: l.compiled,
                 argdesc_key: key_a,
                 code_key: key_c,
                 source_text: match &bytestr {
@@ -300,6 +386,7 @@ pub(crate) fn exec_raw(
     let code = code_bytes(i, bytestr)?;
     let argdesc = parse_argdesc(i, &Value::Int(0));
     let prog = BcProg {
+        native_calls: false,
         argdesc_key: 0,
         code_key: 0,
         source_text: match bytestr {
@@ -558,12 +645,7 @@ fn run(
     } else {
         Vec::new()
     };
-    let mut frame = Frame {
-        stack,
-        unwinds: Vec::new(),
-        handlers: Vec::new(),
-        pc: 0,
-    };
+    let mut frame = Frame::new(stack, prog.native_calls, 0);
     // `byte-pushcatch' records its tag on `catch_tags' too, so a `throw'
     // subr call from inside byte code sees it like a Lisp-level `catch'
     // (GNU's Bpushcatch pushes onto the same handlerlist Fthrow scans).
@@ -972,6 +1054,38 @@ pub(crate) fn code_bytes(i: &mut Interp, v: &Value) -> Result<Vec<u8>, Flow> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod operand_stack_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unmodified_literal_in_native_equivalent_code_is_a_direct_call() {
+        let mut i = Interp::vacant();
+        i.obarray = crate::lisp::obarray::Obarray::new();
+        let load = Value::Sym(i.q("load"));
+        let funcall = Value::Sym(i.q("funcall"));
+        let mut frame = Frame::new(Vec::new(), true, 0);
+        let stack = &mut frame.stack;
+        stack.push_constant(&i, load.clone());
+        stack.push_constant(&i, funcall.clone());
+        assert_eq!(stack.literal_operator(), Some("funcall"));
+        stack.split_off(1);
+        assert_eq!(stack.literal_operator(), Some("load"));
+        stack.set(0, load.clone());
+        assert_eq!(stack.literal_operator(), None);
+        stack.push_constant(&i, funcall.clone());
+        *stack.last_mut().unwrap() = load.clone();
+        assert_eq!(stack.literal_operator(), None);
+        stack.push_constant(&i, load.clone());
+        stack.truncate(1);
+        stack.push(funcall);
+        assert_eq!(stack.literal_operator(), None);
+        let mut user = Frame::new(Vec::new(), false, 0);
+        user.stack.push_constant(&i, load);
+        assert_eq!(user.stack.literal_operator(), None);
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,6 @@
 use super::{S, arg};
 use crate::lisp::Interp;
 use crate::lisp::error::EvalResult;
-use crate::lisp::obarray::sym;
 use crate::lisp::value::{Subr, SymId, Value};
 
 mod functions;
@@ -38,7 +37,8 @@ mod files;
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use files::f_file_name_case_insensitive_p;
 use files::{
-    f_directory_name_p, f_file_attributes_lessp, f_get_file_buffer, f_make_symbolic_link,
+    f_directory_name_p, f_file_attributes_lessp, f_find_buffer_visiting, f_get_file_buffer,
+    f_make_symbolic_link,
     f_make_temp_file_internal, f_set_file_times,
 };
 mod environment;
@@ -90,7 +90,7 @@ use keymaps::{
 mod chartables;
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use chartables::{
-    CT_MAX_CHAR, CharTableSnapshot, char_table_raw, char_table_ref, char_table_ref_checked,
+    CT_MAX_CHAR, CharTableSnapshot, char_table_extra_slot_value, char_table_raw, char_table_ref, char_table_ref_checked,
     char_table_sequence_subseq_checked, char_table_vec, ct_collect, ct_copy, ct_copy_checked,
     ct_effective_runs, ct_extra, ct_raw_tag, ct_ref_defalt_checked, ct_refresh_ascii, ct_replay,
     ct_set, ct_set_checked, ct_set_range, ct_set_range_checked, fill_char_table_checked,
@@ -115,7 +115,7 @@ use events::{
 };
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use events::{
-    f_event_convert_list, f_internal_event_symbol_parse, reorder_event_symbol,
+    apply_event_modifiers, f_event_convert_list, f_internal_event_symbol_parse, reorder_event_symbol,
 };
 
 mod objects;
@@ -130,18 +130,32 @@ use time::{f_date_to_time, f_days_between};
 mod positions;
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use positions::{
-    SYMPOS_MAGIC, as_sympos, make_symbol_with_pos, make_sympos, raw_symbol_position, sym_pos_parts,
-    symbol_position_for, sympos_enabled_p, unpos,
+    as_sympos, make_symbol_with_pos, raw_symbol_position, sym_pos_parts, symbol_position_for,
+    sympos_enabled_p, unpos,
 };
 use positions::{
     f_bare_symbol, f_bare_symbol_p, f_position_symbol, f_remove_pos_from_symbol,
     f_symbol_with_pos_p, f_symbol_with_pos_pos,
 };
 mod coding;
+mod composition;
+pub(crate) use composition::{
+    CompositionPixelCluster, GlyphStringCache, MotionCompositionStop, StaticComposition,
+    StaticCompositionMethod, adjust_clusters,
+    column_width as static_composition_column_width,
+    composition_pixel_clusters,
+    display_components as static_composition_display_components,
+    find_native_composition_in_window,
+    motion_automatic_clusters,
+    motion_automatic_stop,
+    static_ranges as static_composition_ranges,
+};
+use composition::{f_clear_composition_cache, f_composition_get_gstring, f_font_shape_gstring};
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use coding::{
     CODING_ALIASES, CODING_SYSTEMS, add_coding_system_symbol_to_list, coding_alias_symbol,
     check_coding, coding_alias_group, coding_known, coding_mode_line, f_coding_system_plist,
+    store_terminal_coding,
 };
 use coding::{
     f_check_coding_system, f_coding_system_aliases, f_coding_system_base, f_coding_system_eol_type,
@@ -159,13 +173,13 @@ mod compat;
 pub(crate) use compat::clear_gui_tip;
 use compat::{
     f_bidi_find_overridden, f_bidi_resolved_levels, f_bidi_string_mark_left_to_right,
-    f_byte_to_string, f_command_line, f_command_modes, f_current_bidi_paragraph_direction,
-    f_daemon_initialized, f_flex_cost_gotoh, f_flush_stdout, f_format_mode_line,
+    f_byte_to_string, f_command_line, f_current_bidi_paragraph_direction,
+    f_daemon_initialized, f_daemonp, f_flex_cost_gotoh, f_flush_stdout, f_format_mode_line,
     f_get_load_suffixes, f_glyph_char, f_gnutls_available_p, f_gui_get_selection,
     f_internal_handle_focus_in, f_make_glyph_code, f_message_box, f_module_load,
     f_network_lookup_address_info, f_process_arg_err, f_profiler_cpu_running_p,
     f_re_describe_compiled, f_send_string_to_terminal, f_set_output_flow_control, f_signal_names,
-    f_version_list_not_zero, f_x_close_connection, f_x_get_resource, f_x_hide_tip,
+    f_version_list_not_zero, f_x_close_connection, f_x_display_list, f_x_get_resource, f_x_hide_tip,
     f_x_open_connection, f_x_parse_geometry, f_x_show_tip,
 };
 mod buffers;
@@ -185,35 +199,38 @@ mod display;
 pub(crate) use display::f_display_grayscale_p;
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use display::{
-    decode_display, mouse_coordinate, warp_mouse_absolute, win_min_size, window_is_size_fixed,
+    appkit_monitor_attributes, decode_display, monitor_attributes_list, mouse_coordinate,
+    warp_mouse_absolute,
+    window_is_size_fixed,
 };
 use display::{
-    f_current_frame_configuration, f_delete_other_windows_internal, f_delete_windows_on,
-    f_display_false, f_display_mm, f_display_monitor_attributes_list, f_display_pixel_height,
-    f_display_pixel_width, f_display_planes, f_display_pred_false, f_display_screens,
+    f_current_frame_configuration, f_delete_windows_on,
+    f_display_mm_height, f_display_mm_width, f_display_monitor_attributes_list, f_display_pixel_height,
+    f_display_pixel_width, f_display_planes, f_display_screens,
     f_display_selections_p, f_display_visual_class, f_fit_window_to_buffer,
     f_frame_configuration_p, f_frame_geometry, f_frame_height_val, f_frame_monitor_attributes,
     f_frame_or_buffer_changed_p, f_frame_outer_height, f_frame_outer_width, f_frame_width_val,
     f_get_display_property, f_get_window_pred, f_line_number_display_width, f_move_to_window_line,
-    f_ns_display, f_ns_display_mm_height, f_ns_display_mm_width, f_ns_frame_stub_err,
+    f_ns_display_mm_height, f_ns_display_mm_width,
     f_pos_visible, f_scroll_bar_scale, f_set_buffer_redisplay, f_set_mouse_absolute_pixel_position,
     f_set_mouse_pixel_position, f_set_mouse_position, f_tab_bar_height, f_window_at_side_p,
     f_window_child, f_window_child_count, f_window_combined_p, f_window_cursor_info,
     f_window_display_buffer, f_window_in_direction, f_window_left_column, f_window_line,
     f_window_main_window, f_window_max_chars, f_window_norm_buffer, f_window_norm_frame,
-    f_window_normalize, f_window_preserve_size, f_window_sizable, f_window_with_parameter,
+    f_window_normalize, f_window_preserve_size,
     f_windowp_nil, f_xw_display_color_p,
 };
 mod faces;
+pub(crate) use faces::{f_set_frame_font, font_object_property, font_properties_match, set_frame_font};
 use faces::{
-    f_close_font, f_color_defined_p, f_color_distance, f_color_gray_p,
+    f_color_defined_p, f_color_distance, f_color_gray_p,
     f_color_values_from_color_spec, f_define_fringe_bitmap, f_destroy_fringe_bitmap,
     f_face_attributes_as_vector, f_face_documentation, f_face_font, f_face_name, f_font_at,
-    f_font_face_attributes, f_font_has_char_p, f_font_info, f_font_match_p, f_font_object_stub,
-    f_font_shape_gstring, f_font_spec, f_glyph_face, f_internal_copy_lisp_face,
+    f_font_face_attributes, f_font_match_p,
+    f_font_spec, f_glyph_face, f_internal_copy_lisp_face,
     f_internal_make_lisp_face, f_invert_face, f_query_fontset, f_select_font,
     f_set_alt_font_family_alist, f_set_alt_font_registry_alist, f_set_font_selection_order,
-    f_set_frame_font, f_set_fringe_bitmap_face, f_set_lisp_face_attr_resource,
+    f_set_fringe_bitmap_face, f_set_lisp_face_attr_resource,
     f_window_font_height, f_window_font_width, f_xw_color_defined_p,
 };
 #[allow(unused_imports)] // misc::* compatibility re-exports
@@ -229,7 +246,7 @@ pub(crate) use coding::{
 };
 use coding::{
     f_ccl_execute, f_ccl_execute_on_string, f_ccl_program_p, f_check_coding_systems_region,
-    f_compose_region_internal, f_compose_string_internal, f_composition_get_gstring,
+    f_compose_region_internal, f_compose_string_internal,
     f_composition_sort_rules, f_decode_coding_region, f_define_coding_system_alias,
     f_detect_coding_region, f_detect_coding_string, f_encode_coding_char, f_encode_coding_region,
     f_find_operation_coding_system, f_insert_byte, f_read_non_nil_coding_system,
@@ -320,8 +337,8 @@ pub(crate) static SUBRS: &[Subr] = &[
         "command-modes",
         1,
         1,
-        f_command_modes,
-        "Modes a command applies to (nil)."
+        super::data::f_command_modes,
+        "Return the modes COMMAND is defined for."
     ),
     S!(
         "abort-minibuffers",
@@ -451,7 +468,13 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_load_average,
         "System load averages."
     ),
-    S!("daemonp", 0, 0, f_nil, "t when running as a daemon."),
+    S!(
+        "daemonp",
+        0,
+        0,
+        f_daemonp,
+        "Return non-nil if running as a daemon, or its name if named."
+    ),
     S!("invocation-name", 0, 0, f_invocation_name, "Program name."),
     S!(
         "invocation-directory",
@@ -785,10 +808,10 @@ pub(crate) static SUBRS: &[Subr] = &[
         0,
         0,
         f_daemon_initialized,
-        "Error unless running as a daemon."
+        "Mark the daemon as initialized and finish detaching its launcher."
     ),
     S!("signal-names", 0, 0, f_signal_names, "POSIX signal names."),
-    S!("user-ptrp", 1, 1, f_false, "t if OBJECT is a user pointer."),
+    S!("user-ptrp", 1, 1, f_user_ptr_p, "t if OBJECT is a user pointer."),
     S!("group-name", 1, 1, f_group_name, "Group name for GID."),
     S!(
         "waiting-for-user-input-p",
@@ -843,7 +866,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         "delete-other-windows-internal",
         0,
         2,
-        f_delete_other_windows_internal,
+        crate::editor::window_collapse::f_delete_other_windows_internal,
         "Delete all windows except WINDOW in ROOT."
     ),
     S!(
@@ -1167,8 +1190,8 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("display-images-p", 0, 1, f_display_images_p, ""),
     S!("display-pixel-width", 0, 1, f_display_pixel_width, ""),
     S!("display-pixel-height", 0, 1, f_display_pixel_height, ""),
-    S!("display-mm-width", 0, 1, f_display_mm, ""),
-    S!("display-mm-height", 0, 1, f_display_mm, ""),
+    S!("display-mm-width", 0, 1, f_display_mm_width, ""),
+    S!("display-mm-height", 0, 1, f_display_mm_height, ""),
     S!(
         "display-backing-store",
         0,
@@ -1217,7 +1240,7 @@ pub(crate) static SUBRS: &[Subr] = &[
     // `display-mm-dimensions-alist' is a variable in GNU (nil in batch).
     S!("x-open-connection", 1, 3, f_x_open_connection, ""),
     S!("x-close-connection", 1, 1, f_x_close_connection, ""),
-    S!("x-display-list", 0, 0, f_nil, ""),
+    S!("x-display-list", 0, 0, f_x_display_list, ""),
     S!("xw-display-color-p", 0, 1, f_xw_display_color_p, ""),
     S!("xw-color-defined-p", 1, 2, f_xw_color_defined_p, ""),
     S!("color-gray-p", 1, 2, f_color_gray_p, ""),
@@ -1234,7 +1257,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     // GNU 31: `window-min-height'/`window-min-width' are Lisp functions in
     // window.el (not loaded at -Q); the variables exist.
-    S!("window-sizable", 2, 5, f_window_sizable, ""),
     S!("window-fixed-size-p", 0, 2, f_windowp_nil, ""),
     S!("fit-window-to-buffer", 0, 6, f_fit_window_to_buffer, ""),
     S!(
@@ -1406,7 +1428,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         "find-buffer-visiting",
         1,
         2,
-        f_get_file_buffer,
+        f_find_buffer_visiting,
         "Buffer visiting FILENAME."
     ),
     S!(
@@ -1415,13 +1437,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         1,
         f_set_buffer_multibyte,
         "Set the multibyte flag."
-    ),
-    S!(
-        "window-with-parameter",
-        1,
-        5,
-        f_window_with_parameter,
-        "Window whose PARAMETER is VALUE."
     ),
     S!("message-box", many 1, f_message_box, "Like `message'."),
     S!("message-or-box", many 1, f_message_box, "Like `message'."),
@@ -1552,8 +1567,8 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("glyph-face", 1, 1, f_glyph_face, ""),
     S!("make-glyph-code", 1, 2, f_make_glyph_code, ""),
     S!("font-at", 1, 3, f_font_at, ""),
-    S!("font-get-glyphs", 3, 4, f_font_object_stub, ""),
-    S!("font-info", 1, 2, f_font_info, ""),
+    S!("font-get-glyphs", 3, 4, crate::editor::fonts::f_font_get_glyphs, ""),
+    S!("font-info", 1, 2, crate::editor::fonts::f_font_info, ""),
     S!("font-match-p", 2, 2, f_font_match_p, ""),
     S!("font-family-list", 0, 1, faces::f_font_family_list, ""),
     S!("font-face-attributes", 1, 2, f_font_face_attributes, ""),
@@ -1588,10 +1603,10 @@ pub(crate) static SUBRS: &[Subr] = &[
         "x-create-frame",
         1,
         1,
-        f_ns_frame_stub_err,
-        "Create an X frame (no X toolkit)."
+        crate::editor::f_x_create_frame,
+        "Create a graphical NS frame with the given parameters."
     ),
-    S!("x-family-fonts", 0, 2, f_nil, "List X font families."),
+    S!("x-family-fonts", 0, 2, crate::editor::fonts::f_x_family_fonts, "List available font faces."),
     S!(
         "x-load-color-file",
         1,
@@ -1629,8 +1644,8 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     S!("x-display-mm-height", 0, 1, f_ns_display_mm_height, ""),
     S!("x-display-mm-width", 0, 1, f_ns_display_mm_width, ""),
-    S!("x-display-pixel-height", 0, 1, f_ns_display, ""),
-    S!("x-display-pixel-width", 0, 1, f_ns_display, ""),
+    S!("x-display-pixel-height", 0, 1, display::f_ns_display_pixel_height, ""),
+    S!("x-display-pixel-width", 0, 1, display::f_ns_display_pixel_width, ""),
     S!("x-display-planes", 0, 1, display::f_ns_display_planes, ""),
     S!(
         "x-display-save-under",
@@ -1658,9 +1673,9 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_x_parse_geometry,
         "Parse GEOMETRY."
     ),
-    S!("x-server-max-request-size", 0, 1, f_ns_display, ""),
-    S!("x-server-vendor", 0, 1, f_ns_display, ""),
-    S!("x-server-version", 0, 1, f_ns_display, ""),
+    S!("x-server-max-request-size", 0, 1, display::f_ns_server_max_request_size, ""),
+    S!("x-server-vendor", 0, 1, display::f_ns_server_vendor, ""),
+    S!("x-server-version", 0, 1, display::f_ns_server_version, ""),
     S!("x-set-selection", 2, 2, f_arg1, ""),
     S!("x-show-tip", 1, 6, f_x_show_tip, ""),
     // ---------- optional-library availability ----------
@@ -2011,8 +2026,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         ""
     ),
     S!("set-network-process-option", 3, 4, f_process_arg_err, ""),
-    S!("set-process-thread", 2, 2, f_process_arg_err, ""),
-    S!("process-thread", 1, 1, f_process_arg_err, ""),
     // ---------- reader/printer/composition internals ----------
     S!("lread--substitute-object-in-subtree", 3, 3, f_nil, ""),
     S!(
@@ -2022,7 +2035,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         crate::lisp::print::f_print_preprocess,
         ""
     ),
-    S!("clear-composition-cache", 0, 0, f_nil, ""),
+    S!("clear-composition-cache", 0, 0, f_clear_composition_cache, ""),
     S!("help--describe-vector", 7, 7, f_help_describe_vector, ""),
     S!("re--describe-compiled", 1, 2, f_re_describe_compiled, ""),
     S!("system-move-file-to-trash", 1, 1, f_move_file_to_trash, ""),
@@ -2069,10 +2082,10 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_set_lisp_face_attr_resource,
         ""
     ),
-    S!("close-font", 1, 2, f_close_font, ""),
-    S!("font-has-char-p", 2, 3, f_font_has_char_p, ""),
+    S!("close-font", 1, 2, crate::editor::fonts::f_close_font, "Close FONT-OBJECT."),
+    S!("font-has-char-p", 2, 3, crate::editor::fonts::f_font_has_char_p, ""),
     S!("font-shape-gstring", 2, 2, f_font_shape_gstring, ""),
-    S!("font-variation-glyphs", 2, 2, f_font_object_stub, ""),
+    S!("font-variation-glyphs", 2, 2, crate::editor::fonts::f_font_variation_glyphs, ""),
     S!("query-fontset", 1, 2, f_query_fontset, ""),
     S!("define-fringe-bitmap", 2, 5, f_define_fringe_bitmap, ""),
     S!("destroy-fringe-bitmap", 1, 1, f_destroy_fringe_bitmap, ""),
@@ -2111,16 +2124,11 @@ fn f_nil(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-fn f_false(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Ok(Value::Nil)
+fn f_user_ptr_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    Ok(Value::from_bool(matches!(a[0], Value::UserPtr(_))))
 }
 
 // ---------- predicates ----------
-
-/// Wrap a Value in (quote v) for `call_function`'s unevaluated args.
-fn quoted(v: Value) -> Value {
-    Value::list(vec![Value::Sym(sym::QUOTE), v])
-}
 
 // ---------- misc ----------
 
@@ -2179,12 +2187,6 @@ fn f_identity(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- display / frames ----------
 
-fn f_not_useful(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fdisplay_save_under/Fdisplay_backing_store run
-    // decode_display first: bad DISPLAY args die before the answer.
-    let _ = decode_display(i, &arg(&a, 0))?;
-    Ok(Value::Sym(i.q("not-useful")))
-}
 fn f_zero(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Int(0))
 }

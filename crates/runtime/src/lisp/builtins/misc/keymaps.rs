@@ -303,136 +303,100 @@ pub(super) fn f_accessible_keymaps(i: &mut Interp, args: crate::lisp::Argv) -> E
     Ok(Value::list(out))
 }
 
-fn map_keymap_impl(i: &mut Interp, args: &[Value], own_only: bool) -> EvalResult {
-    let v = crate::editor::keymap_def(i, args[1].clone())?;
-    if !crate::editor::is_keymap(i, &v) {
-        return Err(i.wrong_type_mut("keymapp", &args[1]));
-    }
-    // GNU `map-keymap-internal' stops at the parent tail and at
-    // embedded keymaps; `map-keymap' traverses them.
-    let pairs = if own_only {
-        crate::editor::keymap_own_bindings(i, &v)
+/// GNU map_keymap_item passes the original definition, including menu labels
+/// and filters. Only the explicit unbound marker t is converted to nil.
+fn visit_binding(i: &mut Interp, function: &Value, key: Value, definition: Value) -> EvalResult {
+    let definition = if i.sym_is(&definition, crate::lisp::sym::T) {
+        Value::Nil
     } else {
-        crate::editor::keymap_all_bindings(i, &v)
+        definition
     };
-    let keys: Vec<Value> = pairs.into_iter().map(|(key, _)| key).collect();
-    let mut previous_to = None;
-    let mut ordered_nonoverlapping = true;
-    for key in &keys {
-        if let Some((from, to)) = map_keymap_numeric_range(key) {
-            if previous_to.is_some_and(|previous| from <= previous) {
-                ordered_nonoverlapping = false;
-                break;
-            }
-            previous_to = Some(to);
-        }
-    }
-    if ordered_nonoverlapping {
-        // Keep the initial numeric-key coverage, but recompute the partition
-        // and definition before each callback so splits and merges are seen.
-        enum KeymapEntry {
-            NumericRange(i128, i128),
-            Other(Value),
-        }
-        let mut entries = Vec::<KeymapEntry>::new();
-        for key in keys {
-            if let Some((from, to)) = map_keymap_numeric_range(&key) {
-                if let Some(KeymapEntry::NumericRange(_, last_to)) = entries.last_mut()
-                    && from >= *last_to
-                    && last_to.checked_add(1) == Some(from)
-                {
-                    *last_to = to;
-                } else {
-                    entries.push(KeymapEntry::NumericRange(from, to));
-                }
-            } else {
-                entries.push(KeymapEntry::Other(key));
-            }
-        }
-        let keymap_tag = i.q_soft("keymap");
-        for entry in entries {
-            match entry {
-                KeymapEntry::NumericRange(start, end) => {
-                    let mut cursor = start;
-                    while cursor <= end {
-                        let current = if own_only {
-                            crate::editor::keymap_own_bindings(i, &v)
-                        } else {
-                            crate::editor::keymap_all_bindings(i, &v)
-                        };
-                        let next = current.into_iter().find_map(|(key, definition)| {
-                            let (from, to) = map_keymap_numeric_range(&key)?;
-                            (to >= cursor && from <= end).then_some((from, to, definition))
-                        });
-                        let Some((from, to, definition)) = next else {
-                            break;
-                        };
-                        let from = from.max(cursor);
-                        let to = to.min(end);
-                        if from > to {
-                            break;
-                        }
-                        let key = if from == to {
-                            Value::Int(from)
-                        } else {
-                            Value::cons(Value::Int(from), Value::Int(to))
-                        };
-                        i.apply(&args[0], vec![key, definition])?;
-                        if to >= end {
-                            break;
-                        }
-                        cursor = to + 1;
-                    }
-                }
-                KeymapEntry::Other(key) => {
-                    if matches!(&key, Value::Sym(s) if Some(*s) == keymap_tag) {
-                        continue;
-                    }
-                    if let Some(definition) =
-                        crate::editor::keymap_binding_for_map(i, &v, &key, own_only)?
-                    {
-                        i.apply(&args[0], vec![key, definition])?;
-                    }
-                }
-            }
-        }
-        return Ok(Value::Nil);
-    }
+    i.apply(function, vec![key, definition])
+}
 
-    let keymap_tag = i.q_soft("keymap");
-    for k in keys {
-        if matches!(&k, Value::Sym(s) if Some(*s) == keymap_tag) {
-            continue;
+/// Walk this portion of the spine and return the parent tail. Read each cdr
+/// after the callback so edits to bindings that have yet to be visited are live.
+fn map_own_bindings(i: &mut Interp, function: &Value, map: &Value) -> EvalResult {
+    let mut tail = crate::editor::keymap_bindings(i, map);
+    let tag = i.q("keymap");
+    while let Value::Cons(cell) = &tail {
+        i.maybe_quit()?;
+        let binding = cell.borrow().car.clone();
+        if i.sym_is(&binding, tag) || crate::editor::keymap_definition(i, &binding).is_some() {
+            break;
         }
-        let Some(def) = crate::editor::keymap_binding_for_map(i, &v, &k, own_only)? else {
-            continue;
-        };
-        let fnv = args[0].clone();
-        i.apply(&fnv, vec![k, def])?;
+        match binding {
+            Value::Cons(pair) => {
+                let (key, definition) = crate::lisp::eval::cons_parts(i, &pair)?;
+                visit_binding(i, function, key, definition)?;
+            }
+            Value::Vec(vector) => {
+                let length = vector.borrow().len();
+                for index in 0..length {
+                    let definition = vector.borrow()[index].clone();
+                    visit_binding(i, function, Value::Int(index as i128), definition)?;
+                }
+            }
+            table if super::chartables::is_char_table(i, &table) => {
+                super::chartables::map_char_table(i, &table, |i, key, definition| {
+                    if definition.is_nil() {
+                        return Ok(Value::Nil);
+                    }
+                    // map-char-table reuses its range cons. Keymap callers
+                    // can retain each key independently.
+                    let key = if let Value::Cons(range) = key {
+                        let (lo, hi) = crate::lisp::eval::cons_parts(i, &range)?;
+                        Value::cons(lo, hi)
+                    } else {
+                        key
+                    };
+                    visit_binding(i, function, key, definition)
+                })?;
+            }
+            _ => {}
+        }
+        let next = cell.borrow().cdr.clone();
+        tail = next;
+    }
+    Ok(tail)
+}
+
+pub(super) fn f_map_keymap(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    if arg(&args, 2).truthy() {
+        let sorted = Value::Sym(i.q("map-keymap-sorted"));
+        return i.apply(&sorted, vec![args[0].clone(), args[1].clone()]);
+    }
+    let mut map = crate::editor::require_keymap(i, &args[1])?;
+    let mut parents: Vec<crate::lisp::value::ConsRef> = Vec::new();
+    loop {
+        if let Value::Cons(cell) = &map {
+            i.maybe_quit()?;
+            let element = cell.borrow().car.clone();
+            if crate::editor::keymap_definition(i, &element).is_some() {
+                if parents.iter().any(|p| std::rc::Rc::ptr_eq(p, cell)) {
+                    let condition = i.q("circular-list");
+                    return Err(i.signal_data(condition, vec![map]));
+                }
+                parents.push(cell.clone());
+                map = crate::editor::require_keymap(i, &element)?;
+            } else {
+                map = map_own_bindings(i, &args[0], &map)?;
+            }
+        } else if let Some(parent) = parents.pop() {
+            map = parent.borrow().cdr.clone();
+        } else {
+            break;
+        }
+        if !matches!(map, Value::Cons(_)) {
+            map = crate::editor::keymap_def(i, map)?;
+        }
     }
     Ok(Value::Nil)
 }
 
-fn map_keymap_numeric_range(key: &Value) -> Option<(i128, i128)> {
-    match key {
-        Value::Int(code) => Some((*code, *code)),
-        Value::Cons(cell) => {
-            let cell = cell.borrow();
-            match (&cell.car, &cell.cdr) {
-                (Value::Int(from), Value::Int(to)) if from <= to => Some((*from, *to)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn f_map_keymap(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    map_keymap_impl(i, &args, false)
-}
-
 pub(super) fn f_map_keymap_internal(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    map_keymap_impl(i, &args, true)
+    let map = crate::editor::require_keymap(i, &args[1])?;
+    map_own_bindings(i, &args[0], &map)
 }
 
 pub(super) fn f_keymap_get_keyelt(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -571,7 +535,7 @@ pub(super) fn f_describe_bindings(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
         }
     }
     // Global map.
-    let gm = i.symbol_value(i.q_soft("global-map").unwrap_or(u32::MAX));
+    let gm = i.current_global_map.clone();
     if crate::editor::is_keymap(i, &gm) {
         call_tree!(
             gm,
@@ -708,8 +672,7 @@ pub(crate) fn menu_bar_maps(i: &mut Interp) -> Result<Vec<Value>, Flow> {
         maps.extend(minors.into_iter().map(|(_, map)| map));
         maps.push(menu_local_map(i, "local-map")?);
     }
-    let global = i.q("global-map");
-    maps.push(i.symbol_value(global));
+    maps.push(i.current_global_map.clone());
     Ok(maps)
 }
 
@@ -808,7 +771,7 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     }
     let otlp = i.symbol_value(i.q_soft("overriding-terminal-local-map").unwrap_or(0));
     let olmap = i.symbol_value(i.q_soft("overriding-local-map").unwrap_or(0));
-    let gmap = i.symbol_value(i.q_soft("global-map").unwrap_or(0));
+    let gmap = i.current_global_map.clone();
 
     let mut maps = Vec::new();
     if is_keymap(i, &gmap) {

@@ -50,6 +50,7 @@ fn native_menu_buttons_evaluate_leaf_states_and_refresh_the_snapshot() {
           (set-frame-parameter nil 'window-system 'ns)
           (setq global-map (make-sparse-keymap)
                 qa-button-state t qa-button-trace nil qa-button-errors 0)
+          (use-global-map global-map)
           (defun qa-button-filter (binding)
             (push 'filter qa-button-trace) binding)
           (let ((map (make-sparse-keymap)) (child (make-sparse-keymap)))

@@ -89,6 +89,9 @@ fn graphical_default_face_metrics_wrap_wide_and_narrow_glyphs_by_pixels_inner() 
             signature: 1,
             default_cell_width_64: 8 * 64,
             glyph_widths_64,
+            glyph_line_metrics: Default::default(),
+            fontset_revision: 0,
+            opened_fontset_candidates: Vec::new(),
         },
     );
 

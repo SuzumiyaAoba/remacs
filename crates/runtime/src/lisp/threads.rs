@@ -83,6 +83,7 @@ macro_rules! thread_context {
     ($($field:ident: $ty:ty = $empty:expr),* $(,)?) => {
         struct ThreadContext {
             native: crate::lisp::builtins::comp::ThreadState,
+            modules: crate::lisp::module::ThreadState,
             $($field: $ty,)*
         }
         impl ThreadContext {
@@ -91,12 +92,14 @@ macro_rules! thread_context {
                 exchange_bindings(i, true);
                 Self {
                     native: crate::lisp::builtins::comp::take_thread_state(),
+                    modules: crate::lisp::module::ThreadState::take(),
                     $($field: std::mem::replace(&mut i.$field, $empty),)*
                 }
             }
             fn install(self, i: &mut Interp) {
                 $(i.$field = self.$field;)*
                 crate::lisp::builtins::comp::restore_thread_state(self.native);
+                self.modules.install();
                 exchange_bindings(i, false);
             }
         }
@@ -116,6 +119,7 @@ thread_context! {
     bc_quit_counter: Option<Rc<std::cell::Cell<u8>>> = None,
     unwind_quit: Option<Value> = None,
     catch_tags: Vec<Value> = Vec::new(),
+    module_catch_depth: usize = 0,
     command_args: Vec<Value> = Vec::new(),
     interactive_call_depth: u32 = 0,
     defining_symbol: Option<SymId> = None,
@@ -242,6 +246,7 @@ pub(crate) fn spawn(i: &mut Interp, function: Value, thread: ThreadRef) -> Resul
         // its runtime (and TLS) belongs to the resumer. The local runtime
         // is vacant in that case; do not take the resumer's native state.
         if !runtime.threads.is_empty() {
+            crate::lisp::process::release_thread(&runtime, &object);
             drop(ThreadContext::take(&mut runtime));
         }
         Packet {

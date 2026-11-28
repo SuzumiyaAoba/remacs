@@ -253,6 +253,8 @@ pub(super) fn f_func_arity(i: &mut Interp, args: crate::lisp::Argv) -> EvalResul
     };
 
     let arity = match &fun {
+        Value::ModuleFunction(f) if f.max < 0 => Some(FunctionArity::Many { min: f.min as usize }),
+        Value::ModuleFunction(f) => Some(FunctionArity::Range { min: f.min as usize, max: f.max as i128 }),
         Value::Subr(s) => Some(s.arity.into()),
         Value::Lambda(l) => lambda_arity(i, l),
         v => list_arity(v),
@@ -555,17 +557,16 @@ pub(crate) fn lambda_slot_values_checked(l: &Lambda) -> Result<Vec<Value>, Lambd
                     .map_err(|_| LambdaSlotBorrowed)?,
                 other => other.clone(),
             };
-            let forms = match inner.list_to_vec() {
-                Ok(forms) => forms,
-                Err(crate::lisp::value::ListError::Borrowed) => {
-                    return Err(LambdaSlotBorrowed);
+            match inner {
+                Value::Cons(args) => {
+                    let args = args.try_borrow().map_err(|_| LambdaSlotBorrowed)?;
+                    Some(if args.cdr.is_nil() {
+                        args.car.clone()
+                    } else {
+                        Value::vector(vec![args.car.clone(), args.cdr.clone()])
+                    })
                 }
-                Err(_) => Vec::new(),
-            };
-            match forms.len() {
-                1 => Some(forms.into_iter().next().unwrap()),
-                0 => None,
-                _ => Some(Value::vector(forms)),
+                _ => None,
             }
         }
         None => None,

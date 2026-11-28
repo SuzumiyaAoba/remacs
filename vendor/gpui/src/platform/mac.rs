@@ -39,7 +39,11 @@ use cocoa::{
     foundation::{NSAutoreleasePool, NSNotFound, NSRect, NSSize, NSString, NSUInteger},
 };
 
-use objc::runtime::{BOOL, NO, YES};
+use objc::{
+    msg_send,
+    runtime::{BOOL, NO, YES},
+    sel, sel_impl,
+};
 use std::{
     ffi::{CStr, c_char},
     ops::Range,

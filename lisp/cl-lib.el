@@ -568,17 +568,20 @@ If ALIST is non-nil, the new pairs are prepended to it."
   (declare-function cl--derived-type-generalizers "cl-extra" (type))
 
   (defun cl--generic-typep-specializer-p (type)
-    "Return non-nil if TYPE is a symbol accepted by `cl-typep'."
+    "Return non-nil if TYPE needs predicate-based method dispatch."
     (and (symbolp type)
-         (or (cl-derived-type-class-p (cl--find-class type))
-             (get type 'cl-deftype-handler)
-             (get type 'cl-deftype-satisfies)
-             (let* ((name (symbol-name type))
-                    (predicate
-                     (or (intern-soft (concat name "p"))
-                         (intern-soft (concat name "-p"))
-                         type)))
-               (fboundp predicate)))))
+         (let ((class (cl--find-class type)))
+           ;; Registered structure and EIEIO classes have their own
+           ;; generalizers, even when they also have a TYPE-p predicate.
+           (if class
+               (cl-derived-type-class-p class)
+             (or (get type 'cl-deftype-handler)
+                 (get type 'cl-deftype-satisfies)
+                 (let* ((name (symbol-name type))
+                        (predicate (or (intern-soft (concat name "p"))
+                                       (intern-soft (concat name "-p"))
+                                       type)))
+                   (fboundp predicate)))))))
 
   (cl-defmethod cl-generic-generalizers :extra "derived-types" (type)
     "Support for dispatch on derived types, i.e. defined with `cl-deftype'."

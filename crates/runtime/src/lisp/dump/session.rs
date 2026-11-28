@@ -28,11 +28,29 @@ pub(super) struct Image {
     minibuffers: Vec<usize>,
     frames: Vec<Ref>,
     selected_frame: Option<Ref>,
+    #[serde(default)]
+    next_lisp_frame_id: Option<usize>,
+    #[serde(default)]
+    frame_selection: FrameSelectionData,
     frame_data: Vec<FrameData>,
     window_data: Vec<WindowData>,
     #[serde(default)]
     window_select_count: Option<u64>,
     main_thread: MainThreadData,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct FrameSelectionData {
+    old: Option<Ref>,
+    last_nonminibuffer: Option<Ref>,
+    focus_redirects: Vec<(usize, Ref)>,
+}
+
+fn decode_frame(i: &mut Interp, decoder: &mut Decoder<'_>, reference: &Ref) -> Result<FrameRef> {
+    match decoder.value(i, reference)? {
+        Value::Frame(frame) => Ok(frame),
+        _ => Err("Invalid frame reference in dump".to_owned()),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +119,8 @@ fn initial_change_stamp() -> u64 {
 #[derive(Serialize, Deserialize)]
 struct FrameData {
     id: usize,
+    #[serde(default)]
+    lisp_id: Option<usize>,
     name: Ref,
     windows: Vec<Ref>,
     selected: Ref,
@@ -299,6 +319,7 @@ impl Image {
             };
             let object = crate::editor::Frame {
                 id: frame.id,
+                lisp_id: frame.lisp_id.unwrap_or(frame.id),
                 pointer_visible: true,
                 name: Value::string_ref(""),
                 windows: Vec::new(),
@@ -307,8 +328,11 @@ impl Image {
                 root: None,
                 menu_shift: frame.menu_shift,
                 text_margin: frame.text_margin,
+                tty_layout: None,
                 width: frame.width,
                 height: frame.height,
+                font_cell_size: None,
+                ns_layout: None,
                 old_selected: None,
                 change_stamp: Rc::new(std::cell::Cell::new(frame.change_stamp)),
                 change_window_count: frame.change_window_count,
@@ -682,11 +706,31 @@ impl Image {
         i.selected_frame = self
             .selected_frame
             .as_ref()
-            .map(|r| match decoder.value(i, r)? {
-                Value::Frame(f) => Ok(f),
-                _ => Err("Invalid selected frame".to_owned()),
-            })
+            .map(|r| decode_frame(i, &mut decoder, r))
             .transpose()?;
+        i.next_lisp_frame_id = self.next_lisp_frame_id.unwrap_or_else(|| {
+            let live_max = self.frame_data.iter().map(|frame| frame.lisp_id.unwrap_or(frame.id)).max();
+            let deleted_frames = i.q_soft("undelete-frame--deleted-frames")
+                .and_then(|symbol| i.symbol_value(symbol).list_to_vec().ok())
+                .unwrap_or_default();
+            let deleted_max = deleted_frames.iter()
+                .filter_map(|entry| entry.list_to_vec().ok())
+                .filter_map(|entry| entry.get(3).and_then(crate::editor::requested_lisp_frame_id))
+                .max();
+            live_max.into_iter().chain(deleted_max).max().unwrap_or(0).saturating_add(1)
+        });
+        i.old_selected_frame = self.frame_selection.old.as_ref()
+            .map(|r| decode_frame(i, &mut decoder, r))
+            .transpose()?.or_else(|| i.selected_frame.clone());
+        i.last_nonminibuffer_frame = self.frame_selection.last_nonminibuffer.as_ref()
+            .map(|r| decode_frame(i, &mut decoder, r))
+            .transpose()?.or_else(|| {
+                i.selected_frame.iter().chain(i.frames.iter())
+                    .find(|frame| !frame.borrow().minibuffer_only()).cloned()
+            });
+        i.frame_focus_redirects = self.frame_selection.focus_redirects.iter()
+            .map(|(source, target)| Ok((*source, decode_frame(i, &mut decoder, target)?)))
+            .collect::<Result<_>>()?;
         // Old session images did not retain the owning frame of a window.
         for frame in &i.frames {
             let id = frame.borrow().id;
@@ -799,6 +843,15 @@ impl Image {
             .as_ref()
             .map(|f| encoder.value(&Value::Frame(f.clone())))
             .transpose()?;
+        let frame_selection = FrameSelectionData {
+            old: i.old_selected_frame.as_ref()
+                .map(|frame| encoder.value(&Value::Frame(frame.clone()))).transpose()?,
+            last_nonminibuffer: i.last_nonminibuffer_frame.as_ref()
+                .map(|frame| encoder.value(&Value::Frame(frame.clone()))).transpose()?,
+            focus_redirects: i.frame_focus_redirects.iter()
+                .map(|(source, target)| Ok((*source, encoder.value(&Value::Frame(target.clone()))?)))
+                .collect::<Result<_>>()?,
+        };
         let main = main.borrow();
         let main_thread = MainThreadData {
             name: main.name.as_deref().map(encode_text),
@@ -877,6 +930,8 @@ impl Image {
             minibuffers: i.minibuf_list.clone(),
             frames,
             selected_frame,
+            next_lisp_frame_id: Some(i.next_lisp_frame_id),
+            frame_selection,
             frame_data,
             window_data,
             window_select_count: Some(i.window_select_count),
@@ -988,6 +1043,7 @@ impl Image {
         let window = |e: &mut Encoder<'_>, w: &WindowRef| e.value(&Value::Window(w.clone()));
         Ok(FrameData {
             id: f.id,
+            lisp_id: Some(f.lisp_id),
             name: e.value(&Value::Str(f.name.clone()))?,
             windows: f
                 .windows
@@ -1086,6 +1142,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_selection_and_focus_redirection_survive_an_image() {
+        std::thread::Builder::new()
+            .stack_size(128 << 20)
+            .spawn(|| {
+                let mut source = Interp::new();
+                let initial = source.selected_frame.clone().unwrap();
+                source.noninteractive = false;
+                let Value::Frame(target) = source.eval_str("(make-frame)").unwrap() else {
+                    panic!("make-frame did not create a frame");
+                };
+                let initial_id = initial.borrow().id;
+                let target_id = target.borrow().id;
+                let lisp_id = target.borrow().lisp_id;
+                let next_lisp_id = source.next_lisp_frame_id;
+                let redirect = Value::Sym(source.q("redirect-frame-focus"));
+                source.apply(&redirect, vec![Value::Frame(initial.clone()), Value::Frame(target.clone())]).unwrap();
+                let select = Value::Sym(source.q("select-frame"));
+                source.apply(&select, vec![Value::Frame(target)]).unwrap();
+
+                let bytes = serde_json::to_vec(&Image::capture(&source).unwrap()).unwrap();
+                drop(source);
+                let image: Image = serde_json::from_slice(&bytes).unwrap();
+                drop(bytes);
+                let mut restored = Interp::new();
+                image.restore(&mut restored).unwrap();
+                assert_eq!(restored.selected_frame.as_ref().unwrap().borrow().id, target_id);
+                assert_eq!(restored.last_nonminibuffer_frame.as_ref().unwrap().borrow().id, target_id);
+                assert_eq!(restored.old_selected_frame.as_ref().unwrap().borrow().id, initial_id);
+                assert_eq!(restored.frame_focus_redirects[&initial_id].borrow().id, target_id);
+                assert_eq!(restored.selected_frame.as_ref().unwrap().borrow().lisp_id, lisp_id);
+                assert_eq!(restored.next_lisp_frame_id, next_lisp_id);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn frame_pixel_size_defaults_in_legacy_dumps() {
         let nil = serde_json::to_value(Ref::Nil).unwrap();
         let mut value = serde_json::json!({
@@ -1129,9 +1223,10 @@ mod tests {
             source.eval_str("(set-window-buffer qa289-live qa289-next)").unwrap();
             crate::editor::changes::run(&mut source).unwrap();
             source.eval_str("(delete-window qa289-dead) (set-window-buffer qa289-live (get-buffer \"*scratch*\"))").unwrap();
-            let image = Image::capture(&source).unwrap();
-            let bytes = serde_json::to_vec(&image).unwrap();
+            let bytes = serde_json::to_vec(&Image::capture(&source).unwrap()).unwrap();
+            drop(source);
             let image: Image = serde_json::from_slice(&bytes).unwrap();
+            drop(bytes);
             let mut restored = Interp::new();
             image.restore(&mut restored).unwrap();
             let before = restored.eval_str("(list (eq (window-old-buffer qa289-live) qa289-next) (eq (window-old-buffer qa289-dead) (get-buffer \"*scratch*\")))").unwrap();
@@ -1149,8 +1244,11 @@ mod tests {
             assert!(old.truthy());
             assert!(matches!(old, Value::Sym(crate::lisp::sym::T)));
             let mut legacy = serde_json::to_value(&image).unwrap();
+            legacy.as_object_mut().unwrap().remove("frame_selection");
+            legacy.as_object_mut().unwrap().remove("next_lisp_frame_id");
             for frame in legacy["frame_data"].as_array_mut().unwrap() {
                 let fields = frame.as_object_mut().unwrap();
+                fields.remove("lisp_id");
                 for name in ["change_stamp", "change_window_count", "change_selected", "change_frame_selected", "change_size", "change_pixel_size", "window_state_change"] { fields.remove(name); }
             }
             for window in legacy["window_data"].as_array_mut().unwrap() {

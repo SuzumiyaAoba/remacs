@@ -210,4 +210,58 @@
            (buffer-string))))
  '((wrong-type-argument integer-or-marker-p) "abcx"))
 
+(qa
+ (mapcar
+  (lambda (reverse)
+    (with-temp-buffer
+      (insert "headOLDtail")
+      (goto-char (if reverse 5 8))
+      (set-mark (if reverse 8 5))
+      (let* ((last-command 'yank)
+             (kill-ring '("NEW" "OLD"))
+             (kill-ring-yank-pointer (cdr kill-ring))
+             (yank-window-start (window-start))
+             (undo-bounds nil)
+             (yank-undo-function
+              (lambda (start end)
+                (setq undo-bounds (list start end))
+                (delete-region start end))))
+        (if reverse (yank-pop nil) (yank-pop))
+        (list (buffer-string) (point) (mark t) undo-bounds))))
+  '(nil t))
+ '(("headNEWtail" 8 5 (5 8)) ("headNEWtail" 5 8 (5 8))))
+
+(qa
+ (let ((input-decode-map (make-sparse-keymap))
+       (unread-command-events '(27 91 54 49 126 115))
+       calls)
+   (define-key input-decode-map "\e[61~"
+     (lambda (prompt)
+       (push (list prompt current-key-remap-sequence) calls)
+       [24]))
+   (list (read-key-sequence-vector "Prompt 1: ")
+         (this-single-command-raw-keys) calls current-key-remap-sequence))
+ '([24 115] [27 91 54 49 126 115] (("Prompt 1: " [27 91 54 49 126])) nil))
+
+(qa
+ (let ((input-decode-map (make-sparse-keymap))
+       (unread-command-events '(27 91 54 50 126 97))
+       calls)
+   (define-key input-decode-map "\e[62~"
+     (lambda (prompt)
+       (push (list prompt current-key-remap-sequence) calls)
+       []))
+   (list (read-key-sequence-vector "Prompt 2: ")
+         (this-single-command-raw-keys) calls current-key-remap-sequence))
+ '([97] [27 91 54 50 126 97] (("Prompt 2: " [27 91 54 50 126])) nil))
+
+(qa
+ (let ((input-decode-map (make-sparse-keymap))
+       (unread-command-events '(27 91 54 51 126)))
+   (define-key input-decode-map "\e[63~" (lambda (_prompt) 1))
+   (condition-case problem
+       (read-key-sequence-vector nil)
+     (error (list (car problem) (cadr problem) current-key-remap-sequence))))
+ '(error "Function returns invalid key sequence" nil))
+
 (princ (qa--done))

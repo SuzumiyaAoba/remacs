@@ -3,8 +3,8 @@
 A GNU Emacs 31.1-compatible editor implemented in Rust. The Lisp
 runtime — reader, evaluator, byte-code VM, printer — the buffer/editor
 core, and the front-ends are all native Rust, and it runs the actual
-GNU Emacs Lisp library (1,600+ files under `lisp/`, ported
-byte-identically from GNU Emacs 31.1).
+GNU Emacs Lisp libraries (1,600+ files under `lisp/`, ported from
+GNU Emacs 31.1).
 
 > **Note:** despite the name, this is not the original remacs project
 > (which translated Emacs's C core). Here the whole runtime is Rust;
@@ -49,7 +49,25 @@ See [architecture and dependency boundaries](docs/architecture.md).
 - **Native compilation** — a generated-C pipeline instead of
   libgccjit: `.el` → C → system `cc` → `.eln` shared object →
   `dlopen`. `(native-comp-available-p)` is `t` when `cc` works;
-  `batch-native-compile` is supported via `-f`.
+  `batch-native-compile` is supported via `-f`. File compilation with
+  `native-comp-speed` set to `-1` stores bytecode in the `.eln`.
+  `native-compile-async` uses separate batch compiler processes.
+  Eligible bytecode loaded interactively is compiled in the background.
+- **C dynamic modules** — `module-load`, `load`, `require`, and autoloads
+  support the GNU Emacs 31 module ABI. On macOS both `.so` and `.dylib`
+  modules can register Lisp functions. The public header is
+  `include/emacs-module.h` and ships in `Remacs.app/Contents/Resources/include/`.
+  Start with `--module-assertions` to check module calls and the lifetimes of
+  environment pointers and Lisp references while debugging an extension.
+- **Daemon sessions** — `--fg-daemon[=NAME]` and `--daemon[=NAME]` run the
+  bundled Emacs server on macOS. Use GNU `emacsclient --eval` to evaluate
+  Lisp in the running session or `emacsclient --create-frame` to open a
+  native editor window. Use `emacsclient --tty` to edit in the client's
+  terminal. The server stays available after client frames close.
+- **WebKit xwidgets on macOS** — `xwidget-webkit-browse-url` opens a native
+  WebKit view inside an editor window. It supports incremental search, key
+  forwarding from Lisp, same-view popup navigation, Lisp download prompts,
+  a native file picker for uploads, and asynchronous JavaScript callbacks.
 - **Front-ends**
   - Terminal UI via crossterm (`-nw` / TTY default).
   - GPU-rendered GUI via [gpui](https://gpui.rs) — the evaluator lives
@@ -134,10 +152,18 @@ remacs --help
 Batch mode also honors `--funcall/-f`, `--load/-l`, `--eval`/`--execute`,
 and consumes `command-line-args-left` like GNU.
 
-On macOS, `makers bundle-macos` creates `target/fast-dev/Remacs.app` with
-incoming Services for opening selected text or files and composing mail.
-Install and launch that app bundle for the Services menu entries; a directly
-launched `cargo run` executable has no `NSServices` bundle declaration.
+On macOS, `makers bundle-macos` creates an ad-hoc signed
+`target/fast-dev/Remacs.app` with the Lisp libraries, themes, tutorials,
+Info manuals and GNU 31.1 documentation strings. Finder can open documents
+in the app. Its Services open selected text or files and compose mail.
+For an optimized app, run `cargo build --release --bin remacs` followed by
+`python3 tools/package_macos_app.py --profile release`. The result is
+`target/release/Remacs.app`.
+For a Universal app on Apple Silicon, also build
+`cargo build --release --target x86_64-apple-darwin --bin remacs` from the
+same checkout. Pass `--universal-with target/x86_64-apple-darwin/release/remacs`
+to the packaging command. Both architectures use the same Lisp resources
+and keep separate native compilation caches.
 
 ## Development
 
@@ -187,15 +213,8 @@ gzip -dc $GNU/emacs-lisp/byte-opt.el.gz | cmp - lisp/byte-opt.el
 
 ## Known limitations
 
-- `xwidget-internal` is unimplemented.
-- 13 files that used GNU's internal emacs-mule encoding are UTF-8
-  transcodes — `U+FFFD` where GNU stored private-plane chars.
-- Native compilation: max 256 native functions per unit (trampoline
-  pool); `comp.el`'s LIMPLE/optimizing passes are not run;
-  `comp-libgccjit-version` → nil.
-- Startup still signals some benign `void-variable`/`bool-vector-p`
-  noise in batch; `byte-opt` emits "lambda used as function name"
-  warnings.
+- Native compilation uses a C backend. `comp-dry-run` runs the Lisp
+  compiler passes from `comp.el`. `comp-libgccjit-version` returns nil.
 - Platform-gated files (`*-win`, android) fail to load on macOS, as in
   GNU.
 

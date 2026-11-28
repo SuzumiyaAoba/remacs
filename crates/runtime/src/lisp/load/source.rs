@@ -45,10 +45,10 @@ pub(super) fn eval_src_kind<
     dumped_like: bool,
     compiled: bool,
 ) -> EvalResult {
-    eval_src_kind_with_codes(i, file, src, force_lex, dumped_like, compiled, None)
+    eval_src_kind_with_layout(i, file, src, force_lex, dumped_like, compiled, None)
 }
 
-pub(super) fn eval_src_kind_with_codes<
+pub(super) fn eval_src_kind_with_layout<
     F: crate::lisp::text::TextSource + ?Sized,
     S: crate::lisp::text::TextSource + ?Sized,
 >(
@@ -58,7 +58,7 @@ pub(super) fn eval_src_kind_with_codes<
     force_lex: bool,
     dumped_like: bool,
     compiled: bool,
-    oversized_codes: Option<&crate::lisp::reader::OversizedCodes>,
+    file_layout: Option<&crate::lisp::reader::FileReadLayout>,
 ) -> EvalResult {
     file.with_text(|file| {
         src.with_text(|src| {
@@ -68,7 +68,7 @@ pub(super) fn eval_src_kind_with_codes<
                 force_lex,
                 dumped_like,
                 compiled,
-                oversized_codes,
+                file_layout,
             }
             .eval(i)
         })
@@ -85,7 +85,7 @@ struct LoadRequest<'a> {
     force_lex: bool,
     dumped_like: bool,
     compiled: bool,
-    oversized_codes: Option<&'a crate::lisp::reader::OversizedCodes>,
+    file_layout: Option<&'a crate::lisp::reader::FileReadLayout>,
 }
 
 impl LoadRequest<'_> {
@@ -171,7 +171,7 @@ impl LoadRequest<'_> {
                 }
                 i.load_stream = Some(Rc::new(RefCell::new(LoadStream {
                     chars: Rc::new(src.chars().collect()),
-                    oversized_codes: self.oversized_codes.cloned(),
+                    file_layout: self.file_layout.cloned(),
                     position: 0,
                 })));
             }
@@ -430,7 +430,7 @@ impl LoadRequest<'_> {
 /// `after-load-alist' string keys plus `after-load-functions' for the
 /// file just loaded.  Early boot loads skip it: nothing is registered
 /// yet and the defun doesn't exist yet.
-fn run_after_load(
+pub(super) fn run_after_load(
     i: &mut Interp,
     file: &crate::lisp::text::EmacsStr,
 ) -> Result<(), crate::lisp::Flow> {

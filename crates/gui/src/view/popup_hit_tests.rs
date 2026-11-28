@@ -77,7 +77,7 @@ fn popup_click_uses_the_native_painted_glyph_extent() {
         .update(&mut app, |view, _, _| {
             (
                 view.popup_hit_regions.borrow().clone(),
-                view.geometry.as_ref().unwrap().char_width as f32,
+                f32::from(view.cell_width),
             )
         })
         .unwrap();

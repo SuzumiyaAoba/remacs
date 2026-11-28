@@ -156,7 +156,7 @@ The terminal should shortly flicker."
                                "WORKS."
                              "DOESN'T work."))))
       (when (file-exists-p tmpfile)
-        (delete-file tmpfile))))
+        (delete-file tmpfile)))))
 
 (provide 'ob-screen)
 

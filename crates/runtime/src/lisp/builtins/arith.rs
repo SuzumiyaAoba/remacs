@@ -672,20 +672,6 @@ fn want_number(i: &mut Interp, v: &Value) -> Result<f64, Flow> {
     }
 }
 
-/// Integer or marker → position.  GNU's bitwise/oddp functions use
-/// `integer-or-marker-p' as their error predicate.
-pub(crate) fn want_int_or_marker(i: &mut Interp, v: &Value) -> Result<i128, Flow> {
-    match v {
-        Value::Int(n) => Ok(*n),
-        Value::BigInt(n) => n.to_i128().ok_or_else(|| {
-            let condition = i.q("args-out-of-range");
-            i.signal_data(condition, vec![v.clone()])
-        }),
-        Value::Marker(m) => marker_pos_err(i, m),
-        _ => Err(i.wrong_type_mut("integer-or-marker-p", v)),
-    }
-}
-
 fn f_float(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     if matches!(args[0], Value::Float(_)) {
         return Ok(args[0].clone());
@@ -773,8 +759,7 @@ fn f_log(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
                 n.log(b)
             }))
         }
-        None | Some(Value::Nil) => Ok(Value::float(n.ln())),
-        Some(_) => unreachable!(),
+        None => Ok(Value::float(n.ln())),
     }
 }
 
@@ -1107,27 +1092,6 @@ fn f_frexp(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         Value::float(mantissa),
         Value::Int(exponent as i128),
     ))
-}
-
-/// Exact binary decomposition: X = M * 2^E, with 0.5 <= |M| < 1.
-/// Extracting the exponent from the bits avoids log2 rounding up just
-/// below powers of two, and constructing M directly avoids powi overflow.
-fn frexp_parts(x: f64) -> (f64, i128) {
-    let bits = x.to_bits();
-    let sign = bits & (1u64 << 63);
-    let exponent = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1u64 << 52) - 1);
-    let mantissa_exponent = 1022u64 << 52;
-    if exponent == 0 {
-        debug_assert_ne!(fraction, 0);
-        let highest = 63 - fraction.leading_zeros();
-        let normalized = fraction << (52 - highest);
-        let mantissa = f64::from_bits(sign | mantissa_exponent | (normalized & ((1u64 << 52) - 1)));
-        (mantissa, highest as i128 - 1073)
-    } else {
-        let mantissa = f64::from_bits(sign | mantissa_exponent | fraction);
-        (mantissa, exponent as i128 - 1022)
-    }
 }
 
 fn f_ldexp(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {

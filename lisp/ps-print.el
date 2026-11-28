@@ -6384,7 +6384,7 @@ If FACE is not a valid face name, use default face."
            (bg-color (and ps-color-p
                           (or (and background
                                    (ps-color-scale background))
-                              ps-default-background)))
+                              ps-default-background))))
       (ps-plot-region
        from to
        (ps-font-number 'ps-font-for-text

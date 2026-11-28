@@ -218,7 +218,7 @@ complex processing.")
 	 ;; newline, covered below).
 	 (refill-fill-paragraphs-between
           (marker-position refill-doit-start)
-          (marker-position refill-doit-end)))
+          (marker-position refill-doit-end))))
       ((or 'quoted-insert 'fill-paragraph 'fill-region) nil)
       ((or 'newline 'newline-and-indent 'open-line 'indent-new-comment-line
            'default-indent-new-line 'reindent-then-newline-and-indent)

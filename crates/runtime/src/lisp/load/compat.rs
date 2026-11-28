@@ -14,7 +14,7 @@ pub(super) fn eval_gnu_subr_x<F: crate::lisp::text::TextSource + ?Sized>(
 ) -> Result<LoadOutcome, crate::lisp::Flow> {
     let file = file.with_text(|text| text.to_owned());
     if !file.starts_with("builtin:") {
-        return eval_file_lex_dumped(i, &file, false, dumped_like)
+        return eval_file_lex_dumped(i, &file, false, dumped_like, None)
             .map(|_| LoadOutcome::Loaded(file.to_string()));
     }
     match embedded("emacs-lisp-subr-x") {

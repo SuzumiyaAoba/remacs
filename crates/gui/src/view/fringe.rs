@@ -99,9 +99,16 @@ pub(super) fn paint(
     window: &mut Window,
 ) {
     for bitmap in &grid.fringe_bitmaps {
+        let native = native_fringe_bounds(grid, bitmap).map(|(left, pixel_width)| {
+            (left, GridFringeBitmap { pixel_width, ..bitmap.clone() })
+        });
+        let (left, bitmap) = native.as_ref().map_or_else(
+            || (cell_width * bitmap.column as f32, bitmap),
+            |(left, bitmap)| (px(*left as f32), bitmap),
+        );
         let row_height = grid_row_height_for_cell(grid, bitmap.row, bitmap.column, line_height);
         let origin = point(
-            bounds.left() + cell_width * bitmap.column as f32,
+            bounds.left() + left,
             bounds.top() + grid_row_top_for_cell(grid, bitmap.row, bitmap.column, line_height)
                 - px(vscroll_pixels_for_cell(grid, bitmap.row, bitmap.column) as f32),
         );
@@ -135,10 +142,35 @@ pub(super) fn paint(
     }
 }
 
+fn native_fringe_bounds(grid: &Grid, bitmap: &GridFringeBitmap) -> Option<(i128, usize)> {
+    grid.window_text_areas.iter().find_map(|area| {
+        if !(area.top..area.top.saturating_add(area.rows)).contains(&bitmap.row) {
+            return None;
+        }
+        let pixels = area.native_pixels?;
+        let (left, width) = if area.left_fringe > 0
+            && bitmap.column == area.left.saturating_sub(area.left_fringe)
+        {
+            let (margin_left, margin_right) = pixels.left_margin_edges;
+            let left = if margin_left == pixels.bounds.0 { margin_right } else { pixels.bounds.0 };
+            let width = pixels.text_edges.0 - pixels.bounds.0 - (margin_right - margin_left);
+            (left, width)
+        } else if area.right_fringe > 0 && bitmap.column == area.left.saturating_add(area.width) {
+            let (margin_left, margin_right) = pixels.right_margin_edges;
+            let left = if margin_right == pixels.bounds.2 { pixels.text_edges.1 } else { margin_right };
+            let width = pixels.bounds.2 - pixels.text_edges.1 - (margin_right - margin_left);
+            (left, width)
+        } else {
+            return None;
+        };
+        usize::try_from(width).ok().filter(|width| *width > 0).map(|width| (left, width))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GridFringeBitmap, GridFringeBitmapAlign, rectangles};
-    use remacs_runtime::frontend::CellStyle;
+    use super::{Grid, GridFringeBitmap, GridFringeBitmapAlign, native_fringe_bounds, rectangles};
+    use remacs_runtime::frontend::{CellStyle, GridWindowTextArea, GridWindowTextPixels};
     use std::sync::Arc;
 
     fn bitmap(align: GridFringeBitmapAlign) -> GridFringeBitmap {
@@ -151,6 +183,44 @@ mod tests {
             repeat: false,
             style: CellStyle::default(),
         }
+    }
+
+    #[test]
+    fn native_fringe_bounds_use_pixels_on_either_side_of_margins() {
+        let mut grid = Grid::blank(26, 3);
+        let mut pixels = GridWindowTextPixels {
+            bounds: (14, 0, 162, 42),
+            window_left: 14,
+            text_edges: (36, 147),
+            left_margin_edges: (14, 28),
+            right_margin_edges: (155, 162),
+        };
+        grid.window_text_areas.push(GridWindowTextArea {
+            window_id: 1,
+            left: 3,
+            top: 0,
+            width: 18,
+            rows: 3,
+            left_fringe: 1,
+            right_fringe: 1,
+            text_left: 5,
+            text_width: 15,
+            left_margin: 2,
+            right_margin: 1,
+            native_pixels: Some(pixels),
+        });
+        let mut left = bitmap(GridFringeBitmapAlign::Center);
+        left.column = 2;
+        let mut right = left.clone();
+        right.column = 21;
+        assert_eq!(native_fringe_bounds(&grid, &left), Some((28, 8)));
+        assert_eq!(native_fringe_bounds(&grid, &right), Some((147, 8)));
+
+        pixels.left_margin_edges = (22, 36);
+        pixels.right_margin_edges = (147, 154);
+        grid.window_text_areas[0].native_pixels = Some(pixels);
+        assert_eq!(native_fringe_bounds(&grid, &left), Some((14, 8)));
+        assert_eq!(native_fringe_bounds(&grid, &right), Some((154, 8)));
     }
 
     #[test]

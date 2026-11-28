@@ -5,11 +5,14 @@ edition.workspace = true
 
 [features]
 default = ["terminal"]
-terminal = ["dep:crossterm"]
+terminal = ["dep:crossterm", "dep:libc"]
 
 [dependencies]
 remacs-runtime = { workspace = true }
 crossterm = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true, optional = true }
 
 [[bin]]
 name = "remacs-cli"

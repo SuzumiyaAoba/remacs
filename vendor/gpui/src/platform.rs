@@ -720,6 +720,9 @@ pub(crate) trait PlatformTextSystem: Send + Sync {
     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()>;
     fn all_font_names(&self) -> Vec<String>;
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    fn font_id_for_postscript_name(&self, _name: &str) -> Option<FontId> {
+        None
+    }
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>>;
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>>;
@@ -1396,6 +1399,7 @@ pub(crate) struct WindowParams {
     pub tabbing_identifier: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn resolve_parent_window<Parent, Window>(
     parent: Option<Parent>,
     focused: Option<Window>,
@@ -1404,6 +1408,7 @@ pub(crate) fn resolve_parent_window<Parent, Window>(
     parent.map_or(focused, resolve)
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn resolve_dialog_owner<Requested, Window>(
     requested: Option<Requested>,
     active: Option<Window>,

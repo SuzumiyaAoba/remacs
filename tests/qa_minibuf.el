@@ -57,6 +57,8 @@
 (qa (format-mode-line "abc") "")
 (qa (format-mode-line mode-line-format) "")
 (qa (format-mode-line 'mode-name) "")
+(qa-err-data (format-mode-line nil nil nil "invalid-buffer")
+             'wrong-type-argument '(bufferp "invalid-buffer"))
 
 ;; == completion-metadata ==
 (qa (completion-metadata "ab" '(("abc") ("abd")) nil) '(metadata))

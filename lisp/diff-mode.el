@@ -1635,7 +1635,7 @@ else cover the whole buffer."
                      (goto-char body-beg)
                      (insert (diff--normal-diff-switch-prefix
                               body prefix replacement-prefix)))))))))
-	))))))))
+	)))))
 
 (defun diff-fixup-modifs (start end)
   "Fixup the hunk headers (in case the buffer was modified).
@@ -2539,7 +2539,7 @@ applied.  Other non-nil values are reserved."
                                 (yes-or-no-p
                                  (format "Really apply this diff to %s? "
                                          (file-name-nondirectory
-                                          buffer-file-name)))))
+                                          buffer-file-name))))))
                      (user-error "%s"
                                  (substitute-command-keys
                                   (format

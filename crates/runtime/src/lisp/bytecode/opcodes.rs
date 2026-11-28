@@ -456,8 +456,12 @@ pub(super) fn step_op(
                 }
             }
             let argv: Vec<Value> = stack.split_off(fpos + 1);
+            let direct = stack.literal_operator();
             stack.pop(); // fn slot
-            let v = r!(i.apply_bytecode(&fun, argv));
+            let v = r!(match direct {
+                Some(name) => crate::lisp::builtins::call_native_builtin(i, name, argv),
+                None => i.apply_bytecode(&fun, argv),
+            });
             push!(v);
         }
         // unbind N unwind records.
@@ -662,7 +666,7 @@ pub(super) fn step_op(
         127 => scall!("end-of-line", 1),
         129 => {
             let n = fetch2!();
-            push!(konst!(n));
+            stack.push_constant(i, konst!(n));
         }
         130 => {
             let destination = fetch2!();
@@ -926,7 +930,7 @@ pub(super) fn step_op(
                 invalid_bytecode!();
             };
             let v = tos!();
-            stack[idx] = v;
+            stack.set(idx, v);
             pop!();
         }
         182 => {
@@ -975,7 +979,7 @@ pub(super) fn step_op(
                 }
             }
         }
-        192..=255 => push!(konst!(op - 192)),
+        192..=255 => stack.push_constant(i, konst!(op - 192)),
         _ => fail!(i.error(format!("Invalid byte opcode: op={op}, ptr={}", *pc - 1))),
     }
     Step::Next
@@ -1121,12 +1125,7 @@ mod tests {
         let mut interp = Interp::vacant();
         interp.obarray = Obarray::new();
         let constants = RefCell::new(Vec::new());
-        let mut frame = Frame {
-            handlers: Vec::new(),
-            unwinds: Vec::new(),
-            stack: Vec::new(),
-            pc: 1,
-        };
+        let mut frame = Frame::new(Vec::new(), false, 1);
         let quitcounter = std::cell::Cell::new(1);
         let Step::Flow(Flow::Signal(signal)) = step_op(
             &mut interp,
@@ -1156,12 +1155,7 @@ mod tests {
             interp.obarray = Obarray::new();
             let constants = RefCell::new(vec![Value::Int(42)]);
             let code = [opcode as u8];
-            let mut frame = Frame {
-                handlers: Vec::new(),
-                unwinds: Vec::new(),
-                stack,
-                pc: 1,
-            };
+            let mut frame = Frame::new(stack, false, 1);
             let quitcounter = std::cell::Cell::new(1);
 
             let Step::Flow(Flow::Signal(signal)) = step_op(

@@ -998,7 +998,7 @@ Intended as the value of `indent-line-function'."
       (let ((group-depth (cfengine2--editfiles-group-depth)))
         (when (> group-depth 0)
           (indent-line-to (+ (current-indentation)
-                             (* group-depth cfengine-indent)))))
+                             (* group-depth cfengine-indent))))))
     ;; If initial point was within line's indentation,
     ;; position after the indentation.  Else stay at same point in text.
     (if (> (- (point-max) pos) (point))

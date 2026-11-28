@@ -44,6 +44,13 @@
 ;; roundtrip
 (qa (ucs-normalize-NFC-string (ucs-normalize-NFD-string "é")) "é")
 
+;; HFS composes and decomposes Japanese dakuten, but preserves U+212B
+;; when decomposing filenames. Plain Unicode NFD decomposes that symbol.
+(qa (ucs-normalize-HFS-NFC-string "か\u3099") "が")
+(qa (ucs-normalize-HFS-NFD-string "が") "か\u3099")
+(qa (ucs-normalize-HFS-NFD-string "Å") "Å")
+(qa (ucs-normalize-NFD-string "Å") "A\u030a")
+
 ;; ucs-normalize-NFKC folds compat chars
 ;; ﬁ (U+FB01 LATIN SMALL LIGATURE FI) → "fi" under NFKC
 (let ((s (ucs-normalize-NFKC-string "\uFB01")))

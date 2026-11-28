@@ -67,6 +67,7 @@ fn native_menu_filter_replaces_the_binding_before_snapshot_and_dispatch() {
           (setq-local fontification-functions nil)
           (setq global-map (make-sparse-keymap)
                 qa-filter-result 'find-file qa-filter-calls 0)
+          (use-global-map global-map)
           (defun qa-menu-filter (binding)
             (setq qa-filter-input binding
                   qa-filter-calls (1+ qa-filter-calls))

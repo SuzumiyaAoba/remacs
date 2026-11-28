@@ -27,8 +27,8 @@ fn popup_dismissal_consumes_the_gesture_before_and_after_the_menu_redraw() {
         (defun qa-popup-background-click (event) (interactive "e")
           (setq qa-popup-clicks (append qa-popup-clicks (list (car event)))))
         (dolist (key '([down-mouse-1] [mouse-1] [down-mouse-2] [mouse-2]
-                      [down-mouse-3] [mouse-3] [down-mouse-4] [mouse-4]
-                      [down-mouse-5] [mouse-5]))
+                      [down-mouse-3] [mouse-3] [down-mouse-8] [mouse-8]
+                      [down-mouse-9] [mouse-9]))
           (global-set-key key #'qa-popup-background-click))
         (global-set-key [f12] (lambda () (interactive) (kill-emacs))))"#,
     )
@@ -68,10 +68,7 @@ fn popup_dismissal_consumes_the_gesture_before_and_after_the_menu_redraw() {
         app.run_until_parked();
         rx.try_iter().for_each(drop);
         let (width, height) = handle
-            .update(&mut app, |view, _, _| {
-                let geometry = view.geometry.as_ref().unwrap();
-                (geometry.char_width as f32, geometry.char_height as f32)
-            })
+            .update(&mut app, |view, _, _| (f32::from(view.cell_width), f32::from(view.line_height)))
             .unwrap();
         let outside = point(px(width * 2.0), px(height * 8.0 + 5.0));
         let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
@@ -134,6 +131,6 @@ fn popup_dismissal_consumes_the_gesture_before_and_after_the_menu_redraw() {
     assert_eq!(
         i.prin1_to_string(&i.symbol_value(clicks))
             .to_unicode_lossy(),
-        "(down-mouse-1 mouse-1 down-mouse-2 mouse-2 down-mouse-3 mouse-3 down-mouse-4 mouse-4 down-mouse-5 mouse-5)"
+        "(down-mouse-1 mouse-1 down-mouse-2 mouse-2 down-mouse-3 mouse-3 down-mouse-8 mouse-8 down-mouse-9 mouse-9)"
     );
 }

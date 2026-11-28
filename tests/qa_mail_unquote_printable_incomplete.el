@@ -19,31 +19,26 @@
 (qa (qa-mail-unquote-printable-region-result "tail=41") '(t "tailA"))
 (qa (qa-mail-unquote-printable-string-result "tail=41") "tailA")
 
-(let ((invalid-results
-       (list (qa-mail-unquote-printable-region-result "tail=")
-             (qa-mail-unquote-printable-region-result "tail=A")
-             (qa-mail-unquote-printable-region-result "==")
-             (qa-mail-unquote-printable-region-result "tail=" t)
-             (qa-mail-unquote-printable-region-result "tail=A" t)
-             (qa-mail-unquote-printable-string-result "tail=")
-             (qa-mail-unquote-printable-string-result "tail=A")
-             (qa-mail-unquote-printable-string-result "=="))))
+(defun qa-mail-unquote-printable-invalid-results ()
+  (list (qa-mail-unquote-printable-region-result "tail=")
+        (qa-mail-unquote-printable-region-result "tail=A")
+        (qa-mail-unquote-printable-region-result "==")
+        (qa-mail-unquote-printable-region-result "tail=" t)
+        (qa-mail-unquote-printable-region-result "tail=A" t)
+        (qa-mail-unquote-printable-string-result "tail=")
+        (qa-mail-unquote-printable-string-result "tail=A")
+        (qa-mail-unquote-printable-string-result "==")))
+
+(let ((expected '((error "tail=")
+                  (error "tail=A")
+                  (error "==")
+                  (nil "tail=")
+                  (nil "tail=A")
+                  error error error)))
   (if qa--remacs
-      (qa invalid-results
-          '((error "tail=")
-            (error "tail=A")
-            (error "==")
-            (nil "tail=")
-            (nil "tail=A")
-            error error error))
+      (qa (qa-mail-unquote-printable-invalid-results) expected)
     ;; GNU 31.1 also accepts incomplete escapes in both public APIs.
-    (qa-xf invalid-results
-           '((error "tail=")
-             (error "tail=A")
-             (error "==")
-             (nil "tail=")
-             (nil "tail=A")
-             error error error)
+    (qa-xf (qa-mail-unquote-printable-invalid-results) expected
            "Quoted-printable decoders reject incomplete escapes")))
 
 (princ (qa--done))

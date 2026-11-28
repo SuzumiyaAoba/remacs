@@ -9,19 +9,17 @@
 ;;   - minibufferp returns t inside the minibuffer.
 ;;   - minibuffer-window is a live window.
 
-;; `completing-read' checks PROMPT and INITIAL-INPUT before dispatching to a
-;; replacement reader or reading from batch stdin.
+;; The default reader validates PROMPT and INITIAL-INPUT before batch input.
 (qa-err-data
- (let ((completing-read-function (lambda (&rest _args) 'called)))
-   (completing-read 'bad-prompt nil))
+ (completing-read 'bad-prompt nil)
  'wrong-type-argument '(stringp bad-prompt))
 (qa-err-data
- (let ((completing-read-function (lambda (&rest _args) 'called)))
-   (completing-read "Prompt: " nil nil nil 'bad-initial))
+ (completing-read "Prompt: " nil nil nil 'bad-initial)
  'wrong-type-argument '(stringp bad-initial))
-(qa (let ((completing-read-function (lambda (&rest args) (length args))))
-      (completing-read "Prompt: " nil))
-    8)
+;; A replacement reader receives all eight arguments as supplied.
+(qa (let ((completing-read-function #'list))
+      (completing-read 'custom-prompt nil nil nil 'custom-initial))
+    '(custom-prompt nil nil nil custom-initial nil nil nil))
 
 ;; == minibuffer vars (bound) ==
 (qa (boundp 'minibuffer-completion-table) t)

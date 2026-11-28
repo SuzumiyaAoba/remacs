@@ -8,6 +8,137 @@ use remacs_runtime::{
 use std::sync::mpsc;
 
 #[test]
+fn window_dividers_hit_the_same_regions_that_are_painted() {
+    use remacs_runtime::frontend::MouseArea;
+
+    let mut i = Interp::new();
+    i.eval_str(
+        r#"(progn
+        (set-frame-parameter nil 'window-system 'ns)
+        (set-frame-parameter nil 'menu-bar-lines 0)
+        (set-frame-parameter nil 'tool-bar-lines 0)
+        (set-frame-parameter nil 'tab-bar-lines 0)
+        (set-frame-parameter nil 'right-divider-width 6)
+        (set-frame-parameter nil 'bottom-divider-width 6)
+        (set-frame-size nil 80 24)
+        (let ((left (selected-window)))
+          (split-window left -25 'right)
+          (split-window left -6 'below)))"#,
+    )
+    .unwrap();
+    let frame = i.selected_frame.as_ref().unwrap().clone();
+    let selected = frame.borrow().selected.borrow().id;
+    let grid = render_grid_with_mouse_position_cached(&i, 80, 24, None, None);
+    let cell_width = px(8.);
+    let line_height = px(super::LINE_HEIGHT);
+    let right = grid
+        .right_dividers
+        .iter()
+        .find(|divider| divider.window_id == selected)
+        .unwrap();
+    let bottom = grid
+        .bottom_dividers
+        .iter()
+        .find(|divider| divider.window_id == selected)
+        .unwrap();
+    let right = super::right_divider_bounds(&grid, right, cell_width, line_height);
+    let bottom = super::bottom_divider_bounds(&grid, bottom, cell_width, line_height);
+    for (point, area) in [
+        (point(right.left() + px(1.), right.top() + px(1.)), MouseArea::RightDivider),
+        (point(bottom.left() + px(1.), bottom.top() + px(1.)), MouseArea::BottomDivider),
+        (point(right.left() + px(1.), bottom.top()), MouseArea::BottomDivider),
+    ] {
+        let position =
+            super::input::divider_mouse_position(&grid, point, cell_width, 1.).unwrap();
+        assert_eq!(position.area, Some(area));
+        assert_eq!(position.window_id, Some(selected));
+    }
+
+    let mut previous = grid.clone();
+    previous.right_dividers.clear();
+    previous.bottom_dividers.clear();
+    let mut app = gpui::TestAppContext::single_with_native_text_system();
+    let (tx, rx) = mpsc::channel();
+    let handle = app.add_window(|_, cx| EditorView::new(tx, cx));
+    handle
+        .update(&mut app, |view, window, cx| {
+            window.activate_window();
+            view.grid = previous;
+            cx.notify();
+        })
+        .unwrap();
+    app.run_until_parked();
+    let location = handle
+        .update(&mut app, |view, _, _| {
+            let divider = grid
+                .right_dividers
+                .iter()
+                .find(|divider| divider.window_id == selected)
+                .unwrap();
+            let rect = super::right_divider_bounds(&grid, divider, view.cell_width, line_height);
+            let border = px(view.internal_border_width as f32);
+            // Update the snapshot before GPUI rebuilds the pointer listeners.
+            view.grid = grid;
+            point(rect.left() + border + px(1.), rect.top() + border + px(1.))
+        })
+        .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
+    visual.simulate_mouse_down(location, gpui::MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(location, gpui::MouseButton::Left, Modifiers::none());
+    let events: Vec<_> = rx
+        .try_iter()
+        .filter_map(|event| match event {
+            GuiEvent::MouseDown { position, .. } => Some((false, position.area, position.window_id)),
+            GuiEvent::MouseUp { position, .. } => Some((true, position.area, position.window_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (false, Some(MouseArea::RightDivider), Some(selected)),
+            (true, Some(MouseArea::RightDivider), Some(selected)),
+        ]
+    );
+
+    visual.simulate_mouse_down(location, gpui::MouseButton::Left, Modifiers::none());
+    let moved = point(location.x + px(14.), location.y);
+    for _ in 0..2 {
+        visual.simulate_mouse_move(moved, Some(gpui::MouseButton::Left), Modifiers::none());
+    }
+    handle
+        .update(&mut app, |view, _, _| {
+            let divider = view
+                .grid
+                .right_dividers
+                .iter_mut()
+                .find(|divider| divider.window_id == selected)
+                .unwrap();
+            divider.x_offset += 14;
+            divider.right_offset += 14;
+        })
+        .unwrap();
+    visual.simulate_mouse_up(moved, gpui::MouseButton::Left, Modifiers::none());
+    let events: Vec<_> = rx.try_iter().collect();
+    assert_eq!(
+        events.iter().filter(|event| matches!(event, GuiEvent::MouseDragMove { .. })).count(),
+        1
+    );
+    let events: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            GuiEvent::MouseDown { position, .. } => Some((false, position.x)),
+            GuiEvent::MouseUp { dragged, position, .. } => Some((dragged, position.x)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert!(!events[0].0);
+    assert!(events[1].0);
+    assert_eq!(events[0].1, events[1].1);
+}
+
+#[test]
 fn hovering_nonselected_text_maps_its_window_and_updates_the_native_pointer() {
     let mut i = Interp::new();
     i.eval_str(
@@ -57,7 +188,7 @@ fn hovering_nonselected_text_maps_its_window_and_updates_the_native_pointer() {
         (47, right, CursorStyle::IBeam),
         (1, left, CursorStyle::Arrow),
     ] {
-        rx.try_iter().for_each(drop);
+        rx.try_iter().filter_map(GuiEvent::resolve_mouse_move).for_each(drop);
         let diagnostic = handle
             .update(&mut app, |view, window, _| {
                 let point = point(px(cell * column as f32 + 1.0), px(5.0));
@@ -82,6 +213,7 @@ fn hovering_nonselected_text_maps_its_window_and_updates_the_native_pointer() {
         );
         let position = rx
             .try_iter()
+            .filter_map(GuiEvent::resolve_mouse_move)
             .filter_map(|event| match event {
                 GuiEvent::MouseMove { position, .. } => position,
                 _ => None,

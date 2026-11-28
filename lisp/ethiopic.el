@@ -64,7 +64,7 @@
 )))
 
 ;; For automatic composition
-(aset composition-function-table ? #'ethio-composition-function)
+(aset composition-function-table ?\x1a01ca #'ethio-composition-function)
 (aset composition-function-table ?፟ #'ethio-composition-function)
 
 (provide 'ethiopic)

@@ -4,7 +4,7 @@ GNU Emacs 31.1 互換のエディタを Rust で実装したものです。Lisp
 ランタイム（reader・評価器・バイトコード VM・printer）、
 バッファ/エディタコア、フロントエンドはすべてネイティブ Rust で、
 実際の GNU Emacs Lisp ライブラリ（`lisp/` 以下 1,600+ ファイル、
-GNU Emacs 31.1 からバイト同一に移植）をそのまま実行します。
+GNU Emacs 31.1 から移植）を実行します。
 
 > **補足:** 名前は同じですが、元の remacs プロジェクト（Emacs の C
 > コアを Rust に移植したもの）ではありません。本プロジェクトでは
@@ -52,7 +52,27 @@ GNU CLI 互換のオプション処理には `remacs-cli` を使います。
 - **ネイティブコンパイル** — libgccjit ではなく生成 C パイプライン：
   `.el` → C → システム `cc` → `.eln` 共有オブジェクト → `dlopen`。
   `cc` が使える環境では `(native-comp-available-p)` が `t`。
-  `-f` 経由で `batch-native-compile` も利用可能。
+  `-f` 経由で `batch-native-compile` も利用可能。ファイルのコンパイルで
+  `native-comp-speed` を `-1` にすると、`.eln` にバイトコードを格納します。
+  `native-compile-async` は別のバッチプロセスでコンパイルします。
+  対話中に読み込んだ対象のバイトコードはバックグラウンドで自動コンパイルします。
+- **C 動的モジュール** — GNU Emacs 31 のモジュール ABI を使い、
+  macOS の `.so`・`.dylib` を `module-load`、`load`、`require`、
+  オートロードから読み込めます。開発用の `include/emacs-module.h` は
+  `Remacs.app/Contents/Resources/include/` にも同梱されます。
+  モジュールの開発時には `--module-assertions` を指定すると、API を呼ぶ
+  スレッドや、環境ポインターと Lisp オブジェクトへの参照の有効期間を検査できます。
+- **デーモンセッション** — macOS で `--fg-daemon[=名前]` または
+  `--daemon[=名前]` を指定すると、同梱の Emacs サーバーが起動します。
+  GNU `emacsclient --eval` から実行中のセッションで Lisp を評価できます。
+  `emacsclient --create-frame` でネイティブウィンドウを開き、
+  `emacsclient --tty` でクライアントの端末から編集できます。
+  クライアントのフレームをすべて閉じた後も、サーバーは接続を受け付けます。
+- **macOS の WebKit xwidget** — `xwidget-webkit-browse-url` でエディタ内に
+  ネイティブの WebKit ビューを開きます。ページ内のインクリメンタル検索、
+  Lisp からのキー転送、同じビューでのポップアップ遷移、Lisp 経由の
+  ダウンロード、アップロード時のファイル選択、JavaScript の非同期
+  コールバックに対応しています。
 - **フロントエンド**
   - crossterm による端末 UI（`-nw` / TTY がデフォルト）。
   - [gpui](https://gpui.rs) による GPU 描画 GUI — 評価器は専用の
@@ -96,6 +116,19 @@ Rust 2024 edition。crates 以外のビルド時依存はありません。
 dlopen されるため、なくても remacs は動作します（対応する feature が
 提供されないだけです）。ネイティブコンパイルには動作する `cc` が
 必要です。
+
+macOS では `makers bundle-macos` で `target/fast-dev/Remacs.app` を作成できます。
+アプリには Lisp ライブラリ、テーマ、チュートリアル、Info マニュアルとヘルプ用の
+`DOC` が同梱されます。バンドルはローカル実行用にアドホック署名され、
+Finder の「このアプリケーションで開く」と macOS のサービスから利用できます。
+最適化版は `cargo build --release --bin remacs` の後に
+`python3 tools/package_macos_app.py --profile release` を実行すると
+`target/release/Remacs.app` に作成されます。
+Apple Silicon 上で Universal 版を作る場合は、同じチェックアウトで
+`cargo build --release --target x86_64-apple-darwin --bin remacs` も実行し、
+パッケージ作成時に `--universal-with target/x86_64-apple-darwin/release/remacs`
+を指定します。両アーキテクチャは同じ Lisp ライブラリを使い、
+ネイティブコンパイルのキャッシュは個別に保存します。
 
 ## 実行
 
@@ -156,15 +189,9 @@ gzip -dc $GNU/emacs-lisp/byte-opt.el.gz | cmp - lisp/byte-opt.el
 
 ## 既知の制限
 
-- `xwidget-internal` は未実装。
-- GNU の内部 emacs-mule エンコーディングだった 13 ファイルは UTF-8
-  へ変換済み — GNU が私用面文字を置いていた箇所は `U+FFFD`。
-- ネイティブコンパイル：1 ユニットあたり最大 256 関数
-  （トランポリンプール）。`comp.el` の LIMPLE/最適化パスは未実行。
+- ネイティブコンパイルは独自の C バックエンドを使います。
+  `comp-dry-run` は `comp.el` の Lisp コンパイラパスを実行します。
   `comp-libgccjit-version` → nil。
-- 起動時に無害な `void-variable`/`bool-vector-p` のシグナルが
-  バッチでいくつか出力される。`byte-opt` が "lambda used as
-  function name" 警告を出す。
 - プラットフォーム限定ファイル（`*-win`、android）は GNU と同様に
   macOS ではロードに失敗します。
 

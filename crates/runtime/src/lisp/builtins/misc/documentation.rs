@@ -130,6 +130,7 @@ pub(crate) fn doc_text_at(i: &mut Interp, off: usize) -> Option<String> {
 
 pub(super) fn f_function_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     match i.indirect_function_value(&a[0]) {
+        Value::ModuleFunction(function) => Ok(function.documentation.clone()),
         Value::Subr(s) => {
             if let Some(documentation) = crate::lisp::builtins::comp::native_documentation(s) {
                 return Ok(documentation);

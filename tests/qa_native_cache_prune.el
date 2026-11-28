@@ -1,0 +1,30 @@
+;;; Prune native cache versions at startup. -*- lexical-binding: t; -*-
+(qa-lex
+    (let* ((directory (make-temp-file "qa-cache-prune-" t))
+           (user (expand-file-name "user-cache" directory))
+           (system (expand-file-name "system-cache" directory))
+           (native-comp-eln-load-path (list "user-cache" system))
+           (invocation-directory (file-name-as-directory directory))
+           (current (expand-file-name comp-native-version-dir user)))
+      (unwind-protect
+          (progn
+            (dolist (file (list (expand-file-name "stale/a.eln" user)
+                                (expand-file-name "stale/b.eln.tmp" user)
+                                (expand-file-name "stale/notes.txt" user)
+                                (expand-file-name "empty/only.eln" user)
+                                (expand-file-name "current.eln" current)
+                                (expand-file-name "previous/system.eln" system)))
+              (make-directory (file-name-directory file) t)
+              (with-temp-file file (insert "test")))
+            (list (featurep 'comp)
+                  (native-compile-prune-cache)
+                  (featurep 'comp)
+                  (directory-files (expand-file-name "stale" user)
+                                   nil directory-files-no-dot-files-regexp)
+                  (file-exists-p (expand-file-name "empty" user))
+                  (file-exists-p (expand-file-name "current.eln" current))
+                  (file-exists-p (expand-file-name "previous/system.eln" system))))
+        (delete-directory directory t)))
+  '(nil "Cache cleared" t ("notes.txt") nil t t))
+
+(princ (qa--done))

@@ -93,13 +93,13 @@ pub(crate) fn cons_parts(i: &Interp, cell: &Rc<RefCell<Cons>>) -> Result<(Value,
     Ok((borrowed.car.clone(), borrowed.cdr.clone()))
 }
 
-fn cons_cdr(i: &Interp, cell: &Rc<RefCell<Cons>>) -> Result<Value, Flow> {
+pub(super) fn cons_cdr(i: &Interp, cell: &Rc<RefCell<Cons>>) -> Result<Value, Flow> {
     cell.try_borrow()
         .map(|borrowed| borrowed.cdr.clone())
         .map_err(|_| i.error("Cannot traverse a mutably borrowed cons cell"))
 }
 
-fn cons_car(i: &Interp, cell: &Rc<RefCell<Cons>>) -> Result<Value, Flow> {
+pub(super) fn cons_car(i: &Interp, cell: &Rc<RefCell<Cons>>) -> Result<Value, Flow> {
     cell.try_borrow()
         .map(|borrowed| borrowed.car.clone())
         .map_err(|_| i.error("Cannot read a mutably borrowed cons cell"))
@@ -408,6 +408,8 @@ impl Interp {
             | Value::Vec(_)
             | Value::Hash(_)
             | Value::Subr(_)
+            | Value::ModuleFunction(_)
+            | Value::UserPtr(_)
             | Value::Lambda(_)
             | Value::Buffer(_)
             | Value::Marker(_)
@@ -544,7 +546,13 @@ impl Interp {
         match &head {
             Value::Sym(id) => {
                 let id = *id;
-                let fun = self.form_function(id);
+                let native = if self.current_body_compiled {
+                    self.direct_native_primitive(&head)
+                        .and_then(super::builtins::canonical_subr)
+                } else {
+                    None
+                };
+                let fun = native.map(Value::Subr).unwrap_or_else(|| self.form_function(id));
                 // Special form?  GNU checks each special form's own
                 // minimum arity inside the evaluator (Fif needs 2,
                 // Fsetq needs pairs, ...): report `(SYM N)'.
@@ -766,10 +774,10 @@ impl Interp {
         }
     }
 
-    /// Evaluate each element of a list form, using PRE_LEN when the
-    /// caller already counted the spine (eval_form's check walk).
-    pub fn eval_args_len(&mut self, args: &Value, pre_len: i128) -> Result<Argv, Flow> {
-        self.eval_args_len_mode(args, pre_len, EvalArgsMode::Lambda)
+    /// Evaluate the elements of a proper list. A length hint from a host
+    /// caller cannot establish that the current spine is finite or proper.
+    pub fn eval_args_len(&mut self, args: &Value, _pre_len: i128) -> Result<Argv, Flow> {
+        self.eval_args_len_mode(args, -1, EvalArgsMode::Lambda)
     }
 
     fn eval_args_len_mode(
@@ -783,7 +791,7 @@ impl Interp {
         let initial_count = if pre_len >= 0 {
             usize::try_from(pre_len).map_err(|_| self.error("Too many arguments"))?
         } else {
-            usize::try_from(self.checked_call_spine_length(args)?)
+            usize::try_from(self.proper_list_length(args)?)
                 .map_err(|_| self.error("Too many arguments"))?
         };
         let capacity = match mode {
@@ -1057,14 +1065,30 @@ impl Interp {
                     } else {
                         argv.clone()
                     };
+                    if self.current_body_compiled
+                        && matches!(s.name, "load" | "funcall")
+                        && self.direct_native_primitive(&shown) == Some(s.name)
+                    {
+                        // Arguments have been evaluated. Resolve any
+                        // installed native trampoline at the call itself.
+                        return super::builtins::call_native_builtin(self, s.name, trace_args);
+                    }
                     self.lisp_stack.push((shown, trace_args));
-                    let r = (s.func)(self, argv);
+                    let r = s.invoke(self, argv);
                     let r = self.offer_flow(r);
                     self.profiler_checkpoint();
                     self.lisp_stack.pop();
                     r
                 }
             },
+            Value::ModuleFunction(_) => {
+                if let Some(tail) = &dotted_tail {
+                    return Err(self.wrong_type_mut("listp", tail));
+                }
+                let argv = self.eval_args_len_mode(args, spine_len, EvalArgsMode::Lambda)?;
+                self.finish_pending_frame(frame);
+                self.apply_resolved(&fun, argv, sym_name.unwrap_or_else(|| fun.clone()))
+            }
             Value::Lambda(l) => {
                 if let Some(tail) = &dotted_tail {
                     return Err(self.wrong_type_mut("listp", tail));
@@ -1113,7 +1137,7 @@ impl Interp {
                         }
                     }
                 }
-                let argv = self.eval_args_len(args, spine_len)?;
+                let argv = self.eval_args_len_mode(args, spine_len, EvalArgsMode::Lambda)?;
                 self.finish_pending_frame(frame);
                 let shown = sym_name.clone().unwrap_or_else(|| fun.clone());
                 self.apply_resolved(&fun, argv, shown)
@@ -1141,7 +1165,7 @@ impl Interp {
                     // (lambda ...)))' (QUOTE_FUNCTION head) is NOT a
                     // lambda call — `function' is no macro here, so GNU
                     // `invalid-function' on the cons.
-                    let argv = self.eval_args_len(args, spine_len)?;
+                    let argv = self.eval_args_len_mode(args, spine_len, EvalArgsMode::Lambda)?;
                     self.finish_pending_frame(frame);
                     let shown = sym_name.clone().unwrap_or_else(|| fun.clone());
                     return self.apply_resolved(&fun, argv, shown);
@@ -1162,7 +1186,7 @@ impl Interp {
                     // code that mutates the caller's form. GNU computes
                     // list_length again after the load, so never reuse
                     // EVAL_SUB's pre-load count for the live argument spine.
-                    let spine_len = self.checked_call_spine_length(args)?;
+                    let spine_len = self.proper_list_length(args)?;
                     return self.call_function_len(
                         &newdef,
                         args,
@@ -1222,6 +1246,10 @@ impl Interp {
     /// cells in its spine.  A dotted tail is not counted; a circular
     /// list signals `circular-list' like GNU's `Flength'.
     pub(crate) fn raw_list_length(&mut self, args: &Value) -> Result<i128, Flow> {
+        self.list_spine_end(args).map(|(length, _)| length)
+    }
+
+    fn list_spine_end(&mut self, args: &Value) -> Result<(i128, Value), Flow> {
         // GNU's FOR_EACH_TAIL detector is Brent's walk: its meeting cell
         // is observable as the `circular-list' error datum.  Keep each cdr
         // snapshot owned so a caller holding RefMut gets a Lisp error.
@@ -1254,15 +1282,11 @@ impl Interp {
                 return Err(self.signal_data(sym::CIRCULAR_LIST, vec![cur.clone()]));
             }
         }
-        Ok(n)
+        Ok((n, cur))
     }
 
-    fn checked_call_spine_length(&mut self, args: &Value) -> Result<i128, Flow> {
-        let length = self.raw_list_length(args)?;
-        let mut tail = args.clone();
-        while let Value::Cons(cell) = tail {
-            tail = cons_cdr(self, &cell)?;
-        }
+    pub(crate) fn proper_list_length(&mut self, args: &Value) -> Result<i128, Flow> {
+        let (length, tail) = self.list_spine_end(args)?;
         if !tail.is_nil() {
             return Err(self.wrong_type_mut("listp", &tail));
         }
@@ -1272,7 +1296,7 @@ impl Interp {
     /// Convert a proper Lisp list to a Vec without panicking when a Rust
     /// caller still holds a mutable borrow of one of its cons cells.
     pub(crate) fn proper_list_to_vec(&mut self, list: &Value) -> Result<Vec<Value>, Flow> {
-        let length = self.checked_call_spine_length(list)?;
+        let length = self.proper_list_length(list)?;
         let capacity = usize::try_from(length).map_err(|_| self.error("List is too large"))?;
         let mut out = Vec::with_capacity(capacity);
         let mut cur = list.clone();
@@ -1284,7 +1308,7 @@ impl Interp {
         Ok(out)
     }
 
-    fn check_arity_subr(
+    pub(crate) fn check_arity_subr(
         &self,
         s: &'static super::value::Subr,
         argv: &[Value],
@@ -1292,6 +1316,20 @@ impl Interp {
     ) -> Result<(), Flow> {
         let name = name.map(|id| self.sym(id));
         self.check_arity_subr_n(s, argv.len() as i128, name.as_ref())
+    }
+
+    /// GNU's native calls to these primitives go directly through the C
+    /// entry table. Lisp computes the target of funcall separately.
+    pub(crate) fn direct_native_primitive(&self, function: &Value) -> Option<&'static str> {
+        let Value::Sym(id) = function else {
+            return None;
+        };
+        let name = match self.obarray.name(*id) {
+            "load" => "load",
+            "funcall" => "funcall",
+            _ => return None,
+        };
+        (self.q_soft(name) == Some(*id)).then_some(name)
     }
 
     fn check_arity_subr_n(
@@ -1490,6 +1528,15 @@ impl Interp {
             }
         }
         match fun {
+            Value::ModuleFunction(function) => {
+                self.profiler_checkpoint();
+                self.lisp_stack.push((shown, argv.clone()));
+                let result = super::module::invoke(self, function, &argv);
+                let result = self.offer_flow(result);
+                self.profiler_checkpoint();
+                self.lisp_stack.pop();
+                result
+            }
             Value::Subr(s) => match s.arity {
                 Arity::Unevalled => {
                     // GNU: special forms cannot be funcalled/applied;
@@ -1503,7 +1550,7 @@ impl Interp {
                     let t0 = prof.then(std::time::Instant::now);
                     self.profiler_checkpoint();
                     self.lisp_stack.push((shown, argv.clone()));
-                    let r = (s.func)(self, argv);
+                    let r = s.invoke(self, argv);
                     let r = self.offer_flow(r);
                     self.profiler_checkpoint();
                     self.lisp_stack.pop();
@@ -1637,6 +1684,9 @@ impl Interp {
         let mut until_quit = 4096usize;
         for (index, form) in body.iter().enumerate() {
             let site = ((index as u128) << 1) | 1;
+            // Only the last form supplies the result. Its predecessor must
+            // cease to be a GC root before this form can collect garbage.
+            drop(last);
             last = self.eval_at_compiled_site(form, site)?;
             until_quit -= 1;
             if until_quit == 0 {
@@ -1655,7 +1705,6 @@ impl Interp {
         let mut until_quit = 4096usize;
         let mut last = Value::Nil;
         let mut cur = forms.clone();
-        until_quit = 4096;
         // Fprogn saves both the form and next cdr before eval_sub. A form
         // may replace its own list cells without changing the saved next
         // tail, while mutations to that next cell remain observable.
@@ -1663,6 +1712,7 @@ impl Interp {
             let (form, next) = cons_parts(self, &cell)?;
             cur = next;
             let site = (Rc::as_ptr(&cell) as usize as u128) << 1;
+            drop(last);
             last = self.eval_at_compiled_site(&form, site)?;
             until_quit -= 1;
             if until_quit == 0 {

@@ -23,15 +23,20 @@
                (list daylight standard)))
         (zone-map (icalendar--convert-all-timezones
                    (list (list 'VCALENDAR nil nil (list vtimezone)))))
-        (zone (icalendar--find-time-zone '(TZID "Test/RDATE") zone-map)))
+        (zone (icalendar--find-time-zone '(TZID "Test/RDATE") zone-map))
+        (schedule (icalendar--rdate-zone-schedule vtimezone)))
    (list (icalendar--convert-tz-offset (caddr daylight) t)
-         (icalendar--rdate-zone-offset zone "20250309T013000")
-         (icalendar--rdate-zone-offset zone "20250309T023000")
-         (icalendar--rdate-zone-offset zone "20260308T023000")
-         (icalendar--rdate-zone-offset zone "20251102T013000")
-         (icalendar--rdate-zone-offset zone "20251102T023000")
+         (icalendar-vtimezone-component-p zone)
+         (icalendar--rdate-zone-p schedule)
+         (icalendar--rdate-zone-offset schedule "20250309T013000")
+         (icalendar--rdate-zone-offset schedule "20250309T023000")
+         (icalendar--rdate-zone-offset schedule "20260308T023000")
+         (icalendar--rdate-zone-offset schedule "20251102T013000")
+         (icalendar--rdate-zone-offset schedule "20251102T023000")
+         (nth 2 (icalendar--decode-isodatetime
+                 "20250309T030000" nil schedule t))
          (nth 2 (icalendar--decode-isodatetime
                  "20250309T030000" nil zone t))))
- '(nil -18000 -14400 -14400 -14400 -18000 7))
+ '(nil t t -18000 -14400 -14400 -14400 -18000 7 7))
 
 (princ (qa--done))

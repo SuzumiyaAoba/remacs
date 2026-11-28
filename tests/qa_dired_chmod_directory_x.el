@@ -16,25 +16,27 @@
       (dired-do-chmod))))
 
 (if qa--remacs
-    (let ((directory (make-temp-file "dired-chmod-X-" t)))
-      (unwind-protect
-          (progn
-            (set-file-modes directory #o600)
-            (qa (file-modes-symbolic-to-number "u+X" #o600) #o600)
-            (qa (file-modes-symbolic-to-number "u+X" #o600 t) #o700)
-            (qa (let ((read-string-original (symbol-function 'read-string)))
-                  (unwind-protect
-                      (progn
-                        (fset 'read-string (lambda (&rest _) "u+X"))
-                        (read-file-modes nil directory))
-                    (fset 'read-string read-string-original)))
-                #o700)
-            (qa (progn
+    (progn
+      (qa (file-modes-symbolic-to-number "u+X" #o600) #o600)
+      (qa (file-modes-symbolic-to-number "u+X" #o600 t) #o700)
+      (qa (let ((directory (make-temp-file "dired-read-mode-X-" t)))
+            (unwind-protect
+                (progn
+                  (set-file-modes directory #o600)
+                  (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "u+X")))
+                    (read-file-modes nil directory)))
+              (set-file-modes directory #o700)
+              (delete-directory directory t)))
+          #o700)
+      (qa (let ((directory (make-temp-file "dired-chmod-X-" t)))
+            (unwind-protect
+                (progn
+                  (set-file-modes directory #o600)
                   (qa-dired-chmod-directory-x directory)
                   (file-modes directory))
-                #o700))
-        (set-file-modes directory #o700)
-        (delete-directory directory t)))
+              (set-file-modes directory #o700)
+              (delete-directory directory t)))
+          #o700))
   ;; GNU 31.1 leaves a directory at #o600 after Dired applies u+X.
   (qa-xf (let ((directory (make-temp-file "dired-chmod-X-" t)))
            (unwind-protect

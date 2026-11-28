@@ -41,8 +41,8 @@
 (qa (fboundp 'charset-from-name) nil)
 ;; == find-charset-string ==
 (qa (equal (find-charset-string "abc") '(ascii)) t)
-;; GNU's default charset priority selects Unicode for these characters.
-(qa (find-charset-string "abc 日本語") '(ascii unicode-bmp))
+;; The default priority can select different Unicode charsets by locale.
+(qa (find-charset-string "abc 日本語") (list 'ascii (char-charset ?日)))
 
 ;; == char-width / string-width ==
 (qa (char-width ?a) 1)
@@ -286,5 +286,41 @@
           (unintern iso-name nil))
     (unintern name nil)
     (unintern alias-name nil)))
+
+;; Each charset loads its map from the search path in effect on first use.
+(qa (let* ((root (make-temp-file "qa-charset-map-" t))
+           (a (expand-file-name "A" root))
+           (b (expand-file-name "B" root))
+           (charset-map-path (list a)))
+      (unwind-protect
+          (progn
+            (make-directory a)
+            (make-directory b)
+            (with-temp-file (expand-file-name "qa-map.map" a) (insert "0x00 0x3042\n"))
+            (with-temp-file (expand-file-name "qa-map.map" b) (insert "0x00 0x3044\n"))
+            (define-charset 'qa-map-first "first" :code-space [0 255] :map "qa-map")
+            (let ((original (decode-char 'qa-map-first 0))
+                  (charset-map-path (list b)))
+              (define-charset 'qa-map-next "second" :code-space [0 255] :map "qa-map")
+              (list original (decode-char 'qa-map-next 0) (decode-char 'qa-map-first 0)
+                    (encode-char ?い 'qa-map-next)
+                    (progn
+                      (define-charset 'qa-map-first "redefined" :code-space [0 255] :map "qa-map")
+                      (decode-char 'qa-map-first 0)))))
+        (delete-directory root t)))
+    '(?あ ?い ?あ 0 ?い))
+
+;; The language tables and Quail candidates retain GNU character codes
+;; above the Unicode range in both source and compiled startup.
+(qa (aref composition-function-table #x1a01ca) 'ethio-composition-function)
+(qa (string-to-list (cdr (assoc "སྨ" tibetan-precomposition-rule-alist))) '(#x1901b0))
+(load "quail/Punct-b5" nil t)
+(quail-select-package "chinese-punct-b5")
+(qa (mapcar #'string-to-list (cdr (car (quail-lookup-key "0"))))
+    '((#xff10) (#x13020a) (#x130214) (#x13021e) (#x2169) (#x13014b)))
+(load "quail/quick-cns" nil t)
+(quail-select-package "chinese-cns-quick")
+(qa (mapcar #'string-to-list (cdr (car (quail-lookup-key "z|"))))
+    '((#xfe31) (#xfe32) (#x114019) (#xff5c)))
 
 (princ (qa--done))

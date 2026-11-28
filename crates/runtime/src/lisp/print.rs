@@ -674,6 +674,8 @@ impl Printer<'_> {
                 }
             }
             Value::Finalizer(_) => self.push_text(out, "#<finalizer>")?,
+            Value::ModuleFunction(fun) => self.push_text(out, &fun.description())?,
+            Value::UserPtr(pointer) => self.push_text(out, &pointer.description())?,
         }
         Ok(())
     }

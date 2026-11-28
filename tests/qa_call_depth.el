@@ -60,6 +60,7 @@
           (progn (fmakunbound 'length) (funcall function '(a b)))
         (fset 'length saved))) 2)
 
+;; A fresh Lisp thread gives both startup modes the same initial eval depth.
 ;; Body-entry counts pin the additional funcall level as well as the limit.
 (defun qa-cd-count-rec (indirect)
   (setq qa-cd-count (1+ qa-cd-count))
@@ -71,7 +72,7 @@
         (setq qa-cd-count 0)
         (condition-case nil (qa-cd-count-rec t) (error nil))
         (list direct qa-cd-count))))
-(qa (qa-cd-count-run) '(49 32))
+(qa (thread-join (make-thread #'qa-cd-count-run)) '(53 35))
 
 (qa (let ((file (make-temp-file "qa-call-depth-autoload-" nil ".el")))
       (unwind-protect

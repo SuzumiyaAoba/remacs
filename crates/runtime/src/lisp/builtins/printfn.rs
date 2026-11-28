@@ -221,65 +221,28 @@ fn f_print(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     Ok(args[0].clone())
 }
 
-fn check_terpri_function_stream(
-    i: &mut Interp,
-    stream: &Value,
-) -> Result<(), crate::lisp::error::Flow> {
-    let Value::Cons(cell) = stream else {
-        return Ok(());
-    };
-    let head = cell
-        .try_borrow()
-        .map(|cell| cell.car.clone())
-        .map_err(|_| i.error("Cannot inspect a mutably borrowed output function"))?;
-    if i.sym_is(&head, sym::LAMBDA) {
-        // GNU's ENSURE path cannot determine BOL for a raw lambda-list
-        // stream and signals before taking the no-output shortcut. Ordinary
-        // `princ' to that same stream remains supported.
-        let mut data = vec![Value::string("Unsupported function argument")];
-        match stream.list_to_vec() {
-            Ok(arguments) => data.extend(arguments),
-            Err(_) => data.push(stream.clone()),
-        }
-        return Err(i.signal_data(sym::ERROR, data));
-    }
-    Ok(())
-}
-
 fn f_terpri(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // GNU print_prepare validates the stream before the ENSURE/BOL
     // shortcut, including when no newline would be emitted.
     let stream = i.checked_output_stream(&arg(&args, 0))?;
     let ensure = arg(&args, 1).truthy();
     if ensure {
-        check_terpri_function_stream(i, &stream)?;
-        if matches!(stream, Value::Cons(_)) {
-            // Function-like conses and invalid cons streams have no BOL
-            // state. Applying them validates/calls the stream before an
-            // ENSURE shortcut can suppress the observable result.
-            i.write_output_to("\n", &stream)?;
-            return Ok(Value::Sym(sym::T));
+        if super::data::functionp_checked(i, &stream)? {
+            // GNU's signal_error splices a proper list argument into the
+            // condition data. Other arguments occupy a single data cell.
+            let tail = if matches!(stream, Value::Cons(_)) && stream.list_to_vec().is_ok() {
+                stream
+            } else {
+                Value::list(vec![stream])
+            };
+            return Err(i.signal(
+                sym::ERROR,
+                Value::cons(Value::string("Unsupported function argument"), tail),
+            ));
         }
-        let valid_stream_kind = matches!(
-            stream,
-            Value::Nil
-                | Value::Sym(_)
-                | Value::Buffer(_)
-                | Value::Marker(_)
-                | Value::Lambda(_)
-                | Value::Subr(_)
-        ) || i.sym_id(&stream).is_some();
-        if !valid_stream_kind {
-            // Non-callable values are invalid even when the output sink is
-            // already at beginning-of-line.  Applying them produces GNU's
-            // `invalid-function' datum without writing any output.
-            return i
-                .apply(&stream, vec![Value::Int('\n' as i128)])
-                .map(|_| Value::Sym(sym::T));
+        if i.output_at_bol_checked(&stream)? {
+            return Ok(Value::Nil);
         }
-    }
-    if ensure && i.output_at_bol_checked(&stream)? {
-        return Ok(Value::Nil);
     }
     match &stream {
         Value::Nil => {}

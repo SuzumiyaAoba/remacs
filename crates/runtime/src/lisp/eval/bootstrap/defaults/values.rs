@@ -6,7 +6,7 @@ use super::environment;
 use crate::lisp::{
     eval::Interp,
     obarray::sym,
-    value::{Value, VecRef},
+    value::{HashTest, LispHash, Value, VecRef},
 };
 
 fn process_environment_entry(
@@ -75,6 +75,9 @@ impl Interp {
         let process_environment = std::env::vars_os()
             .map(|(name, value)| process_environment_entry(self, &name, &value))
             .collect::<Vec<_>>();
+        let (data_dir, doc_dir) = environment::data_and_doc_dirs();
+        let charset_dir = std::path::absolute(data_dir.join("charsets"))
+            .unwrap_or_else(|_| data_dir.join("charsets"));
         vec![
             ("emacs-major-version", Value::Int(31)),
             ("emacs-minor-version", Value::Int(1)),
@@ -87,7 +90,7 @@ impl Interp {
             // `emacs-version' reads it under (featurep 'ns).
             (
                 "ns-version-string",
-                Value::string("appkit-2685.60 Version 26.5.2 (Build 25F84)"),
+                Value::string(crate::lisp::builtins::nsgui::ns_version_string()),
             ),
             (
                 "system-type",
@@ -139,6 +142,7 @@ impl Interp {
             ("global-mark-ring-max", Value::Int(16)),
             ("scroll-margin", Value::Int(0)),
             ("scroll-conservatively", Value::Int(0)),
+            ("make-cursor-line-fully-visible", Value::t()),
             ("next-screen-context-lines", Value::Int(2)),
             ("undo-limit", Value::Int(160_000)),
             ("undo-strong-limit", Value::Int(240_000)),
@@ -683,18 +687,45 @@ impl Interp {
             ("gc-message-percentage", Value::Nil),
             ("user-emacs-directory", Value::string("~/.emacs.d/")),
             (
+                "native-comp-eln-load-path",
+                Value::list(vec![crate::lisp::load::bundle_resources()
+                    .map(|root| environment::directory_value(&root.join("native-lisp")))
+                    .unwrap_or_else(|| Value::string("../native-lisp/"))]),
+            ),
+            ("comp-file-preloaded-p", Value::Nil),
+            ("load-no-native", Value::Nil),
+            ("native-comp-warning-on-missing-source", Value::t()),
+            ("native-comp-jit-compilation", Value::t()),
+            ("comp-no-spawn", Value::Nil),
+            (
+                "comp--no-native-compile",
+                Value::Hash(crate::lisp::memory::allocate(LispHash::new(HashTest::Equal), Value::Hash)),
+            ),
+            (
+                "comp-deferred-pending-h",
+                Value::Hash(crate::lisp::memory::allocate(LispHash::new(HashTest::Eq), Value::Hash)),
+            ),
+            (
+                "comp-eln-to-el-h",
+                Value::Hash(crate::lisp::memory::allocate(LispHash::new(HashTest::Equal), Value::Hash)),
+            ),
+            (
+                "comp-no-native-file-h",
+                Value::Hash(crate::lisp::memory::allocate(LispHash::new(HashTest::Equal), Value::Hash)),
+            ),
+            (
                 "comp-native-version-dir",
                 Value::string(crate::lisp::builtins::comp::NATIVE_COMP_VERSION_DIR),
             ),
             ("native-comp-driver-options", Value::Nil),
+            ("native-comp-compiler-options", Value::Nil),
+            ("native-comp-speed", Value::Int(2)),
+            ("native-comp-debug", Value::Int(0)),
             (
                 "module-file-suffix",
-                Value::string(if cfg!(target_os = "macos") {
-                    ".dylib"
-                } else {
-                    ".so"
-                }),
+                Value::string(crate::lisp::module::FILE_SUFFIX),
             ),
+            ("load-suffixes", Value::list(crate::lisp::module::LOAD_SUFFIXES.iter().map(|s| Value::string(*s)).collect())),
             ("dynamic-library-alist", Value::Nil),
             // GNU's default is nil; -Q and --no-x-resources bind this at
             // startup before GUI frame resource lookups.
@@ -712,6 +743,7 @@ impl Interp {
                 )]),
             ),
             ("load-prefer-newer", Value::Nil),
+            ("force-load-messages", Value::Nil),
             ("load-read-function", Value::Sym(self.q("read"))),
             (
                 "bytecomp-version-regexp",
@@ -748,7 +780,8 @@ impl Interp {
             ("emacs-repository-version", Value::string("emacs-31.1")),
             ("emacs-repository-branch", Value::string("master")),
             ("site-run-file", Value::Nil),
-            ("installation-directory", Value::Nil),
+            ("installation-directory", crate::lisp::load::bundle_resources()
+                .map(environment::directory_value).unwrap_or(Value::Nil)),
             ("invocation-name", Value::string("remacs")),
             ("invocation-directory", Value::Nil),
             (
@@ -777,7 +810,9 @@ impl Interp {
                         .collect(),
                 ),
             ),
-            ("charset-map-path", Value::Nil),
+            ("charset-map-path", Value::list(vec![Value::string(
+                crate::lisp::text::EmacsText::from_os_str(charset_dir.as_os_str()),
+            )])),
             (
                 "char-code-property-alist",
                 self.seed_char_code_property_alist(),
@@ -970,6 +1005,9 @@ impl Interp {
             ("menu-bar-mode", Value::Sym(sym::T)),
             ("tool-bar-mode", Value::Nil),
             ("tab-bar-mode", Value::Nil),
+            ("tab-bar-border", Value::Sym(self.q("internal-border-width"))),
+            ("tab-bar-truncate", Value::Nil),
+            ("auto-resize-tab-bars", Value::t()),
             ("scroll-bar-mode", Value::Sym(self.q("right"))),
             ("horizontal-scroll-bar-mode", Value::Nil),
             ("default-frame-alist", Value::Nil),
@@ -1026,13 +1064,8 @@ impl Interp {
                 environment::temporary_directory(),
             ),
             ("exec-directory", Value::string("/usr/local/bin/")),
-            (
-                "doc-directory",
-                // Locate the host GNU Emacs's etc/ dir (which holds the
-                // DOC file) via the `emacs' on PATH; fall back to the
-                // conventional share path.
-                environment::documentation_directory(),
-            ),
+            ("data-directory", environment::directory_value(&data_dir)),
+            ("doc-directory", environment::directory_value(&doc_dir)),
             (
                 "configure-info-directory",
                 // GNU: PATH_INFO from configure (`<prefix>/share/info').
@@ -1084,7 +1117,6 @@ impl Interp {
             ("save-abbrevs", Value::t()),
             ("debug-on-error", Value::Nil),
             ("sentence-end-double-space", Value::t()),
-            ("inhibit-startup-message", Value::t()),
             // GNU's defcustom default is t (cus-start.el).
             ("use-dialog-box", Value::Sym(sym::T)),
             ("menu-prompting", Value::Nil),

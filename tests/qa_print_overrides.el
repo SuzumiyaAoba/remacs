@@ -1187,16 +1187,15 @@
        (when (buffer-live-p buffer) (kill-buffer buffer)))))
  '("[opaque opaque]" (t t) t (file-error t)))
 
-;; Buffer and marker output streams are made current while GNU renders. The
-;; unreadable callback observes that destination buffer, then printing
-;; restores the caller's current buffer.
+;; Buffer and marker streams receive the rendered text. GNU runs the
+;; unreadable callback in the buffer where the printer was called.
 (qa
  (let* ((original (current-buffer))
         (target (generate-new-buffer " *qa-printer-buffer-destination*"))
         (seen nil)
         (print-unreadable-function
          (lambda (_object _escape)
-           (setq seen (eq (current-buffer) target))
+           (setq seen (eq (current-buffer) original))
            "opaque")))
    (unwind-protect
        (progn
@@ -1215,7 +1214,7 @@
         (seen nil)
         (print-unreadable-function
          (lambda (_object _escape)
-           (setq seen (eq (current-buffer) target))
+           (setq seen (eq (current-buffer) original))
            "opaque")))
    (unwind-protect
        (progn
@@ -1335,8 +1334,10 @@
 (qa-err-data (terpri '(lambda (character) nil) t)
              'error '("Unsupported function argument" lambda
                       (character) nil))
-(qa-err-data (terpri '(closure (t) (character) nil) t)
+(qa-err-data (progn (write-char ?x t) (terpri '(closure (t) (character) nil) t))
              'invalid-function '((closure (t) (character) nil)))
+(qa (progn (write-char ?\n t) (terpri '(closure (t) (character) nil) t)) nil)
+(qa-err-data (terpri 'ignore t) 'error '("Unsupported function argument" ignore))
 
 ;; `terpri' must recognize a function-stream lambda by its captured symbol
 ;; identity after the symbol name leaves the public obarray.

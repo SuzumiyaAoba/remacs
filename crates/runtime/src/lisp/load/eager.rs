@@ -17,14 +17,16 @@ pub(super) fn eval_str_for_load(
     compiled: bool,
 ) -> EvalResult {
     let native_bridges = native_backend_bridges(i, file, src);
+    let native_driver = (!native_bridges.is_empty()).then(|| i.q("comp--native-compile"));
     let stream = if load_buffer.is_none() {
         i.load_stream.clone()
     } else {
         None
     };
-    let oversized_codes = stream
+    let file_layout = stream
         .as_ref()
-        .and_then(|stream| stream.borrow().oversized_codes.clone());
+        .and_then(|stream| stream.borrow().file_layout.clone());
+    let oversized_codes = file_layout.as_ref().and_then(|layout| layout.oversized_codes.as_ref());
     let mut chars: Rc<Vec<crate::lisp::text::EmacsChar>> = stream
         .as_ref()
         .map(|stream| stream.borrow().chars.clone())
@@ -119,14 +121,14 @@ pub(super) fn eval_str_for_load(
                 let _rt = std::time::Instant::now();
                 // Loaded forms never position symbols. Only buffer
                 // sources add line/column data to syntax errors.
-                let (read, end) = crate::lisp::builtins::readfn::read_parser_at_with_codes(
+                let (read, end) = crate::lisp::builtins::readfn::read_parser_at_with_layout(
                     i,
                     chars.clone(),
                     read_pos,
                     None,
                     load_buffer.is_some(),
                     source_multibyte,
-                    oversized_codes.clone(),
+                    file_layout.as_ref(),
                 );
                 if let Some(buffer) = load_buffer {
                     buffer.borrow_mut().set_point(end);
@@ -252,6 +254,15 @@ pub(super) fn eval_str_for_load(
                 // a defun may install its function cell before a declaration
                 // action fails.
                 for (symbol, function) in &native_bridges {
+                    if native_driver == Some(*symbol) {
+                        let definition = i.symbol_function(*symbol);
+                        if matches!(definition, Value::Lambda(_))
+                            && !crate::lisp::builtins::eq_values(&definition, function)
+                        {
+                            let frontend = i.q(crate::lisp::builtins::comp::LISP_NATIVE_COMPILER);
+                            i.obarray.symbol_mut(frontend).function = definition;
+                        }
+                    }
                     i.obarray.symbol_mut(*symbol).function = function.clone();
                 }
                 match evaluated {
@@ -323,7 +334,8 @@ fn native_backend_bridges(
         return Vec::new();
     };
     if !matches!(key, "comp" | "comp-run")
-        || source != embedded_source
+        || !(source == embedded_source
+            || remacs_libraries::embedded_elc(key).is_some_and(|compiled| source == compiled))
         || !(file.starts_with("builtin:") || path_is_bundled_source(file))
     {
         return Vec::new();
@@ -331,8 +343,7 @@ fn native_backend_bridges(
     [
         "native-compile",
         "native-compile-async",
-        "batch-native-compile",
-        "batch-byte+native-compile",
+        "comp--native-compile",
     ]
     .into_iter()
     .filter_map(|name| {

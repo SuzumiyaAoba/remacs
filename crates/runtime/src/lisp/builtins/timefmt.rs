@@ -315,7 +315,14 @@ pub(super) fn format_time(
                     native("%p").unwrap_or_default()
                 ));
             }
-            Some('a' | 'A' | 'b' | 'B' | 'h' | 'c' | 'x' | 'X' | 'p' | 'P' | 'r') => {
+            #[cfg(not(target_os = "macos"))]
+            Some('r') => {
+                let Some(value) = native("%r") else {
+                    continue;
+                };
+                text = Some(value);
+            }
+            Some('a' | 'A' | 'b' | 'B' | 'h' | 'c' | 'x' | 'X' | 'p' | 'P') => {
                 let c = match spec.unwrap() {
                     'P' => 'p',
                     'h' => 'b',

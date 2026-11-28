@@ -20,6 +20,13 @@ once. NOUNDO temporarily disables undo and hides the visited file name;
 its SAVE_MODIFF adjustment follows GNU even when a multi-character range
 still becomes modified. `tests/qa_substitute_chars.el` pins these details.
 
+`translate-region-internal` prepares the whole region once, including
+empty ranges and ranges without a mapping. Equal-width scalar replacements
+keep intervals and markers in place and notify after-change hooks per
+character. Sequence mappings and encoded-width changes use the ordinary
+replacement path. The same test file checks these distinctions, live table
+edits from hooks, byte8 characters, and characters above the Unicode range.
+
 ## Interpreter lifetime and byte accounting
 
 Dropping a deep proper list or nested cons tree must not recurse on the Rust

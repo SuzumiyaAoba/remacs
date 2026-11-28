@@ -21,6 +21,22 @@ fn specbind_in_scope(
     Ok(())
 }
 
+fn show_minibuffer_frame(interp: &mut Interp, frame: &crate::editor::FrameRef) -> Result<(), Flow> {
+    if !crate::editor::frame_is_nextstep(interp, frame) {
+        return Ok(());
+    }
+    if crate::editor::frame_visibility(interp, frame) != crate::frontend::FrameVisibility::Visible {
+        crate::editor::set_frame_visibility(interp, frame, true)?;
+    }
+    if interp.q_soft("minibuffer-auto-raise")
+        .is_some_and(|symbol| interp.symbol_value(symbol).truthy())
+    {
+        let raise = Value::Sym(interp.q("raise-frame"));
+        interp.apply(&raise, vec![Value::Frame(frame.clone())])?;
+    }
+    Ok(())
+}
+
 fn apply_minibuffer_exit_frame(
     interp: &mut Interp,
     frame: &crate::editor::FrameRef,
@@ -47,6 +63,21 @@ fn apply_minibuffer_exit_frame(
 }
 
 impl Interp {
+    pub(crate) fn check_minibuffer_initial_contents(&mut self, initial: &Value) -> Result<(), Flow> {
+        let (text, position) = match initial {
+            Value::Nil | Value::Str(_) => return Ok(()),
+            Value::Cons(cell) => super::cons_parts(self, cell)?,
+            other => return Err(self.wrong_type_mut("stringp", other)),
+        };
+        if !matches!(text, Value::Str(_)) {
+            return Err(self.wrong_type_mut("stringp", &text));
+        }
+        if !position.is_nil() {
+            crate::lisp::builtins::want_fixnum(self, &position)?;
+        }
+        Ok(())
+    }
+
     /// Read minibuffer input via the front-end hook. `single` reads one
     /// raw key event instead of a full line.
     pub fn minibuf_input<T: crate::lisp::text::TextSource + ?Sized>(
@@ -104,17 +135,18 @@ impl Interp {
         self.minibuf_list.iter().any(|&x| x == id)
     }
 
-    /// Point `buf`'s frame minibuffer window at buffer `id`
+    /// Point the window hosting this read at buffer `id`
     /// (GNU `set_window_buffer (minibuf_window, buf)').
-    pub fn set_minibuf_window_buffer(&mut self, id: usize) {
-        let window = self
-            .selected_frame
-            .as_ref()
-            .and_then(|f| f.borrow().minibuffer.clone());
-        if let Some(w) = window {
-            w.borrow_mut().buffer = id;
+    fn set_minibuf_window_buffer(&mut self, window: Option<&crate::editor::WindowRef>, id: usize) {
+        if let Some(window) = window.filter(|window| !window.borrow().dead) {
+            window.borrow_mut().buffer = id;
             crate::editor::record_buffer_display(self, id);
         }
+    }
+
+    pub(crate) fn active_minibuffer(&self) -> Option<&crate::editor::WindowRef> {
+        self.active_minibuffer_window.as_ref()
+            .filter(|window| self.minibuf_level > 0 && !window.borrow().dead)
     }
 
     /// GNU `read_minibuf' (minibuf.c), interactive path only:
@@ -130,6 +162,7 @@ impl Interp {
         prompt: &T,
         args: MinibufArgs,
     ) -> Result<crate::lisp::text::EmacsText, Flow> {
+        self.check_minibuffer_initial_contents(&args.initial)?;
         prompt.with_text(|prompt| {
             // Fread_from_minibuffer's HIST handling: symbol → (sym . 0),
             // cons → (HISTVAR . HISTPOS), nil HISTVAR → `minibuffer-history'.
@@ -244,37 +277,41 @@ impl Interp {
 
             self.minibuf_prompts.push(prompt.to_string());
 
-            let minibuffer_frame = self.selected_frame.clone();
+            let caller = MinibufferCaller::capture(self, saved_buf);
+            let selected_window = crate::editor::sel_window(self);
+            let minibuffer_window = self.selected_frame.as_ref()
+                .and_then(|frame| crate::editor::frame_minibuffer(self, frame));
+            let minibuffer_frame = minibuffer_window.as_ref()
+                .and_then(|window| crate::editor::frame_of_window(self, window))
+                .or_else(|| self.selected_frame.clone());
+            let host_selection = minibuffer_frame.as_ref()
+                .filter(|host| self.selected_frame.as_ref().is_some_and(|frame| !Rc::ptr_eq(host, frame)))
+                .map(|host| (host.clone(), host.borrow().selected.clone()));
+            let previous_active = std::mem::replace(&mut self.active_minibuffer_window, minibuffer_window.clone());
+            let previous_selected = self.minibuf_selected_window.clone();
 
             // ---- enter the minibuffer ----
             self.set_current_buffer(mb_id);
             // GNU set_minibuffer_mode: `minibuffer-mode' if fbound (it
             // resets locals and runs its mode hook).
             let mm = self.q("minibuffer-mode");
-            let mode_r = if self.fbound_p(mm) {
-                self.apply(&Value::Sym(mm), vec![])
-            } else {
-                Ok(Value::Nil)
-            };
+            let mode_r = minibuffer_frame.as_ref().map_or(Ok(()), |frame| show_minibuffer_frame(self, frame))
+                .and_then(|_| {
+                    if self.fbound_p(mm) {
+                        self.apply(&Value::Sym(mm), vec![])
+                    } else {
+                        Ok(Value::Nil)
+                    }
+                });
             // bset_truncate_lines (current_buffer, Qnil).
             let tl = self.q("truncate-lines");
             if let Some(b) = self.buffers.get(mb_id) {
                 b.borrow_mut().locals.insert(tl, Value::Nil);
             }
             // Display the minibuffer in the mini window.
-            self.set_minibuf_window_buffer(mb_id);
             // GNU `Fselect_window (minibuf_window, Qnil)': the read runs
             // with the minibuffer window selected (window-minibuffer-p,
             // minibuffer-selected-window & friends observe it).
-            let caller = MinibufferCaller::capture(self, saved_buf);
-            let selected_window = self
-                .selected_frame
-                .as_ref()
-                .map(|frame| frame.borrow().selected.clone());
-            let minibuffer_window = self
-                .selected_frame
-                .as_ref()
-                .and_then(|frame| frame.borrow().minibuffer.clone());
             let already_selected_minibuffer = match (&selected_window, &minibuffer_window) {
                 (Some(selected), Some(minibuffer)) => Rc::ptr_eq(selected, minibuffer),
                 _ => false,
@@ -285,12 +322,11 @@ impl Interp {
             if depth == 1 || !already_selected_minibuffer {
                 self.minibuf_selected_window = selected_window;
             }
-            if let Some(f) = &self.selected_frame {
-                let mbw = f.borrow().minibuffer.clone();
-                if let Some(w) = mbw {
-                    f.borrow_mut().selected = w;
-                }
+            if let (Some(frame), Some(window)) = (&minibuffer_frame, &minibuffer_window) {
+                self.selected_frame = Some(frame.clone());
+                frame.borrow_mut().selected = window.clone();
             }
+            self.set_minibuf_window_buffer(minibuffer_window.as_ref(), mb_id);
 
             // Erase, insert prompt + initial input — GNU binds
             // inhibit-read-only and inhibit-modification-hooks around it.
@@ -426,9 +462,19 @@ impl Interp {
             } else {
                 Ok(Value::Nil)
             };
-            // The mini window shows the next-less-nested (null) minibuffer.
-            let idle = self.get_minibuffer(0);
-            self.set_minibuf_window_buffer(idle);
+            // Resume the enclosing read when it shares this window.
+            let same_window = matches!((&previous_active, &minibuffer_window),
+                (Some(previous), Some(current)) if Rc::ptr_eq(previous, current));
+            let idle_depth = if same_window { self.minibuf_level.max(0) as usize } else { 0 };
+            let idle = self.get_minibuffer(idle_depth);
+            self.set_minibuf_window_buffer(minibuffer_window.as_ref(), idle);
+            if let Some((host, selected)) = host_selection
+                && !host.borrow().dead && !selected.borrow().dead
+            {
+                host.borrow_mut().selected = selected;
+            }
+            self.active_minibuffer_window = previous_active;
+            self.minibuf_selected_window = previous_selected;
             caller.restore(self);
             // Match read_minibuf's outer unbind_to: it runs after both
             // recorded cleanup functions, so its error has final precedence.
@@ -721,6 +767,9 @@ impl Interp {
         let Some(sel) = crate::editor::sel_window(self) else {
             return false;
         };
+        if let Some(active) = self.active_minibuffer() {
+            return Rc::ptr_eq(&sel, active);
+        }
         let Some(frame) = &self.selected_frame else {
             return false;
         };

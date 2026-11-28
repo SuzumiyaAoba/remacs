@@ -32,10 +32,25 @@
                   (qa (comp-el-to-eln-filename file target)
                       (expand-file-name
                        (concat comp-native-version-dir "/" relative) target)))
+                (let* ((new (expand-file-name "new-cache" target))
+                       (native-comp-eln-load-path
+                        (list (expand-file-name "not-a-directory" file) new))
+                       (comp-file-preloaded-p t))
+                  (qa (comp-el-to-eln-filename file)
+                      (expand-file-name
+                       (concat comp-native-version-dir "/preloaded/"
+                               (comp-el-to-eln-rel-filename file)) new))
+                  (qa (file-directory-p new) t))
+                (let ((process-environment (copy-sequence process-environment)))
+                  (setenv "LISP_PRELOADED" "other.el lisp/output.el")
+                  (qa (comp-el-to-eln-filename file target)
+                      (expand-file-name
+                       (concat comp-native-version-dir "/preloaded/"
+                               (comp-el-to-eln-rel-filename file)) target)))
                 (qa-err (let ((native-comp-eln-load-path nil))
                           (comp-el-to-eln-filename file))
                         'error))
-            (delete-directory target t))))
+            (delete-directory target t)))
         (when (native-comp-available-p)
           (let* ((cache (make-temp-file "qa-native-cache-compile-" t))
                  (source (expand-file-name "compiled.el" cache))
@@ -55,6 +70,6 @@
                     (qa (qa-cache-native-output) 42)))
               (when (and output (file-exists-p output))
                 (delete-file output))
-              (delete-directory cache t))))
+              (delete-directory cache t)))))
     (delete-directory directory t)))
 (princ (qa--done))

@@ -3,7 +3,7 @@
 mod interpreter;
 use super::LexEnv;
 use crate::lisp::{
-    error::EvalResult,
+    error::{EvalResult, Flow},
     value::{Lambda, Marker, Value},
 };
 pub use interpreter::Interp;
@@ -51,6 +51,8 @@ impl Interp {
         &mut self,
         backend: Option<Rc<dyn crate::frontend::FontFamilyListBackend>>,
     ) {
+        self.native_font_entity_cache.clear();
+        self.display_font_objects.clear();
         self.font_family_list_backend = backend;
     }
 
@@ -77,6 +79,59 @@ impl Interp {
         backend: Option<Rc<dyn crate::frontend::FrameWindowBackend>>,
     ) {
         self.frame_window_backend = backend;
+    }
+
+    pub fn set_attached_terminal_backend(
+        &mut self,
+        backend: Rc<dyn crate::frontend::AttachedTerminalBackend>,
+    ) {
+        self.attached_terminal_backend = Some(backend);
+    }
+
+    pub fn set_local_terminal(
+        &mut self,
+        terminal: crate::frontend::LocalTerminal,
+        erase_char: Option<u8>,
+    ) {
+        if let Some(set) = &terminal.set_coding {
+            use crate::{frontend::TerminalCoding, lisp::builtins::coding_legacy::terminal_coding};
+            let keyboard = self.keyboard_coding.clone();
+            let display = self.terminal_coding.clone();
+            set(terminal_coding(self, &keyboard, true));
+            let coding = terminal_coding(self, &display, false);
+            if let TerminalCoding::Display(encoder) = &coding {
+                self.terminal_encoder = encoder.clone();
+            }
+            set(coding);
+        }
+        // The bootstrap terminal can initialize this before any device is
+        // open. Let the real terminal compute its own Backspace mode.
+        let erase_mode = self.q("normal-erase-is-backspace");
+        self.terminal_params.retain(|(key, _)| !matches!(key, Value::Sym(id) if *id == erase_mode));
+        self.local_terminal = Some(terminal);
+        if let Some(Value::Record(record)) = &self.terminal {
+            record.borrow_mut()[2] = Value::string("/dev/tty");
+        }
+        self.set_tty_erase_char(erase_char);
+    }
+
+    pub(crate) fn set_tty_erase_char(&mut self, erase_char: Option<u8>) {
+        let symbol = self.q("tty-erase-char");
+        let value = erase_char.map_or(Value::Nil, |byte| Value::Int(byte.into()));
+        let _ = self.set_symbol_default_no_watchers(symbol, value);
+    }
+
+    pub fn register_local_terminal_keys(
+        &mut self,
+        key_bindings: Vec<(Vec<u8>, String)>,
+    ) -> Result<(), Flow> {
+        let variable = self.q("input-decode-map");
+        let mut map = self.symbol_value(variable);
+        if map.is_nil() {
+            map = Value::cons(Value::Sym(self.q("keymap")), Value::Nil);
+            self.set_symbol_default_no_watchers(variable, map.clone())?;
+        }
+        crate::editor::attached_tty::register_terminal_keys(self, &map, key_bindings)
     }
 
     /// Install or remove the host color panel backend.
@@ -174,6 +229,7 @@ impl Interp {
         self.exit_status = None;
         self.unread_switch_frame = Value::Nil;
         self.minibuf_selected_window = None;
+        self.active_minibuffer_window = None;
         self.minibuf_level = 0;
         self.minibuf_cll.clear();
         self.minibuf_prompts.clear();
@@ -200,12 +256,10 @@ impl Interp {
         self.x_display_attempted = false;
     }
 
-    pub(crate) fn reset_dump_arguments(&mut self, arguments: &[String]) {
+    pub fn set_startup_arguments(&mut self, arguments: &[String]) {
         let executable = std::env::args().next().unwrap_or_else(|| "remacs".into());
-        let mut values = vec![Value::string(executable)];
-        values.extend(arguments.iter().cloned().map(Value::string));
-        let full = Value::list(values);
         let left = Value::list(arguments.iter().cloned().map(Value::string).collect());
+        let full = Value::cons(Value::string(executable), left.clone());
         let id = self.q("command-line-args");
         self.obarray.symbol_mut(id).value = full;
         let id = self.q("command-line-args-left");
@@ -455,6 +509,7 @@ impl EvaluationContext {
 /// identity recorded before entering that mode. A hook may select a window.
 pub(super) struct MinibufferCaller {
     buffer: usize,
+    frame: Option<crate::editor::FrameRef>,
     window: Option<crate::editor::WindowRef>,
 }
 
@@ -462,6 +517,7 @@ impl MinibufferCaller {
     pub fn capture(i: &Interp, buffer: usize) -> Self {
         Self {
             buffer,
+            frame: i.selected_frame.clone(),
             window: i
                 .selected_frame
                 .as_ref()
@@ -470,8 +526,12 @@ impl MinibufferCaller {
     }
 
     pub fn restore(self, i: &mut Interp) {
-        if let (Some(frame), Some(window)) = (&i.selected_frame, self.window) {
+        if let (Some(frame), Some(window)) = (self.frame, self.window)
+            && !frame.borrow().dead && !window.borrow().dead
+        {
             frame.borrow_mut().selected = window;
+            crate::editor::attached_tty::select_frame(i, &frame);
+            i.selected_frame = Some(frame);
         }
         if i.buffer_live(self.buffer) {
             i.set_current_buffer(self.buffer);

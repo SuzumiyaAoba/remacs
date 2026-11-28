@@ -20,8 +20,8 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// A `KeyIo` feeding a fixed script of Emacs event codes; an exhausted
-/// script errors out so a wedged loop fails fast instead of hanging.
+/// A `KeyIo` feeding a fixed script of Emacs event codes.
+/// An exhausted script errors only when a blocking read asks for more input.
 /// Echo texts are shared with the caller for post-run assertions.
 struct ScriptIo {
     keys: VecDeque<i128>,
@@ -30,9 +30,10 @@ struct ScriptIo {
 }
 
 impl KeyIo for ScriptIo {
-    fn poll_key(&mut self, _d: Duration) -> io::Result<Option<i128>> {
+    fn poll_key(&mut self, duration: Duration) -> io::Result<Option<i128>> {
         match self.keys.pop_front() {
             Some(k) => Ok(Some(k)),
+            None if duration.is_zero() => Ok(None),
             None => Err(io::Error::new(io::ErrorKind::TimedOut, "script done")),
         }
     }
@@ -396,16 +397,23 @@ fn tui_window_scrolls_to_keep_point_visible() {
         )
         .expect("fill scratch");
 
-        // 30× C-n puts point on line-30 — past the last text row of an
-        // 80×24 screen (body 23, one mode line → 22 text rows).
-        let mut script = vec![14; 30];
+        let motion = i.eval_str(
+            "(save-excursion (goto-char 4)
+               (list (vertical-motion 1) (current-column)
+                     (vertical-motion '(2 . 1) nil 0) (current-column)))",
+        ).expect("move to the visual line start and then to column 2");
+        assert_eq!(i.prin1_to_string(&motion), "(1 0 1 2)");
+
+        // Move from column 2 down 30 rows to trigger the default recentering.
+        let mut script = vec![6, 6];
+        script.extend([14; 30]);
         script.extend([C_X, 3]);
         let (_, grids) = run_capture(script, &mut i);
 
         let last = grids.borrow().last().expect("a rendered grid").clone();
-        assert_eq!(last.rows[0].trim(), "line-09");
-        assert_eq!(last.rows[21].trim(), "line-30");
-        assert_eq!(last.cursor, Some((0, 21)), "cursor: {:?}", last.cursor);
+        assert_eq!(last.rows[0].trim(), "line-11");
+        assert_eq!(last.rows[19].trim(), "line-30");
+        assert_eq!(last.cursor, Some((2, 19)), "cursor: {:?}", last.cursor);
         // Mode line (row 22) reports the new point line.
         assert!(
             last.rows[22].contains("L31"),
@@ -428,6 +436,7 @@ fn tui_window_scrolls_to_keep_point_visible() {
         i.eval_str(
             "(with-current-buffer \"*scratch*\"
            (erase-buffer)
+           (setq-local truncate-lines t)
            (insert (make-string 120 ?x))
            (goto-char (point-min)))",
         )
@@ -437,8 +446,9 @@ fn tui_window_scrolls_to_keep_point_visible() {
         script.extend([C_X, 3]);
         let (_, grids) = run_capture(script, &mut i);
         let last = grids.borrow().last().expect("a rendered grid").clone();
-        assert_eq!(last.rows[0].trim(), "x".repeat(79));
-        assert_eq!(last.cursor, Some((79, 0)), "cursor: {:?}", last.cursor);
+        assert_eq!(i.eval_str("(window-hscroll)").unwrap().int(), Some(80));
+        assert_eq!(last.rows[0].trim(), "x".repeat(40));
+        assert_eq!(last.cursor, Some((40, 0)), "cursor: {:?}", last.cursor);
 
         // C-a back to column 0 scrolls the window back to column 0.
         i.quit_editor = false;
@@ -446,8 +456,27 @@ fn tui_window_scrolls_to_keep_point_visible() {
         script.extend([C_X, 3]);
         let (_, grids) = run_capture(script, &mut i);
         let last = grids.borrow().last().expect("a rendered grid").clone();
-        assert_eq!(last.rows[0].trim(), "x".repeat(80));
+        assert_eq!(i.eval_str("(window-hscroll)").unwrap().int(), Some(0));
+        assert!(last.rows[0].starts_with(&"x".repeat(79)));
         assert_eq!(last.cursor, Some((0, 0)), "cursor: {:?}", last.cursor);
+
+        let numbering = i.eval_str(
+            "(progn
+               (erase-buffer)
+               (dotimes (n 9) (insert (format \"line-%02d\\n\" n)))
+               (setq-local truncate-lines t display-line-numbers t)
+               (goto-char 3)
+               (set-buffer-modified-p nil)
+               (list (line-number-display-width) (line-number-display-width t)
+                     (line-number-display-width 'columns)
+                     (car (posn-x-y (posn-at-point)))))",
+        ).expect("measure the line-number gutter");
+        assert_eq!(i.prin1_to_string(&numbering), "(2 4 4.0 6)");
+
+        i.quit_editor = false;
+        let (_, grids) = run_capture(vec![14, 14, 14, C_X, 3], &mut i);
+        let last = grids.borrow().last().expect("a rendered grid").clone();
+        assert_eq!(last.cursor, Some((6, 3)), "cursor: {:?}", last.cursor);
     })
 }
 
@@ -607,9 +636,9 @@ fn tui_hscroll_suspends_until_point_moves() {
         let script = vec![6, C_X, 3]; // C-f
         let (_, grids) = run_capture(script, &mut i);
         let last = grids.borrow().last().expect("a rendered grid").clone();
-        // Point col 1, auto-hscroll re-shows it: hscroll drops back to
-        // the point column and the cursor sits at column 0.
-        assert_eq!(last.cursor, Some((0, 0)), "cursor: {:?}", last.cursor);
+        // The automatic scroll returns to the left edge and reveals column 1.
+        assert_eq!(i.eval_str("(window-hscroll)").unwrap().int(), Some(0));
+        assert_eq!(last.cursor, Some((1, 0)), "cursor: {:?}", last.cursor);
     })
 }
 
@@ -739,9 +768,7 @@ fn tui_face_text_props_and_region_paint() {
     })
 }
 
-/// Faces with `:extend' carry their background past the final character
-/// of a line, whether the face comes from a text property, an overlay,
-/// or the active region.
+/// A newline with an extending face colors the remainder of its row.
 #[test]
 fn tui_extend_face_background_reaches_line_end() {
     run_on_big_stack(move || {
@@ -763,7 +790,7 @@ fn tui_extend_face_background_reaches_line_end() {
                                     :background "#ff0000" :extend t)
                 (with-current-buffer "*scratch*"
                   (erase-buffer)
-                  (insert "colored")
+                  (insert "colored\n")
                   (put-text-property 1 (point-max) 'face 'qa-eol-extend-face)
                   (setq mark-active nil))"##,
         )
@@ -774,7 +801,7 @@ fn tui_extend_face_background_reaches_line_end() {
         i.eval_str(
             r##"(with-current-buffer "*scratch*"
                   (erase-buffer)
-                  (insert "colored")
+                  (insert "colored\n")
                   (let ((overlay (make-overlay 1 (point-max))))
                     (overlay-put overlay 'face 'qa-eol-extend-face)))"##,
         )
@@ -786,7 +813,7 @@ fn tui_extend_face_background_reaches_line_end() {
             r##"(set-face-attribute 'region nil :background "#ff0000" :extend t)
                 (with-current-buffer "*scratch*"
                   (erase-buffer)
-                  (insert "selected")
+                  (insert "selected\n")
                   (goto-char (point-min))
                   (push-mark (point) t t)
                   (goto-char (point-max)))"##,
@@ -794,6 +821,18 @@ fn tui_extend_face_background_reaches_line_end() {
         .expect("set the extending active-region face");
         let grid = render_grid(&i, 80, 24);
         assert_extended_tail(&grid, "selected".len(), "active region");
+
+        i.eval_str(
+            r##"(with-current-buffer "*scratch*"
+                  (erase-buffer)
+                  (insert "colored")
+                  (put-text-property 1 (point-max) 'face 'qa-eol-extend-face)
+                  (setq mark-active nil))"##,
+        )
+        .expect("set the extending face at end of buffer");
+        let grid = render_grid(&i, 80, 24);
+        assert_eq!(grid.attrs[0][6].bg, Some(remacs::term::CellColor(255, 0, 0)));
+        assert!(grid.attrs[0][7..].iter().all(|style| style.bg.is_none()));
     })
 }
 

@@ -681,15 +681,24 @@ fn menu_entries(i: &mut Interp, menu: &Value) -> Result<Vec<PopupMenuEntry>, Flo
     Ok(titled_entries(entries, title))
 }
 
+pub(crate) enum PopupSelection {
+    Item(usize),
+    MenuBarColumn(usize),
+}
+
 pub(crate) fn show_popup_menu(
     i: &mut Interp,
     menu: &Value,
     position: PopupMenuPosition,
 ) -> EvalResult {
-    if !i.frames.iter().any(|frame| {
+    let Some(frame) = i.frames.iter().find(|frame| {
         let data = frame.borrow();
-        data.id == position.frame_id && !data.dead && crate::editor::frame_is_graphical(i, frame)
-    }) {
+        data.id == position.frame_id && !data.dead
+    }) else {
+        return Ok(Value::Nil);
+    };
+    let tty = frame.borrow().tty_layout.is_some();
+    if !crate::editor::frame_is_graphical(i, frame) && (!tty || i.popup_menu_reader.is_none()) {
         return Ok(Value::Nil);
     }
     let run_hooks = Value::Sym(i.q("run-hooks"));
@@ -704,17 +713,23 @@ pub(crate) fn show_popup_menu(
         scroll_offset: Cell::new(0),
         visible_rows: Cell::new(0),
     });
+    if tty {
+        menu.highlight_first();
+    }
     let Some(reader) = i.popup_menu_reader.clone() else {
         // A headless host can inspect the snapshot without an input service.
         i.gui_popup_menu = Some(menu);
         return Ok(Value::Nil);
     };
     match reader(i, menu.clone())? {
-        Some(index) => Ok(menu
+        Some(PopupSelection::Item(index)) => Ok(menu
             .entries
             .get(index)
             .and_then(|item| item.value.clone())
             .unwrap_or(Value::Nil)),
+        Some(PopupSelection::MenuBarColumn(column)) => {
+            Ok(Value::cons(Value::Int(column as i128), Value::Int(0)))
+        }
         None if position.from_event => Ok(Value::Nil),
         None => Err(Flow::Quit),
     }

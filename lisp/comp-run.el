@@ -290,7 +290,10 @@ display a message."
          do (let* ((expr `((require 'comp)
                            (setq comp-async-compilation t
                                  warning-fill-column most-positive-fixnum)
-                           ,(let ((set (list 'setq)))
+                           ,(let ((set (list 'setq))
+                                  (embedded-lisp
+                                   (and (fboundp 'comp--remacs-embedded-lisp-directory)
+                                        (comp--remacs-embedded-lisp-directory))))
                               (dolist (var '(comp-file-preloaded-p
                                              native-compile-target-directory
                                              native-comp-speed
@@ -310,7 +313,19 @@ display a message."
                                              ))
                                 (when (boundp var)
                                   (push var set)
-                                  (push `',(symbol-value var) set)))
+                                  (push
+                                   (if (and embedded-lisp (eq var 'load-path))
+                                       ;; Source extraction belongs to this process.
+                                       ;; Reuse the worker's own copy in the same
+                                       ;; position, keeping user directories intact.
+                                       `(list ,@(mapcar
+                                                  (lambda (entry)
+                                                    (if (equal entry embedded-lisp)
+                                                        '(comp--remacs-embedded-lisp-directory t)
+                                                      `',entry))
+                                                  load-path))
+                                     `',(symbol-value var))
+                                   set)))
                               (nreverse set))
                            ;; FIXME: Activating all packages would align the
                            ;; functionality offered with what is usually done

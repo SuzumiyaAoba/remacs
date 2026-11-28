@@ -55,11 +55,16 @@ impl Interp {
                     None => Ok(false),
                 }
             }
-            // Function streams carry no position state — GNU treats
-            // them as never at BOL.
-            Value::Lambda(_) | Value::Subr(_) => Ok(false),
-            Value::Sym(sid) if sid != sym::T => Ok(false),
-            _ => Ok(self.out_last_char.is_some_and(|c| c == '\n')),
+            _ if self.noninteractive => Ok(self.out_last_char.is_some_and(|c| c == '\n')),
+            _ => {
+                let Some(buffer) = self.current_buffer_ref() else {
+                    return Ok(true);
+                };
+                let buffer = buffer.try_borrow()
+                    .map_err(|_| self.error("Cannot inspect a mutably borrowed current buffer"))?;
+                let point = buffer.point();
+                Ok(point <= buffer.begv || buffer.text.char_at(point - 1) == '\n')
+            }
         }
     }
 
@@ -241,6 +246,7 @@ impl Interp {
     ) {
         self.echo_message = message;
         self.echo_message_props = properties;
+        crate::frontend::update_tty_echo_area(self);
     }
 
     /// `message` — show a string in the echo area and log it to
@@ -254,6 +260,57 @@ impl Interp {
         self.message_with_properties(s, Vec::new());
     }
 
+    /// A formatted C message_with_string goes directly to stderr when
+    /// running in batch mode or on the daemon's initial frame.
+    pub(crate) fn message_with_string<T: text::TextSource + ?Sized>(&mut self, s: &T) {
+        if self.message_uses_stderr() {
+            s.with_text(|text| self.message_to_stderr(text));
+        } else {
+            self.message(s);
+        }
+    }
+
+    fn message_uses_stderr(&self) -> bool {
+        if self.noninteractive {
+            return true;
+        }
+        crate::lifecycle::daemon::name().is_some()
+            && self.q_soft("terminal-frame").is_some_and(|id| {
+                match (&self.selected_frame, self.symbol_value(id)) {
+                    (Some(selected), Value::Frame(initial)) => std::rc::Rc::ptr_eq(selected, &initial),
+                    _ => false,
+                }
+            })
+    }
+
+    fn message_to_stderr(&mut self, s: &text::EmacsStr) {
+        if self.stderr_need_newline {
+            eprintln!();
+        }
+        self.stderr_need_newline = false;
+        let mut stderr = std::io::stderr().lock();
+        let bytes = s.to_owned().to_internal_bytes(true).unwrap();
+        let _ = std::io::Write::write_all(&mut stderr, &bytes);
+        let _ = std::io::Write::write_all(&mut stderr, b"\n");
+    }
+
+    pub(crate) fn message_inhibited(&self) -> bool {
+        self.q_soft("inhibit-message")
+            .is_some_and(|symbol| self.bound_p(symbol) && self.symbol_value(symbol).truthy())
+    }
+
+    pub(crate) fn clear_message(&mut self) {
+        if self.boot_loading || self.message_inhibited() {
+            return;
+        }
+        let empty = text::EmacsText::new();
+        if self.message_uses_stderr() {
+            text::TextSource::with_text(&empty, |text| self.message_to_stderr(text));
+        } else {
+            self.set_echo_message_with_properties(empty, Vec::new());
+        }
+    }
+
     pub(crate) fn message_with_properties<T: text::TextSource + ?Sized>(
         &mut self,
         s: &T,
@@ -263,19 +320,12 @@ impl Interp {
             // Boot loads construct the dumped image.  Their normal messages
             // are logged and discarded at the end of startup, like GNU's
             // dump-time output, instead of entering the user's echo session.
-            if self.boot_loading {
+            if self.boot_loading || self.message_inhibited() {
                 self.message_log(s);
                 return;
             }
-            if self.noninteractive {
-                if self.stderr_need_newline {
-                    eprintln!();
-                }
-                self.stderr_need_newline = false;
-                let mut stderr = std::io::stderr().lock();
-                let bytes = s.to_owned().to_internal_bytes(true).unwrap();
-                let _ = std::io::Write::write_all(&mut stderr, &bytes);
-                let _ = std::io::Write::write_all(&mut stderr, b"\n");
+            if self.message_uses_stderr() {
+                self.message_to_stderr(s);
             } else {
                 self.set_echo_message_with_properties(s.to_string(), properties);
             }

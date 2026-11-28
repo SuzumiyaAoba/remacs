@@ -35,11 +35,18 @@ struct Counters {
     bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionPhase {
+    Idle,
+    Collecting,
+    PostHook,
+}
+
 thread_local! {
     static COUNTERS: Cell<Counters> = Cell::new(Counters::default());
     static OBJECTS: RefCell<Objects> = RefCell::new(Objects::default());
     static LAST_GC_BYTES: Cell<u64> = const { Cell::new(0) };
-    static COLLECTING: Cell<bool> = const { Cell::new(false) };
+    static COLLECTION_PHASE: Cell<CollectionPhase> = const { Cell::new(CollectionPhase::Idle) };
 }
 
 fn change(f: impl FnOnce(&mut Counters)) {
@@ -104,6 +111,8 @@ enum Object {
     Mutex(Weak<RefCell<Mutex>>),
     CondVar(Weak<RefCell<CondVar>>),
     Finalizer(Weak<RefCell<Value>>),
+    ModuleFunction(Weak<super::module::ModuleFunction>),
+    UserPtr(Weak<super::module::UserPointer>),
 }
 
 impl Object {
@@ -116,7 +125,7 @@ impl Object {
         }; }
         alive!(
             Cons, Float, BigInt, Vector, Hash, Lambda, Buffer, Marker, Window, Frame,
-            Process, Thread, Mutex, CondVar, Finalizer
+            Process, Thread, Mutex, CondVar, Finalizer, ModuleFunction, UserPtr
         )
     }
 
@@ -192,6 +201,8 @@ impl Object {
             Self::Mutex(_) => vector(heap_size::<RefCell<Mutex>>()),
             Self::CondVar(_) => vector(heap_size::<RefCell<CondVar>>()),
             Self::Finalizer(_) => vector(heap_size::<RefCell<Value>>()),
+            Self::ModuleFunction(_) => vector(heap_size::<super::module::ModuleFunction>()),
+            Self::UserPtr(_) => vector(heap_size::<super::module::UserPointer>()),
         }
     }
 }
@@ -264,6 +275,8 @@ pub fn allocated(value: &Value) {
         Value::Mutex(v) => object!(v, Mutex),
         Value::CondVar(v) => object!(v, CondVar),
         Value::Finalizer(v) => object!(v, Finalizer),
+        Value::ModuleFunction(v) => object!(v, ModuleFunction),
+        Value::UserPtr(v) => object!(v, UserPtr),
         _ => return,
     };
     insert_object(id, object);
@@ -352,16 +365,21 @@ fn prune_side_tables(i: &mut super::Interp) {
         .retain(|(_, owner, _)| owner.strong_count() != 0);
 }
 
+pub(crate) fn is_collecting() -> bool {
+    COLLECTION_PHASE.get() == CollectionPhase::Collecting
+}
+
 /// Release stale side-table roots before observing Rc liveness. Ordinary
 /// object payloads are reclaimed as soon as their last strong Rc is dropped.
 pub fn collect_interp(i: &mut super::Interp) -> bool {
-    if COLLECTING.with(|flag| flag.replace(true)) {
+    if COLLECTION_PHASE.get() != CollectionPhase::Idle {
         return false;
     }
+    COLLECTION_PHASE.set(CollectionPhase::Collecting);
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
-            COLLECTING.with(|flag| flag.set(false));
+            COLLECTION_PHASE.set(CollectionPhase::Idle);
         }
     }
     let _guard = Guard;
@@ -374,6 +392,7 @@ pub fn collect_interp(i: &mut super::Interp) -> bool {
     // own property tree. Prune to a fixed point, regardless of map order.
     prune_side_tables(i);
     collect();
+    i.modules.finalize();
     LAST_GC_BYTES.with(|bytes| bytes.set(allocated_bytes()));
     let done = i.q("gcs-done");
     let count = match i.symbol_value(done) {
@@ -387,7 +406,9 @@ pub fn collect_interp(i: &mut super::Interp) -> bool {
         _ => 0.0,
     };
     i.obarray.symbol_mut(elapsed).value = Value::float(seconds + start.elapsed().as_secs_f64());
-    // GNU runs post-gc-hook safely; a failing hook must not abort collection.
+    // GNU clears gc_in_progress before invoking Lisp. The hook may call a
+    // module, while a recursive collection remains inhibited.
+    COLLECTION_PHASE.set(CollectionPhase::PostHook);
     let _ = super::builtins::evalfn::call_hook(i, "post-gc-hook");
     true
 }

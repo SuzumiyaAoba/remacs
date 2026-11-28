@@ -1248,9 +1248,7 @@ and `current-column' to be able to ignore invisible text."
 		 (skip-chars-forward "^\n"))
 	       (point))))
 
-	;; Move to the desired column.  GNU takes a pixel-accurate
-	;; `vertical-motion' path under `line-move-visual'; on our
-	;; fixed-pitch display both paths reduce to `move-to-column'.
+	;; Move to the desired logical column.
         (line-move-to-column (truncate column))
 
 	;; Corner case: suppose we start out in a field boundary in
@@ -1456,16 +1454,84 @@ and `current-column' to be able to ignore invisible text."
 ;; Display-based alternative to line-move-1.
 ;; Arg says how many lines to move.  The value is t if we can move the
 ;; specified number of lines.
-;; FIXME: our display is fixed-pitch and does not wrap lines, so visual
-;; and buffer-line motion coincide; delegate to the buffer-line engine.
 (defun line-move-visual (arg &optional noerror)
   "Move ARG lines forward.
 If NOERROR, don't signal an error if we can't move that many lines."
-  (line-move-1 arg noerror))
+  (let ((opoint (point))
+	(hscroll (window-hscroll))
+        (lnum-width (line-number-display-width t))
+	target-hscroll)
+    ;; Check if the previous command was a line-motion command, or if
+    ;; we were called from some other command.
+    (if (and (consp temporary-goal-column)
+	     (memq last-command `(next-line previous-line ,this-command)))
+	;; If so, there's no need to reset `temporary-goal-column',
+	;; but we may need to hscroll.
+        (if (or (/= (cdr temporary-goal-column) hscroll)
+                (>  (cdr temporary-goal-column) 0))
+            (setq target-hscroll (cdr temporary-goal-column)))
+      ;; Otherwise, we should reset `temporary-goal-column'.
+      (let ((posn (posn-at-point))
+	    x-pos)
+	(cond
+	 ;; Handle the `overflow-newline-into-fringe' case
+	 ;; (left-fringe is for the R2L case):
+	 ((memq (nth 1 posn) '(right-fringe left-fringe))
+	  (setq temporary-goal-column (cons (window-width) hscroll)))
+	 ((car (posn-x-y posn))
+	  (setq x-pos (- (car (posn-x-y posn)) lnum-width))
+	  ;; In R2L lines, the X pixel coordinate is measured from the
+	  ;; left edge of the window, but columns are still counted
+	  ;; from the logical-order beginning of the line, i.e. from
+	  ;; the right edge in this case.  We need to adjust for that.
+	  (if (eq (current-bidi-paragraph-direction) 'right-to-left)
+	      (setq x-pos (- (window-body-width nil t) 1 x-pos)))
+	  (setq temporary-goal-column
+		(cons (/ (float x-pos)
+			 (frame-char-width))
+                      hscroll)))
+	 (executing-kbd-macro
+	  ;; When we move beyond the first/last character visible in
+	  ;; the window, posn-at-point will return nil, so we need to
+	  ;; approximate the goal column as below.
+	  (setq temporary-goal-column
+		(mod (current-column) (window-text-width)))))))
+    (if target-hscroll
+	(set-window-hscroll (selected-window) target-hscroll))
+    ;; vertical-motion can move more than it was asked to if it moves
+    ;; across display strings with newlines.  We don't want to ring
+    ;; the bell and announce beginning/end of buffer in that case.
+    (or (and (or (and (>= arg 0)
+		      (>= (vertical-motion
+			   (cons (or goal-column
+				     (if (consp temporary-goal-column)
+					 (car temporary-goal-column)
+				       temporary-goal-column))
+				 arg))
+			  arg))
+		 (and (< arg 0)
+		      (<= (vertical-motion
+			   (cons (or goal-column
+				     (if (consp temporary-goal-column)
+					 (car temporary-goal-column)
+				       temporary-goal-column))
+				 arg))
+			  arg)))
+	     (or (>= arg 0)
+		 (/= (point) opoint)
+		 ;; If the goal column lies on a display string,
+		 ;; `vertical-motion' advances the cursor to the end
+		 ;; of the string.  For arg < 0, this can cause the
+		 ;; cursor to get stuck.  (Bug#3020).
+		 (= (vertical-motion arg) arg)))
+	(unless noerror
+	  (signal (if (< arg 0) 'beginning-of-buffer 'end-of-buffer)
+		  nil)))))
 
 (defun line-move-partial (arg noerror &optional _to-end)
-  "Fallback for GNU's pixel-scrolling partial line move."
-  (line-move-1 arg noerror))
+  "Fallback for pixel scrolling on graphical frames."
+  (when (display-graphic-p)
+    (line-move-1 arg noerror)))
 
 (defun line-move (arg &optional noerror _to-end try-vscroll)
   "Move forward ARG lines.
@@ -4447,6 +4513,16 @@ used on mode lines.")
      "Face used for a mismatching paren.")
 ;; GNU: `default' is defined by C code; its defface spec is ((t nil)).
 (put 'default 'face-defface-spec '((t nil)))
+(put 'variable-pitch 'face-defface-spec
+     '((((type w32)) :family "Arial" :foundry "outline")
+       (t :family "Sans Serif")))
+(put 'tab-bar 'face-defface-spec
+     '((((class color) (min-colors 88) (background light))
+        :inherit variable-pitch :background "grey85" :foreground "black")
+       (((class color) (min-colors 88) (background dark))
+        :inherit variable-pitch :background "grey20" :foreground "white")
+       (((class mono)) :background "grey")
+       (t :inverse-video t)))
 
 (defun page--count-lines-page ()
   "Return a list of line counts on the current page.
@@ -5095,14 +5171,19 @@ The command then executes BODY and updates the isearch prompt."
     n))
 
 (defun suspend-frame ()
-  "Suspend the current frame (alias for suspend-emacs)."
+  "Suspend the selected frame or terminal."
   (interactive)
-  (suspend-emacs))
+  (cond ((window-system) (iconify-or-deiconify-frame))
+        ((and (tty-type) (not (controlling-tty-p))) (suspend-tty))
+        (t (suspend-emacs))))
 
 (defun iconify-or-deiconify-frame ()
-  "Iconify the selected frame (no-op on tty)."
+  "Iconify the selected graphical frame, or make it visible."
   (interactive)
-  nil)
+  (when (window-system)
+    (if (eq (frame-visible-p (selected-frame)) t)
+        (iconify-frame)
+      (make-frame-visible))))
 
 ;; ---------- command-loop variables ----------
 
@@ -5814,7 +5895,9 @@ characters when necessary."
 (define-key m [menu-bar mouse-1] 'menu-bar-open-mouse)
 (define-key m [menu-bar help-menu] '("Help" keymap (emacs-tutorial menu-item "Emacs Tutorial" help-with-tutorial :help "Learn how to use Emacs") (emacs-tutorial-language-specific menu-item "Emacs Tutorial (choose language)..." help-with-tutorial-spec-language :help "Learn how to use Emacs (choose a language)") (emacs-faq menu-item "Emacs FAQ" view-emacs-FAQ :help "Frequently asked (and answered) questions about Emacs") (emacs-news menu-item "Emacs News" view-emacs-news :help "New features of this version") (emacs-known-problems menu-item "Emacs Known Problems" view-emacs-problems :help "Read about known problems with Emacs") (emacs-manual-bug menu-item "How to Report a Bug" info-emacs-bug :help "Read about how to report an Emacs bug") (send-emacs-bug-report menu-item "Send Bug Report..." report-emacs-bug :help "Send e-mail to Emacs maintainers") (emacs-psychotherapist menu-item "Emacs Psychotherapist" doctor :help "Our doctor will help you feel better") (sep1 "--") (search-documentation menu-item "Search Documentation" (keymap (emacs-terminology menu-item "Emacs Terminology" search-emacs-glossary :help "Display the Glossary section of the Emacs manual") (lookup-subject-in-emacs-manual menu-item "Look Up Subject in User Manual..." emacs-index-search :help "Find description of a subject in Emacs User manual") (lookup-subject-in-elisp-manual menu-item "Look Up Subject in Elisp Manual..." elisp-index-search :help "Find description of a subject in Emacs Lisp manual") (lookup-key-in-manual menu-item "Look Up Key in User Manual..." Info-goto-emacs-key-command-node :help "Display manual section that describes a key") (lookup-command-in-manual menu-item "Look Up Command in User Manual..." Info-goto-emacs-command-node :help "Display manual section that describes a command") (lookup-symbol-in-manual menu-item "Look Up Symbol in Manual..." info-lookup-symbol :help "Display manual section that describes a symbol") (sep1 "--") (find-commands-by-name menu-item "Find Commands by Name..." apropos-command :help "Find commands whose names match a regexp") (find-options-by-name menu-item "Find Options by Name..." apropos-user-option :help "Find user options whose names match a regexp") (find-option-by-value menu-item "Find Options by Value..." apropos-value :help "Find variables whose values match a regexp") (find-any-object-by-name menu-item "Find Any Object by Name..." apropos :help "Find symbols of any kind whose names match a regexp") (search-documentation-strings menu-item "Search Documentation Strings..." apropos-documentation :help "Find functions and variables whose doc strings match a regexp") "Search Documentation")) (describe menu-item "Describe" (keymap (describe-mode menu-item "Describe Buffer Modes" describe-mode :help "Describe this buffer's major and minor mode") (describe-key-1 menu-item "Describe Key or Mouse Operation..." describe-key :help "Display documentation of command bound to a key, a click, or a menu-item") (shortdoc-display-group menu-item "Function Group Overview..." shortdoc-display-group :help "Display a function overview for a specific topic") (describe-command menu-item "Describe Command..." describe-command :help "Display documentation of command") (describe-function menu-item "Describe Function..." describe-function :help "Display documentation of function/command") (describe-variable menu-item "Describe Variable..." describe-variable :help "Display documentation of variable/option") (describe-face menu-item "Describe Face..." describe-face :help "Display the properties of a face") (describe-package menu-item "Describe Package..." describe-package :help "Display documentation of a Lisp package") (describe-current-display-table menu-item "Describe Display Table" describe-current-display-table :help "Describe the current display table") (list-recent-keystrokes menu-item "Show Recent Inputs" view-lossage :help "Display last few input events and the commands they ran") (list-keybindings menu-item "List Key Bindings" describe-bindings :help "Display all current key bindings (keyboard shortcuts)") (separator-desc-mule "--") (describe-language-environment menu-item "Describe Language Environment" (keymap (Default menu-item "Default" describe-specified-language-support) "Describe Language Environment" (Chinese "Chinese" . describe-chinese-environment-map) (Cyrillic "Cyrillic" . describe-cyrillic-environment-map) (Indian "Indian" . describe-indian-environment-map) (Sinhala "Sinhala" . describe-specified-language-support) (English "English" . describe-specified-language-support) (ASCII "ASCII" . describe-specified-language-support) (Ethiopic "Ethiopic" . describe-specified-language-support) (European "European" . describe-european-environment-map) (Turkish "Turkish" . describe-specified-language-support) (Greek "Greek" . describe-specified-language-support) (Hebrew "Hebrew" . describe-specified-language-support) (Windows-1255 "Windows-1255" . describe-specified-language-support) (Japanese "Japanese" . describe-specified-language-support) (Korean "Korean" . describe-specified-language-support) (Lao "Lao" . describe-specified-language-support) (TaiViet "TaiViet" . describe-specified-language-support) (Thai "Thai" . describe-specified-language-support) (Northern\ Thai "Northern Thai" . describe-specified-language-support) (Tibetan "Tibetan" . describe-specified-language-support) (Vietnamese "Vietnamese" . describe-specified-language-support) (IPA "IPA" . describe-specified-language-support) (Arabic "Arabic" . describe-specified-language-support) (Persian "Persian" . describe-specified-language-support) (Syriac "Syriac" . describe-specified-language-support) (Misc "Misc" . describe-misc-environment-map) (UTF-8 "UTF-8" . describe-specified-language-support) (Khmer "Khmer" . describe-specified-language-support) (Burmese "Burmese" . describe-specified-language-support) (Cham "Cham" . describe-specified-language-support) (Philippine "Philippine" . describe-philippine-environment-map) (Indonesian "Indonesian" . describe-indonesian-environment-map))) (describe-input-method menu-item "Describe Input Method..." describe-input-method :help "Keyboard layout for specific input method") (describe-coding-system menu-item "Describe Coding System..." describe-coding-system) (describe-coding-system-briefly menu-item "Describe Coding System (Briefly)" describe-current-coding-system-briefly) (mule-diag menu-item "Show All of Mule Status" mule-diag :help "Display multilingual environment settings") "Describe")) (emacs-manual menu-item "Read the Emacs Manual" info-emacs-manual :help "Full documentation of Emacs features") (more-manuals menu-item "More Manuals" (keymap (emacs-lisp-intro menu-item "Introduction to Emacs Lisp" menu-bar-read-lispintro :help "Read the Introduction to Emacs Lisp Programming") (emacs-lisp-reference menu-item "Emacs Lisp Reference" menu-bar-read-lispref :help "Read the Emacs Lisp Reference manual") (other-manuals menu-item "All Other Manuals (Info)" Info-directory :help "Read any of the installed manuals") (lookup-subject-in-all-manuals menu-item "Lookup Subject in all Manuals..." info-apropos :help "Find description of a subject in all installed manuals") (order-emacs-manuals menu-item "Ordering Manuals" view-order-manuals :help "How to order manuals from the Free Software Foundation") (sep2 "--") (man menu-item "Read Man Page..." manual-entry :help "Man-page docs for external commands and libraries") "More Manuals")) (find-emacs-packages menu-item "Search Built-in Packages" finder-by-keyword :help "Find built-in packages and features by keyword") (external-packages menu-item "Finding Extra Packages" view-external-packages :help "How to get more Lisp packages for use in Emacs") (sep2 "--") (getting-new-versions menu-item "Getting New Versions" describe-distribution :help "How to get the latest version of Emacs") (describe-copying menu-item "Copying Conditions" describe-copying :help "Show the Emacs license (GPL)") (describe-no-warranty menu-item "(Non)Warranty" describe-no-warranty :help "Explain that Emacs has NO WARRANTY") (sep4 "--") (about-emacs menu-item "About Emacs" about-emacs :help "Display version number, copyright info, and basic help") (about-gnu-project menu-item "About GNU" describe-gnu-project :help "About the GNU System, GNU Project, and GNU/Linux") "Help"))
 (define-key m [menu-bar file] '("File" keymap (new-file menu-item "Visit New File..." find-file :enable (menu-bar-non-minibuffer-window-p) :help "Specify a new file's name, to edit the file") (open-file menu-item "Open File..." menu-find-file-existing :enable (menu-bar-non-minibuffer-window-p) :help "Read an existing file into an Emacs buffer") (project-open-file menu-item "Open File In Project..." project-find-file :enable (menu-bar-non-minibuffer-window-p) :help "Read existing file that belongs to current project into an Emacs buffer") (open-directory menu-item "Open Directory..." dired-from-menubar :enable (menu-bar-non-minibuffer-window-p) :help "Read a directory, to operate on its files") (project-dired menu-item "Open Project Directory" project-dired :enable (menu-bar-non-minibuffer-window-p) :help "Read the root directory of the current project, to operate on its files") (insert-file menu-item "Insert File..." insert-file :enable (menu-bar-non-minibuffer-window-p) :help "Insert another file into current buffer") (kill-buffer menu-item "Close" kill-this-buffer :enable (kill-this-buffer-enabled-p) :help "Discard (kill) current buffer") (separator-save "--") (save-buffer menu-item "Save" save-buffer :enable (and (buffer-modified-p) (buffer-file-name) (menu-bar-non-minibuffer-window-p)) :help "Save current buffer to its file") (write-file menu-item "Save As..." write-file :enable (and (menu-bar-menu-frame-live-and-visible-p) (menu-bar-non-minibuffer-window-p)) :help "Write current buffer to another file") (revert-buffer menu-item "Revert Buffer" revert-buffer :enable (or (not (eq revert-buffer-function 'revert-buffer--default)) (not (eq revert-buffer-insert-file-contents-function 'revert-buffer-insert-file-contents--default-function)) (and buffer-file-number (or (buffer-modified-p) (not (verify-visited-file-modtime (current-buffer))) (not (eq (not buffer-read-only) (file-writable-p buffer-file-name)))))) :help "Re-read current buffer from its file") (recover-session menu-item "Recover Crashed Session" recover-session :enable (and auto-save-list-file-prefix (file-directory-p (file-name-directory auto-save-list-file-prefix)) (directory-files (file-name-directory auto-save-list-file-prefix) nil (concat "\\`" (regexp-quote (file-name-nondirectory auto-save-list-file-prefix))) t)) :help "Recover edits from a crashed session") (separator-window "--") (new-window-below menu-item "New Window Below" split-window-below :enable (and (menu-bar-menu-frame-live-and-visible-p) (menu-bar-non-minibuffer-window-p)) :help "Make new window below selected one") (new-window-on-right menu-item "New Window on Right" split-window-right :enable (and (menu-bar-menu-frame-live-and-visible-p) (menu-bar-non-minibuffer-window-p)) :help "Make new window on right of selected one") (one-window menu-item "Remove Other Windows" delete-other-windows :enable (not (one-window-p t nil)) :help "Make selected window fill whole frame") (separator-frame "--") (make-frame menu-item "New Frame" make-frame-command :visible (fboundp 'make-frame-command) :help "Open a new frame") (make-frame-on-display menu-item "New Frame on Display Server..." make-frame-on-display :visible (fboundp 'make-frame-on-display) :help "Open a new frame on a display server") (make-frame-on-monitor menu-item "New Frame on Monitor..." make-frame-on-monitor :visible (fboundp 'make-frame-on-monitor) :help "Open a new frame on another monitor") (delete-this-frame menu-item "Delete Frame" delete-frame :visible (fboundp 'delete-frame) :enable (delete-frame-enabled-p) :help "Delete currently selected frame") (undelete-last-deleted-frame menu-item "Undelete Frame" undelete-frame :enable (and undelete-frame-mode (car undelete-frame--deleted-frames)) :help "Undelete the most recently deleted frame") (undelete-frame-mode menu-item "Allow Undeleting Frames" undelete-frame-mode :help "Allow frames to be restored after deletion" :button (:toggle . undelete-frame-mode)) (separator-tab "--") (make-tab menu-item "New Tab" tab-new :visible (fboundp 'tab-new) :help "Open a new tab") (close-tab menu-item "Close Tab" tab-close :visible (fboundp 'tab-close) :help "Close currently selected tab") (separator-print "--") (print menu-item "Print" (keymap (print-buffer menu-item "Print Buffer" print-buffer :enable (menu-bar-menu-frame-live-and-visible-p) :help "Print current buffer with page headings") (print-region menu-item "Print Region" print-region :enable mark-active :help "Print region between mark and current position") (ps-print-buffer-faces menu-item "PostScript Print Buffer" ps-print-buffer-with-faces :enable (menu-bar-menu-frame-live-and-visible-p) :help "Pretty-print current buffer to PostScript printer") (ps-print-region-faces menu-item "PostScript Print Region" ps-print-region-with-faces :enable mark-active :help "Pretty-print marked region to PostScript printer") (ps-print-buffer menu-item "PostScript Print Buffer (B+W)" ps-print-buffer :enable (menu-bar-menu-frame-live-and-visible-p) :help "Pretty-print current buffer in black and white to PostScript printer") (ps-print-region menu-item "PostScript Print Region (B+W)" ps-print-region :enable mark-active :help "Pretty-print marked region in black and white to PostScript printer") "Print")) (separator-exit "--") (exit-emacs menu-item "Quit" save-buffers-kill-terminal :help "Save unsaved buffers, then exit") "File"))
-;; Remacs: menu-bar.el builds Edit entries, including live :keys/:enable closures.
+;; Reserve Edit's position in the dump order.  menu-bar.el replaces it
+;; with the live entries and their :keys/:enable closures.
+(define-key m [menu-bar edit] 'ignore)
 (define-key m [menu-bar options] '("Options" keymap (transient-mark-mode menu-item "Highlight Active Region" transient-mark-mode :enable (not cua-mode) :help "Make text in active region stand out in color (Transient Mark mode)" :button (:toggle and (default-boundp 'transient-mark-mode) (default-value 'transient-mark-mode))) (highlight-paren-mode menu-item "Highlight Matching Parentheses" show-paren-mode :help "Highlight matching/mismatched parentheses at cursor (Show Paren mode)" :button (:toggle and (default-boundp 'show-paren-mode) (default-value 'show-paren-mode))) (highlight-separator "--") (line-wrapping menu-item "Line Wrapping in This Buffer" (keymap (window-wrap menu-item "Wrap at Window Edge" menu-bar--wrap-long-lines-window-edge :help "Wrap long lines at window edge" :button (:radio and (null truncate-lines) (not (truncated-partial-width-window-p)) (not word-wrap)) :visible (menu-bar-menu-frame-live-and-visible-p) :enable (not (truncated-partial-width-window-p))) (truncate menu-item "Truncate Long Lines" menu-bar--toggle-truncate-long-lines :help "Truncate long lines at window edge" :button (:radio or truncate-lines (truncated-partial-width-window-p)) :visible (menu-bar-menu-frame-live-and-visible-p) :enable (not (truncated-partial-width-window-p))) (word-wrap menu-item "Word Wrap (Visual Line mode)" menu-bar--visual-line-mode-enable :help "Wrap long lines at word boundaries" :button (:radio and (null truncate-lines) (not (truncated-partial-width-window-p)) word-wrap) :visible (menu-bar-menu-frame-live-and-visible-p)) (visual-wrap menu-item "Visual Wrap Prefix mode" visual-wrap-prefix-mode :help "Display continuation lines with visual context-dependent prefix" :visible (menu-bar-menu-frame-live-and-visible-p) :button (:toggle bound-and-true-p visual-wrap-prefix-mode) :enable t) "Line Wrapping")) (search-options menu-item "Default Search Options" (keymap (case-fold-search menu-item "Ignore Case" toggle-case-fold-search :help "Ignore letter-case in search commands" :button (:toggle and (default-boundp 'case-fold-search) (default-value 'case-fold-search))) (custom-separator "--") (regular-search menu-item "Literal Search" nil :help "Disable special search modes" :button (:radio not search-default-mode)) (regexp-search menu-item "Regular Expression" nil :help "Enable regular-expression search" :button (:radio eq search-default-mode t)) (word-search-regexp menu-item "Whole Words" nil :help "Enable whole word search" :button (:radio eq search-default-mode #'word-search-regexp)) (isearch-symbol-regexp menu-item "Whole Symbols" nil :help "Enable whole symbol search" :button (:radio eq search-default-mode #'isearch-symbol-regexp)) (char-fold-to-regexp menu-item "Fold Characters" nil :help "Enable character folding search" :button (:radio eq search-default-mode #'char-fold-to-regexp)) "Search Options")) (cua-emulation-mode menu-item "CUA Mode (without C-x/C-c/C-v)" cua-mode :visible (and (boundp 'cua-enable-cua-keys) (not cua-enable-cua-keys)) :help "Enable CUA Mode without rebinding C-x/C-c/C-v keys" :button (:toggle and (default-boundp 'cua-mode) (default-value 'cua-mode))) (cua-mode menu-item "Cut/Paste with C-x/C-c/C-v (CUA Mode)" cua-mode :visible (or (not (boundp 'cua-enable-cua-keys)) cua-enable-cua-keys) :help "Use C-z/C-x/C-c/C-v keys for undo/cut/copy/paste" :button (:toggle and (default-boundp 'cua-mode) (default-value 'cua-mode))) (edit-options-separator "--") (uniquify menu-item "Use Directory Names in Buffer Names" toggle-uniquify-buffer-names :help "Uniquify buffer names by adding parent directory names" :button (:toggle and (default-boundp 'uniquify-buffer-name-style) (default-value 'uniquify-buffer-name-style))) (save-place menu-item "Save Place in Files between Sessions" toggle-save-place-globally :help "Visit files of previous session when restarting Emacs" :button (:toggle and (default-boundp 'save-place-mode) (default-value 'save-place-mode))) (save-desktop menu-item "Save State between Sessions" toggle-save-desktop-globally :help "Visit desktop of previous session when restarting Emacs" :button (:toggle and (default-boundp 'desktop-save-mode) (default-value 'desktop-save-mode))) (cursor-separator "--") (blink-cursor-mode menu-item "Blink Cursor" blink-cursor-mode :help "Whether the cursor blinks (Blink Cursor mode)" :button (:toggle and (default-boundp 'blink-cursor-mode) (default-value 'blink-cursor-mode))) (debugger-separator "--") (debug-on-error menu-item "Enter Debugger on Error" toggle-debug-on-error :help "Enter Lisp debugger when an error is signaled" :button (:toggle and (default-boundp 'debug-on-error) (default-value 'debug-on-error))) (debug-on-quit menu-item "Enter Debugger on Quit/C-g" toggle-debug-on-quit :help "Enter Lisp debugger when C-g is pressed" :button (:toggle and (default-boundp 'debug-on-quit) (default-value 'debug-on-quit))) (mule-separator "--") (mule menu-item "Multilingual Environment" (keymap (set-language-environment menu-item "Set Language Environment" (keymap (Default menu-item "Default" setup-specified-language-environment) "Set Language Environment" (Chinese "Chinese" . setup-chinese-environment-map) (Cyrillic "Cyrillic" . setup-cyrillic-environment-map) (Indian "Indian" . setup-indian-environment-map) (Sinhala "Sinhala" . setup-specified-language-environment) (English "English" . setup-specified-language-environment) (ASCII "ASCII" . setup-specified-language-environment) (Ethiopic "Ethiopic" . setup-specified-language-environment) (European "European" . setup-european-environment-map) (Turkish "Turkish" . setup-specified-language-environment) (Greek "Greek" . setup-specified-language-environment) (Hebrew "Hebrew" . setup-specified-language-environment) (Windows-1255 "Windows-1255" . setup-specified-language-environment) (Japanese "Japanese" . setup-specified-language-environment) (Korean "Korean" . setup-specified-language-environment) (Lao "Lao" . setup-specified-language-environment) (TaiViet "TaiViet" . setup-specified-language-environment) (Thai "Thai" . setup-specified-language-environment) (Northern\ Thai "Northern Thai" . setup-specified-language-environment) (Tibetan "Tibetan" . setup-specified-language-environment) (Vietnamese "Vietnamese" . setup-specified-language-environment) (IPA "IPA" . setup-specified-language-environment) (Arabic "Arabic" . setup-specified-language-environment) (Persian "Persian" . setup-specified-language-environment) (Syriac "Syriac" . setup-specified-language-environment) (Misc "Misc" . setup-misc-environment-map) (UTF-8 "UTF-8" . setup-specified-language-environment) (Khmer "Khmer" . setup-specified-language-environment) (Burmese "Burmese" . setup-specified-language-environment) (Cham "Cham" . setup-specified-language-environment) (Philippine "Philippine" . setup-philippine-environment-map) (Indonesian "Indonesian" . setup-indonesian-environment-map))) (separator-mule "--") (toggle-input-method menu-item "Toggle Input Method" toggle-input-method) (set-input-method menu-item "Select Input Method..." set-input-method) (activate-transient-input-method menu-item "Transient Input Method" activate-transient-input-method) (separator-input-method "--") (set-various-coding-system menu-item "Set Coding Systems" (keymap (universal-coding-system-argument menu-item "For Next Command" universal-coding-system-argument :help "Coding system to be used by next command") (separator-1 "--") (set-buffer-file-coding-system menu-item "For Saving This Buffer" set-buffer-file-coding-system :help "How to encode this buffer when saved") (revert-buffer-with-coding-system menu-item "For Reverting This File Now" revert-buffer-with-coding-system :enable buffer-file-name :help "Revisit this file immediately using specified coding system") (set-file-name-coding-system menu-item "For File Name" set-file-name-coding-system :help "How to decode/encode file names") (separator-2 "--") (set-keyboard-coding-system menu-item "For Keyboard" set-keyboard-coding-system :help "How to decode keyboard input") (set-terminal-coding-system menu-item "For Terminal" set-terminal-coding-system :enable (null (memq initial-window-system '(x w32 ns haiku pgtk android))) :help "How to encode terminal output") (separator-3 "--") (set-selection-coding-system menu-item "For X Selections/Clipboard" set-selection-coding-system :visible (display-selections-p) :help "How to en/decode data to/from selection/clipboard") (set-next-selection-coding-system menu-item "For Next X Selection" set-next-selection-coding-system :visible (display-selections-p) :help "How to en/decode next selection/clipboard operation") (set-buffer-process-coding-system menu-item "For I/O with Subprocess" set-buffer-process-coding-system :visible (fboundp 'make-process) :enable (get-buffer-process (current-buffer)) :help "How to en/decode I/O from/to subprocess connected to this buffer") "Set Coding System")) (view-hello-file menu-item "Show Multilingual Sample Text" view-hello-file :enable (file-readable-p (expand-file-name "HELLO" data-directory)) :help "Demonstrate various character sets") (separator-coding-system "--") (describe-language-environment menu-item "Describe Language Environment" (keymap (Default menu-item "Default" describe-specified-language-support) "Describe Language Environment" (Chinese "Chinese" . describe-chinese-environment-map) (Cyrillic "Cyrillic" . describe-cyrillic-environment-map) (Indian "Indian" . describe-indian-environment-map) (Sinhala "Sinhala" . describe-specified-language-support) (English "English" . describe-specified-language-support) (ASCII "ASCII" . describe-specified-language-support) (Ethiopic "Ethiopic" . describe-specified-language-support) (European "European" . describe-european-environment-map) (Turkish "Turkish" . describe-specified-language-support) (Greek "Greek" . describe-specified-language-support) (Hebrew "Hebrew" . describe-specified-language-support) (Windows-1255 "Windows-1255" . describe-specified-language-support) (Japanese "Japanese" . describe-specified-language-support) (Korean "Korean" . describe-specified-language-support) (Lao "Lao" . describe-specified-language-support) (TaiViet "TaiViet" . describe-specified-language-support) (Thai "Thai" . describe-specified-language-support) (Northern\ Thai "Northern Thai" . describe-specified-language-support) (Tibetan "Tibetan" . describe-specified-language-support) (Vietnamese "Vietnamese" . describe-specified-language-support) (IPA "IPA" . describe-specified-language-support) (Arabic "Arabic" . describe-specified-language-support) (Persian "Persian" . describe-specified-language-support) (Syriac "Syriac" . describe-specified-language-support) (Misc "Misc" . describe-misc-environment-map) (UTF-8 "UTF-8" . describe-specified-language-support) (Khmer "Khmer" . describe-specified-language-support) (Burmese "Burmese" . describe-specified-language-support) (Cham "Cham" . describe-specified-language-support) (Philippine "Philippine" . describe-philippine-environment-map) (Indonesian "Indonesian" . describe-indonesian-environment-map)) :help "Show multilingual settings for a specific language") (describe-input-method menu-item "Describe Input Method..." describe-input-method :help "Keyboard layout for a specific input method") (describe-coding-system menu-item "Describe Coding System..." describe-coding-system) (list-character-sets menu-item "List Character Sets" list-character-sets :help "Show table of available character sets") (mule-diag menu-item "Show All Multilingual Settings" mule-diag :help "Display multilingual environment settings") "Mule (Multilingual Environment)")) (showhide-separator "--") (showhide menu-item "Show/Hide" (keymap (showhide-tool-bar menu-item "Tool Bar" toggle-tool-bar-mode-from-frame :help "Turn tool bar on/off" :visible (display-graphic-p) :button (:toggle menu-bar-positive-p (frame-parameter (menu-bar-frame-for-menubar) 'tool-bar-lines))) (showhide-tab-bar menu-item "Tab Bar" toggle-tab-bar-mode-from-frame :help "Turn tab bar on/off" :button (:toggle menu-bar-positive-p (frame-parameter (menu-bar-frame-for-menubar) 'tab-bar-lines))) (menu-bar-mode menu-item "Menu Bar" toggle-menu-bar-mode-from-frame :help "Turn menu bar on/off" :button (:toggle menu-bar-positive-p (frame-parameter (menu-bar-frame-for-menubar) 'menu-bar-lines))) (showhide-context-menu menu-item "Context Menus" context-menu-mode :help "Turn mouse-3 context menus on/off" :button (:toggle . context-menu-mode)) (showhide-tooltip-mode menu-item "Tooltips" tooltip-mode :help "Turn tooltips on/off" :visible (and (display-graphic-p) (fboundp 'x-show-tip)) :button (:toggle . tooltip-mode)) (showhide-scroll-bar menu-item "Scroll Bar" (keymap (none menu-item "No Vertical Scroll Bar" menu-bar-no-scroll-bar :help "Turn off vertical scroll bar" :visible (display-graphic-p) :button (:radio eq scroll-bar-mode nil)) (left menu-item "On the Left" menu-bar-left-scroll-bar :help "Scroll bar on the left side" :visible (display-graphic-p) :button (:radio and scroll-bar-mode (eq (frame-parameter nil 'vertical-scroll-bars) 'left))) (right menu-item "On the Right" menu-bar-right-scroll-bar :help "Scroll bar on the right side" :visible (display-graphic-p) :button (:radio and scroll-bar-mode (eq (frame-parameter nil 'vertical-scroll-bars) 'right))) (scrollbar-separator "--") (horizontal menu-item "Horizontal" horizontal-scroll-bar-mode :help "Horizontal scroll bar" :button (:toggle and (default-boundp 'horizontal-scroll-bar-mode) (default-value 'horizontal-scroll-bar-mode))) "Scroll Bar") :visible (display-graphic-p)) (showhide-fringe menu-item "Fringe" (keymap (none menu-item "None" menu-bar-showhide-fringe-menu-customize-disable :help "Turn off fringe" :visible (display-graphic-p) :button (:radio eq fringe-mode 0)) (left menu-item "On the Left" menu-bar-showhide-fringe-menu-customize-left :help "Fringe only on the left side" :visible (display-graphic-p) :button (:radio equal fringe-mode '(nil . 0))) (right menu-item "On the Right" menu-bar-showhide-fringe-menu-customize-right :help "Fringe only on the right side" :visible (display-graphic-p) :button (:radio equal fringe-mode '(0))) (default menu-item "Default" menu-bar-showhide-fringe-menu-customize-reset :help "Default width fringe on both left and right side" :visible (display-graphic-p) :button (:radio eq fringe-mode nil)) (customize menu-item "Customize Fringe" menu-bar-showhide-fringe-menu-customize :help "Detailed customization of fringe" :visible (display-graphic-p)) (indicate-empty-lines menu-item "Empty Line Indicators" toggle-indicate-empty-lines :help "Indicate trailing empty lines in fringe, globally" :button (:toggle and (default-boundp 'indicate-empty-lines) (default-value 'indicate-empty-lines))) (showhide-fringe-ind menu-item "Buffer Boundaries" (keymap (none menu-item "No Indicators" menu-bar-showhide-fringe-ind-none :help "Hide all buffer boundary indicators and arrows" :visible (display-graphic-p) :button (:radio eq indicate-buffer-boundaries nil)) (left menu-item "In Left Fringe" menu-bar-showhide-fringe-ind-left :help "Show buffer boundaries and arrows in left fringe" :visible (display-graphic-p) :button (:radio eq indicate-buffer-boundaries 'left)) (right menu-item "In Right Fringe" menu-bar-showhide-fringe-ind-right :help "Show buffer boundaries and arrows in right fringe" :visible (display-graphic-p) :button (:radio eq indicate-buffer-boundaries 'right)) (box menu-item "Opposite, No Arrows" menu-bar-showhide-fringe-ind-box :help "Show top/bottom indicators in opposite fringes, no arrows" :visible (display-graphic-p) :button (:radio equal indicate-buffer-boundaries '((top . left) (bottom . right)))) (mixed menu-item "Opposite, Arrows Right" menu-bar-showhide-fringe-ind-mixed :help "Show top/bottom indicators in opposite fringes, arrows in right" :visible (display-graphic-p) :button (:radio equal indicate-buffer-boundaries '((t . right) (top . left)))) (customize menu-item "Other (Customize)" menu-bar-showhide-fringe-ind-customize :help "Additional choices available through Custom buffer" :visible (display-graphic-p) :button (:radio not (member indicate-buffer-boundaries '(nil left right ((top . left) (bottom . right)) ((t . right) (top . left)))))) "Buffer boundaries") :visible (display-graphic-p) :help "Indicate buffer boundaries in fringe") "Fringe") :visible (display-graphic-p)) (showhide-window-divider menu-item "Window Divider" (keymap (no-divider menu-item "None" menu-bar-no-window-divider :help "Do not display window dividers" :visible (memq (window-system) '(x w32)) :button (:radio and (not (window-divider-width-valid-p (cdr (assq 'bottom-divider-width (frame-parameters))))) (not (window-divider-width-valid-p (cdr (assq 'right-divider-width (frame-parameters))))))) (bottom-only menu-item "Bottom Only" menu-bar-bottom-window-divider :help "Display window divider on the bottom of each window only" :visible (memq (window-system) '(x w32)) :button (:radio and (window-divider-width-valid-p (cdr (assq 'bottom-divider-width (frame-parameters)))) (not (window-divider-width-valid-p (cdr (assq 'right-divider-width (frame-parameters))))))) (right-only menu-item "Right Only" menu-bar-right-window-divider :help "Display window divider on the right of each window only" :visible (memq (window-system) '(x w32)) :button (:radio and (not (window-divider-width-valid-p (cdr (assq 'bottom-divider-width (frame-parameters))))) (window-divider-width-valid-p (cdr (assq 'right-divider-width (frame-parameters)))))) (bottom-and-right menu-item "Bottom and Right" menu-bar-bottom-and-right-window-divider :help "Display window divider on the bottom and right of each window" :visible (memq (window-system) '(x w32)) :button (:radio and (window-divider-width-valid-p (cdr (assq 'bottom-divider-width (frame-parameters)))) (window-divider-width-valid-p (cdr (assq 'right-divider-width (frame-parameters)))))) (customize menu-item "Customize" menu-bar-window-divider-customize :help "Customize window dividers" :visible (memq (window-system) '(x w32))) "Window Divider") :visible (memq (window-system) '(x w32))) (showhide-tab-line-mode menu-item "Window Tab Line" global-tab-line-mode :help "Turn window-local tab-lines on/off" :visible (fboundp 'global-tab-line-mode) :button (:toggle . global-tab-line-mode)) (showhide-outline-minor-mode menu-item "Outlines" outline-minor-mode :help "Turn outline-minor-mode on/off" :visible (seq-some #'local-variable-p '(outline-search-function outline-regexp outline-level)) :button (:toggle bound-and-true-p outline-minor-mode)) (showhide-speedbar menu-item "Speedbar" speedbar-frame-mode :help "Display a Speedbar quick-navigation frame" :button (:toggle and (boundp 'speedbar-frame) (frame-live-p (symbol-value 'speedbar-frame)) (frame-visible-p (symbol-value 'speedbar-frame)))) (datetime-separator "--") (showhide-date-time menu-item "Time, Load and Mail" display-time-mode :help "Display time, system load averages and mail status in mode line" :button (:toggle and (default-boundp 'display-time-mode) (default-value 'display-time-mode))) (showhide-battery menu-item "Battery Status" display-battery-mode :help "Display battery status information in mode line" :button (:toggle and (default-boundp 'display-battery-mode) (default-value 'display-battery-mode))) (linecolumn-separator "--") (size-indication-mode menu-item "Size Indication" size-indication-mode :help "Show the size of the buffer in the mode line" :button (:toggle and (default-boundp 'size-indication-mode) (default-value 'size-indication-mode))) (line-number-mode menu-item "Line Numbers in Mode Line" line-number-mode :help "Show the current line number in the mode line" :button (:toggle and (default-boundp 'line-number-mode) (default-value 'line-number-mode))) (column-number-mode menu-item "Column Numbers in Mode Line" column-number-mode :help "Show the current column number in the mode line" :button (:toggle and (default-boundp 'column-number-mode) (default-value 'column-number-mode))) (display-line-numbers menu-item "Line Numbers for All Lines" (keymap (global menu-item "Global Line Numbers Mode" global-display-line-numbers-mode :help "Set line numbers globally" :button (:toggle and (default-boundp 'global-display-line-numbers-mode) (default-value 'global-display-line-numbers-mode))) (none menu-item "No Line Numbers" menu-bar--display-line-numbers-mode-none :help "Disable line numbers" :button (:radio null display-line-numbers) :visible (menu-bar-menu-frame-live-and-visible-p)) (absolute menu-item "Absolute Line Numbers" menu-bar--display-line-numbers-mode-absolute :help "Enable absolute line numbers" :button (:radio eq display-line-numbers t) :visible (menu-bar-menu-frame-live-and-visible-p)) (relative menu-item "Relative Line Numbers" menu-bar--display-line-numbers-mode-relative :help "Enable relative line numbers" :button (:radio eq display-line-numbers 'relative) :visible (menu-bar-menu-frame-live-and-visible-p)) (visual menu-item "Visual Line Numbers" menu-bar--display-line-numbers-mode-visual :help "Enable visual line numbers" :button (:radio eq display-line-numbers 'visual) :visible (menu-bar-menu-frame-live-and-visible-p)) "Line Numbers")) "Show/Hide")) (menu-set-font menu-item "Set Default Font..." menu-set-font :visible (display-multi-font-p) :help "Select a default font") (custom-separator "--") (save menu-item "Save Options" menu-bar-options-save :help "Save options set from the menu above") (package menu-item "Manage Emacs Packages" package-list-packages :help "Install or uninstall additional Emacs packages") (customize menu-item "Customize Emacs" (keymap (customize-themes menu-item "Custom Themes" customize-themes :help "Choose a pre-defined customization theme") (customize menu-item "Top-level Emacs Customization Group" customize :help "Top-level groups of customizable options, and their descriptions") (customize-browse menu-item "Browse Customization Groups" customize-browse :help "Tree-like browser of all the groups of customizable options") (separator-3 "--") (customize-saved menu-item "Saved Options" customize-saved :help "Customize previously saved options") (customize-changed menu-item "New Options..." customize-changed :help "Options and faces added or changed in recent Emacs versions") (separator-2 "--") (customize-option menu-item "Specific Option..." customize-option :help "Customize value of specific option") (customize-face menu-item "Specific Face..." customize-face :help "Customize attributes of specific face") (customize-group menu-item "Specific Group..." customize-group :help "Customize settings of specific group") (separator-1 "--") (customize-apropos menu-item "All Settings Matching..." customize-apropos :help "Browse customizable settings matching a regexp or word list") (customize-apropos-options menu-item "Options Matching..." customize-apropos-options :help "Browse options matching a regexp or word list") (customize-apropos-faces menu-item "Faces Matching..." customize-apropos-faces :help "Browse faces matching a regexp or word list") "Customize")) "Options"))
 (define-key m [menu-bar buffer] '("Buffers" keymap "Buffers" [("*scratch*  ") ("*Messages*  *")] (command-separator "--") (next-buffer menu-item "Next Buffer" next-buffer :help "Switch to the \"next\" buffer in a cyclic order") (previous-buffer menu-item "Previous Buffer" previous-buffer :help "Switch to the \"previous\" buffer in a cyclic order") (select-named-buffer menu-item "Select Named Buffer..." switch-to-buffer :help "Prompt for a buffer name, and select that buffer in the current window") (list-all-buffers menu-item "List All Buffers" list-buffers :help "Pop up a window listing all Emacs buffers") (select-buffer-in-project menu-item "Select Buffer In Project..." project-switch-to-buffer :help "Prompt for a buffer belonging to current project, and switch to it") (list-buffers-in-project menu-item "List Buffers In Project..." project-list-buffers :help "Pop up a window listing all Emacs buffers belonging to current project")))
 (define-key m [menu-bar tools] '("Tools" keymap (grep menu-item "Search Files (Grep)..." grep :help "Search files for strings or regexps (with Grep)") (rgrep menu-item "Recursive Grep..." rgrep :help "Interactively ask for parameters and search recursively") (shell-commands menu-item "Shell Commands" (keymap (shell menu-item "Shell Command..." shell-command :help "Invoke a shell command and catch its output") (shell-on-region menu-item "Shell Command on Region..." shell-command-on-region :enable mark-active :help "Pass marked region to a shell command") (async-shell-command menu-item "Async Shell Command..." async-shell-command :help "Invoke a shell command asynchronously in background") (interactive-shell menu-item "Run Shell" shell :help "Run a subshell interactively") (project-interactive-shell menu-item "Run Shell In Project" project-shell :help "Run a subshell interactively, in the current project's root directory") "Shell Commands")) (compile menu-item "Compile..." compile :help "Invoke compiler or Make in current buffer's directory, view errors") (project-compile menu-item "Compile Project..." project-compile :help "Invoke compiler or Make for current project, view errors") (gdb menu-item "Debugger (GDB)..." gdb :help "Debug a program from within Emacs with GDB") (project menu-item "Project" (keymap (project-open-file menu-item "Open File..." project-find-file :help "Open an existing file that belongs to current project") (project-or-external-find-file menu-item "Open File Including External Roots..." project-or-external-find-file :help "Open existing file that belongs to current project or its external roots") (project-find-dir menu-item "Open Directory..." project-find-dir :help "Open existing directory that belongs to current project") (project-dired menu-item "Open Project Root" project-dired :help "Read the root directory of the current project, to operate on its files") (project-vc-dir menu-item "VC Dir" project-vc-dir :help "Show the VC status of the project repository") (project-customize-dirlocals menu-item "Customize Directory Local Variables" project-customize-dirlocals :help "Customize current project Directory Local Variables.") (project-switch-project menu-item "Switch Project..." project-switch-project :help "Switch to another project and then run a command") (separator-project-programs "--") (project-compile menu-item "Compile..." project-compile :help "Invoke compiler or Make for current project, view errors") (project-shell menu-item "Run Shell" project-shell :help "Run a subshell interactively, in the current project's root directory") (project-eshell menu-item "Run Eshell" project-eshell :help "Run eshell for the current project") (project-shell-command menu-item "Shell Command..." project-shell-command :help "Invoke a shell command in project root and catch its output") (project-async-shell-command menu-item "Async Shell Command..." project-async-shell-command :help "Invoke a shell command in project root asynchronously in background") (separator-project-buffers "--") (project-switch-to-buffer menu-item "Switch To Buffer..." project-switch-to-buffer :help "Prompt for a buffer belonging to current project, and switch to it") (project-list-buffers menu-item "List Buffers" project-list-buffers :help "Pop up a window listing all Emacs buffers belonging to current project") (project-kill-buffers menu-item "Kill Buffers..." project-kill-buffers :help "Kill the buffers belonging to the current project") (separator-project-search "--") (project-find-regexp menu-item "Find Regexp..." project-find-regexp :help "Search for a regexp in files belonging to current project") (project-or-external-find-regexp menu-item "Find Regexp Including External Roots..." project-or-external-find-regexp :help "Search for a regexp in files belonging to current project or external files") (project-query-replace-regexp menu-item "Query Replace Regexp..." project-query-replace-regexp :help "Interactively replace a regexp in files belonging to current project") (project-execute-extended-command menu-item "Execute Extended Command..." project-execute-extended-command :help "Execute an extended command in project root directory") "Project")) (eglot menu-item "Language Server Support (Eglot)" eglot :help "Start language server suitable for this buffer's major-mode") (ede menu-item "Project Support (EDE)" global-ede-mode :help "Toggle the Emacs Development Environment (Global EDE mode)" :button (:toggle bound-and-true-p global-ede-mode)) (semantic menu-item "Source Code Parsers (Semantic)" semantic-mode :help "Toggle automatic parsing in source code buffers (Semantic mode)" :button (:toggle bound-and-true-p semantic-mode)) (separator-prog "--") (spell menu-item "Spell Checking" ispell-menu-map) (separator-spell "--") (compare menu-item "Compare (Ediff)" menu-bar-ediff-menu) (ediff-merge menu-item "Merge" menu-bar-ediff-merge-menu) (epatch menu-item "Apply Patch" menu-bar-epatch-menu) (separator-compare "--") (vc menu-item "Version Control" vc-menu-map :filter vc-menu-map-filter) (separator-vc "--") (gnus menu-item "Read Net News" gnus :help "Read network news groups") (rmail menu-item "Read Mail" menu-bar-read-mail :visible (and read-mail-command (not (eq read-mail-command 'ignore))) :help "Read your mail") (compose-mail menu-item "Compose New Mail" compose-mail :visible (and mail-user-agent (not (eq mail-user-agent 'ignore))) :help "Start writing a new mail message") (directory-search menu-item "Directory Servers" eudc-tools-menu) (browse-web menu-item "Browse the Web..." browse-web) (separator-net "--") (calendar menu-item "Calendar" calendar :help "Invoke the Emacs built-in calendar") (calc menu-item "Programmable Calculator" calc :help "Invoke the Emacs built-in full scientific calculator") (simple-calculator menu-item "Simple Calculator" calculator :help "Invoke the Emacs built-in quick calculator") (separator-encryption-decryption "--") (encryption-decryption menu-item "Encryption/Decryption" (keymap (decrypt-file menu-item "Decrypt File..." epa-decrypt-file :help "Decrypt a file") (encrypt-file menu-item "Encrypt File..." epa-encrypt-file :help "Encrypt a file") (verify-file menu-item "Verify File..." epa-verify-file :help "Verify digital signature of a file") (sign-file menu-item "Sign File..." epa-sign-file :help "Create digital signature of a file") (separator-file "--") (decrypt-region menu-item "Decrypt Region" epa-decrypt-region :help "Decrypt the current region") (encrypt-region menu-item "Encrypt Region" epa-encrypt-region :help "Encrypt the current region") (verify-region menu-item "Verify Region" epa-verify-region :help "Verify digital signature of the current region") (sign-region menu-item "Sign Region" epa-sign-region :help "Create digital signature of the current region") (separator-keys "--") (list-keys menu-item "List Keys" epa-list-keys :help "Browse your public keyring") (import-keys menu-item "Import Keys from File..." epa-import-keys :help "Import public keys from a file") (import-keys-region menu-item "Import Keys from Region" epa-import-keys-region :help "Import public keys from the current region") (export-keys menu-item "Export Keys" epa-export-keys :help "Export public keys to a file") (insert-keys menu-item "Insert Keys" epa-insert-keys :help "Insert public keys after the current point") "Encryption/Decryption")) (separator-games "--") (games menu-item "Games" (keymap (5x5 menu-item "5x5" 5x5 :help "Fill in all the squares on a 5x5 board") (adventure menu-item "Adventure" dunnet :help "Dunnet, a text Adventure game for Emacs") (black-box menu-item "Blackbox" blackbox :help "Find balls in a black box by shooting rays") (bubbles menu-item "Bubbles" bubbles :help "Remove all bubbles using the fewest moves") (gomoku menu-item "Gomoku" gomoku :help "Mark 5 contiguous squares (like tic-tac-toe)") (hanoi menu-item "Towers of Hanoi" hanoi :help "Watch Towers-of-Hanoi puzzle solved by Emacs") (life menu-item "Life" life :help "Watch how John Conway's cellular automaton evolves") (mult menu-item "Multiplication Puzzle" mpuz :help "Exercise brain with multiplication") (pong menu-item "Pong" pong :help "Bounce the ball to your opponent") (snake menu-item "Snake" snake :help "Move snake around avoiding collisions") (solitaire menu-item "Solitaire" solitaire :help "Get rid of all the stones") (tetris menu-item "Tetris" tetris :help "Falling blocks game") (zone menu-item "Zone Out" zone :help "Play tricks with Emacs display when Emacs is idle") "Games")) "Tools"))
@@ -13995,12 +14078,20 @@ category but specifies a bespoke `group-function', as follows:
                    (push (car binding) symbols)
                    (push (cadr binding) values))
                  (setq style (car style)))
-               (cl-progv symbols values
-                 (let ((probe (funcall
-                               (or (nth n (assq style completion-styles-alist))
-                                   (error "Invalid completion style %s" style))
-                               string table pred point)))
-                   (and probe (cons probe style))))))
+               (let ((probe-style
+                      (lambda ()
+                        (let ((probe (funcall
+                                      (or (nth n (assq style completion-styles-alist))
+                                          (error "Invalid completion style %s" style))
+                                      string table pred point)))
+                          (and probe (cons probe style))))))
+                 (if symbols
+                     (eval (list 'let
+                                 (mapcar (lambda (symbol)
+                                           (list symbol (list 'quote (pop values))))
+                                         symbols)
+                                 (list 'funcall (list 'quote probe-style))))
+                   (funcall probe-style)))))
            (completion--styles md)))
          (adjust-fn (get (cdr result-and-style) 'completion--adjust-metadata))
          (adjusted (completion-metadata-get
@@ -19453,8 +19544,7 @@ runtime half of `cl-defstruct'; every ancestor's
         (record 'cl-slot-descriptor name initform type props)))
 (defalias 'cl--make-slot-desc 'cl--make-slot-descriptor)
 
-(fset 'cl--copy-slot-descriptor-1
-      (lambda (sd) (copy-record sd)))
+(defalias 'cl--copy-slot-descriptor-1 #'copy-sequence)
 (defun cl--copy-slot-descriptor (slot)
   (let ((new (cl--copy-slot-descriptor-1 slot)))
     (aset new 4 (copy-alist (aref new 4)))
@@ -20036,9 +20126,46 @@ portion dim, invisible, or otherwise less visually noticeable."
 (define-minor-mode eldoc-mode "Toggle echo-area documentation."
   :init-value t)
 
-(define-minor-mode visual-line-mode "Toggle visual word wrapping."
+(defcustom visual-line-fringe-indicators '(nil nil)
+  "Left and right fringe indicators to use in Visual Line mode."
+  :type '(list symbol symbol)
+  :set (lambda (symbol value)
+         (dolist (buffer (buffer-list))
+           (with-current-buffer buffer
+             (when (bound-and-true-p visual-line-mode)
+               (setq-local fringe-indicator-alist
+                     (cons (cons 'continuation value)
+                           (assq-delete-all 'continuation (copy-tree fringe-indicator-alist)))))))
+         (set-default symbol value)))
+
+(defvar visual-line--saved-state nil)
+
+(define-minor-mode visual-line-mode
+  "Toggle word wrapping and editing by visual lines in the current buffer."
   :keymap visual-line-mode-map
-  :lighter " Wrap")
+  :group 'visual-line
+  :lighter " Wrap"
+  (if visual-line-mode
+      (progn
+        (unless visual-line--saved-state
+          (setq-local visual-line--saved-state (list nil))
+          (dolist (variable '(line-move-visual truncate-lines
+                             truncate-partial-width-windows word-wrap fringe-indicator-alist))
+            (when (local-variable-p variable)
+              (push (cons variable (symbol-value variable)) visual-line--saved-state))))
+        (setq-local line-move-visual t)
+        (setq-local truncate-partial-width-windows nil)
+        (setq-local truncate-lines nil)
+        (setq-local word-wrap t)
+        (setq-local fringe-indicator-alist
+                    (cons (cons 'continuation visual-line-fringe-indicators) fringe-indicator-alist)))
+    (dolist (variable '(line-move-visual truncate-lines
+                        truncate-partial-width-windows word-wrap fringe-indicator-alist))
+      (kill-local-variable variable))
+    (dolist (saved visual-line--saved-state)
+      (when (car saved)
+        (set (make-local-variable (car saved)) (cdr saved))))
+    (kill-local-variable 'visual-line--saved-state)))
 
 (define-globalized-minor-mode global-visual-line-mode visual-line-mode
   (lambda () (visual-line-mode 1)))
@@ -22390,7 +22517,7 @@ duration of the call (GNU: setlocale LC_TIME).")
 
 (defvar before-init-time (current-time)
   "Value of `current-time' when Emacs begins initialization.")
-(defvar after-init-time (current-time)
+(defvar after-init-time (unless (daemonp) (current-time))
   "Value of `current-time' after loading the init file.")
 
 (defun emacs-init-time ()
@@ -30335,17 +30462,687 @@ SLOT may be a number from 0 to 17 inclusive, or a slot name (symbol)."
     ;; tall as they are wide.
     (> (frame-width frame) (* 2 (frame-height frame)))))
 
+(defun walk-window-tree-1 (fun walk-window-tree-window any &optional sub-only)
+  "Helper function for `walk-window-tree' and `walk-window-subtree'."
+  (let (walk-window-tree-buffer)
+    (while walk-window-tree-window
+      (setq walk-window-tree-buffer
+	    (window-buffer walk-window-tree-window))
+      (when (or walk-window-tree-buffer any)
+	(funcall fun walk-window-tree-window))
+      (unless walk-window-tree-buffer
+	(walk-window-tree-1
+	 fun (window-left-child walk-window-tree-window) any)
+	(walk-window-tree-1
+	 fun (window-top-child walk-window-tree-window) any))
+      (if sub-only
+	  (setq walk-window-tree-window nil)
+	(setq walk-window-tree-window
+	      (window-right walk-window-tree-window))))))
+
 (defun walk-window-tree (fun &optional frame any minibuf)
-  "Call FUN on each live window of FRAME (flat model: `window-list').
-GNU 31 makes this a primitive; its FRAME check is `frame-live-p' (a
-wrong-type-argument), not `window-normalize-frame''s error.  MINIBUF
-means the same as for `window-list': nil/omit excludes the minibuffer
-window, t includes it (GNU default: excluded)."
-  (when (and frame (not (framep frame)))
-    (signal 'wrong-type-argument (list 'frame-live-p frame)))
-  (dolist (window (window-list frame minibuf))
-    (funcall fun window))
-  nil)
+  "Run function FUN on each live window of FRAME.
+FUN must be a function with one argument - a window.  FRAME must
+be a live frame and defaults to the selected one.  ANY, if
+non-nil, means to run FUN on all live and internal windows of
+FRAME.
+
+Optional argument MINIBUF t means run FUN on FRAME's minibuffer
+window even if it isn't active.  MINIBUF nil or omitted means run
+FUN on FRAME's minibuffer window only if it's active.  In either
+case the minibuffer window must be part of FRAME.  MINIBUF
+neither nil nor t means never run FUN on the minibuffer window.
+
+This function performs a pre-order, depth-first traversal of the
+window tree.  If FUN changes the window tree, the result is
+unpredictable."
+  (let ((root (frame-root-window frame))
+        (mini (minibuffer-window frame)))
+    (setq frame (window-normalize-frame frame))
+    (unless (eq root mini)
+      (walk-window-tree-1 fun root any))
+    ;; Run FUN on FRAME's minibuffer window if requested.
+    (when (and (window-live-p mini)
+	       (eq (window-frame mini) frame)
+	       (or (eq minibuf t)
+		   (and (not minibuf)
+                        (minibuffer-window-active-p mini))))
+	(funcall fun mini))))
+
+(defun window-with-parameter (parameter &optional value frame any minibuf)
+  "Return first window on FRAME with PARAMETER non-nil.
+FRAME defaults to the selected frame.  Optional argument VALUE
+non-nil means only return a window whose `window-parameter' value
+for PARAMETER equals VALUE (comparison is done with `equal').
+Optional argument ANY non-nil means consider internal windows
+too.
+
+Optional argument MINIBUF t means consider FRAME's minibuffer
+window even if it isn't active.  MINIBUF nil or omitted means
+consider FRAME's minibuffer window only if it's active.  In both
+cases the minibuffer window must be part of FRAME.  MINIBUF
+neither nil nor t means never consider the minibuffer window."
+  (let (this-value)
+    (catch 'found
+      (walk-window-tree
+       (lambda (window)
+	 (when (and (setq this-value (window-parameter window parameter))
+		    (or (not value) (equal value this-value)))
+	   (throw 'found window)))
+       frame any minibuf))))
+
+(defun one-window-p (&optional nomini all-frames)
+  "Return non-nil if the selected window is the only window.
+Optional arg NOMINI non-nil means don't count the minibuffer
+even if it is active.  Otherwise, the minibuffer is counted
+when it is active.
+
+Optional argument ALL-FRAMES specifies the set of frames to
+consider, see also `next-window'.  ALL-FRAMES nil or omitted
+means consider windows on the selected frame only, plus the
+minibuffer window if specified by the NOMINI argument.  If the
+minibuffer counts, consider all windows on all frames that share
+that minibuffer too.  The remaining non-nil values of ALL-FRAMES
+with a special meaning are:
+
+- t means consider all windows on all existing frames.
+
+- `visible' means consider all windows on all visible frames on
+  the current terminal.
+
+- 0 (the number zero) means consider all windows on all visible
+  and iconified frames on the current terminal.
+
+- A frame means consider all windows on that frame only.
+
+Anything else means consider all windows on the selected frame
+and no others."
+  (declare (ftype (function (&optional t t) boolean))
+           (side-effect-free error-free))
+  (let ((base-window (selected-window)))
+    (if (and nomini (eq base-window (minibuffer-window)))
+	(setq base-window (next-window base-window)))
+    (eq base-window
+	(next-window base-window (if nomini 'arg) all-frames))))
+
+
+(defun window-sizable (window delta &optional horizontal ignore pixelwise)
+  "Return DELTA if DELTA lines can be added to WINDOW.
+WINDOW must be a valid window and defaults to the selected one.
+Optional argument HORIZONTAL non-nil means return DELTA if DELTA
+columns can be added to WINDOW.  A return value of zero means
+that no lines (or columns) can be added to WINDOW.
+
+This function looks only at WINDOW and, recursively, its child
+windows.  The function `window-resizable' looks at other windows
+as well.
+
+DELTA positive means WINDOW shall be enlarged by DELTA lines or
+columns.  If WINDOW cannot be enlarged by DELTA lines or columns
+return the maximum value in the range 0..DELTA by which WINDOW
+can be enlarged.
+
+DELTA negative means WINDOW shall be shrunk by -DELTA lines or
+columns.  If WINDOW cannot be shrunk by -DELTA lines or columns,
+return the minimum value in the range DELTA..0 by which WINDOW
+can be shrunk.
+
+The optional argument IGNORE has the same meaning as for
+`window-resizable'.  Optional argument PIXELWISE non-nil means
+interpret DELTA as pixels."
+  (setq window (window-normalize-window window))
+  (cond
+   ((< delta 0)
+    (let ((min-size (window-min-size window horizontal ignore pixelwise))
+          (size (window-size window horizontal pixelwise)))
+      (if (<= size min-size)
+          0
+        (max (- min-size size) delta))))
+   ((> delta 0)
+    (if (window-size-fixed-p window horizontal ignore)
+	0
+      delta))
+   (t 0)))
+
+(defun window-sizable-p (window delta &optional horizontal ignore pixelwise)
+  "Return t if WINDOW can be resized by DELTA lines.
+WINDOW must be a valid window and defaults to the selected one.
+For the meaning of the arguments of this function see the
+doc-string of `window-sizable'."
+  (setq window (window-normalize-window window))
+  (if (> delta 0)
+      (>= (window-sizable window delta horizontal ignore pixelwise)
+	  delta)
+    (<= (window-sizable window delta horizontal ignore pixelwise)
+	delta)))
+
+(defun window-min-delta (&optional window horizontal ignore trail noup nodown pixelwise)
+  "Return number of lines by which WINDOW can be shrunk.
+WINDOW must be a valid window and defaults to the selected one.
+Return zero if WINDOW cannot be shrunk.
+
+Optional argument HORIZONTAL non-nil means return number of
+columns by which WINDOW can be shrunk.
+
+The optional argument IGNORE has the same meaning as for
+`window-resizable'.  Optional argument TRAIL restricts the
+windows that can be enlarged.  If its value is `before', only
+windows to the left of or above WINDOW can be enlarged.  If it is
+`after', only windows to the right of or below WINDOW can be
+enlarged.
+
+Optional argument NOUP non-nil means don't go up in the window
+tree, but try to enlarge windows within WINDOW's combination
+only.  Optional argument NODOWN non-nil means don't check whether
+WINDOW itself (and its child windows) can be shrunk; check only
+whether at least one other window can be enlarged appropriately.
+
+Optional argument PIXELWISE non-nil means return number of pixels
+by which WINDOW can be shrunk."
+  (setq window (window-normalize-window window))
+  (let ((size (window-size window horizontal pixelwise 'floor))
+	(minimum (window-min-size window horizontal ignore pixelwise)))
+    (cond
+     (nodown
+      ;; If NODOWN is t, try to recover the entire size of WINDOW.
+      (window--min-delta-1
+       window size horizontal ignore trail noup pixelwise))
+     ((<= size minimum)
+      ;; If NODOWN is nil and WINDOW's size is already at its minimum,
+      ;; there's nothing to recover.
+      0)
+     (t
+      ;; Otherwise, try to recover whatever WINDOW is larger than its
+      ;; minimum size.
+      (window--min-delta-1
+       window (- size minimum) horizontal ignore trail noup pixelwise)))))
+
+(defun window-max-delta (&optional window horizontal ignore trail noup nodown pixelwise)
+  "Return maximum number of lines by which WINDOW can be enlarged.
+WINDOW must be a valid window and defaults to the selected one.
+The return value is zero if WINDOW cannot be enlarged.
+
+Optional argument HORIZONTAL non-nil means return maximum number
+of columns by which WINDOW can be enlarged.
+
+The optional argument IGNORE has the same meaning as for
+`window-resizable'.  Optional argument TRAIL restricts the
+windows that can be enlarged.  If its value is `before', only
+windows to the left of or above WINDOW can be enlarged.  If it is
+`after', only windows to the right of or below WINDOW can be
+enlarged.
+
+Optional argument NOUP non-nil means don't go up in the window
+tree but try to obtain the entire space from windows within
+WINDOW's combination.  Optional argument NODOWN non-nil means do
+not check whether WINDOW itself (and its child windows) can be
+enlarged; check only whether other windows can be shrunk
+appropriately.
+
+Optional argument PIXELWISE non-nil means return number of
+pixels by which WINDOW can be enlarged."
+  (setq window (window-normalize-window window))
+  (if (and (not nodown) (window-size-fixed-p window horizontal ignore))
+      ;; With IGNORE and NODOWN nil return zero if WINDOW has fixed
+      ;; size.
+      0
+    ;; WINDOW has no fixed size.
+    (window--max-delta-1 window 0 horizontal ignore trail noup pixelwise)))
+
+(defun window--resize-mini-window (window delta)
+  "Change height of mini window WINDOW by DELTA pixels.
+If WINDOW cannot be resized by DELTA pixels make it as large (or
+as small) as possible, but don't signal an error."
+  (when (window-minibuffer-p window)
+    (let* ((frame (window-frame window))
+	   (root (frame-root-window frame))
+	   (height (window-pixel-height window))
+           ;; Take line-spacing into account if the line-spacing is
+           ;; configured as a cons cell with above > 0 to prevent
+           ;; mini-window jiggling.
+           (ls (or (buffer-local-value 'line-spacing (window-buffer window))
+		   (frame-parameter frame 'line-spacing)))
+           (min-height (+ (if (and (consp ls) (> (car ls) 0))
+                              (window-default-line-height window)
+                            (frame-char-height frame))
+                          (- height (window-body-height window t))))
+           (max-delta (- (window-pixel-height root)
+	                 (window-min-size root nil nil t))))
+      ;; Don't make mini window too small.
+      (when (< (+ height delta) min-height)
+	(setq delta (- min-height height)))
+      ;; Don't make root window too small.
+      (when (> delta max-delta)
+	(setq delta max-delta))
+
+      (unless (zerop delta)
+	(window--resize-reset frame)
+	(window--resize-this-window root (- delta) nil nil t)
+	(set-window-new-pixel window (+ height delta))
+	;; The following routine catches the case where we want to resize
+	;; a minibuffer-only frame.
+	(when (resize-mini-window-internal window)
+	  (window--pixel-to-total frame))))))
+
+(defun window-resize (window delta &optional horizontal ignore pixelwise)
+  "Resize WINDOW vertically by DELTA lines.
+WINDOW can be an arbitrary window and defaults to the selected
+one.  An attempt to resize the root window of a frame will raise
+an error though.
+
+DELTA a positive number means WINDOW shall be enlarged by DELTA
+lines.  DELTA negative means WINDOW shall be shrunk by -DELTA
+lines.
+
+Optional argument HORIZONTAL non-nil means resize WINDOW
+horizontally by DELTA columns.  In this case a positive DELTA
+means enlarge WINDOW by DELTA columns.  DELTA negative means
+WINDOW shall be shrunk by -DELTA columns.
+
+Optional argument IGNORE, if non-nil, means to ignore restraints
+induced by fixed size windows or the values of the variables
+`window-min-height' and `window-min-width'.  The following values
+have special meanings: `safe' means that in addition live windows
+are allowed to get as small as `window-safe-min-height' lines and
+`window-safe-min-width' columns.  `preserved' means to ignore
+only restrictions induced by `window-preserve-size'.  If IGNORE
+is a window, then ignore restrictions for that window only.
+
+Optional argument PIXELWISE non-nil means resize WINDOW by DELTA
+pixels.
+
+This function resizes other windows proportionally and never
+deletes any windows.  If you want to move only the low (right)
+edge of WINDOW consider using `adjust-window-trailing-edge'
+instead."
+  (setq window (window-normalize-window window))
+  (let* ((frame (window-frame window))
+	 (minibuffer-window (minibuffer-window frame))
+	 sibling)
+    (setq delta (window--size-to-pixel
+		 window delta horizontal pixelwise t))
+    (cond
+     ((eq window (frame-root-window frame))
+      (error "Cannot resize the root window of a frame"))
+     ((window-minibuffer-p window)
+      (if horizontal
+	  (error "Cannot resize minibuffer window horizontally")
+	(window--resize-mini-window window delta)))
+     ((and (not horizontal)
+	   (window-full-height-p window)
+	   (eq (window-frame minibuffer-window) frame)
+	   (or (not resize-mini-windows)
+	       (eq minibuffer-window (active-minibuffer-window))))
+      ;; If WINDOW is full height and either `resize-mini-windows' is
+      ;; nil or the minibuffer window is active, resize the minibuffer
+      ;; window.
+      (window--resize-mini-window minibuffer-window (- delta)))
+     ((or (window--resizable-p
+	   window delta horizontal ignore nil nil nil t)
+	  (and (not ignore)
+	       (setq ignore 'preserved)
+	       (window--resizable-p
+		window delta horizontal ignore nil nil nil t)))
+      (window--resize-reset frame horizontal)
+      (window--resize-this-window window delta horizontal ignore t)
+      (if (and (not (eq window-combination-resize t))
+	       (window-combined-p window horizontal)
+	       (setq sibling (or (window-right window) (window-left window)))
+	       (window-sizable-p
+		sibling (- delta) horizontal ignore t))
+	  ;; If window-combination-resize is nil, WINDOW is part of an
+	  ;; iso-combination, and WINDOW's neighboring right or left
+	  ;; sibling can be resized as requested, resize that sibling.
+	  (let ((normal-delta
+		 (/ (float delta)
+		    (window-size (window-parent window) horizontal t))))
+	    (window--resize-this-window sibling (- delta) horizontal nil t)
+	    (set-window-new-normal
+	     window (+ (window-normal-size window horizontal)
+		       normal-delta))
+	    (set-window-new-normal
+	     sibling (- (window-normal-size sibling horizontal)
+			normal-delta)))
+	;; Otherwise, resize all other windows in the same combination.
+	(window--resize-siblings window delta horizontal ignore))
+      (when (window--resize-apply-p frame horizontal)
+	(if (window-resize-apply frame horizontal)
+	    (window--pixel-to-total frame horizontal)
+	  (error "Failed to apply resizing %s" window))))
+     (t
+      (error "Cannot resize window %s" window)))))
+
+(defun window-resize-no-error (window delta &optional horizontal ignore pixelwise)
+  "Resize WINDOW vertically if it is resizable by DELTA lines.
+This function is like `window-resize' but does not signal an
+error when WINDOW cannot be resized.  For the meaning of the
+optional arguments see the documentation of `window-resize'."
+  (when (window--resizable-p
+	 window delta horizontal ignore nil nil nil pixelwise)
+    (window-resize window delta horizontal ignore pixelwise)))
+
+(defun enlarge-window (delta &optional horizontal)
+  "Make the selected window DELTA lines taller.
+Interactively, if no argument is given, make the selected window
+one line taller.  If optional argument HORIZONTAL is non-nil,
+make selected window wider by DELTA columns.  If DELTA is
+negative, shrink selected window by -DELTA lines or columns."
+  (interactive "p")
+  (let ((minibuffer-window (minibuffer-window)))
+    (when (window-preserved-size nil horizontal)
+      (window-preserve-size nil horizontal))
+    (cond
+     ((zerop delta))
+     ((window-size-fixed-p nil horizontal)
+      (user-error "Selected window has fixed size"))
+     ((window-minibuffer-p)
+      (if horizontal
+	  (user-error "Cannot resize minibuffer window horizontally")
+	(window--resize-mini-window
+         (selected-window) (* delta (frame-char-height)))))
+     ((and (not horizontal)
+	   (window-full-height-p)
+	   (eq (window-frame minibuffer-window) (selected-frame))
+	   (not resize-mini-windows))
+      ;; If the selected window is full height and `resize-mini-windows'
+      ;; is nil, resize the minibuffer window.
+      (window--resize-mini-window
+       minibuffer-window (* (- delta) (frame-char-height))))
+     ((window--resizable-p nil delta horizontal)
+      (window-resize nil delta horizontal))
+     ((window--resizable-p nil delta horizontal 'preserved)
+      (window-resize nil delta horizontal 'preserved))
+     ((eq this-command
+	  (if horizontal 'enlarge-window-horizontally 'enlarge-window))
+      ;; For backward compatibility don't signal an error unless this
+      ;; command is `enlarge-window(-horizontally)'.
+      (if horizontal
+          (user-error "Cannot enlarge selected window horizontally")
+        (user-error "Cannot enlarge selected window vertically")))
+     (t
+      (window-resize
+       nil (if (> delta 0)
+	       (window-max-delta nil horizontal)
+	     (- (window-min-delta nil horizontal)))
+       horizontal)))))
+
+(defun shrink-window (delta &optional horizontal)
+  "Make the selected window DELTA lines smaller.
+Interactively, if no argument is given, make the selected window
+one line smaller.  If optional argument HORIZONTAL is non-nil,
+make selected window narrower by DELTA columns.  If DELTA is
+negative, enlarge selected window by -DELTA lines or columns."
+  (interactive "p")
+  (let ((minibuffer-window (minibuffer-window)))
+    (when (window-preserved-size nil horizontal)
+      (window-preserve-size nil horizontal))
+    (cond
+     ((zerop delta))
+     ((window-size-fixed-p nil horizontal)
+      (user-error "Selected window has fixed size"))
+     ((window-minibuffer-p)
+      (if horizontal
+	  (user-error "Cannot resize minibuffer window horizontally")
+	(window--resize-mini-window
+         (selected-window) (* (- delta) (frame-char-height)))))
+     ((and (not horizontal)
+	   (window-full-height-p)
+	   (eq (window-frame minibuffer-window) (selected-frame))
+	   (not resize-mini-windows))
+      ;; If the selected window is full height and `resize-mini-windows'
+      ;; is nil, resize the minibuffer window.
+      (window--resize-mini-window
+       minibuffer-window (* delta (frame-char-height))))
+     ((window--resizable-p nil (- delta) horizontal)
+      (window-resize nil (- delta) horizontal))
+     ((window--resizable-p nil (- delta) horizontal 'preserved)
+      (window-resize nil (- delta) horizontal 'preserved))
+     ((eq this-command
+	  (if horizontal 'shrink-window-horizontally 'shrink-window))
+      ;; For backward compatibility don't signal an error unless this
+      ;; command is `shrink-window(-horizontally)'.
+      (if horizontal
+          (user-error "Cannot shrink selected window horizontally")
+        (user-error "Cannot shrink selected window vertically")))
+     (t
+      (window-resize
+       nil (if (> delta 0)
+	       (- (window-min-delta nil horizontal))
+	     (window-max-delta nil horizontal))
+       horizontal)))))
+
+(defun maximize-window (&optional window)
+  "Maximize WINDOW.
+Make WINDOW as large as possible without deleting any windows.
+WINDOW must be a valid window and defaults to the selected one.
+
+If the option `window-resize-pixelwise' is non-nil maximize
+WINDOW pixelwise."
+  (interactive)
+  (setq window (window-normalize-window window))
+  (window-resize
+   window (window-max-delta window nil nil nil nil nil window-resize-pixelwise)
+   nil nil window-resize-pixelwise)
+  (window-resize
+   window (window-max-delta window t nil nil nil nil window-resize-pixelwise)
+   t nil window-resize-pixelwise))
+
+(defun minimize-window (&optional window)
+  "Minimize WINDOW.
+Make WINDOW as small as possible without deleting any windows.
+WINDOW must be a valid window and defaults to the selected one.
+
+If the option `window-resize-pixelwise' is non-nil minimize
+WINDOW pixelwise."
+  (interactive)
+  (setq window (window-normalize-window window))
+  (window-resize
+   window
+   (- (window-min-delta window nil nil nil nil nil window-resize-pixelwise))
+   nil nil window-resize-pixelwise)
+  (window-resize
+   window
+   (- (window-min-delta window t nil nil nil nil window-resize-pixelwise))
+   t nil window-resize-pixelwise))
+(defun enlarge-window-horizontally (delta)
+  "Make selected window DELTA columns wider.
+Interactively, if no argument is given, make selected window one
+column wider."
+  (interactive "p")
+  (enlarge-window delta t))
+
+(defun shrink-window-horizontally (delta)
+  "Make selected window DELTA columns narrower.
+Interactively, if no argument is given, make selected window one
+column narrower."
+  (interactive "p")
+  (shrink-window delta t))
+
+(defun adjust-window-trailing-edge (window delta &optional horizontal pixelwise)
+  "Move WINDOW's bottom edge by DELTA lines.
+Optional argument HORIZONTAL non-nil means move WINDOW's right
+edge by DELTA columns.  WINDOW must be a valid window and
+defaults to the selected one.
+
+Optional argument PIXELWISE non-nil means interpret DELTA as
+number of pixels.
+
+If DELTA is greater than zero, move the edge downwards or to the
+right.  If DELTA is less than zero, move the edge upwards or to
+the left.  If the edge can't be moved by DELTA lines or columns,
+move it as far as possible in the desired direction."
+  (setq window (window-normalize-window window))
+  (let* ((frame (window-frame window))
+	 (minibuffer-window (minibuffer-window frame))
+	 (right window)
+	 left first-left first-right this-delta min-delta max-delta ignore)
+
+    (unless pixelwise
+      (setq pixelwise t)
+      (setq delta (* delta (frame-char-size window horizontal))))
+
+    ;; Find the edge we want to move.
+    (while (and (or (not (window-combined-p right horizontal))
+		    (not (window-right right)))
+		(setq right (window-parent right))))
+    (cond
+     ((and (not right) (not horizontal)
+	   ;; Resize the minibuffer window if it's on the same frame as
+	   ;; and immediately below WINDOW and it's either active or
+	   ;; `resize-mini-windows' is nil.
+	   (eq (window-frame minibuffer-window) frame)
+	   (= (nth 1 (window-pixel-edges minibuffer-window))
+	      (nth 3 (window-pixel-edges window)))
+	   (or (not resize-mini-windows)
+	       (eq minibuffer-window (active-minibuffer-window))))
+      (window--resize-mini-window minibuffer-window (- delta)))
+     ((or (not (setq left right)) (not (setq right (window-right right))))
+      (if horizontal
+	  (user-error "No window on the right of this one")
+	(user-error "No window below this one")))
+     (t
+      ;; Set LEFT to the first resizable window on the left.  This step is
+      ;; needed to handle fixed-size windows.
+      (setq first-left left)
+      (while (and left
+		  (or (window-size-fixed-p left horizontal)
+		      (and (< delta 0)
+			   (<= (window-size left horizontal t)
+			       (window-min-size left horizontal nil t)))))
+	(setq left
+	      (or (window-left left)
+		  (progn
+		    (while (and (setq left (window-parent left))
+				(not (window-combined-p left horizontal))))
+		    (window-left left)))))
+      (unless left
+	;; We have to resize a size-preserved window.  Start again with
+	;; the window initially on the left.
+	(setq ignore 'preserved)
+	(setq left first-left)
+	(while (and left
+		    (or (window-size-fixed-p left horizontal 'preserved)
+			(and (< delta 0)
+                             (<= (window-size left horizontal t)
+                                 (window-min-size
+                                  left horizontal 'preserved t)))))
+	  (setq left
+		(or (window-left left)
+		    (progn
+		      (while (and (setq left (window-parent left))
+				  (not (window-combined-p left horizontal))))
+		      (window-left left)))))
+
+	(unless left
+	  (if horizontal
+	      (user-error "No resizable window on the left of this one")
+	    (user-error "No resizable window above this one"))))
+
+      ;; Set RIGHT to the first resizable window on the right.  This step
+      ;; is needed to handle fixed-size windows.
+      (setq first-right right)
+      (while (and right
+		  (or (window-size-fixed-p right horizontal)
+		      (and (> delta 0)
+			   (<= (window-size right horizontal t)
+			       (window-min-size
+                                right horizontal 'preserved t)))))
+	(setq right
+	      (or (window-right right)
+		  (progn
+		    (while (and (setq right (window-parent right))
+				(not (window-combined-p right horizontal))))
+		    (window-right right)))))
+      (unless right
+	;; We have to resize a size-preserved window.  Start again with
+	;; the window initially on the right.
+	(setq ignore 'preserved)
+	(setq right first-right)
+	(while (and right
+		    (or (window-size-fixed-p right horizontal 'preserved)
+                        (and (> delta 0)
+                             (<= (window-size right horizontal t)
+                                 (window-min-size
+                                  right horizontal 'preserved t)))))
+	  (setq right
+		(or (window-right right)
+		    (progn
+		      (while (and (setq right (window-parent right))
+				  (not (window-combined-p right horizontal))))
+		      (window-right right)))))
+	(unless right
+	  (if horizontal
+	      (user-error "No resizable window on the right of this one")
+	    (user-error "No resizable window below this one"))))
+
+      ;; LEFT and RIGHT (which might be both internal windows) are now the
+      ;; two windows we want to resize.
+      (cond
+       ((> delta 0)
+	(setq max-delta
+	      (window--max-delta-1
+	       left 0 horizontal ignore 'after nil pixelwise))
+	(setq min-delta
+	      (window--min-delta-1
+	       right (- delta) horizontal ignore 'before nil pixelwise))
+	(when (or (< max-delta delta) (> min-delta (- delta)))
+	  ;; We can't get the whole DELTA - move as far as possible.
+	  (setq delta (min max-delta (- min-delta))))
+	(unless (zerop delta)
+	  ;; Start resizing.
+	  (window--resize-reset frame horizontal)
+	  ;; Try to enlarge LEFT first.
+	  (setq this-delta
+                (window--resizable
+                 left delta horizontal ignore 'after nil nil pixelwise))
+	  (unless (zerop this-delta)
+	    (window--resize-this-window
+	     left this-delta horizontal ignore t 'before
+	     (if horizontal
+		 (+ (window-pixel-left left) (window-pixel-width left))
+	       (+ (window-pixel-top left) (window-pixel-height left)))))
+	  ;; Shrink windows on right of LEFT.
+	  (window--resize-siblings
+	   left delta horizontal ignore 'after
+	   (if horizontal
+	       (window-pixel-left right)
+	     (window-pixel-top right)))))
+       ((< delta 0)
+	(setq max-delta
+	      (window--max-delta-1
+	       right 0 horizontal ignore 'before nil pixelwise))
+	(setq min-delta
+	      (window--min-delta-1
+	       left delta horizontal ignore 'after nil pixelwise))
+	(when (or (< max-delta (- delta)) (> min-delta delta))
+	  ;; We can't get the whole DELTA - move as far as possible.
+	  (setq delta (max (- max-delta) min-delta)))
+	(unless (zerop delta)
+	  ;; Start resizing.
+	  (window--resize-reset frame horizontal)
+	  ;; Try to enlarge RIGHT.
+	  (setq this-delta
+		(window--resizable
+		 right (- delta) horizontal ignore 'before nil nil pixelwise))
+	  (unless (zerop this-delta)
+	    (window--resize-this-window
+	     right this-delta horizontal ignore t 'after
+	     (if horizontal
+		 (window-pixel-left right)
+	       (window-pixel-top right))))
+	  ;; Shrink windows on left of RIGHT.
+	  (window--resize-siblings
+	   right (- delta) horizontal ignore 'before
+	   (if horizontal
+	       (+ (window-pixel-left left) (window-pixel-width left))
+	     (+ (window-pixel-top left) (window-pixel-height left)))))))
+      (unless (zerop delta)
+	;; Don't report an error in the standard case.
+	(when (window--resize-apply-p frame horizontal)
+	  (if (window-resize-apply frame horizontal)
+	      (window--pixel-to-total frame horizontal)
+	    ;; But do report an error if applying the changes fails.
+	    (error "Failed adjusting window %s" window))))))))
 
 (defun window--resize-apply-p (frame &optional horizontal)
   "Return t when a window on FRAME shall be resized vertically.
@@ -42912,7 +43709,7 @@ Defaults to the whole buffer.  END can be out of bounds."
   "The value of the repeating transient map for the next command.")
 (defvar mode-line-modes nil
   "List of mode line elements describing minor modes.")
-(defvar word-wrap-by-category t
+(defvar word-wrap-by-category nil
   "Whether word wrap can break at certain characters by category.")
 (defvar kill-whole-line nil
   "If non-nil, `kill-line' at the start of a line kills the whole line.")

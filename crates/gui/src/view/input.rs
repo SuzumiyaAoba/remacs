@@ -9,16 +9,16 @@ use std::{
 
 use super::{
     BIDI_DISABLED_CLOSE, BIDI_DISABLED_OPEN, BIDI_PARAGRAPH_CLOSE, BIDI_PARAGRAPH_LTR_OPEN,
-    BIDI_PARAGRAPH_RTL_OPEN, EditorView, FG, FONT_SIZE, GuiEvent, LINE_HEIGHT, grid_row_height,
+    BIDI_PARAGRAPH_RTL_OPEN, EditorView, FG, GuiEvent, LINE_HEIGHT, grid_base_font, grid_row_height,
     grid_row_height_for_cell, grid_row_top, grid_row_top_for_cell,
 };
 use gpui::{
-    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, font, point, px,
+    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, point, px,
     rgb, size,
 };
 use remacs_runtime::frontend::{
-    CellStyle, Grid, GridBidiDirection, GridInput, GridPointerShape, GridWindowTextArea, MouseArea,
-    MouseObject, MousePosition, MOUSE_POSITION_NO_BUFFER,
+    CellStyle, Grid, GridBidiDirection, GridInput, GridPointerShape, GridWindowTextArea,
+    MouseArea, MouseObject, MousePosition, MOUSE_POSITION_NO_BUFFER,
 };
 
 pub(super) fn mouse_timestamp_ms() -> i128 {
@@ -131,10 +131,7 @@ pub(super) fn visible_input_position(
     let char_offset = input.character_index_for_utf16_offset(utf16_offset, round_up);
     let mut position = None;
     for row in &input.rows {
-        let Some(relative) = char_offset.checked_sub(row.buffer_start) else {
-            continue;
-        };
-        let Some(byte) = row.source_offsets.get(relative).copied() else {
+        let Some(byte) = row.byte_at_buffer_position(char_offset) else {
             continue;
         };
         let mapped = (row.row, byte);
@@ -204,6 +201,27 @@ fn fringe_area_hit(grid: &Grid, row: usize, column: usize) -> Option<(MouseArea,
             .rev()
             .find(|column| input.hit_test_source_range(row, *column).is_some())?;
         Some((MouseArea::RightFringe, nearest_text_column))
+    }
+}
+
+fn text_area_position_origin(
+    grid: &Grid,
+    area: &GridWindowTextArea,
+    cell_width: Pixels,
+    part: Option<MouseArea>,
+) -> Point<Pixels> {
+    if let Some(pixels) = area.native_pixels {
+        let x = if part.is_some() {
+            pixels.window_left
+        } else {
+            pixels.text_edges.0
+        };
+        point(px(x as f32), px(pixels.bounds.1 as f32))
+    } else {
+        point(
+            cell_width * area.left as f32,
+            grid_row_top(grid, area.top, px(LINE_HEIGHT)),
+        )
     }
 }
 
@@ -418,11 +436,15 @@ pub(super) fn mouse_position_for_point_with_cell_width(
     cell_width: Pixels,
     window: &mut Window,
 ) -> Option<MousePosition> {
+    let scale = window.scale_factor();
+    if let Some(position) = divider_mouse_position(grid, point, cell_width, scale) {
+        return Some(position);
+    }
     if let Some(position) = header_line_mouse_position(
         grid,
         point,
         cell_width,
-        window.scale_factor(),
+        scale,
     ) {
         return Some(position);
     }
@@ -430,13 +452,19 @@ pub(super) fn mouse_position_for_point_with_cell_width(
         grid,
         point,
         cell_width,
-        window.scale_factor(),
+        scale,
     ) {
+        return Some(position);
+    }
+    if let Some(position) =
+        mode_line_mouse_position_with_window(grid, point, cell_width, scale, window)
+    {
         return Some(position);
     }
     let input = grid.input.as_ref()?;
     let column = (f32::from(point.x) / f32::from(cell_width)).floor().max(0.0) as usize;
-    let window_id = text_window_at_point(grid, point, cell_width);
+    let text_area = text_area_at_point(grid, point, cell_width);
+    let window_id = text_area.map(|area| area.window_id);
     let row = match window_id {
         Some(window_id) => grid_row_at_y_for_window(grid, window_id, point.y)?,
         None => grid_row_at_y(grid, point.y),
@@ -456,8 +484,22 @@ pub(super) fn mouse_position_for_point_with_cell_width(
         Some(window_id) => grid_row_at_y_for_window(grid, window_id, scrolled_y)?,
         None => grid_row_at_y(grid, scrolled_y),
     };
-    let area_hit = fringe_area_hit(grid, row, column).or_else(|| margin_area_hit(grid, row, column));
-    let hit_column = area_hit.map_or(column, |(_, column)| column);
+    let (part, hit_column) = if let Some(area) = text_area
+        && let Some(pixels) = area.native_pixels
+    {
+        let part = pixels.area_at_x(f32::from(point.x).floor() as i128);
+        let end = area.text_left.saturating_add(area.text_width.saturating_sub(1));
+        let hit_column = match part {
+            Some(MouseArea::LeftFringe | MouseArea::LeftMargin) => area.text_left,
+            Some(MouseArea::RightFringe | MouseArea::RightMargin) => end,
+            _ => column.clamp(area.text_left, end),
+        };
+        (part, hit_column)
+    } else {
+        fringe_area_hit(grid, row, column)
+            .or_else(|| margin_area_hit(grid, row, column))
+            .map_or((None, column), |(area, column)| (Some(area), column))
+    };
     let row_text = grid.rows.get(row)?;
     let (line, source_offsets) = shape_grid_row_with_bidi(grid, row, window, row_text);
     let layout_byte = mouse_layout_index_for_x(
@@ -468,35 +510,105 @@ pub(super) fn mouse_position_for_point_with_cell_width(
     );
     let byte = source_offsets.get(layout_byte).copied()?;
     let mapped = input.hit_test_position(row, hit_column, byte)?;
-    let area = area_hit
-        .map(|(area, _)| area)
+    let area = part
         .or_else(|| image_map_area_at_point(grid, point, cell_width).map(MouseArea::ImageMap));
     let object = image_object_at_point(grid, point, cell_width).or(mapped.object);
-    let (origin_x, origin_y) = mapped
+    let origin = mapped
         .window_id
         .and_then(|window_id| {
             grid.window_text_areas
                 .iter()
                 .find(|area| area.window_id == window_id)
         })
-        .map(|area| {
-            (
-                px(f32::from(cell_width) * area.left as f32),
-                grid_row_top(grid, area.top, px(LINE_HEIGHT)),
-            )
-        })
-        .unwrap_or((px(0.0), px(0.0)));
+        .map(|area| text_area_position_origin(grid, area, cell_width, part))
+        .unwrap_or_else(|| gpui::point(px(0.0), px(0.0)));
     Some(MousePosition {
         buffer_id: mapped.buffer_id,
         buffer_position: mapped.buffer_position,
         utf16_offset: mapped.utf16_offset,
-        x: super::device_pixels(point.x - origin_x, window.scale_factor()),
-        y: super::device_pixels(point.y - origin_y, window.scale_factor()),
+        x: super::device_pixels(point.x - origin.x, scale),
+        y: super::device_pixels(point.y - origin.y, scale),
         row,
         column: mapped.column,
         window_id: mapped.window_id,
         area,
         object,
+        mode_line_buffer_name: false,
+        timestamp: mouse_timestamp_ms(),
+    })
+}
+
+pub(super) fn divider_mouse_position(
+    grid: &Grid,
+    point: Point<Pixels>,
+    cell_width: Pixels,
+    scale: f32,
+) -> Option<MousePosition> {
+    let line_height = px(LINE_HEIGHT);
+    let contains = |rect: Bounds<Pixels>| {
+        point.x >= rect.left() && point.x < rect.right()
+            && point.y >= rect.top() && point.y < rect.bottom()
+    };
+    let (area, window_id, buffer_id, origin) = grid.bottom_dividers.iter()
+        .find(|divider| contains(super::bottom_divider_bounds(grid, divider, cell_width, line_height)))
+        .map(|divider| {
+            let origin = if let Some((left, top, _, _)) = divider.native_window_edges {
+                gpui::point(px(left as f32), px(top as f32))
+            } else {
+                gpui::point(
+                    cell_width * divider.left as f32 + px(divider.x_offset as f32),
+                    grid_row_top(grid, divider.top, line_height) + px(divider.top_offset as f32),
+                )
+            };
+            (MouseArea::BottomDivider, divider.window_id, divider.buffer_id, origin)
+        })
+        .or_else(|| {
+            grid.right_dividers.iter()
+                .find(|divider| contains(super::right_divider_bounds(grid, divider, cell_width, line_height)))
+                .map(|divider| {
+                    let origin = if let Some((left, top, _, _)) = divider.native_window_edges {
+                        gpui::point(px(left as f32), px(top as f32))
+                    } else {
+                        gpui::point(
+                            cell_width * divider.left as f32 + px(divider.x_offset as f32),
+                            grid_row_top(grid, divider.top, line_height) + px(divider.y_offset as f32),
+                        )
+                    };
+                    (MouseArea::RightDivider, divider.window_id, divider.buffer_id, origin)
+                })
+        })
+        .or_else(|| {
+            grid.vertical_lines.iter().find_map(|line| {
+                let (left, top, right, bottom) = line.bounds;
+                let bounds = Bounds {
+                    origin: gpui::point(px(left as f32), px(top as f32)),
+                    size: size(px((right - left) as f32), px((bottom - top) as f32)),
+                };
+                if !contains(bounds) {
+                    return None;
+                }
+                let (x, y) = line.window_origin;
+                Some((
+                    MouseArea::VerticalLine,
+                    line.window_id,
+                    line.buffer_id,
+                    gpui::point(px(x as f32), px(y as f32)),
+                ))
+            })
+        })?;
+    let x = point.x - origin.x;
+    let y = point.y - origin.y;
+    Some(MousePosition {
+        buffer_id,
+        buffer_position: MOUSE_POSITION_NO_BUFFER,
+        utf16_offset: 0,
+        x: super::device_pixels(x, scale),
+        y: super::device_pixels(y, scale),
+        row: grid_row_at_y(grid, point.y),
+        column: f32::from(x / f32::from(cell_width)).floor().max(0.0) as usize,
+        window_id: Some(window_id),
+        area: Some(area),
+        object: None,
         mode_line_buffer_name: false,
         timestamp: mouse_timestamp_ms(),
     })
@@ -512,31 +624,20 @@ pub(super) fn mouse_position_for_unmapped_point(
     let column = (f32::from(point.x) / f32::from(cell_width))
         .floor()
         .max(0.0) as usize;
-    let window_id = text_window_at_point(grid, point, cell_width);
+    let area = text_area_at_point(grid, point, cell_width);
+    let window_id = area.map(|area| area.window_id);
     let row = window_id
         .and_then(|window_id| grid_row_at_y_for_window(grid, window_id, point.y))
         .unwrap_or_else(|| grid_row_at_y(grid, point.y));
-    let area = window_id.and_then(|window_id| {
-        grid.window_text_areas
-            .iter()
-            .find(|area| area.window_id == window_id)
-    });
-    let (origin_x, origin_y, text_left) = area.map_or(
-        (px(0.0), px(0.0), 0),
-        |area| {
-            (
-                px(f32::from(cell_width) * area.left as f32),
-                grid_row_top(grid, area.top, px(LINE_HEIGHT)),
-                area.text_left,
-            )
-        },
-    );
+    let origin = area
+        .map(|area| text_area_position_origin(grid, area, cell_width, None))
+        .unwrap_or_else(|| gpui::point(px(0.0), px(0.0)));
     position.buffer_position = MOUSE_POSITION_NO_BUFFER;
     position.utf16_offset = 0;
-    position.x = super::device_pixels(point.x - origin_x, scale_factor);
-    position.y = super::device_pixels(point.y - origin_y, scale_factor);
+    position.x = super::device_pixels(point.x - origin.x, scale_factor);
+    position.y = super::device_pixels(point.y - origin.y, scale_factor);
     position.row = row;
-    position.column = column.saturating_sub(text_left);
+    position.column = column.saturating_sub(area.map_or(0, |area| area.text_left));
     position.window_id = window_id;
     position.area = None;
     position.object = None;
@@ -578,10 +679,17 @@ pub(super) fn mode_line_mouse_position(
     let row = grid_row_at_y(grid, point.y);
     let column = (f32::from(point.x) / f32::from(cell_width)).floor().max(0.0) as usize;
     let mode_line = grid.mode_lines.iter().find(|mode_line| {
-        row == mode_line.row
-            && column >= mode_line.left
+        if let Some((left, _, right, _)) = mode_line.native_window_edges
+            && let Some((top, bottom)) =
+                super::native_mode_line_vertical_bounds(grid, mode_line, px(LINE_HEIGHT))
+        {
+            return point.x >= px(left as f32) && point.x < px(right as f32)
+                && point.y >= top && point.y < bottom;
+        }
+        row == mode_line.row && column >= mode_line.left
             && column < mode_line.left.saturating_add(mode_line.width)
     })?;
+    let row = mode_line.row;
     let mode_line_buffer_name = mode_line
         .buffer_name_range
         .is_some_and(|(left, right)| column >= left && column < right);
@@ -596,12 +704,15 @@ pub(super) fn mode_line_mouse_position(
     } else {
         0
     };
+    let pixel_position = mode_line.native_window_edges.map_or(point, |(left, top, _, _)| {
+        gpui::point(point.x - px(left as f32), point.y - px(top as f32))
+    });
     Some(MousePosition {
         buffer_id: mode_line.buffer_id,
         buffer_position,
         utf16_offset: 0,
-        x: super::device_pixels(point.x, scale_factor),
-        y: super::device_pixels(point.y, scale_factor),
+        x: super::device_pixels(pixel_position.x, scale_factor),
+        y: super::device_pixels(pixel_position.y, scale_factor),
         row,
         column: column.saturating_sub(mode_line.left),
         window_id: Some(mode_line.window_id),
@@ -725,6 +836,14 @@ pub(super) fn text_window_at_point(
     point: Point<Pixels>,
     cell_width: Pixels,
 ) -> Option<usize> {
+    text_area_at_point(grid, point, cell_width).map(|area| area.window_id)
+}
+
+fn text_area_at_point(
+    grid: &Grid,
+    point: Point<Pixels>,
+    cell_width: Pixels,
+) -> Option<&GridWindowTextArea> {
     let row = grid_row_at_y(grid, point.y);
     let column = (f32::from(point.x) / f32::from(cell_width))
         .floor()
@@ -732,6 +851,13 @@ pub(super) fn text_window_at_point(
     grid.window_text_areas
         .iter()
         .find(|area| {
+            if let Some(pixels) = area.native_pixels {
+                let (left, top, right, bottom) = pixels.bounds;
+                return point.x >= px(left as f32)
+                    && point.x < px(right as f32)
+                    && point.y >= px(top as f32)
+                    && point.y < px(bottom as f32);
+            }
             row >= area.top
                 && row < area.top.saturating_add(area.rows)
                 && column >= area.left.saturating_sub(area.left_fringe)
@@ -741,7 +867,6 @@ pub(super) fn text_window_at_point(
                         .saturating_add(area.width)
                         .saturating_add(area.right_fringe)
         })
-        .map(|area| area.window_id)
 }
 
 pub(super) fn void_text_area_at_point(
@@ -819,8 +944,10 @@ pub(super) fn void_text_area_at_point(
     {
         return false;
     }
-    let start_x = f32::from(layout.x_for_index(source_start));
-    let end_x = f32::from(layout.x_for_index(source_end));
+    // Hit ranges index the source row. The painted layout includes bidi
+    // controls for each split window and can have pixelwise offsets.
+    let start_x = f32::from(super::grid_line_x(grid, row, &layout, source_start));
+    let end_x = f32::from(super::grid_line_x(grid, row, &layout, source_end));
     let x = f32::from(point.x);
     x < start_x.min(end_x) || x >= start_x.max(end_x)
 }
@@ -883,24 +1010,6 @@ pub(super) fn mouse_up_position(
             position
         })
     })
-}
-
-fn grid_base_font(grid: &Grid, window: &mut Window) -> (gpui::Font, Pixels) {
-    let style = grid.default_style;
-    let requested_family = style
-        .font_family
-        .and_then(|id| grid.font_families.get(id as usize))
-        .cloned();
-    let mut base_font = font(super::font_family(window, requested_family));
-    if let Some(weight) = style.font_weight {
-        base_font.weight = gpui::FontWeight(weight as f32);
-    }
-    base_font.stretch = gpui::FontStretch::from_percentage(style.font_width.unwrap_or(100));
-    let font_size = style
-        .font_height
-        .map(super::face_font_size)
-        .unwrap_or(px(FONT_SIZE));
-    (base_font, font_size)
 }
 
 fn grid_font_for_style(
@@ -1150,11 +1259,12 @@ fn shape_grid_row_layout(
         None,
     );
     if style_characters.is_some() {
-        super::align_zwj_glyph_positions(line, source_row, cell_width, |byte_index| {
-            super::grid_layout_index(grid, row_index, byte_index)
-        })
+        let layout_index = |byte| super::grid_layout_index(grid, row_index, byte);
+        let line = super::align_zwj_glyph_positions(line, source_row, cell_width, layout_index);
+        super::place_grid_glyphs(line, grid, row_index, source_row, layout_index)
     } else {
-        super::align_zwj_glyph_positions(line, layout_text, cell_width, |byte_index| byte_index)
+        let line = super::align_zwj_glyph_positions(line, layout_text, cell_width, |byte| byte);
+        super::place_grid_glyphs(line, grid, row_index, layout_text, |byte| byte)
     }
 }
 
@@ -1822,6 +1932,80 @@ impl EntityInputHandler for EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{IntoElement, Render, TestAppContext, div};
+    use remacs_runtime::frontend::{
+        GridBidiGlyphRow, GridBidiParagraphRange, GridStretchGlyph, GridTextOffset,
+        GridWindowTextPixels,
+    };
+
+    #[test]
+    fn stretch_advance_moves_following_glyphs_within_the_owning_window() {
+        struct StretchView;
+        impl Render for StretchView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = TestAppContext::single_with_native_text_system();
+        let view = app.add_window(|_, _| StretchView);
+        view.update(&mut app, |_, window, _| {
+            let mut grid = Grid::blank(9, 1);
+            let text = "a c  b d";
+            let original = shape_grid_row(&grid, 0, window, text);
+            grid.stretch_glyphs.push(GridStretchGlyph {
+                row: 0,
+                start: 1,
+                end: 2,
+                text_end: 5,
+                width: 17,
+            });
+            grid.text_offsets.push(GridTextOffset { row: 0, start: 0, end: 5, pixels: 3 });
+            let stretched = shape_grid_row(&grid, 0, window, text);
+            let advance = stretched.x_for_index(2) - stretched.x_for_index(1);
+            assert!((f32::from(advance) - 17.0).abs() < 0.01);
+            assert_eq!(stretched.x_for_index(0) - original.x_for_index(0), px(3.0));
+            assert_eq!(stretched.x_for_index(5), original.x_for_index(5));
+        }).unwrap();
+    }
+
+    #[test]
+    fn rtl_glyphs_use_native_positions_without_moving_the_neighbor() {
+        struct BidiView;
+        impl Render for BidiView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        let mut app = TestAppContext::single_with_native_text_system();
+        let view = app.add_window(|_, _| BidiView);
+        view.update(&mut app, |_, window, _| {
+            let mut grid = Grid::blank(30, 1);
+            let text = "abc                   neighbor";
+            grid.bidi_paragraph_ranges.push(GridBidiParagraphRange {
+                row: 0,
+                start: 0,
+                end: 22,
+                direction: GridBidiDirection::RightToLeft,
+            });
+            let (original, _) = shape_grid_row_with_bidi(&grid, 0, window, text);
+            grid.bidi_glyph_rows.push(GridBidiGlyphRow {
+                row: 0,
+                positions: vec![(0, 130), (1, 137), (2, 144)],
+            });
+            let (placed, _) = shape_grid_row_with_bidi(&grid, 0, window, text);
+            let glyph_x = |line: &gpui::ShapedLine, byte: usize| {
+                let index = super::super::grid_layout_index(&grid, 0, byte);
+                line.runs.iter().flat_map(|run| &run.glyphs)
+                    .find(|glyph| glyph.index == index).map(|glyph| glyph.position.x)
+            };
+            for (byte, x) in [(0, 130.0), (1, 137.0), (2, 144.0)] {
+                assert_eq!(glyph_x(&placed, byte), Some(px(x)));
+            }
+            assert_eq!(glyph_x(&placed, 22), glyph_x(&original, 22));
+        }).unwrap();
+    }
 
     #[test]
     fn margin_hits_keep_area_and_nearest_buffer_cell() {
@@ -1838,6 +2022,7 @@ mod tests {
             text_width: 9,
             left_margin: 5,
             right_margin: 4,
+            native_pixels: None,
         });
 
         assert_eq!(
@@ -1850,6 +2035,49 @@ mod tests {
         );
         assert_eq!(margin_area_hit(&grid, 1, 10), None);
         assert_eq!(margin_area_hit(&grid, 0, 4), None);
+    }
+
+    #[test]
+    fn native_body_hit_uses_pixel_edges_and_part_specific_origins() {
+        let mut grid = Grid::blank(20, 4);
+        let pixels = GridWindowTextPixels {
+            bounds: (12, 17, 116, 51),
+            window_left: 2,
+            text_edges: (35, 98),
+            left_margin_edges: (21, 35),
+            right_margin_edges: (98, 105),
+        };
+        grid.window_text_areas.push(GridWindowTextArea {
+            window_id: 7,
+            left: 4,
+            top: 1,
+            width: 11,
+            rows: 2,
+            left_fringe: 2,
+            right_fringe: 2,
+            text_left: 6,
+            text_width: 8,
+            left_margin: 2,
+            right_margin: 1,
+            native_pixels: Some(pixels),
+        });
+        for (x, expected) in [
+            (20.0, Some(MouseArea::LeftFringe)),
+            (21.0, Some(MouseArea::LeftMargin)),
+            (35.0, None),
+            (98.0, Some(MouseArea::RightMargin)),
+            (105.0, Some(MouseArea::RightFringe)),
+        ] {
+            let position = point(px(x), px(17.0));
+            let area = text_area_at_point(&grid, position, px(7.0)).unwrap();
+            let part = pixels.area_at_x(x as i128);
+            assert_eq!(area.window_id, 7);
+            assert_eq!(part, expected);
+            let origin = text_area_position_origin(&grid, area, px(7.0), part);
+            assert_eq!(origin, point(px(if part.is_some() { 2.0 } else { 35.0 }), px(17.0)));
+        }
+        assert!(text_area_at_point(&grid, point(px(11.0), px(17.0)), px(7.0)).is_none());
+        assert!(text_area_at_point(&grid, point(px(35.0), px(16.0)), px(7.0)).is_none());
     }
 
     #[test]
@@ -2185,11 +2413,15 @@ mod tests {
                 row: 0,
                 buffer_start: character - 4,
                 source_offsets: vec![0, 1, 2, 3, 4],
+                source_positions: None,
+                source_aliases: Vec::new(),
             },
             remacs_runtime::frontend::GridInputRow {
                 row: 1,
                 buffer_start: character,
                 source_offsets: vec![0],
+                source_positions: None,
+                source_aliases: Vec::new(),
             },
         ];
         grid.rows = vec!["abcd".to_owned(), "efgh".to_owned()];

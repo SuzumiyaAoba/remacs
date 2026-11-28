@@ -71,6 +71,7 @@ fn fringe_click_area_selects_fringe_mouse_binding_and_posn_area() {
             let input_error = run_editor_with(
                 FringeFrontend {
                     events: VecDeque::from([InputEvent::Mouse(MouseInput {
+                        dragged: false,
                         button: MouseButton::Left,
                         click_count: 1,
                         modifiers: 0,

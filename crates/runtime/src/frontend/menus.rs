@@ -1,10 +1,11 @@
 use super::{
     GridMenu, GridMenuItem,
-    menu_commands::{PreparedTabBarItem, PreparedToolBarItem},
+    menu_commands::{PreparedTabBar, PreparedTabBarItem, PreparedToolBarItem, TabBarContext},
     popup::{keymap_item, safe_menu_call},
-    render::{menu_keymap_from_definition, menu_separator_name_p},
+    render::{clip_text_to_cells, menu_keymap_from_definition, menu_separator_name_p},
 };
 use crate::lisp::{Interp, Value, error::Flow};
+use crate::editor::tty_layout::MenuItem;
 
 fn menu_key(i: &mut Interp, key: &Value) -> Value {
     if let Value::Int(code) = key
@@ -249,11 +250,7 @@ fn compute(i: &mut Interp) -> Result<Vec<GridMenu>, Flow> {
     if !i.symbol_value(mode).truthy() {
         return Ok(Vec::new());
     }
-    // GNU runs activation and update hooks before collecting menu maps.
-    // Each callback uses safe_run_hooks error handling, like command hooks.
-    for hook in ["activate-menubar-hook", "menu-bar-update-hook"] {
-        crate::lisp::builtins::evalfn::safe_call_hook(i, hook)?;
-    }
+    run_menu_bar_hooks(i)?;
     let mut pending = Vec::new();
     let menu_bar = Value::Sym(i.q("menu-bar"));
     for entry in collect_menu_bar(i)? {
@@ -315,6 +312,13 @@ fn compute(i: &mut Interp) -> Result<Vec<GridMenu>, Flow> {
         .collect())
 }
 
+fn run_menu_bar_hooks(i: &mut Interp) -> Result<(), Flow> {
+    for hook in ["activate-menubar-hook", "menu-bar-update-hook"] {
+        crate::lisp::builtins::evalfn::safe_call_hook(i, hook)?;
+    }
+    Ok(())
+}
+
 fn prepare_menu_bar(i: &mut Interp) -> Result<(), Flow> {
     i.native_menu_commands.prune();
     let Some(frame) = i
@@ -326,9 +330,21 @@ fn prepare_menu_bar(i: &mut Interp) -> Result<(), Flow> {
         i.native_menu_commands.prune();
         return Ok(());
     };
+    if let Some(menus) = with_menu_context(i, frame, compute)? {
+        i.native_menus = menus;
+    }
+    i.native_menu_commands.prune();
+    Ok(())
+}
+
+fn with_menu_context<T>(
+    i: &mut Interp,
+    frame: crate::editor::FrameRef,
+    compute: impl FnOnce(&mut Interp) -> Result<T, Flow>,
+) -> Result<Option<T>, Flow> {
     let buffer = frame.borrow().selected.borrow().buffer;
     if !i.buffer_live(buffer) {
-        return Ok(());
+        return Ok(None);
     }
     let previous_buffer = i.current_buffer;
     let previous_match = i.match_data.clone();
@@ -356,8 +372,54 @@ fn prepare_menu_bar(i: &mut Interp) -> Result<(), Flow> {
     }
     i.match_data = previous_match;
     restored?;
-    i.native_menus = result?;
-    i.native_menu_commands.prune();
+    result.map(Some)
+}
+
+fn prepare_terminal_menu_bars(i: &mut Interp) -> Result<(), Flow> {
+    use crate::editor::attached_tty;
+
+    let mut frames: Vec<_> = attached_tty::foreground_frames(i)
+        .map(|(_, frame)| frame.clone())
+        .collect();
+    if let Some(frame) = &i.selected_frame
+        && !frames.iter().any(|current| std::rc::Rc::ptr_eq(current, frame))
+    {
+        frames.push(frame.clone());
+    }
+    for frame in frames {
+        let width = {
+            let frame = frame.borrow();
+            if frame.dead || frame.tty_layout.as_ref().is_none_or(|layout| layout.menu_lines == 0) {
+                continue;
+            }
+            frame.width
+        };
+        let items = with_menu_context(i, frame.clone(), |i| {
+            run_menu_bar_hooks(i)?;
+            let mut column = 0;
+            let mut items = Vec::new();
+            for entry in collect_menu_bar(i)? {
+                if column >= width {
+                    break;
+                }
+                let (label, label_width) = clip_text_to_cells(&menu_name(&entry.name), width - column, 8);
+                items.push(MenuItem {
+                    key: menu_key(i, &entry.key),
+                    label,
+                    column,
+                    width: label_width,
+                });
+                column += label_width + 1;
+            }
+            Ok(items)
+        })?;
+        if let Some(items) = items
+            && let Some(layout) = &mut frame.borrow_mut().tty_layout
+            && layout.menu_lines > 0
+        {
+            layout.menu = items;
+        }
+    }
     Ok(())
 }
 
@@ -567,26 +629,39 @@ fn tab_bar_items(
     i: &mut Interp,
     frame: &crate::editor::FrameRef,
 ) -> Result<Vec<PreparedTabBarItem>, Flow> {
-    let format = i
-        .q_soft("tab-bar-format")
-        .map(|symbol| i.symbol_value(symbol))
-        .unwrap_or(Value::Nil);
-    let formatter = Value::Sym(i.q("tab-bar-format-list"));
-    let entries = super::popup::safe_menu_call(i, formatter, vec![format])?;
-    let Ok(entries) = entries.list_to_vec() else {
-        return Ok(Vec::new());
+    let entries: Vec<_> = if frame.borrow().tty_layout.is_some()
+        || crate::editor::ns_frame::has_native_layout(frame)
+    {
+        let make_keymap = Value::Sym(i.q("tab-bar-make-keymap"));
+        let keymap = super::popup::safe_menu_call(i, make_keymap, Vec::new())?;
+        crate::editor::keymap_own_bindings(i, &keymap)
+            .into_iter()
+            .filter(|(_, binding)| matches!(binding, Value::Cons(_)))
+            .collect()
+    } else {
+        let format = i
+            .q_soft("tab-bar-format")
+            .map(|symbol| i.symbol_value(symbol))
+            .unwrap_or(Value::Nil);
+        let formatter = Value::Sym(i.q("tab-bar-format-list"));
+        let entries = super::popup::safe_menu_call(i, formatter, vec![format])?;
+        entries
+            .list_to_vec()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let Value::Cons(cell) = entry else {
+                    return None;
+                };
+                let cell = cell.borrow();
+                Some((cell.car.clone(), cell.cdr.clone()))
+            })
+            .collect()
     };
     let current_index = current_tab_index(i, frame);
     let prefix = Value::Sym(i.q("tab-bar"));
     let mut prepared = Vec::new();
-    for entry in entries {
-        let Value::Cons(cell) = entry else {
-            continue;
-        };
-        let (key, binding) = {
-            let cell = cell.borrow();
-            (cell.car.clone(), cell.cdr.clone())
-        };
+    for (key, binding) in entries {
         let Some(item) = keymap_item(i, &key, &binding)? else {
             continue;
         };
@@ -638,6 +713,7 @@ fn tab_bar_items(
                 checked: false,
                 key_hint: None,
             },
+            caption: item.name,
             current,
             button: !text_only,
             close,
@@ -648,47 +724,133 @@ fn tab_bar_items(
     Ok(prepared)
 }
 
-fn prepare_tab_bars(i: &mut Interp) -> Result<Vec<(usize, Vec<PreparedTabBarItem>)>, Flow> {
+fn prepare_frame_tab_bar(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+) -> Result<Vec<PreparedTabBarItem>, Flow> {
+    let window = frame.borrow().selected.clone();
+    if !i.buffer_live(window.borrow().buffer)
+        || !i.q_soft("tab-bar-format-list").is_some_and(|symbol| i.fbound_p(symbol))
+    {
+        return Ok(Vec::new());
+    }
+    super::mode_line::with_window(i, &window, |i| {
+        let mark = i.specbind_depth();
+        let updating = i.q("menu-updating-frame");
+        let result = i.specbind(updating, Value::Frame(frame.clone()))
+            .and_then(|_| tab_bar_items(i, frame));
+        i.unbind_to(mark)?;
+        result
+    })
+}
+
+fn tab_bar_truncate(i: &Interp) -> bool {
+    i.q_soft("tab-bar-truncate")
+        .is_some_and(|symbol| i.symbol_value(symbol).truthy())
+}
+
+fn prepare_native_frame_tab_bar(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+) -> Result<PreparedTabBar, Flow> {
+    let (frame_id, window) = {
+        let frame = frame.borrow();
+        (frame.id, frame.selected.clone())
+    };
+    let context = {
+        let window = window.borrow();
+        Some(TabBarContext {
+            window_id: window.id,
+            buffer_id: window.buffer,
+            width: super::render::native_tab_bar_width(i, frame),
+            font: (
+                crate::editor::frame_char_width(i, frame),
+                crate::editor::frame_char_height(i, frame),
+            ),
+        })
+    };
+    if let Some(previous) = i.native_menu_commands.prepared_tab_bar(frame_id)
+        && previous.context == context
+    {
+        return Ok(previous.clone());
+    }
+    let items = prepare_frame_tab_bar(i, frame)?;
+    Ok(PreparedTabBar { context, items, truncate: tab_bar_truncate(i), needs_resize: true })
+}
+
+pub(crate) fn native_tab_bar_height(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+    pixelwise: bool,
+) -> Result<usize, Flow> {
+    use crate::editor::ns_frame;
+    if frame.borrow().dead || !ns_frame::has_native_layout(frame)
+        || ns_frame::tab_bar_size(i, frame).rows == 0
+    {
+        return Ok(0);
+    }
+    let size = if i.preparing_native_menus {
+        ns_frame::tab_bar_size(i, frame)
+    } else {
+        i.preparing_native_menus = true;
+        let bar = prepare_native_frame_tab_bar(i, frame);
+        i.preparing_native_menus = false;
+        let bar = bar?;
+        let truncate = tab_bar_truncate(i);
+        let size = super::render::measure_native_tab_bar(i, frame, &bar.items, truncate);
+        i.native_menu_commands.set_tab_bar(frame.borrow().id, bar);
+        size
+    };
+    if pixelwise {
+        Ok(size.pixels)
+    } else {
+        Ok(size.pixels.div_ceil(crate::editor::frame_char_height(i, frame)))
+    }
+}
+
+fn prepare_tab_bars(i: &mut Interp) -> Result<Vec<(usize, PreparedTabBar)>, Flow> {
     let mut tab_bars = Vec::new();
     for frame in i.frames.clone() {
+        let native_ns = crate::editor::ns_frame::has_native_layout(&frame);
+        let lines = if native_ns {
+            crate::editor::ns_frame::tab_bar_size(i, &frame).rows
+        } else {
+            crate::editor::frame_parameter_positive_size(i, &frame, "tab-bar-lines", 0)
+        };
         if frame.borrow().dead
-            || !crate::editor::frame_is_graphical(i, &frame)
-            || crate::editor::frame_parameter_positive_size(i, &frame, "tab-bar-lines", 0) == 0
-            || i.q_soft("tab-bar-format").is_none()
-            || !i
-                .q_soft("tab-bar-format-list")
-                .is_some_and(|symbol| i.fbound_p(symbol))
+            || (frame.borrow().tty_layout.is_none() && !crate::editor::frame_is_graphical(i, &frame))
+            || lines == 0
         {
             continue;
         }
-        let window = frame.borrow().selected.clone();
-        if !i.buffer_live(window.borrow().buffer) {
-            continue;
-        }
-        let items = super::mode_line::with_window(i, &window, |i| {
-            let mark = i.specbind_depth();
-            let updating = i.q("menu-updating-frame");
-            let result = i
-                .specbind(updating, Value::Frame(frame.clone()))
-                .and_then(|_| tab_bar_items(i, &frame));
-            let unwind = i.unbind_to(mark);
-            unwind?;
-            let items = result?;
-            Ok(items)
-        })?;
-        tab_bars.push((frame.borrow().id, items));
+        let bar = if native_ns {
+            let mut bar = prepare_native_frame_tab_bar(i, &frame)?;
+            let size = super::render::measure_native_tab_bar(i, &frame, &bar.items, bar.truncate);
+            crate::editor::ns_frame::redisplay_tab_bar(i, &frame, size, bar.needs_resize);
+            bar.needs_resize = false;
+            bar
+        } else {
+            PreparedTabBar {
+                context: None,
+                truncate: false,
+                needs_resize: false,
+                items: prepare_frame_tab_bar(i, &frame)?,
+            }
+        };
+        tab_bars.push((frame.borrow().id, bar));
     }
     Ok(tab_bars)
 }
 
-/// Prepare value-free menu and toolbar snapshots on the Lisp thread. Command
-/// objects stay in the runtime registry while any snapshot/input owns its ID.
+/// Prepare front-end menu and toolbar snapshots on the Lisp thread. Lisp
+/// captions and command objects stay in the runtime.
 pub fn prepare_native_menus(i: &mut Interp) -> Result<(), Flow> {
     if i.preparing_native_menus {
         return Ok(());
     }
     i.preparing_native_menus = true;
     let result = prepare_menu_bar(i)
+        .and_then(|_| prepare_terminal_menu_bars(i))
         .and_then(|_| prepare_tool_bars(i))
         .and_then(|tool_bars| prepare_tab_bars(i).map(|tab_bars| (tool_bars, tab_bars)));
     let result = result.map(|(tool_bars, tab_bars)| {

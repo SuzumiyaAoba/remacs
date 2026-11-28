@@ -1318,13 +1318,12 @@ If SEND-IF-FORCE, only send authinfo to the server if the
     (setq nntp-async-timer nil)))
 
 (defun nntp-after-change-function (_beg end len)
-  (unwind-protect
-      ;; we only care about insertions at eob
-      (when (and (eq 0 len) (eq (point-max) end))
-	(save-match-data
-	  (let ((proc (get-buffer-process (current-buffer))))
-	    (when proc
-	      (nntp-async-trigger proc))))))
+  ;; We only care about insertions at eob.
+  (when (and (eq 0 len) (eq (point-max) end))
+    (save-match-data
+      (let ((proc (get-buffer-process (current-buffer))))
+        (when proc
+          (nntp-async-trigger proc))))))
 
 (defun nntp-async-trigger (process)
   (with-current-buffer (process-buffer process)

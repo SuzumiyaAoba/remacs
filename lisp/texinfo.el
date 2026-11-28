@@ -882,7 +882,7 @@ to jump to the corresponding spot in the Texinfo source file."
            nil t)
           (setq current-line (line-number-at-pos))
         ;; else point is located before any section command.
-        (setq current-line nil))
+        (setq current-line nil)))
     ;; Second, create and format an *Occur* buffer
     (save-excursion
       (goto-char (point-min))

@@ -42,7 +42,7 @@ impl WeakNativeMenuCommandId {
 pub(crate) struct NativeMenuCommands {
     entries: Vec<(WeakNativeMenuCommandId, NativeMenuBinding)>,
     tool_bars: Vec<(usize, Vec<PreparedToolBarItem>)>,
-    tab_bars: Vec<(usize, Vec<PreparedTabBarItem>)>,
+    tab_bars: Vec<(usize, PreparedTabBar)>,
 }
 
 #[derive(Clone)]
@@ -51,10 +51,10 @@ pub(crate) struct NativeMenuBinding {
     pub(crate) keys: Vec<Value>,
 }
 
-#[derive(Clone)]
-pub(crate) struct PreparedToolBarItem {
-    pub(crate) item: GridMenuItem,
-    pub(crate) image: Option<GridImage>,
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedToolBarItem {
+    pub item: GridMenuItem,
+    pub image: Option<GridImage>,
 }
 
 impl PreparedToolBarItem {
@@ -78,11 +78,28 @@ impl PreparedToolBarItem {
 #[derive(Clone)]
 pub(crate) struct PreparedTabBarItem {
     pub(crate) item: GridMenuItem,
+    pub(crate) caption: Value,
     pub(crate) current: bool,
     pub(crate) button: bool,
     pub(crate) close: bool,
     pub(crate) tab_index: Option<i128>,
     pub(crate) argument: Option<i128>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TabBarContext {
+    pub window_id: usize,
+    pub buffer_id: usize,
+    pub width: usize,
+    pub font: (usize, usize),
+}
+
+#[derive(Clone)]
+pub(super) struct PreparedTabBar {
+    pub context: Option<TabBarContext>,
+    pub truncate: bool,
+    pub needs_resize: bool,
+    pub items: Vec<PreparedTabBarItem>,
 }
 
 impl NativeMenuCommands {
@@ -98,14 +115,32 @@ impl NativeMenuCommands {
     }
 
     pub(crate) fn tab_bar(&self, frame: usize) -> Option<&[PreparedTabBarItem]> {
+        self.prepared_tab_bar(frame).map(|bar| bar.items.as_slice())
+    }
+
+    pub(super) fn prepared_tab_bar(&self, frame: usize) -> Option<&PreparedTabBar> {
         self.tab_bars
             .iter()
             .find(|(id, _)| *id == frame)
-            .map(|(_, items)| items.as_slice())
+            .map(|(_, bar)| bar)
     }
 
-    pub(crate) fn set_tab_bars(&mut self, tab_bars: Vec<(usize, Vec<PreparedTabBarItem>)>) {
+    pub(super) fn set_tab_bars(&mut self, tab_bars: Vec<(usize, PreparedTabBar)>) {
         self.tab_bars = tab_bars;
+    }
+
+    pub(super) fn set_tab_bar(&mut self, frame: usize, bar: PreparedTabBar) {
+        if let Some((_, old)) = self.tab_bars.iter_mut().find(|(id, _)| *id == frame) {
+            *old = bar;
+        } else {
+            self.tab_bars.push((frame, bar));
+        }
+    }
+
+    pub(crate) fn invalidate_tab_bar(&mut self, frame: usize) {
+        if let Some((_, bar)) = self.tab_bars.iter_mut().find(|(id, _)| *id == frame) {
+            bar.context = None;
+        }
     }
 
     pub(crate) fn register(&mut self, value: &Value, keys: &[Value]) -> NativeMenuCommandId {

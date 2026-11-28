@@ -92,6 +92,7 @@ fn command_objects_keep_their_environment_and_survive_menu_replacement() {
           (setq global-map (make-sparse-keymap) menu-bar-update-hook nil
                 qa-lambda-runs 0 qa-root-runs 0 qa-symbol-runs 0
                 qa-results nil qa-pre-runs 0 qa-post-runs 0)
+          (use-global-map global-map)
           (defun qa-build-menu-command (initial)
             (eval `(let ((counter ,initial))
                      (lambda (prefix text)

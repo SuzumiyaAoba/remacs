@@ -61,6 +61,35 @@ fn literal(path: &Path) -> String {
 }
 
 #[test]
+fn image_preserves_registered_static_compositions() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let producer = format!(
+        r#"(progn
+          (require 'composite)
+          (setq qa-pdump-composition (compose-string (copy-sequence "abc")))
+          (setq qa-pdump-rule-composition
+                (compose-string (copy-sequence "XY") nil nil (list ?X '(br . bl) ?Y)))
+          (find-composition 0 nil qa-pdump-composition t)
+          (find-composition 0 nil qa-pdump-rule-composition t)
+          (dump-emacs-portable {} t))"#,
+        literal(&image),
+    );
+    Fixture::ok(fixture.eval("producer-cache", &[], &producer));
+    let restored = Fixture::ok(fixture.eval(
+        "consumer-cache",
+        &["--dump-file", image.to_str().unwrap()],
+        r#"(let ((copy (compose-string (copy-sequence "abc"))))
+          (find-composition 0 nil copy t)
+          (prin1 (list (find-composition 1 nil qa-pdump-composition t)
+                       (find-composition 0 nil qa-pdump-rule-composition t)
+                       (eq (car (get-text-property 0 'composition copy))
+                           (car (get-text-property 0 'composition qa-pdump-composition))))))"#,
+    ));
+    assert_eq!(restored, "((0 3 [97 98 99] t nil 1) (0 2 [88 (br . bl) 89] nil nil 2) t)");
+}
+
+#[test]
 fn image_preserves_special_macro_cell_dispatch() {
     let fixture = Fixture::new();
     let image = fixture.image();
@@ -102,6 +131,7 @@ fn image_preserves_copied_full_keymap_type_and_ascii_aliasing() {
          (let ((child (make-sparse-keymap))) (define-key child \"x\" 'original) \
          (define-key keymap518-source \"p\" child)) \
          (setq keymap518-copy (copy-keymap keymap518-source)) \
+         (use-global-map keymap518-copy) \
          (define-key keymap518-copy \"py\" 'extra) \
          (define-key keymap518-copy (vector (cons 65 90)) 'upper) \
          (dump-emacs-portable {} t))",
@@ -117,9 +147,10 @@ fn image_preserves_copied_full_keymap_type_and_ascii_aliasing() {
          (lookup-key keymap518-source \"py\") (lookup-key keymap518-copy \"py\") \
          (lookup-key keymap518-copy \"A\") (lookup-key keymap518-copy \"0\") \
          (eq (lookup-key keymap518-copy \"v\") (lookup-key keymap518-source \"v\")) \
-         (eq (keymap-parent keymap518-copy) (keymap-parent keymap518-source)))))",
+         (eq (keymap-parent keymap518-copy) (keymap-parent keymap518-source)) \
+         (eq (current-global-map) keymap518-copy) (eq global-map keymap518-copy))))",
     ));
-    assert_eq!(result, "(t extra nil extra upper digits t t)");
+    assert_eq!(result, "(t extra nil extra upper digits t t t nil)");
 }
 
 #[test]

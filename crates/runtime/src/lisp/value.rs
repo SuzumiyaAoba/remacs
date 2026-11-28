@@ -34,6 +34,8 @@ pub(crate) enum RecordKind {
     FontSpec,
     SymbolWithPos,
     SubCharTable,
+    Xwidget,
+    XwidgetView,
 }
 pub type HashRef = Rc<RefCell<LispHash>>;
 pub type LambdaRef = Rc<Lambda>;
@@ -106,6 +108,8 @@ pub enum Value {
     Record(VecRef),
     Hash(HashRef),
     Subr(&'static Subr),
+    ModuleFunction(Rc<super::module::ModuleFunction>),
+    UserPtr(Rc<super::module::UserPointer>),
     Lambda(LambdaRef),
     Buffer(BufferRef),
     Marker(MarkerRef),
@@ -126,25 +130,42 @@ pub struct Cons {
 }
 
 thread_local! {
-    static CONS_DROP_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static CONS_DROP_PENDING: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    static CONS_DROP_CURRENT: Cell<*mut Vec<Value>> = const { Cell::new(std::ptr::null_mut()) };
+    static CONS_DROP_SPARE: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ResetConsDrop<'a>(&'a Cell<*mut Vec<Value>>);
+
+impl Drop for ResetConsDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(std::ptr::null_mut());
+    }
 }
 
 fn drain_cons_children(cdr: Value, car: Value) {
-    let nested = CONS_DROP_ACTIVE.with(|active| active.replace(true));
-    CONS_DROP_PENDING.with(|pending| pending.borrow_mut().extend([cdr, car]));
-    if nested {
-        return;
-    }
+    CONS_DROP_CURRENT.with(|current| {
+        let active = current.get();
+        if !active.is_null() {
+            // The outer call's Vec remains on this thread's stack. It
+            // releases its borrow before dropping any child value.
+            unsafe { (*active).extend([cdr, car]) };
+            return;
+        }
 
-    loop {
-        let value = CONS_DROP_PENDING.with(|pending| pending.borrow_mut().pop());
-        let Some(value) = value else {
-            break;
-        };
-        drop(value);
-    }
-    CONS_DROP_ACTIVE.with(|active| active.set(false));
+        // Other TLS values may own conses and outlive the reusable Vec.
+        let mut pending = CONS_DROP_SPARE
+            .try_with(|spare| std::mem::take(&mut *spare.borrow_mut()))
+            .unwrap_or_default();
+        pending.extend([cdr, car]);
+        let active = &raw mut pending;
+        current.set(active);
+        let reset = ResetConsDrop(current);
+        while let Some(value) = unsafe { (*active).pop() } {
+            drop(value);
+        }
+        drop(reset);
+        let _ = CONS_DROP_SPARE.try_with(|spare| *spare.borrow_mut() = pending);
+    });
 }
 
 impl Drop for Cons {
@@ -363,13 +384,26 @@ pub enum Arity {
     Unevalled,
 }
 
-/// A primitive function implemented in Rust.
+/// A primitive or native-compiled function.
 #[derive(Clone, Copy)]
 pub struct Subr {
     pub name: &'static str,
     pub arity: Arity,
+    /// Raw Rust entry point. For arbitrary Lisp subrs use `invoke`.
     pub func: SubrFn,
     pub doc: &'static str,
+}
+
+impl Subr {
+    /// Invoke a subr whose arguments have already been validated.
+    pub fn invoke(&self, interp: &mut crate::lisp::Interp, args: Argv) -> crate::lisp::EvalResult {
+        use crate::lisp::builtins::comp;
+        if let Some(index) = comp::is_native(self) {
+            comp::invoke_native(interp, index, args)
+        } else {
+            (self.func)(interp, args)
+        }
+    }
 }
 
 pub type SubrFn = fn(&mut crate::lisp::Interp, Argv) -> crate::lisp::EvalResult;
@@ -1079,6 +1113,8 @@ impl fmt::Debug for Value {
             Value::Record(_) => write!(f, "Record(..)"),
             Value::Hash(_) => write!(f, "Hash(..)"),
             Value::Subr(s) => write!(f, "#<subr {}>", s.name),
+            Value::ModuleFunction(fun) => write!(f, "{}", fun.description()),
+            Value::UserPtr(ptr) => f.write_str(&ptr.description()),
             Value::Lambda(_) => write!(f, "Lambda(..)"),
             Value::Buffer(_) => write!(f, "Buffer(..)"),
             Value::Marker(_) => write!(f, "Marker(..)"),
@@ -1186,5 +1222,30 @@ mod tests {
             };
         }
         drop(nested);
+    }
+
+    #[test]
+    fn dropping_cons_values_during_thread_local_teardown_is_iterative() {
+        thread_local! {
+            static CACHED_VALUE: RefCell<Value> = const { RefCell::new(Value::Nil) };
+        }
+
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                CACHED_VALUE.with(|cache| {
+                    // Initialize the drop workspace after the cache so it is
+                    // destroyed before the cached Lisp value.
+                    drop(Value::cons(Value::Nil, Value::Nil));
+                    let mut value = Value::Nil;
+                    for _ in 0..25_000 {
+                        value = Value::cons(Value::vector(vec![value]), Value::Nil);
+                    }
+                    *cache.borrow_mut() = value;
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

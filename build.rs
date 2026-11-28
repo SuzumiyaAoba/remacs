@@ -34,6 +34,7 @@ pub(crate) fn main() {
     println!("cargo:rustc-env=REMACS_SOURCE_ROOT={}", root.display());
     println!("cargo:rerun-if-changed={}", root.join("build.rs").display());
     let target = env::var("TARGET").expect("Cargo TARGET");
+    println!("cargo:rustc-env=REMACS_TARGET={target}");
     let host = env::var("HOST").expect("Cargo HOST");
     let release = if target.ends_with("-apple-darwin") && host.ends_with("-apple-darwin") {
         Command::new("uname")

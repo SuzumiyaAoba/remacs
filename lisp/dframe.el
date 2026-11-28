@@ -705,7 +705,7 @@ Evaluates due client timer functions in sequence."
                 (when (>= (- now last-idle-time) (cadr client))
                   (setcar (cddr client) now)
                   (with-demoted-errors "DFRAME TIMER ERROR: %S"
-		      (funcall fn)))))
+		      (funcall fn))))))
           (setq l (cdr l)))))))
 
 (defun dframe-popup-kludge (e)

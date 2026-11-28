@@ -234,7 +234,6 @@ fn window_system_errors_and_nils() {
         "(ns-mouse-absolute-pixel-position)",
         "(ns-frame-geometry)",
         "(ns-frame-edges)",
-        "(ns-set-mouse-absolute-pixel-position 0 0)",
         "(ns-frame-restack nil nil)",
         "(ns-selection-owner-p 'PRIMARY)",
         "(ns-own-selection-internal 'PRIMARY \"x\")",
@@ -255,6 +254,13 @@ fn window_system_errors_and_nils() {
             "{form}"
         );
     }
+    // nsfns.m returns nil for a non-NS frame before validating X and Y.
+    // The Cocoa reference binary can abort while accessing its screen first.
+    assert_eq!(
+        ev("(list (ns-set-mouse-absolute-pixel-position 0 0)
+                  (ns-set-mouse-absolute-pixel-position 'x 'y))"),
+        "(nil nil)"
+    );
     // `ns-begin-drag': nil PBOARD first, then the window-system frame
     // decode (GNU-verified).
     assert_eq!(

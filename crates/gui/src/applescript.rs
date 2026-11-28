@@ -108,7 +108,7 @@ unsafe fn error_message(error_info: id) -> String {
         let key = unsafe { NSString::alloc(nil).init_str(key) };
         let key: id = unsafe { msg_send![key, autorelease] };
         let value: id = unsafe { msg_send![error_info, objectForKey: key] };
-        if let Some(message) = unsafe { utf8_string(value) } {
+        if let Some(message) = utf8_string(value) {
             return message;
         }
     }

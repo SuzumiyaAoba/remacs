@@ -354,6 +354,32 @@ pub(super) fn mouse_modifier_bits(
     modifier_bits(modifiers, mapping, physical, ModifierContext::Mouse).0
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn appkit_mouse_modifier_bits(
+    flags: cocoa::appkit::NSEventModifierFlags,
+    mapping: ModifierMapping,
+) -> i128 {
+    use cocoa::appkit::NSEventModifierFlags as Flags;
+    let modifiers = Modifiers {
+        control: flags.contains(Flags::NSControlKeyMask),
+        alt: flags.contains(Flags::NSAlternateKeyMask),
+        shift: flags.contains(Flags::NSShiftKeyMask),
+        platform: flags.contains(Flags::NSCommandKeyMask),
+        function: flags.contains(Flags::NSFunctionKeyMask),
+        hyper: flags.contains(Flags::NSHelpKeyMask),
+    };
+    let device = flags.bits();
+    let physical = PhysicalModifierState {
+        left_control: device & 0x000001 != 0,
+        right_control: device & 0x002000 != 0,
+        left_alt: device & 0x000020 != 0,
+        right_alt: device & 0x000040 != 0,
+        left_command: device & 0x000008 != 0,
+        right_command: device & 0x000010 != 0,
+    };
+    mouse_modifier_bits(&modifiers, mapping, physical)
+}
+
 fn is_named_key(ks: &Keystroke) -> bool {
     function_key_name(&ks.key).is_some()
         || matches!(
@@ -362,6 +388,7 @@ fn is_named_key(ks: &Keystroke) -> bool {
         )
 }
 
+#[cfg(test)]
 pub(super) fn keystroke_to_code(ks: &Keystroke) -> Option<i128> {
     keystroke_to_code_with_mapping(
         ks,
@@ -478,6 +505,7 @@ pub(super) fn keystroke_to_code_with_mapping(
     Some(base | mods)
 }
 
+#[cfg(test)]
 pub(super) fn command_keystroke(ks: &Keystroke) -> bool {
     command_keystroke_with_mapping(
         ks,

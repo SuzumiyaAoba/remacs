@@ -40,7 +40,7 @@ pub(crate) fn read_parser_at(
     from_buffer: bool,
     multibyte: bool,
 ) -> (Result<Option<Value>, Flow>, usize) {
-    read_parser_at_with_codes(
+    read_parser_at_with_layout(
         i,
         chars,
         position,
@@ -51,19 +51,20 @@ pub(crate) fn read_parser_at(
     )
 }
 
-pub(crate) fn read_parser_at_with_codes(
+pub(crate) fn read_parser_at_with_layout(
     i: &mut Interp,
     chars: Rc<Vec<crate::lisp::text::EmacsChar>>,
     position: usize,
     annotate_pos: Option<i128>,
     from_buffer: bool,
     multibyte: bool,
-    oversized_codes: Option<crate::lisp::reader::OversizedCodes>,
+    file_layout: Option<&crate::lisp::reader::FileReadLayout>,
 ) -> (Result<Option<Value>, Flow>, usize) {
     let invalid_syntax = i.q("invalid-read-syntax");
+    let oversized_codes = file_layout.and_then(|layout| layout.oversized_codes.as_ref());
     let (result, mut end) = {
         let mut reader = crate::lisp::reader::Reader::with_chars(i, chars.clone());
-        reader.oversized_codes = oversized_codes.clone();
+        reader.file_layout = file_layout.cloned();
         reader.set_position(position);
         reader.from_buffer = from_buffer;
         reader.source_multibyte = multibyte;
@@ -213,22 +214,22 @@ pub(crate) fn read_load_stream(i: &mut Interp, positioning: bool) -> EvalResult 
     let Some(stream) = i.load_stream.clone() else {
         return Err(i.signal_data(sym::END_OF_FILE, vec![]));
     };
-    let (chars, position, oversized_codes) = {
+    let (chars, position, file_layout) = {
         let stream = stream.borrow();
         (
             stream.chars.clone(),
             stream.position,
-            stream.oversized_codes.clone(),
+            stream.file_layout.clone(),
         )
     };
-    let (result, end) = read_parser_at_with_codes(
+    let (result, end) = read_parser_at_with_layout(
         i,
         chars,
         position,
         positioning.then_some(-(position as i128)),
         false,
         true,
-        oversized_codes,
+        file_layout.as_ref(),
     );
     stream.borrow_mut().position = end;
     let filename = i.q("load-true-file-name");

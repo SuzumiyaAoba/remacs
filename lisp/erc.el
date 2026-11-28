@@ -6760,7 +6760,7 @@ See also: `erc-echo-notice-in-user-buffers',
                              (cl-delete-if
                               (lambda (entry)
                                 (equal (upcase (cdr entry)) upcased))
-                              erc-channel-banlist))))))))))))
+                              erc-channel-banlist)))))))))))))
   nil)
 
 ;; used for the banlist cmds

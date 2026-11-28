@@ -232,7 +232,7 @@ fn pending_frame_snapshots_coalesce_before_prompt_requests() {
 
 #[test]
 fn gui_initial_frame_visibility_loads_init_and_honors_quick() {
-    use super::logic::{FrameSnapshot, GuiRequest, start_logic_with_frames};
+    use super::logic::{ClipboardRequest, FrameSnapshot, GuiRequest, start_logic_with_frames};
     use remacs_runtime::frontend::FrameVisibility;
 
     struct TempInit(std::path::PathBuf);
@@ -277,8 +277,29 @@ fn gui_initial_frame_visibility_loads_init_and_honors_quick() {
         if explicit_load {
             args.extend(["--load".into(), init.to_string_lossy().into_owned()]);
         }
-        let (events, _quit, requests, _clipboard, _, _logic_thread) =
+        let (events, _quit, requests, clipboard, _, logic) =
             start_logic_with_frames(Vec::new(), None, args).unwrap();
+        // Redisplay can query the pasteboard before publishing its first
+        // snapshot. Model an empty clipboard on the test's UI side.
+        let pasteboard = std::thread::spawn(move || {
+            while let Ok(request) = clipboard.recv_blocking() {
+                match request {
+                    ClipboardRequest::Ready(ready) => {
+                        ready.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    ClipboardRequest::Read(_, reply) => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    ClipboardRequest::ReadInfo(reply) => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    ClipboardRequest::ReadChangeCount(reply) => {
+                        let _ = reply.send(Ok(None));
+                    }
+                    _ => panic!("unexpected clipboard write during frame startup"),
+                }
+            }
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let first: Vec<FrameSnapshot> = loop {
             if let Ok(GuiRequest::FrameSnapshots(mailbox)) = requests.try_recv() {
@@ -317,6 +338,8 @@ fn gui_initial_frame_visibility_loads_init_and_honors_quick() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        logic.join().unwrap().unwrap();
+        pasteboard.join().unwrap();
     }
 }
 
@@ -1126,6 +1149,7 @@ fn chanio_mouse_click_keeps_down_position_and_modifiers() {
     assert!(matches!(
         io.poll_input(Duration::from_millis(10)).unwrap(),
         Some(InputEvent::MouseDown(MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             modifiers: CHAR_SHIFT,
             start: down,
@@ -1135,6 +1159,7 @@ fn chanio_mouse_click_keeps_down_position_and_modifiers() {
     ));
 
     tx.send(GuiEvent::MouseUp {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,
@@ -1144,6 +1169,7 @@ fn chanio_mouse_click_keeps_down_position_and_modifiers() {
     assert!(matches!(
         io.poll_input(Duration::from_millis(10)).unwrap(),
         Some(InputEvent::Mouse(MouseInput {
+            dragged: false,
             button: MouseButton::Left,
             modifiers,
             start: down,
@@ -1239,6 +1265,7 @@ fn chanio_navigation_buttons_keep_down_data_on_release() {
         assert_eq!(
             actual,
             MouseInput {
+                dragged: false,
                 button,
                 click_count: 2,
                 modifiers: CHAR_CTL | CHAR_SHIFT,
@@ -1247,6 +1274,7 @@ fn chanio_navigation_buttons_keep_down_data_on_release() {
             }
         );
         tx.send(GuiEvent::MouseUp {
+            dragged: false,
             button,
             click_count: 1,
             modifiers: 0,
@@ -1259,6 +1287,7 @@ fn chanio_navigation_buttons_keep_down_data_on_release() {
         assert_eq!(
             actual,
             MouseInput {
+                dragged: false,
                 button,
                 click_count: 2,
                 modifiers: CHAR_CTL | CHAR_SHIFT,
@@ -1648,17 +1677,20 @@ fn registered_input_delivers_text_once_and_keeps_commands_separate() {
         .filter_map(|event| match event {
             GuiEvent::MenuCommand(_)
             | GuiEvent::NativeMenuCommand(_)
+            | GuiEvent::NativeToolBarCommand { .. }
             | GuiEvent::PopupMenuSelection { .. }
             | GuiEvent::PopupMenuScroll { .. }
             | GuiEvent::PopupMenuHover { .. }
             | GuiEvent::PopupMenuScrollAt { .. }
             | GuiEvent::OpenFiles(_)
+            | GuiEvent::FrameOuterWindowId { .. }
+            | GuiEvent::MouseMovePending(_)
             | GuiEvent::MouseMove { .. } => None,
             GuiEvent::ForFrame { .. } => None,
             GuiEvent::FrameVisibility { .. } => None,
             GuiEvent::FrameFocus { .. } => None,
             GuiEvent::FrameFontMetrics { .. } => None,
-            GuiEvent::SystemSleep { .. } => None,
+            GuiEvent::SystemSleep { .. } | GuiEvent::Xwidget(_) => None,
             GuiEvent::ColorDrop { .. } => None,
             GuiEvent::MouseDragMove { .. } => None,
             #[cfg(target_os = "macos")]
@@ -1674,6 +1706,8 @@ fn registered_input_delivers_text_once_and_keeps_commands_separate() {
             GuiEvent::ScrollBar { .. } => None,
             GuiEvent::MouseDown { .. } | GuiEvent::MouseUp { .. } => None,
             GuiEvent::Key(code) => panic!("plain text also produced key {code}"),
+            #[cfg(target_os = "macos")]
+            GuiEvent::AttachedTerminalInput(_) => panic!("AppKit produced attached terminal input"),
             GuiEvent::ReplaceText { range, text } => {
                 panic!("plain text also produced ranged replacement {range:?}: {text:?}")
             }
@@ -1686,23 +1720,28 @@ fn registered_input_delivers_text_once_and_keeps_commands_separate() {
         .filter_map(|event| match event {
             GuiEvent::MenuCommand(_)
             | GuiEvent::NativeMenuCommand(_)
+            | GuiEvent::NativeToolBarCommand { .. }
             | GuiEvent::PopupMenuSelection { .. }
             | GuiEvent::PopupMenuScroll { .. }
             | GuiEvent::PopupMenuHover { .. }
             | GuiEvent::PopupMenuScrollAt { .. }
             | GuiEvent::OpenFiles(_)
+            | GuiEvent::FrameOuterWindowId { .. }
+            | GuiEvent::MouseMovePending(_)
             | GuiEvent::MouseMove { .. } => None,
             GuiEvent::ForFrame { .. } => None,
             GuiEvent::FrameVisibility { .. } => None,
             GuiEvent::FrameFocus { .. } => None,
             GuiEvent::FrameFontMetrics { .. } => None,
-            GuiEvent::SystemSleep { .. } => None,
+            GuiEvent::SystemSleep { .. } | GuiEvent::Xwidget(_) => None,
             GuiEvent::ColorDrop { .. } => None,
             GuiEvent::MouseDragMove { .. } => None,
             #[cfg(target_os = "macos")]
             GuiEvent::NativeService { .. } => None,
             GuiEvent::FrameDeleteRequest { .. } | GuiEvent::PowerOff => None,
             GuiEvent::Key(code) => Some(code),
+            #[cfg(target_os = "macos")]
+            GuiEvent::AttachedTerminalInput(_) => panic!("AppKit produced attached terminal input"),
             GuiEvent::CommandArgs { .. } => None,
             GuiEvent::Drop { .. } => None,
             GuiEvent::Resize(..) => None,
@@ -1747,20 +1786,15 @@ fn command_w_is_not_sent_to_remacs_keymaps() {
 #[test]
 fn input_character_index_maps_visible_text_and_rejects_outside_points() {
     let mut interp = Interp::new();
-    let buffer = interp.create_buffer("input-hit-test");
-    interp.set_current_buffer(buffer);
     interp
-        .buffers
-        .get(buffer)
-        .unwrap()
-        .borrow_mut()
-        .insert("A日B\n");
+        .eval_str("(switch-to-buffer (get-buffer-create \"input-hit-test\")) (insert \"A日B\\n\")")
+        .unwrap();
     let grid = render_grid_with_input_cached(&interp, 80, 24, None);
     assert!(grid.input.is_some());
 
     let mut app = gpui::TestAppContext::single();
     let (tx, _rx) = mpsc::channel();
-    let handle = app.add_window(|window, cx| {
+    let handle = app.add_window(|_window, cx| {
         let mut view = EditorView::new(tx, cx);
         view.grid = grid;
         view
@@ -1866,14 +1900,20 @@ fn registered_text_input_reaches_logic_and_saved_utf8_file() {
 fn headless_view_renders_and_reports_size() {
     let mut app_cx = gpui::TestAppContext::single();
     let (tx, rx) = mpsc::channel::<GuiEvent>();
-    let (view, cx) = app_cx.add_window_view(|_window, cx| EditorView::new(tx, cx));
-    // The initial render reported the test display's grid size.
-    match rx.try_recv().unwrap() {
-        GuiEvent::Resize(c, r) => {
-            assert!(c >= 10 && r >= 3);
-        }
-        _ => panic!("expected a resize report"),
-    }
+    let (view, cx) = app_cx.add_window_view(|_window, cx| {
+        EditorView::new_for_frame(tx, Some(42), cx)
+    });
+    // The native launcher binds the frame before its first render.
+    let reported = rx.try_iter().find_map(|event| match event {
+        GuiEvent::ForFrame { frame_id: 42, event } => match *event {
+            GuiEvent::Resize(cols, rows) => Some((cols, rows)),
+            _ => None,
+        },
+        _ => None,
+    });
+    let (cols, rows) = reported.expect("initial resize report for frame 42");
+    assert_eq!(cols, view.update(cx, |v, _| v.cols));
+    assert!(cols >= 10 && rows >= 3);
     // Push a grid and repaint: exercises the canvas paint path.
     let mut grid = Grid::blank(10, 3);
     grid.rows = vec![
@@ -1942,6 +1982,7 @@ fn isearch_mouse_poll_keeps_clicks_and_defers_file_open() {
     })
     .unwrap();
     tx.send(GuiEvent::MouseUp {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,
@@ -2057,6 +2098,7 @@ fn isearch_mouse_echo_area_click_edits_query_and_swallows_release() {
         })
         .unwrap();
         tx.send(GuiEvent::MouseUp {
+            dragged: false,
             button,
             click_count,
             modifiers,
@@ -2073,6 +2115,7 @@ fn isearch_mouse_echo_area_click_edits_query_and_swallows_release() {
     .unwrap();
     // A release outside the echo area is still swallowed before editing.
     tx.send(GuiEvent::MouseUp {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,

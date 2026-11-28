@@ -138,7 +138,16 @@
            (form (list closure-symbol '(t) nil '(interactive "P"))))
       (unintern closure-symbol obarray)
       (interactive-form form))
-    '(interactive "P"))
+    nil)
+(qa-lex
+ (let ((name (make-symbol "qa-defalias-setter")) (seen nil))
+   (put name 'defalias-fset-function
+        (lambda (symbol function)
+          (setq seen (funcall function))
+          (fset symbol #'ignore)))
+   (defalias name (lambda () 7))
+   (list seen (funcall name)))
+ '(7 nil))
 (qa (called-interactively-p 'any) nil)
 (qa (interactive-p) nil)
 

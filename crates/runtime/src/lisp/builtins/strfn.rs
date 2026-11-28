@@ -1372,11 +1372,6 @@ fn trim_pattern(i: &mut Interp, regexp: Value, left: bool) -> EvalResult {
     )
 }
 
-fn trim_apply(i: &mut Interp, function: &str, args: Vec<Value>) -> Result<Value, Flow> {
-    let function = Value::Sym(i.q(function));
-    i.apply(&function, args)
-}
-
 fn f_string_trim(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let left = trim_pattern(i, arg(&args, 1), true)?;
     let matched = super::call_native_builtin(i, "string-match", vec![left, args[0].clone()])?;
@@ -1890,7 +1885,7 @@ fn truncate_padding_char(i: &mut Interp, padding: &Value) -> Result<EmacsChar, F
     }
 }
 
-fn gnu_char_code_width(i: &Interp, code: u32) -> usize {
+pub(crate) fn gnu_char_code_width(i: &Interp, code: u32) -> usize {
     gnu_char_code_width_in_buffer(i, code, i.current_buffer)
 }
 
@@ -4764,6 +4759,8 @@ fn sxhash_obj_inner(i: &Interp, v: &Value, depth: usize, slot_borrowed: &mut boo
         Value::Mutex(m) => sxhash_xhash_ptr(m),
         Value::CondVar(c) => sxhash_xhash_ptr(c),
         Value::Finalizer(f) => sxhash_xhash_ptr(f),
+        Value::ModuleFunction(f) => sxhash_xhash_ptr(f),
+        Value::UserPtr(p) => sxhash_xhash_ptr(p),
         Value::Subr(s) => (*s as *const crate::lisp::value::Subr as usize as u64) >> 2,
     }
 }
@@ -4809,6 +4806,8 @@ fn sxhash_obj_ptr5(v: &Value) -> u64 {
         Value::Mutex(x) => Rc::as_ptr(x) as usize,
         Value::CondVar(x) => Rc::as_ptr(x) as usize,
         Value::Finalizer(x) => Rc::as_ptr(x) as usize,
+        Value::ModuleFunction(f) => Rc::as_ptr(f) as usize,
+        Value::UserPtr(p) => Rc::as_ptr(p) as usize,
         Value::Subr(s) => *s as *const crate::lisp::value::Subr as usize,
         _ => 0,
     };
@@ -5951,7 +5950,7 @@ fn clamp_end(v: &Value, len: usize) -> Value {
 /// count from the end), anything else `wrong-type-argument integerp';
 /// then 0 <= from <= to <= SIZE or `args-out-of-range' with the array
 /// and the ORIGINAL bounds (after the compare-strings END clamp).
-pub(super) fn validate_subarray(
+pub(crate) fn validate_subarray(
     i: &mut Interp,
     arr: &Value,
     from: &Value,
@@ -6271,7 +6270,7 @@ fn f_string_as_multibyte(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult 
 /// `string-make-unibyte' — truncate every char to its low-order 8
 /// bits and mark the result unibyte (GNU `CHAR_TO_BYTE8': eight-bit
 /// chars yield their byte; anything else keeps `c & 0xFF').
-fn f_string_make_unibyte(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_string_make_unibyte(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let s = want_string(i, &args[0])?;
     if !string_multibyte_p(i, &args[0]) {
         return Ok(args[0].clone());

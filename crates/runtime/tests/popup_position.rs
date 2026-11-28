@@ -61,7 +61,7 @@ fn check(
         assert!(title.selection.is_none());
         assert!(grid.popup_menu_items[1].selection.is_none());
         let item = &grid.popup_menu_items[2];
-        assert_eq!(item.command.as_deref(), Some("ignore"));
+        assert_eq!(item.command.as_deref(), Some("qa-position-choose"));
         // The title and its separator occupy two additional rows. Keep the
         // whole menu inside the area above the one-row minibuffer.
         let top = (expected_pixel.1.max(0) as usize / 10).min(23 - 5);
@@ -111,7 +111,8 @@ fn popup_resolves_explicit_event_and_current_pointer_positions() {
                                        (char-width . 8) (char-height . 10)
                                        (tool-bar-lines . 0) (tab-bar-lines . 0)))
                          qa-position-menu (make-sparse-keymap "Popup"))
-                   (define-key qa-position-menu [choose] '(menu-item "Choose" ignore))
+                   (defun qa-position-choose () (interactive))
+                   (define-key qa-position-menu [choose] '(menu-item "Choose" qa-position-choose))
                    (select-frame qa-position-a))"#,
             );
             let a = frame(&mut interp, "qa-position-a");

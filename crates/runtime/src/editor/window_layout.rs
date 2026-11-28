@@ -1,0 +1,487 @@
+use super::{
+    EvalResult, Flow, FrameRef, Interp, Value, WindowRef, arg, frame_char_height, frame_char_width,
+    frame_live, frame_of_window, ns_frame, w_parent, win_valid, window_minimum, winxtra,
+};
+use crate::lisp::Argv;
+use crate::lisp::builtins::misc::window_is_size_fixed;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct Axis {
+    horizontal: bool,
+    native: bool,
+    cell_size: i128,
+    increment: i128,
+}
+
+impl Axis {
+    fn for_frame(i: &Interp, frame: &FrameRef, horizontal: bool) -> Self {
+        let native = ns_frame::has_native_layout(frame);
+        let cell_size = if !native {
+            1
+        } else if horizontal {
+            frame_char_width(i, frame).max(1) as i128
+        } else {
+            frame_char_height(i, frame).max(1) as i128
+        };
+        let pixelwise = i
+            .q_soft("window-resize-pixelwise")
+            .is_some_and(|symbol| i.symbol_value(symbol).truthy());
+        Self {
+            horizontal,
+            native,
+            cell_size,
+            increment: if pixelwise { 1 } else { cell_size },
+        }
+    }
+
+    fn cells(self, window: &WindowRef) -> (usize, usize) {
+        let window = window.borrow();
+        if self.horizontal {
+            (window.left, window.width)
+        } else {
+            (window.top, window.height)
+        }
+    }
+
+    fn pixels(self, i: &mut Interp, window: &WindowRef) -> Result<i128, Flow> {
+        if self.native {
+            winxtra::window_pixel_extent(i, window, self.horizontal)
+        } else {
+            Ok(self.cells(window).1 as i128)
+        }
+    }
+}
+
+struct WindowSize {
+    window: WindowRef,
+    start: usize,
+    cells: usize,
+    pixels: i128,
+    normal: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChildExtent {
+    pixels: i128,
+    fixed_pixels: Option<i128>,
+}
+
+pub(super) fn record_split_normals(
+    root: &WindowRef,
+    old: &WindowRef,
+    new: &WindowRef,
+    horizontal: bool,
+    created_parent: bool,
+) {
+    let mut pending = vec![root.clone()];
+    while let Some(window) = pending.pop() {
+        let mut data = window.borrow_mut();
+        data.new_normal = Value::Nil;
+        pending.extend(data.children.iter().cloned());
+    }
+    let mut changed = vec![old.clone(), new.clone()];
+    if created_parent && let Some(parent) = w_parent(new) {
+        changed.push(parent);
+    }
+    for window in changed {
+        let mut data = window.borrow_mut();
+        let normal = if horizontal {
+            data.normal_size.1
+        } else {
+            data.normal_size.0
+        };
+        data.new_normal = Value::float(normal);
+    }
+}
+
+pub(super) fn f_balance_windows(i: &mut Interp, a: Argv) -> EvalResult {
+    let target = arg(&a, 0);
+    let root = match &target {
+        Value::Nil => frame_live(i, &target)?.borrow().root.clone(),
+        Value::Frame(frame) if !frame.borrow().dead => frame.borrow().root.clone(),
+        _ => Some(win_valid(i, &target)?),
+    };
+    let Some(root) = root.filter(|root| root.borrow().horiz.is_some()) else {
+        return Ok(Value::t());
+    };
+    let frame = frame_of_window(i, &root).ok_or_else(|| i.error("No frame"))?;
+    for horizontal in [false, true] {
+        let axis = Axis::for_frame(i, &frame, horizontal);
+        let (start, cells) = axis.cells(&root);
+        let pixels = axis.pixels(i, &root)?;
+        let size = WindowSize {
+            window: root.clone(),
+            start,
+            cells,
+            pixels,
+            normal: None,
+        };
+        let mut plan = Vec::new();
+        if plan_axis(i, axis, size, &mut plan)? {
+            apply_axis(i, axis, &plan)?;
+        }
+    }
+    Ok(Value::t())
+}
+
+pub(super) fn apply_pending_pixels(
+    i: &mut Interp,
+    frame: &FrameRef,
+    horizontal: bool,
+) -> EvalResult {
+    let Some(root) = frame.borrow().root.clone() else {
+        return Ok(Value::Nil);
+    };
+    let axis = Axis::for_frame(i, frame, horizontal);
+    if root.borrow().new_pixel != axis.pixels(i, &root)? {
+        return Ok(Value::Nil);
+    }
+    let mut plan = Vec::new();
+    let start = axis.cells(&root).0 as i128 * axis.cell_size;
+    if !plan_pending_pixels(axis, &root, start, &mut plan) {
+        return Ok(Value::Nil);
+    }
+    apply_axis(i, axis, &plan)?;
+    Ok(Value::t())
+}
+
+pub(super) fn apply_pending_minibuffer(
+    i: &mut Interp,
+    frame: &FrameRef,
+    minibuffer: &WindowRef,
+) -> EvalResult {
+    let root = frame
+        .borrow()
+        .root
+        .clone()
+        .ok_or_else(|| i.error("Cannot resize mini window"))?;
+    if Rc::ptr_eq(&root, minibuffer) {
+        return Err(i.error("Cannot resize a minibuffer-only frame"));
+    }
+    let axis = Axis::for_frame(i, frame, false);
+    let total = axis.pixels(i, &root)? + axis.pixels(i, minibuffer)?;
+    let root_pixels = root.borrow().new_pixel;
+    let mini_pixels = minibuffer.borrow().new_pixel;
+    let start = axis.cells(&root).0 as i128 * axis.cell_size;
+    let mut plan = Vec::new();
+    if mini_pixels <= 0
+        || root_pixels + mini_pixels != total
+        || !plan_pending_pixels(axis, &root, start, &mut plan)
+    {
+        return Err(i.error("Cannot resize mini window"));
+    }
+    let cells = (mini_pixels / axis.cell_size) as usize;
+    plan.push(WindowSize {
+        window: minibuffer.clone(),
+        start: ((start + root_pixels) / axis.cell_size) as usize,
+        cells,
+        pixels: mini_pixels,
+        normal: None,
+    });
+    if axis.native {
+        ns_frame::set_minibuffer_pixel_height(i, frame, cells, mini_pixels as usize);
+    }
+    apply_axis(i, axis, &plan)?;
+    Ok(Value::t())
+}
+
+fn plan_pending_pixels(
+    axis: Axis,
+    window: &WindowRef,
+    start: i128,
+    plan: &mut Vec<WindowSize>,
+) -> bool {
+    let (pixels, normal, split, children) = {
+        let data = window.borrow();
+        let normal = match &data.new_normal {
+            Value::Int(normal) => Some(*normal as f64),
+            Value::Float(normal) => Some(**normal),
+            _ => None,
+        };
+        (
+            data.new_pixel,
+            normal,
+            data.horiz == Some(axis.horizontal),
+            data.children.clone(),
+        )
+    };
+    let minimum = axis.cell_size * if axis.horizontal { 2 } else { 1 };
+    if !(0..=crate::lisp::value::FIXNUM_MAX).contains(&pixels)
+        || (children.is_empty() && pixels < minimum)
+    {
+        return false;
+    }
+    let (Ok(cells), Ok(cell_start)) = (
+        usize::try_from(pixels / axis.cell_size),
+        usize::try_from(start / axis.cell_size),
+    ) else {
+        return false;
+    };
+    plan.push(WindowSize {
+        window: window.clone(),
+        start: cell_start,
+        cells,
+        pixels,
+        normal,
+    });
+    let mut used = 0;
+    for child in children {
+        let child_pixels = child.borrow().new_pixel;
+        if split {
+            if child_pixels < 0
+                || child_pixels > pixels - used
+                || !plan_pending_pixels(axis, &child, start + used, plan)
+            {
+                return false;
+            }
+            used += child_pixels;
+        } else if child_pixels != pixels || !plan_pending_pixels(axis, &child, start, plan) {
+            return false;
+        }
+    }
+    !split || used == pixels
+}
+
+pub(super) fn apply_pending_totals(
+    i: &mut Interp,
+    frame: &FrameRef,
+    horizontal: bool,
+) -> EvalResult {
+    let (root, minibuffer, text_margin) = {
+        let frame = frame.borrow();
+        (
+            frame.root.clone(),
+            frame.separate_minibuffer().cloned(),
+            frame.text_margin.max(usize::from(frame.menu_shift)),
+        )
+    };
+    let Some(root) = root.or_else(|| minibuffer.clone()) else {
+        return Ok(Value::t());
+    };
+    let axis = Axis::for_frame(i, frame, horizontal);
+    let mut plan = Vec::new();
+    let start = if horizontal { 0 } else { text_margin };
+    let total = plan_pending_totals(i, axis, &root, start, &mut plan)?;
+    if let Some(minibuffer) = minibuffer.filter(|window| !Rc::ptr_eq(window, &root)) {
+        let start = if horizontal {
+            axis.cells(&minibuffer).0
+        } else {
+            start.saturating_add(total)
+        };
+        let current_rows = axis.cells(&minibuffer).1;
+        let cells = plan_pending_totals(i, axis, &minibuffer, start, &mut plan)?;
+        if axis.native && !horizontal && current_rows != cells {
+            let pixels = axis.pixels(i, &minibuffer)?;
+            ns_frame::set_minibuffer_pixel_height(i, frame, cells, pixels as usize);
+        }
+    }
+    if horizontal {
+        root.borrow_mut().top = text_margin;
+    } else {
+        root.borrow_mut().left = 0;
+    }
+    apply_axis(i, axis, &plan)?;
+    Ok(Value::t())
+}
+
+fn plan_pending_totals(
+    i: &mut Interp,
+    axis: Axis,
+    window: &WindowRef,
+    start: usize,
+    plan: &mut Vec<WindowSize>,
+) -> Result<usize, Flow> {
+    let (total, split, children) = {
+        let data = window.borrow();
+        (
+            data.new_total,
+            data.horiz == Some(axis.horizontal),
+            data.children.clone(),
+        )
+    };
+    let cells = usize::try_from(total)
+        .ok()
+        .filter(|_| total <= crate::lisp::value::FIXNUM_MAX)
+        .ok_or_else(|| i.wrong_type_mut("wholenump", &Value::Int(total)))?;
+    let pixels = axis.pixels(i, window)?;
+    plan.push(WindowSize {
+        window: window.clone(),
+        start,
+        cells,
+        pixels,
+        normal: None,
+    });
+    let mut edge = start;
+    for child in children {
+        let child_cells = plan_pending_totals(i, axis, &child, edge, plan)?;
+        if split {
+            edge = edge.saturating_add(child_cells);
+        }
+    }
+    Ok(cells)
+}
+
+fn plan_axis(
+    i: &mut Interp,
+    axis: Axis,
+    size: WindowSize,
+    plan: &mut Vec<WindowSize>,
+) -> Result<bool, Flow> {
+    let (split, children) = {
+        let window = size.window.borrow();
+        (
+            window.horiz == Some(axis.horizontal),
+            window.children.clone(),
+        )
+    };
+    let (mut start, cells, pixels) = (size.start, size.cells, size.pixels);
+    plan.push(size);
+    if children.is_empty() {
+        return Ok(true);
+    }
+    if !split {
+        for window in children {
+            let size = WindowSize {
+                window,
+                start,
+                cells,
+                pixels,
+                normal: None,
+            };
+            if !plan_axis(i, axis, size, plan)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    let Some(extents) = balanced_extents(i, axis, &children, pixels)? else {
+        return Ok(false);
+    };
+    let Some(totals) = split_cells(axis.cell_size, cells, &extents) else {
+        return Ok(false);
+    };
+    for ((window, extent), total) in children.into_iter().zip(extents).zip(totals) {
+        let size = WindowSize {
+            window,
+            start,
+            cells: total,
+            pixels: extent.pixels,
+            normal: Some(extent.fixed_pixels.unwrap_or(extent.pixels) as f64 / pixels as f64),
+        };
+        if !plan_axis(i, axis, size, plan)? {
+            return Ok(false);
+        }
+        start += total;
+    }
+    Ok(true)
+}
+
+fn balanced_extents(
+    i: &mut Interp,
+    axis: Axis,
+    windows: &[WindowRef],
+    total: i128,
+) -> Result<Option<Vec<ChildExtent>>, Flow> {
+    let mut left = total;
+    let mut adjustable = Vec::new();
+    let mut extents = vec![ChildExtent::default(); windows.len()];
+    for (index, window) in windows.iter().enumerate() {
+        if window_is_size_fixed(
+            i,
+            &Value::Window(window.clone()),
+            axis.horizontal,
+            &Value::Nil,
+        )? {
+            let pixels = axis.pixels(i, window)?;
+            extents[index] = ChildExtent {
+                pixels,
+                fixed_pixels: Some(pixels),
+            };
+            left -= pixels;
+        } else {
+            let minimum = window_minimum(i, window, axis.horizontal, &Value::Nil, axis.native);
+            adjustable.push((index, minimum.max(axis.cell_size)));
+        }
+    }
+    // Reserve space for branches that need more than the current even share.
+    adjustable.sort_by_key(|(_, minimum)| *minimum);
+    while let Some(&(index, minimum)) = adjustable.last() {
+        if minimum <= left / adjustable.len() as i128 {
+            break;
+        }
+        extents[index].pixels = minimum;
+        left -= minimum;
+        adjustable.pop();
+    }
+    if adjustable.is_empty() {
+        return Ok((left == 0).then_some(extents));
+    }
+
+    let count = adjustable.len() as i128;
+    let base = left / count;
+    let mut spare = left % count;
+    for (index, _) in adjustable {
+        extents[index].pixels = base;
+    }
+    // GNU assigns the leftover pixels in sibling order, including fixed
+    // windows. Their normal sizes still use their original extents.
+    for extent in &mut extents {
+        let extra = spare.min(axis.increment);
+        extent.pixels += extra;
+        spare -= extra;
+    }
+    Ok(Some(extents))
+}
+
+fn split_cells(cell_size: i128, cells: usize, extents: &[ChildExtent]) -> Option<Vec<usize>> {
+    let mut totals: Vec<_> = extents
+        .iter()
+        .map(|extent| (extent.pixels / cell_size).max(1) as usize)
+        .collect();
+    let spare = cells.checked_sub(totals.iter().sum())?;
+    if spare > extents.len() {
+        return None;
+    }
+    // Use the largest pixel remainder first, preferring later siblings on ties.
+    let mut order: Vec<_> = (0..extents.len()).rev().collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(extents[index].pixels % cell_size));
+    for index in order.into_iter().take(spare) {
+        totals[index] += 1;
+    }
+    Some(totals)
+}
+
+fn apply_axis(i: &mut Interp, axis: Axis, plan: &[WindowSize]) -> Result<(), Flow> {
+    for size in plan {
+        let mut window = size.window.borrow_mut();
+        if axis.horizontal {
+            window.left = size.start;
+            window.width = size.cells;
+            if let Some(normal) = size.normal {
+                window.normal_size.1 = normal;
+            }
+        } else {
+            window.top = size.start;
+            window.height = size.cells;
+            if let Some(normal) = size.normal {
+                window.normal_size.0 = normal;
+            }
+        }
+        window.redisplay_end = None;
+    }
+    if axis.native {
+        // Parent geometry contributes to each child's effective pixel adjustment.
+        for size in plan {
+            let delta = size.pixels - axis.pixels(i, &size.window)?;
+            let mut window = size.window.borrow_mut();
+            if axis.horizontal {
+                window.pixelwise_width_adjustment += delta;
+            } else {
+                window.pixelwise_height_adjustment += delta;
+            }
+        }
+    }
+    Ok(())
+}

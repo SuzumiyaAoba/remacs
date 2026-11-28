@@ -30,7 +30,7 @@ fn grid(kind: Kind) -> Grid {
                 left,
                 width: end - left,
                 byte_range: Some((left, end)),
-                command: "tab-bar-select-tab".into(),
+                command: "tab-bar-close-tab".into(),
                 command_id: None,
                 argument: Some(index as i128 + 1),
             }),
@@ -152,7 +152,7 @@ fn buttons_wait_for_release_and_cancel_outside_the_pressed_item() {
         visual.simulate_mouse_up(points[0], MouseButton::Left, Modifiers::none());
         let expected = match kind {
             Kind::Tool => "same-tool-command",
-            Kind::Tab => "tab-bar-select-tab [1]",
+            Kind::Tab => "tab-bar-close-tab [1]",
             Kind::Popup => "popup 51 0",
         };
         assert_eq!(activations(rx.try_iter()), [expected], "{kind:?}");

@@ -62,6 +62,7 @@ fn native_menu_key_hints_follow_bindings_properties_and_gnu_callback_order() {
 
         interp.eval_str(r#"(progn
           (setq global-map (make-sparse-keymap))
+          (use-global-map global-map)
           (define-key global-map (kbd "C-c") (make-sparse-keymap))
           (defun qa-key-command () (interactive))
           (defun qa-other-command () (interactive))

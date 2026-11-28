@@ -1,9 +1,10 @@
 //! Logic thread and channel-backed implementation of the common input protocol.
+pub(super) use remacs_runtime::frontend::MonitorGeometry;
 use remacs_runtime::{
     frontend::{
         AppleScriptResult, ClipboardInfo, DragAction, FontSelection, FrameFontMetrics,
         FrameVisibility, Grid, GridImageSource, GridScrollBarOrientation, InputEvent, KeyIo,
-        MouseArea, MouseButton, MouseInput, MousePosition, MouseWheelDirection,
+        MonitorAttributeSymbols, MouseArea, MouseButton, MouseInput, MousePosition, MouseWheelDirection,
         NativeMenuCommandId, QuitRequest, fit_text_to_cells_with_tab_width,
         frame_relative_mouse_position, render_frame_grid_with_mouse_position_cached,
         render_grid_with_mouse_position_cached,
@@ -69,6 +70,7 @@ fn cursor_blink_visible_at(grid: &Grid, elapsed_since_input: f64) -> bool {
 
 /// Messages the UI thread sends to the editor logic thread.
 pub(super) enum GuiEvent {
+    Xwidget(remacs_runtime::frontend::xwidget::XwidgetNotice),
     /// Input emitted by a particular native frame window.
     ForFrame {
         frame_id: usize,
@@ -107,9 +109,12 @@ pub(super) enum GuiEvent {
     },
     PowerOff,
     Key(i128),
+    #[cfg(target_os = "macos")]
+    AttachedTerminalInput(InputEvent),
     Text(String),
     MenuCommand(String),
     NativeMenuCommand(NativeMenuCommandId),
+    NativeToolBarCommand { command: NativeMenuCommandId, modifiers: i128 },
     PopupMenuSelection {
         menu_id: usize,
         index: Option<usize>,
@@ -166,6 +171,7 @@ pub(super) enum GuiEvent {
     MouseUp {
         button: MouseButton,
         click_count: usize,
+        dragged: bool,
         modifiers: i128,
         position: MousePosition,
     },
@@ -191,7 +197,7 @@ pub(super) enum GuiEvent {
 }
 
 #[derive(Default)]
-struct CoalescedMouseMove {
+pub(super) struct CoalescedMouseMove {
     pending: bool,
     latest: Option<MouseMoveData>,
 }
@@ -202,6 +208,15 @@ struct MouseMoveData {
     position: Option<MousePosition>,
     absolute_position: Option<(i128, i128)>,
     modifiers: i128,
+}
+
+impl GuiEvent {
+    pub(super) fn resolve_mouse_move(self) -> Option<Self> {
+        match self {
+            Self::MouseMovePending(batch) => batch.lock().ok()?.take_event(),
+            event => Some(event),
+        }
+    }
 }
 
 impl CoalescedMouseMove {
@@ -220,11 +235,14 @@ impl CoalescedMouseMove {
 fn discardable_gui_input(event: &GuiEvent) -> bool {
     match event {
         GuiEvent::ForFrame { event, .. } => discardable_gui_input(event),
+        #[cfg(target_os = "macos")]
+        GuiEvent::AttachedTerminalInput(_) => true,
         GuiEvent::ColorDrop { .. }
         | GuiEvent::Key(_)
         | GuiEvent::Text(_)
         | GuiEvent::MenuCommand(_)
         | GuiEvent::NativeMenuCommand(_)
+        | GuiEvent::NativeToolBarCommand { .. }
         | GuiEvent::PopupMenuSelection { .. }
         | GuiEvent::PopupMenuScroll { .. }
         | GuiEvent::PopupMenuHover { .. }
@@ -245,6 +263,7 @@ fn discardable_gui_input(event: &GuiEvent) -> bool {
         #[cfg(target_os = "macos")]
         GuiEvent::NativeService { .. } => true,
         GuiEvent::FrameVisibility { .. }
+        | GuiEvent::Xwidget(_)
         | GuiEvent::FrameFocus { .. }
         | GuiEvent::FrameOuterWindowId { .. }
         | GuiEvent::SystemSleep { .. }
@@ -426,6 +445,7 @@ pub(super) enum FramePosition {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum FrameSizeSpec {
+    NativePixels(usize),
     TextPixels(usize),
     Ratio(f64),
 }
@@ -591,6 +611,10 @@ pub(super) struct FrameSnapshot {
     pub width_size: Option<FrameSizeSpec>,
     pub height_size: Option<FrameSizeSpec>,
     pub workarea_size: Option<(usize, usize)>,
+    pub native_viewport_managed: bool,
+    pub viewport_generation: Option<u64>,
+    #[cfg(target_os = "macos")]
+    pub native_tool_bar: Option<Vec<remacs_runtime::frontend::PreparedToolBarItem>>,
     pub internal_border_width: usize,
     pub left: Option<FramePosition>,
     pub top: Option<FramePosition>,
@@ -601,7 +625,9 @@ pub(super) struct FrameSnapshot {
     pub undecorated: bool,
     pub ns_transparent_titlebar: bool,
     pub ns_appearance: Option<gpui::WindowAppearance>,
-    pub represented_file: Option<String>,
+    /// An absent update keeps the current AppKit proxy file.
+    pub represented_file: Option<Option<String>>,
+    pub document_edited: Option<bool>,
     pub fullscreen: Option<String>,
     pub auto_raise: bool,
     pub auto_lower: bool,
@@ -646,6 +672,7 @@ fn frame_snapshot(
         .and_then(|width| usize::try_from(width).ok())
         .unwrap_or(0);
     let (alpha_active, alpha_inactive) = frame_alpha(i, frame);
+    let viewport_request = remacs_runtime::editor::ns_frame::viewport_request(frame);
     let alpha_background = frame_alpha_background(i, frame);
     let fullscreen = match frame_parameter_value(i, frame, "fullscreen") {
         Value::Sym(symbol) => Some(i.symbol_name(symbol)),
@@ -686,9 +713,18 @@ fn frame_snapshot(
         .truthy(),
         width,
         height,
-        width_size: frame_size_parameter(i, frame, "width"),
-        height_size: frame_size_parameter(i, frame, "height"),
+        width_size: viewport_request
+            .map(|request| FrameSizeSpec::NativePixels(request.size.0))
+            .or_else(|| frame_size_parameter(i, frame, "width")),
+        height_size: viewport_request
+            .map(|request| FrameSizeSpec::NativePixels(request.size.1))
+            .or_else(|| frame_size_parameter(i, frame, "height")),
         workarea_size,
+        native_viewport_managed: remacs_runtime::editor::ns_frame::has_native_layout(frame),
+        viewport_generation: viewport_request.map(|request| request.generation),
+        #[cfg(target_os = "macos")]
+        native_tool_bar: remacs_runtime::editor::ns_frame::native_tool_bar_requested(i, frame)
+            .then(|| remacs_runtime::frontend::prepared_tool_bar(i, frame_id).to_vec()),
         internal_border_width,
         left: frame_position_parameter(i, frame, "left"),
         top: frame_position_parameter(i, frame, "top"),
@@ -704,6 +740,7 @@ fn frame_snapshot(
             .truthy(),
         ns_appearance: frame_ns_appearance(i, frame),
         represented_file: frame_proxy_file(i, frame),
+        document_edited: frame_document_edited(i, frame),
         fullscreen,
         auto_raise: frame_parameter_value(i, frame, "auto-raise").truthy(),
         auto_lower: frame_parameter_value(i, frame, "auto-lower").truthy(),
@@ -773,10 +810,27 @@ impl FrameSnapshotMailbox {
         state.notification_queued = false;
         state.latest.take()
     }
+
+    pub(super) fn has_frames_or_clear(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state
+            .latest
+            .as_ref()
+            .is_some_and(|frames| !frames.is_empty())
+        {
+            return true;
+        }
+        state.notification_queued = false;
+        state.latest = None;
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct InitialFrameSize {
+    pub frame_id: usize,
     pub width: usize,
     pub height: usize,
     pub internal_border_width: usize,
@@ -789,7 +843,6 @@ pub(super) struct InitialFrameSize {
     pub override_redirect: bool,
     pub undecorated: bool,
     pub no_accept_focus: bool,
-    pub no_focus_on_map: bool,
     pub skip_taskbar: bool,
     pub sticky: bool,
     pub shaded: bool,
@@ -798,10 +851,32 @@ pub(super) struct InitialFrameSize {
 }
 
 pub(super) enum GuiRequest {
+    OpenDisplay {
+        reply: SyncSender<()>,
+    },
+    #[cfg(target_os = "macos")]
+    DisplayMetrics {
+        reply: SyncSender<Option<remacs_runtime::frontend::DisplayMetrics>>,
+    },
+    #[cfg(target_os = "macos")]
+    DisplayMonitors {
+        reply: SyncSender<remacs_runtime::frontend::DisplayMonitors>,
+    },
+    #[cfg(target_os = "macos")]
+    Xwidget {
+        widget: u64,
+        operation: remacs_runtime::frontend::xwidget::XwidgetOperation,
+        reply: SyncSender<Result<remacs_runtime::frontend::xwidget::XwidgetReply, String>>,
+    },
     FrameSnapshots(Arc<FrameSnapshotMailbox>),
     FrameReady {
         frame_id: usize,
         reply: SyncSender<Result<bool, String>>,
+    },
+    #[cfg(target_os = "macos")]
+    NativeFrameGeometry {
+        frame_id: usize,
+        reply: SyncSender<Option<remacs_runtime::frontend::NativeFrameGeometry>>,
     },
     CurrentMouseAbsolutePosition {
         frame_id: usize,
@@ -848,6 +923,41 @@ pub(super) enum GuiRequest {
         frame_id: usize,
         reply: SyncSender<Result<Vec<String>, String>>,
     },
+    #[cfg(target_os = "macos")]
+    DefaultFixedPitchFont {
+        reply: SyncSender<Option<(String, f64)>>,
+    },
+    #[cfg(target_os = "macos")]
+    FontFaces {
+        family: Option<String>,
+        reply: SyncSender<Vec<remacs_runtime::frontend::NativeFontFace>>,
+    },
+    #[cfg(target_os = "macos")]
+    FontCoverage {
+        name: String,
+        character: char,
+        reply: SyncSender<Option<bool>>,
+    },
+    #[cfg(target_os = "macos")]
+    FontGlyphs {
+        name: String,
+        size: f64,
+        characters: Vec<u32>,
+        reply: SyncSender<Option<Vec<Option<remacs_runtime::frontend::FontGlyph>>>>,
+    },
+    #[cfg(target_os = "macos")]
+    FontVariations {
+        name: String,
+        character: char,
+        reply: SyncSender<Vec<(u32, u16)>>,
+    },
+    #[cfg(target_os = "macos")]
+    ShapeFontGlyphs {
+        name: String,
+        size: f64,
+        characters: Vec<u32>,
+        reply: SyncSender<Option<Vec<remacs_runtime::frontend::ShapedFontGlyph>>>,
+    },
     FontInfo {
         frame_id: usize,
         name: String,
@@ -857,6 +967,21 @@ pub(super) enum GuiRequest {
         frame_id: usize,
         style: remacs_runtime::frontend::FontAtStyle,
         reply: SyncSender<Result<Option<String>, String>>,
+    },
+    GlyphAdvances {
+        frame_id: usize,
+        glyphs: Vec<remacs_runtime::frontend::FontGlyphKey>,
+        family_alternatives: Vec<Vec<String>>,
+        fontset_fallbacks: HashMap<char, Vec<remacs_runtime::frontend::FontsetCandidate>>,
+        reply: SyncSender<Result<Vec<Option<u32>>, String>>,
+    },
+    #[cfg(target_os = "macos")]
+    NativeFontAt {
+        frame_id: usize,
+        style: remacs_runtime::frontend::FontAtStyle,
+        character: Option<char>,
+        fallbacks: Vec<remacs_runtime::frontend::FontsetCandidate>,
+        reply: SyncSender<Result<Option<remacs_runtime::frontend::OpenedFont>, String>>,
     },
     ImageInfo {
         frame_id: usize,
@@ -885,7 +1010,6 @@ pub(super) enum GuiRequest {
         reply: SyncSender<Result<Option<FontSelection>, String>>,
     },
     AboutPanel {
-        frame_id: usize,
         version: String,
         reply: SyncSender<Result<(), String>>,
     },
@@ -967,17 +1091,6 @@ pub(super) enum GuiRequest {
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct MonitorGeometry {
-    pub display_id: u32,
-    pub name: String,
-    pub geometry: [i128; 4],
-    pub workarea: [i128; 4],
-    pub mm_size: [Option<i128>; 2],
-    /// AppKit screen origin used to translate GPUI window bounds.
-    pub native_origin: [i128; 2],
-}
-
-#[derive(Clone, PartialEq)]
 pub(super) struct GuiGeometry {
     pub cols: usize,
     pub rows: usize,
@@ -992,22 +1105,12 @@ pub(super) struct GuiGeometry {
     pub frame_top: i128,
     /// Pixel offset from the outer frame origin to the content origin.
     pub content_top_offset: i128,
-    pub fullscreen: bool,
-    pub maximized: bool,
+    /// Title and external tool bar heights in AppKit points.
+    pub native_bars: Option<(i128, i128)>,
+    pub applied_viewport_generation: Option<u64>,
+    pub fullscreen_mode: Option<&'static str>,
     pub current_display_id: Option<u32>,
     pub monitors: Vec<MonitorGeometry>,
-}
-
-impl GuiGeometry {
-    fn native_fullscreen_parameter(&self) -> Option<&'static str> {
-        if self.fullscreen {
-            Some("fullboth")
-        } else if self.maximized {
-            Some("maximized")
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -1022,11 +1125,7 @@ pub(super) struct GeometrySymbols {
     pub frame_left: remacs_runtime::lisp::value::SymId,
     pub frame_top: remacs_runtime::lisp::value::SymId,
     pub monitor_attributes: remacs_runtime::lisp::value::SymId,
-    pub name: remacs_runtime::lisp::value::SymId,
-    pub geometry: remacs_runtime::lisp::value::SymId,
-    pub workarea: remacs_runtime::lisp::value::SymId,
-    pub mm_size: remacs_runtime::lisp::value::SymId,
-    pub frames: remacs_runtime::lisp::value::SymId,
+    pub monitor: MonitorAttributeSymbols,
     pub frame_geometry: remacs_runtime::lisp::value::SymId,
     pub outer_position: remacs_runtime::lisp::value::SymId,
     pub outer_size: remacs_runtime::lisp::value::SymId,
@@ -1363,6 +1462,43 @@ impl GuiFrameVisibilityBackend {
             .map_err(|_| "GUI window service stopped".to_owned())?
     }
 
+    fn publish_current_frames(&self, i: &Interp) -> Result<(), String> {
+        if let Some(frontend) = self.frontend.upgrade()
+            && let Ok(mut io) = frontend.try_borrow_mut()
+        {
+            return io.render(i).map_err(|error| error.to_string());
+        }
+
+        // A pre-redisplay Lisp callback may already hold ChanIo's borrow.
+        // Publish the same native frame state without borrowing it again.
+        let mut snapshots = Vec::new();
+        for frame in &i.frames {
+            if frame.borrow().dead || !frame_system_is_graphical(i, frame) {
+                continue;
+            }
+            let (width, height) = {
+                let frame = frame.borrow();
+                (frame.width, frame.height)
+            };
+            let grid = render_frame_grid_with_mouse_position_cached(
+                i, frame, width, height, None, None,
+            );
+            snapshots.push(frame_snapshot(
+                i,
+                frame,
+                width,
+                height,
+                self.primary_frame_id,
+                self.image_cache_entries.clone(),
+                None,
+                grid,
+            ));
+        }
+        self.frame_snapshot_mailbox
+            .publish(&self.requests, snapshots)
+            .map_err(|error| error.to_string())
+    }
+
     fn warp_pointer(
         &self,
         frame_id: usize,
@@ -1400,48 +1536,51 @@ impl GuiFrameVisibilityBackend {
 }
 
 impl remacs_runtime::frontend::FrameWindowBackend for GuiFrameVisibilityBackend {
+    fn open_display(&self) -> Result<(), String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::OpenDisplay { reply })
+            .map_err(|_| "GUI display service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI display service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn display_metrics(&self) -> Result<Option<remacs_runtime::frontend::DisplayMetrics>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::DisplayMetrics { reply })
+            .map_err(|_| "GUI display service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI display service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn display_monitors(&self) -> Result<Option<remacs_runtime::frontend::DisplayMonitors>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::DisplayMonitors { reply })
+            .map_err(|_| "GUI display service is unavailable".to_owned())?;
+        response.recv().map(Some).map_err(|_| "GUI display service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame_geometry(
+        &self,
+        i: &Interp,
+        frame_id: usize,
+    ) -> Result<Option<remacs_runtime::frontend::NativeFrameGeometry>, String> {
+        self.publish_current_frames(i)?;
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::NativeFrameGeometry { frame_id, reply })
+            .map_err(|_| "GUI window service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI window service stopped".to_owned())
+    }
+
     fn prepare_frame(&self, i: &Interp, frame_id: usize) -> Result<(), String> {
         if self.native_frame_ready(frame_id)? {
             return Ok(());
         }
-        let mut rendered = false;
-        if let Some(frontend) = self.frontend.upgrade() {
-            if let Ok(mut io) = frontend.try_borrow_mut() {
-                io.render(i).map_err(|error| error.to_string())?;
-                rendered = true;
-            }
-        }
-        if !rendered {
-            // Pre-redisplay Lisp callbacks may already hold ChanIo's borrow.
-            // Publish the same native frame state without borrowing it again;
-            // the caller's render will refresh its caches after the callback.
-            let mut snapshots = Vec::new();
-            for frame in &i.frames {
-                if frame.borrow().dead || !frame_system_is_graphical(i, frame) {
-                    continue;
-                }
-                let (width, height) = {
-                    let frame = frame.borrow();
-                    (frame.width, frame.height)
-                };
-                let grid = render_frame_grid_with_mouse_position_cached(
-                    i, frame, width, height, None, None,
-                );
-                snapshots.push(frame_snapshot(
-                    i,
-                    frame,
-                    width,
-                    height,
-                    self.primary_frame_id,
-                    self.image_cache_entries.clone(),
-                    None,
-                    grid,
-                ));
-            }
-            self.frame_snapshot_mailbox
-                .publish(&self.requests, snapshots)
-                .map_err(|error| error.to_string())?;
-        }
+        self.publish_current_frames(i)?;
         if self.native_frame_ready(frame_id)? {
             Ok(())
         } else {
@@ -1559,11 +1698,10 @@ struct GuiAboutPanelBackend {
 }
 
 impl remacs_runtime::frontend::AboutPanelBackend for GuiAboutPanelBackend {
-    fn show(&self, frame_id: usize, version: &str) -> Result<(), String> {
+    fn show(&self, _frame_id: usize, version: &str) -> Result<(), String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .send_blocking(GuiRequest::AboutPanel {
-                frame_id,
                 version: version.to_owned(),
                 reply,
             })
@@ -1593,6 +1731,83 @@ impl remacs_runtime::frontend::FontFamilyListBackend for GuiFontFamilyListBacken
             .map_err(|_| "GUI font-family service stopped".to_owned())?
     }
 
+    #[cfg(target_os = "macos")]
+    fn default_fixed_pitch_font(&self) -> Result<Option<(String, f64)>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::DefaultFixedPitchFont { reply })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn font_faces(
+        &self,
+        family: Option<&str>,
+    ) -> Result<Option<Vec<remacs_runtime::frontend::NativeFontFace>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::FontFaces { family: family.map(str::to_owned), reply })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map(Some).map_err(|_| "GUI font service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn font_has_char(&self, name: &str, character: char) -> Result<Option<bool>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::FontCoverage { name: name.to_owned(), character, reply })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn font_glyphs(
+        &self,
+        name: &str,
+        size: f64,
+        characters: &[u32],
+    ) -> Result<Option<Vec<Option<remacs_runtime::frontend::FontGlyph>>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::FontGlyphs {
+                name: name.to_owned(),
+                size,
+                characters: characters.to_vec(),
+                reply,
+            })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn font_variation_glyphs(&self, name: &str, character: char) -> Result<Vec<(u32, u16)>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::FontVariations { name: name.to_owned(), character, reply })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shape_font_glyphs(
+        &self,
+        name: &str,
+        size: f64,
+        characters: &[u32],
+    ) -> Result<Option<Vec<remacs_runtime::frontend::ShapedFontGlyph>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::ShapeFontGlyphs {
+                name: name.to_owned(),
+                size,
+                characters: characters.to_vec(),
+                reply,
+            })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())
+    }
+
     fn resolve_font_at(
         &self,
         frame_id: usize,
@@ -1609,6 +1824,43 @@ impl remacs_runtime::frontend::FontFamilyListBackend for GuiFontFamilyListBacken
         response
             .recv()
             .map_err(|_| "GUI font service stopped".to_owned())?
+    }
+
+    fn glyph_advances(
+        &self,
+        frame_id: usize,
+        glyphs: &[remacs_runtime::frontend::FontGlyphKey],
+        family_alternatives: &[Vec<String>],
+        fontset_fallbacks: &HashMap<char, Vec<remacs_runtime::frontend::FontsetCandidate>>,
+    ) -> Result<Vec<Option<u32>>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::GlyphAdvances {
+                frame_id,
+                glyphs: glyphs.to_vec(),
+                family_alternatives: family_alternatives.to_vec(),
+                fontset_fallbacks: fontset_fallbacks.clone(),
+                reply,
+            })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())?
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_font_at(
+        &self,
+        frame_id: usize,
+        style: &remacs_runtime::frontend::FontAtStyle,
+        character: Option<char>,
+        fallbacks: &[remacs_runtime::frontend::FontsetCandidate],
+    ) -> Result<Option<remacs_runtime::frontend::OpenedFont>, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::NativeFontAt {
+                frame_id, style: style.clone(), character, fallbacks: fallbacks.to_vec(), reply,
+            })
+            .map_err(|_| "GUI font service is unavailable".to_owned())?;
+        response.recv().map_err(|_| "GUI font service stopped".to_owned())?
     }
 
     fn font_info(
@@ -1642,6 +1894,32 @@ impl remacs_runtime::frontend::FontFamilyListBackend for GuiFontFamilyListBacken
 
 struct GuiImageBackend {
     requests: smol::channel::Sender<GuiRequest>,
+}
+
+#[cfg(target_os = "macos")]
+struct GuiXwidgetBackend {
+    requests: smol::channel::Sender<GuiRequest>,
+}
+
+#[cfg(target_os = "macos")]
+impl remacs_runtime::frontend::xwidget::XwidgetBackend for GuiXwidgetBackend {
+    fn request(
+        &self,
+        widget: u64,
+        operation: remacs_runtime::frontend::xwidget::XwidgetOperation,
+    ) -> Result<remacs_runtime::frontend::xwidget::XwidgetReply, String> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.requests
+            .send_blocking(GuiRequest::Xwidget {
+                widget,
+                operation,
+                reply,
+            })
+            .map_err(|_| "WebKit service is unavailable".to_owned())?;
+        response
+            .recv()
+            .map_err(|_| "WebKit service stopped".to_owned())?
+    }
 }
 
 impl remacs_runtime::frontend::ImageBackend for GuiImageBackend {
@@ -2111,6 +2389,8 @@ pub(super) struct ChanIo {
     pub(super) grids: smol::channel::Sender<Grid>,
     pub(super) legacy_grid_output: bool,
     pub(super) gui_requests: Option<smol::channel::Sender<GuiRequest>>,
+    #[cfg(target_os = "macos")]
+    attached_terminals: Option<Rc<remacs_cli::terminal::attached::Devices>>,
     /// Keys pushed back via `unread` (unread-command-events).
     pub(super) pending: Vec<i128>,
     /// Non-input events held while `discard_input' drains the channel.
@@ -2415,11 +2695,7 @@ impl GeometrySymbols {
             frame_left: i.intern("left"),
             frame_top: i.intern("top"),
             monitor_attributes: i.intern("display-monitor-attributes-list"),
-            name: i.intern("name"),
-            geometry: i.intern("geometry"),
-            workarea: i.intern("workarea"),
-            mm_size: i.intern("mm-size"),
-            frames: i.intern("frames"),
+            monitor: MonitorAttributeSymbols::intern(i),
             frame_geometry: i.intern("remacs--frame-geometry"),
             outer_position: i.intern("outer-position"),
             outer_size: i.intern("outer-size"),
@@ -2458,23 +2734,7 @@ fn monitor_record(
         .cloned()
         .map(Value::list)
         .unwrap_or(Value::Nil);
-    let attr = |key, values: [i128; 4]| {
-        let mut fields = Vec::with_capacity(5);
-        fields.push(Value::Sym(key));
-        fields.extend(values.into_iter().map(Value::Int));
-        Value::list(fields)
-    };
-    Value::list(vec![
-        Value::cons(Value::Sym(keys.name), Value::string(monitor.name.clone())),
-        attr(keys.geometry, monitor.geometry),
-        attr(keys.workarea, monitor.workarea),
-        Value::list(vec![
-            Value::Sym(keys.mm_size),
-            monitor.mm_size[0].map(Value::Int).unwrap_or(Value::Nil),
-            monitor.mm_size[1].map(Value::Int).unwrap_or(Value::Nil),
-        ]),
-        Value::list(vec![Value::Sym(keys.frames), monitor_frames]),
-    ])
+    keys.monitor.record(monitor, monitor_frames, cfg!(target_os = "macos").then_some("NS"))
 }
 
 #[cfg(test)]
@@ -2493,11 +2753,14 @@ mod monitor_record_tests {
             frame_left: 7,
             frame_top: 8,
             monitor_attributes: 9,
-            name: 10,
-            geometry: 11,
-            workarea: 12,
-            mm_size: 13,
-            frames: 14,
+            monitor: MonitorAttributeSymbols {
+                name: 10,
+                geometry: 11,
+                workarea: 12,
+                mm_size: 13,
+                frames: 14,
+                source: 27,
+            },
             frame_geometry: 15,
             outer_position: 16,
             outer_size: 17,
@@ -2530,7 +2793,7 @@ mod monitor_record_tests {
             panic!("monitor name attribute")
         };
         let name_attribute = name_attribute.borrow();
-        assert!(matches!(&name_attribute.car, Value::Sym(id) if *id == keys.name));
+        assert!(matches!(&name_attribute.car, Value::Sym(id) if *id == keys.monitor.name));
         let Value::Str(name) = &name_attribute.cdr else {
             panic!("monitor name string")
         };
@@ -2560,8 +2823,7 @@ mod monitor_record_tests {
         let Value::Cons(frames_attribute) = &attributes[4] else {
             panic!("monitor frames attribute")
         };
-        let frame_attribute = frames_attribute.borrow().cdr.list_to_vec().unwrap();
-        let frames = frame_attribute[0].list_to_vec().unwrap();
+        let frames = frames_attribute.borrow().cdr.list_to_vec().unwrap();
         let frame_ids = frames
             .into_iter()
             .map(|frame| frame.int())
@@ -2597,7 +2859,12 @@ fn native_frame_geometry_alist(
         .int()
         .unwrap_or(0)
         .max(0);
-    let tool_bar_height = tool_bar_lines.saturating_mul(geometry.char_height.max(0));
+    let (title_bar_height, tool_bar_height) = geometry.native_bars.unwrap_or_else(|| {
+        (
+            geometry.outer_height.saturating_sub(geometry.pixel_height).max(0),
+            tool_bar_lines.saturating_mul(geometry.char_height.max(0)),
+        )
+    });
     let tool_bar_width = if tool_bar_height > 0 {
         geometry
             .outer_width
@@ -2606,13 +2873,15 @@ fn native_frame_geometry_alist(
     } else {
         0
     };
-    let title_bar_height = geometry
-        .outer_height
-        .saturating_sub(geometry.pixel_height)
-        .max(0);
-    let external_tool_bar = frame_parameter_value(i, frame, "tool-bar-external");
+    let external_tool_bar = if geometry.native_bars.is_some() {
+        Value::from_bool(remacs_runtime::editor::ns_frame::tool_bar_enabled(i, frame))
+    } else {
+        frame_parameter_value(i, frame, "tool-bar-external")
+    };
     let configured_tool_bar_position = frame_parameter_value(i, frame, "tool-bar-position");
-    let tool_bar_position = if configured_tool_bar_position.is_nil() && tool_bar_height > 0 {
+    let tool_bar_position = if geometry.native_bars.is_some()
+        || configured_tool_bar_position.is_nil() && tool_bar_height > 0
+    {
         Value::Sym(keys.top)
     } else {
         configured_tool_bar_position
@@ -2628,8 +2897,6 @@ fn native_frame_geometry_alist(
             pair(geometry.outer_width, geometry.outer_height),
         ),
         entry(keys.external_border_size, pair(0, 0)),
-        // AppKit does not provide the title-bar width to Emacs, but its
-        // height is the difference between the window frame and viewport.
         entry(keys.title_bar_size, pair(0, title_bar_height)),
         entry(keys.menu_bar_external, Value::Nil),
         entry(keys.menu_bar_size, pair(0, 0)),
@@ -2727,19 +2994,87 @@ fn frame_ns_appearance(
     }
 }
 
-fn frame_proxy_file(i: &Interp, frame: &remacs_runtime::editor::FrameRef) -> Option<String> {
-    if !cfg!(target_os = "macos")
-        || !i
-            .intern_soft("ns-use-proxy-icon")
-            .is_some_and(|symbol| i.bound_p(symbol) && i.symbol_value(symbol).truthy())
+fn frame_proxy_file(i: &Interp, frame: &remacs_runtime::editor::FrameRef) -> Option<Option<String>> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    if !i
+        .intern_soft("ns-use-proxy-icon")
+        .is_some_and(|symbol| i.bound_p(symbol) && i.symbol_value(symbol).truthy())
+    {
+        return Some(None);
+    }
+    if ["title", "name"]
+        .into_iter()
+        .any(|parameter| matches!(frame_parameter_value(i, frame, parameter), Value::Str(_)))
     {
         return None;
     }
     let buffer_id = frame.borrow().selected.borrow().buffer;
-    i.buffers
+    let file = i.buffers
         .get(buffer_id)
         .and_then(|buffer| buffer.borrow().file_name.clone())
-        .map(|file| file.to_unicode_lossy())
+        .map(|file| file.to_unicode_lossy());
+    Some(file)
+}
+
+fn frame_document_edited(i: &Interp, frame: &remacs_runtime::editor::FrameRef) -> Option<bool> {
+    let window = frame.borrow().selected.clone();
+    let window = window.borrow();
+    (!window.minibuffer).then(|| {
+        i.buffers.get(window.buffer).is_some_and(|buffer| {
+            let buffer = buffer.borrow();
+            buffer.file_name.is_some() && buffer.is_modified()
+        })
+    })
+}
+
+#[cfg(test)]
+mod document_edited_tests {
+    use super::frame_document_edited;
+    #[cfg(target_os = "macos")]
+    use super::frame_proxy_file;
+    use remacs_runtime::lisp::Interp;
+
+    #[test]
+    fn edited_indicator_tracks_the_selected_file_buffer() {
+        let mut i = Interp::new();
+        let frame = i.selected_frame.clone().unwrap();
+        i.eval_str("(set-buffer-modified-p t)").unwrap();
+        assert_eq!(frame_document_edited(&i, &frame), Some(false));
+
+        i.eval_str("(setq buffer-file-name \"/qa-document.txt\")").unwrap();
+        assert_eq!(frame_document_edited(&i, &frame), Some(true));
+
+        i.eval_str("(set-buffer-modified-p nil)").unwrap();
+        assert_eq!(frame_document_edited(&i, &frame), Some(false));
+
+        let minibuffer = frame.borrow().minibuffer.clone().unwrap();
+        frame.borrow_mut().selected = minibuffer;
+        assert_eq!(frame_document_edited(&i, &frame), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explicit_frame_captions_keep_the_current_proxy_file() {
+        let mut i = Interp::new();
+        let frame = i.selected_frame.clone().unwrap();
+        i.eval_str(r#"(setq buffer-file-name "/qa-document.txt" ns-use-proxy-icon t)"#)
+            .unwrap();
+        let file = Some(Some("/qa-document.txt".to_owned()));
+        assert_eq!(frame_proxy_file(&i, &frame), file);
+
+        i.eval_str(r#"(set-frame-parameter nil 'name "Explicit name")"#)
+            .unwrap();
+        assert_eq!(frame_proxy_file(&i, &frame), None);
+
+        i.eval_str(r#"(modify-frame-parameters nil '((name) (title . "Explicit title")))"#)
+            .unwrap();
+        assert_eq!(frame_proxy_file(&i, &frame), None);
+
+        i.eval_str("(set-frame-parameter nil 'title nil)").unwrap();
+        assert_eq!(frame_proxy_file(&i, &frame), file);
+    }
 }
 
 impl ChanIo {
@@ -2754,6 +3089,8 @@ impl ChanIo {
             grids,
             legacy_grid_output: true,
             gui_requests: None,
+            #[cfg(target_os = "macos")]
+            attached_terminals: None,
             pending: Vec::new(),
             pending_events: VecDeque::new(),
             pending_open_files: VecDeque::new(),
@@ -2835,12 +3172,45 @@ impl ChanIo {
             let event = if let Some(event) = self.pending_events.pop_front() {
                 event
             } else {
-                let remaining = dur.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Ok(None);
+                #[cfg(target_os = "macos")]
+                if let Some(event) = self
+                    .attached_terminals
+                    .as_ref()
+                    .and_then(|devices| devices.poll())
+                {
+                    use remacs_cli::terminal::attached::DeviceEvent;
+                    match event {
+                        DeviceEvent::Input { frame, event } => {
+                            self.pending_frame_selection = Some(frame);
+                            return Ok(Some(GuiEvent::AttachedTerminalInput(event)));
+                        }
+                        DeviceEvent::Redraw => {
+                            self.render_requested = true;
+                            return Ok(None);
+                        }
+                        DeviceEvent::Closed { frame } => {
+                            return Ok(Some(GuiEvent::FrameDeleteRequest { frame_id: frame }));
+                        }
+                    }
                 }
-                match self.events.recv_timeout(remaining) {
+                let remaining = dur.saturating_sub(started.elapsed());
+                #[cfg(target_os = "macos")]
+                let wait = if self
+                    .attached_terminals
+                    .as_ref()
+                    .is_some_and(|devices| !devices.is_empty())
+                {
+                    remaining.min(Duration::from_millis(8))
+                } else {
+                    remaining
+                };
+                #[cfg(not(target_os = "macos"))]
+                let wait = remaining;
+                // A zero timeout still consumes an event already in the
+                // channel. The command loop uses this for nonblocking reads.
+                match self.events.recv_timeout(wait) {
                     Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
                     Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         return Err(io::Error::new(
@@ -2850,13 +3220,8 @@ impl ChanIo {
                     }
                 }
             };
-            match event {
-                GuiEvent::MouseMovePending(batch) => {
-                    if let Ok(Some(event)) = batch.lock().map(|mut batch| batch.take_event()) {
-                        return Ok(Some(self.unwrap_frame_event(event)));
-                    }
-                }
-                event => return Ok(Some(self.unwrap_frame_event(event))),
+            if let Some(event) = event.resolve_mouse_move() {
+                return Ok(Some(self.unwrap_frame_event(event)));
             }
         }
     }
@@ -2897,7 +3262,6 @@ impl ChanIo {
             match self.unwrap_frame_event(event) {
                 GuiEvent::Resize(cols, rows) => {
                     self.update_size(self.active_frame_id, cols, rows);
-                    deferred_events.push_back(GuiEvent::Resize(cols, rows));
                 }
                 GuiEvent::Geometry(geometry) => {
                     let frame_id = self.active_frame_id;
@@ -2907,7 +3271,8 @@ impl ChanIo {
                         self.geometry = Some(geometry.clone());
                     }
                     self.update_size(frame_id, geometry.cols, geometry.rows);
-                    deferred_events.push_back(GuiEvent::Geometry(geometry));
+                    // The startup geometry is already recorded. Replaying it
+                    // would undo a size requested by Lisp during startup.
                     self.pending_events.extend(deferred_events);
                     return Ok(());
                 }
@@ -2976,10 +3341,9 @@ impl ChanIo {
     ) -> Option<GuiGeometry> {
         let previous = self.frame_geometries.insert(frame_id, geometry.clone());
         if previous.as_ref().is_some_and(|previous| {
-            previous.fullscreen != geometry.fullscreen || previous.maximized != geometry.maximized
+            previous.fullscreen_mode != geometry.fullscreen_mode
         }) {
-            self.pending_frame_fullscreen =
-                Some((frame_id, geometry.native_fullscreen_parameter()));
+            self.pending_frame_fullscreen = Some((frame_id, geometry.fullscreen_mode));
         }
         previous
     }
@@ -3024,6 +3388,7 @@ impl ChanIo {
         click_count: usize,
         modifiers: i128,
         end: MousePosition,
+        dragged: bool,
     ) -> MouseInput {
         let down = self
             .mouse_down
@@ -3036,6 +3401,7 @@ impl ChanIo {
         MouseInput {
             button,
             click_count: click_count.max(down_click_count).max(1),
+            dragged,
             modifiers: modifiers | down_modifiers,
             start,
             end,
@@ -3201,6 +3567,10 @@ impl KeyIo for ChanIo {
         self.pending_open_files.clear();
         #[cfg(target_os = "macos")]
         self.pending_native_services.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(devices) = &self.attached_terminals {
+            devices.discard_input();
+        }
 
         let mut retained = VecDeque::new();
         while let Some(event) = self.pending_events.pop_front() {
@@ -3293,12 +3663,18 @@ impl KeyIo for ChanIo {
                 Ok(None)
             }
             GuiEvent::SystemSleep { sleeping } => Ok(Some(InputEvent::SystemSleep { sleeping })),
+            GuiEvent::Xwidget(notice) => Ok(Some(InputEvent::Xwidget(notice))),
             GuiEvent::Key(k) if self.discard_quit_key(k) => Ok(None),
             GuiEvent::Key(k) => Ok(Some(InputEvent::Key(k))),
+            #[cfg(target_os = "macos")]
+            GuiEvent::AttachedTerminalInput(event) => Ok(Some(event)),
             GuiEvent::Text(text) => Ok(Some(InputEvent::Text(text))),
             GuiEvent::MenuCommand(command) => Ok(Some(InputEvent::Command(command))),
             GuiEvent::NativeMenuCommand(command) => {
                 Ok(Some(InputEvent::NativeMenuCommand(command)))
+            }
+            GuiEvent::NativeToolBarCommand { command, modifiers } => {
+                Ok(Some(InputEvent::NativeToolBarCommand { command, modifiers }))
             }
             GuiEvent::PopupMenuSelection { menu_id, index } => {
                 Ok(Some(InputEvent::PopupMenuSelection { menu_id, index }))
@@ -3444,6 +3820,7 @@ impl KeyIo for ChanIo {
                 Ok(Some(InputEvent::MouseDown(MouseInput {
                     button,
                     click_count: click_count.max(1),
+                    dragged: false,
                     modifiers,
                     start: position,
                     end: position,
@@ -3452,6 +3829,7 @@ impl KeyIo for ChanIo {
             GuiEvent::MouseUp {
                 button,
                 click_count,
+                dragged,
                 modifiers,
                 position,
             } => Ok(Some(InputEvent::Mouse(self.mouse_input(
@@ -3459,6 +3837,7 @@ impl KeyIo for ChanIo {
                 click_count,
                 modifiers,
                 position,
+                dragged,
             )))),
             GuiEvent::TouchEnd {
                 modifiers,
@@ -3605,8 +3984,11 @@ impl KeyIo for ChanIo {
                 Ok(None)
             }
             GuiEvent::SystemSleep { sleeping } => Ok(Some(InputEvent::SystemSleep { sleeping })),
+            GuiEvent::Xwidget(notice) => Ok(Some(InputEvent::Xwidget(notice))),
             GuiEvent::Key(k) if self.discard_quit_key(k) => Ok(None),
             GuiEvent::Key(k) => Ok(Some(InputEvent::Key(k))),
+            #[cfg(target_os = "macos")]
+            GuiEvent::AttachedTerminalInput(event) => Ok(Some(event)),
             GuiEvent::Text(text) if text.chars().any(char::is_control) => {
                 Ok(Some(InputEvent::Text(text)))
             }
@@ -3616,7 +3998,9 @@ impl KeyIo for ChanIo {
                 self.pending.extend(chars.rev());
                 Ok(first.map(InputEvent::Key))
             }
-            GuiEvent::MenuCommand(_) | GuiEvent::NativeMenuCommand(_) => Ok(None),
+            GuiEvent::MenuCommand(_)
+            | GuiEvent::NativeMenuCommand(_)
+            | GuiEvent::NativeToolBarCommand { .. } => Ok(None),
             GuiEvent::PopupMenuSelection { menu_id, index } => {
                 Ok(Some(InputEvent::PopupMenuSelection { menu_id, index }))
             }
@@ -3713,6 +4097,7 @@ impl KeyIo for ChanIo {
                 Ok(Some(InputEvent::MouseDown(MouseInput {
                     button,
                     click_count: click_count.max(1),
+                    dragged: false,
                     modifiers,
                     start: position,
                     end: position,
@@ -3721,6 +4106,7 @@ impl KeyIo for ChanIo {
             GuiEvent::MouseUp {
                 button,
                 click_count,
+                dragged,
                 modifiers,
                 position,
             } => Ok(Some(InputEvent::Mouse(self.mouse_input(
@@ -3728,6 +4114,7 @@ impl KeyIo for ChanIo {
                 click_count,
                 modifiers,
                 position,
+                dragged,
             )))),
             GuiEvent::TouchEnd {
                 modifiers,
@@ -3771,7 +4158,7 @@ impl KeyIo for ChanIo {
                 frame
                     .windows
                     .iter()
-                    .chain(frame.minibuffer.iter())
+                    .chain(frame.separate_minibuffer())
                     .filter(|window| !window.borrow().dead)
                     .cloned()
                     .collect()
@@ -3881,6 +4268,10 @@ impl KeyIo for ChanIo {
     }
 
     fn render(&mut self, i: &Interp) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(devices) = &self.attached_terminals {
+            devices.render(i);
+        }
         if let Some(frame) = i.selected_frame.as_ref() {
             self.active_frame_id = Some(frame.borrow().id);
         }
@@ -3891,7 +4282,9 @@ impl KeyIo for ChanIo {
         let live_frames: Vec<_> = i
             .frames
             .iter()
-            .filter(|frame| !frame.borrow().dead)
+            .filter(|frame| {
+                !frame.borrow().dead && !remacs_runtime::editor::attached_tty::has_frame(i, frame)
+            })
             .cloned()
             .collect();
         let live_ids: std::collections::HashSet<_> =
@@ -3929,7 +4322,9 @@ impl KeyIo for ChanIo {
                 .frame_sizes
                 .entry(frame_id)
                 .or_insert((frame_width, frame_height));
-            if (frame_width, frame_height) != (width, height) {
+            if remacs_runtime::editor::ns_frame::requested_viewport(frame).is_some() {
+                (width, height) = (frame_width, frame_height);
+            } else if (frame_width, frame_height) != (width, height) {
                 let graphical = self.gui_requests.is_some() && frame_system_is_graphical(i, frame);
                 let last_runtime_size = self
                     .frame_runtime_sizes
@@ -3991,6 +4386,13 @@ impl KeyIo for ChanIo {
                 ))
             });
             if let (Some(geometry), Some(keys)) = (geometry, self.geometry_symbols) {
+                remacs_runtime::editor::ns_frame::mark_viewport_realized(
+                    i,
+                    frame,
+                    (geometry.pixel_width.max(0) as usize, geometry.pixel_height.max(0) as usize),
+                    geometry.fullscreen_mode.is_some(),
+                    geometry.applied_viewport_generation,
+                );
                 let monitors = geometry
                     .monitors
                     .iter()
@@ -4020,24 +4422,22 @@ impl KeyIo for ChanIo {
                         value,
                     );
                 }
-                let left_parameter = Value::Sym(keys.frame_left);
-                let current_left = frame_parameter_value(i, frame, "left");
-                let left = if matches!(&current_left, Value::Int(left) if *left != geometry.frame_left)
-                {
-                    current_left
-                } else {
-                    Value::Int(geometry.frame_left)
-                };
-                params =
-                    remacs_runtime::lisp::eval::plist_put_front(&params, &left_parameter, left);
-                let top_parameter = Value::Sym(keys.frame_top);
-                let current_top = frame_parameter_value(i, frame, "top");
-                let top = if matches!(&current_top, Value::Int(top) if *top != geometry.frame_top) {
-                    current_top
-                } else {
-                    Value::Int(geometry.frame_top)
-                };
-                params = remacs_runtime::lisp::eval::plist_put_front(&params, &top_parameter, top);
+                for (name, key, native_position) in [
+                    ("left", keys.frame_left, geometry.frame_left),
+                    ("top", keys.frame_top, geometry.frame_top),
+                ] {
+                    let position = frame_parameter_value(i, frame, name);
+                    let position = if frame_position_from_value(i, &position).is_some() {
+                        position
+                    } else {
+                        Value::Int(native_position)
+                    };
+                    params = remacs_runtime::lisp::eval::plist_put_front(
+                        &params,
+                        &Value::Sym(key),
+                        position,
+                    );
+                }
                 frame.borrow_mut().params = params;
             }
 
@@ -4158,6 +4558,14 @@ impl KeyIo for ChanIo {
         std::mem::take(&mut self.pending_power_off)
     }
 
+    #[cfg(target_os = "macos")]
+    fn finish_redisplay(&mut self) -> io::Result<()> {
+        if let Some(devices) = &self.attached_terminals {
+            devices.finish_redisplay();
+        }
+        Ok(())
+    }
+
     fn draw_echo(&mut self, text: &str) -> io::Result<()> {
         let grid = self
             .last
@@ -4168,6 +4576,14 @@ impl KeyIo for ChanIo {
     }
 
     fn draw_echo_with_state(&mut self, i: &Interp, text: &str) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self
+            .attached_terminals
+            .as_ref()
+            .is_some_and(|devices| devices.draw_echo(i, text))
+        {
+            return Ok(());
+        }
         let (cols, rows) = self.size();
         let tab_width = echo_tab_width(i);
         let mut grid = if let Some(frame) = i.selected_frame.as_ref() {
@@ -4200,6 +4616,14 @@ impl KeyIo for ChanIo {
     }
 
     fn draw_echo_message_with_state(&mut self, i: &Interp, text: &str) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self
+            .attached_terminals
+            .as_ref()
+            .is_some_and(|devices| devices.draw_echo(i, text))
+        {
+            return Ok(());
+        }
         let mut grid = self
             .last
             .clone()
@@ -4351,6 +4775,9 @@ mod frame_font_metrics_event_tests {
                         signature: 1,
                         default_cell_width_64: 8 * 64,
                         glyph_widths_64: Default::default(),
+                        glyph_line_metrics: Default::default(),
+                        fontset_revision: 0,
+                        opened_fontset_candidates: Vec::new(),
                     },
                 }),
             })
@@ -4425,8 +4852,9 @@ mod native_frame_geometry_tests {
                     frame_left: 10,
                     frame_top: 20,
                     content_top_offset: 20,
-                    fullscreen: false,
-                    maximized: false,
+                    native_bars: None,
+                    applied_viewport_generation: None,
+                    fullscreen_mode: None,
                     current_display_id: None,
                     monitors: Vec::new(),
                 });
@@ -4470,7 +4898,7 @@ mod native_fullscreen_state_tests {
     use remacs_runtime::frontend::KeyIo;
     use std::{sync::mpsc, time::Duration};
 
-    fn geometry(fullscreen: bool, maximized: bool) -> GuiGeometry {
+    fn geometry(fullscreen_mode: Option<&'static str>) -> GuiGeometry {
         GuiGeometry {
             cols: 80,
             rows: 24,
@@ -4484,8 +4912,9 @@ mod native_fullscreen_state_tests {
             frame_left: 10,
             frame_top: 20,
             content_top_offset: 20,
-            fullscreen,
-            maximized,
+            native_bars: None,
+            applied_viewport_generation: None,
+            fullscreen_mode,
             current_display_id: None,
             monitors: Vec::new(),
         }
@@ -4499,13 +4928,13 @@ mod native_fullscreen_state_tests {
         io.active_frame_id = Some(42);
 
         events
-            .send(GuiEvent::Geometry(geometry(false, false)))
+            .send(GuiEvent::Geometry(geometry(None)))
             .unwrap();
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(io.take_frame_fullscreen_update(), None);
 
         events
-            .send(GuiEvent::Geometry(geometry(true, false)))
+            .send(GuiEvent::Geometry(geometry(Some("fullboth"))))
             .unwrap();
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(
@@ -4514,7 +4943,7 @@ mod native_fullscreen_state_tests {
         );
 
         events
-            .send(GuiEvent::Geometry(geometry(false, true)))
+            .send(GuiEvent::Geometry(geometry(Some("maximized"))))
             .unwrap();
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(
@@ -4523,7 +4952,13 @@ mod native_fullscreen_state_tests {
         );
 
         events
-            .send(GuiEvent::Geometry(geometry(false, false)))
+            .send(GuiEvent::Geometry(geometry(Some("fullwidth"))))
+            .unwrap();
+        assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        assert_eq!(io.take_frame_fullscreen_update(), Some((42, Some("fullwidth"))));
+
+        events
+            .send(GuiEvent::Geometry(geometry(None)))
             .unwrap();
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(io.take_frame_fullscreen_update(), Some((42, None)));
@@ -4536,7 +4971,7 @@ mod native_fullscreen_state_tests {
         let mut io = ChanIo::new_for_test(receiver, grids);
 
         for event in [
-            GuiEvent::Geometry(geometry(false, false)),
+            GuiEvent::Geometry(geometry(None)),
             GuiEvent::Resize(80, 24),
         ] {
             events
@@ -4601,36 +5036,14 @@ fn apply_startup_arguments(
         startup_arguments.extend(files_to_open);
     }
     if gui_initialization {
-        remacs_cli::startup::prepare_gui_startup(i, &startup_arguments)?;
-        remacs_cli::startup::run_prepared(i);
-        remacs_cli::startup::finish_gui_startup(i)?;
+        remacs_cli::startup::run_interactive(i, &startup_arguments)?;
     } else {
         remacs_cli::startup::run(i, &startup_arguments);
     }
     Ok(remacs_runtime::lisp::Value::Nil)
 }
 
-pub(super) fn start_logic_with_dump(
-    files: Vec<String>,
-    dump_file: Option<String>,
-    arguments: Vec<String>,
-) -> io::Result<(
-    Sender<GuiEvent>,
-    smol::channel::Receiver<Grid>,
-    smol::channel::Receiver<ClipboardRequest>,
-)> {
-    let (
-        events,
-        _quit_request,
-        grids,
-        _gui_requests,
-        clipboard,
-        _initial_frame_size,
-        _logic_thread,
-    ) = start_logic_inner(files, dump_file, arguments, true, true, false, false)?;
-    Ok((events, grids, clipboard))
-}
-
+#[cfg(test)]
 pub(super) fn start_logic_with_frames(
     files: Vec<String>,
     dump_file: Option<String>,
@@ -4641,7 +5054,7 @@ pub(super) fn start_logic_with_frames(
     smol::channel::Receiver<GuiRequest>,
     smol::channel::Receiver<ClipboardRequest>,
     Option<InitialFrameSize>,
-    std::thread::JoinHandle<()>,
+    std::thread::JoinHandle<io::Result<()>>,
 )> {
     start_logic_with_frames_inner(files, dump_file, arguments, false)
 }
@@ -4656,7 +5069,7 @@ pub(super) fn start_logic_with_native_window(
     smol::channel::Receiver<GuiRequest>,
     smol::channel::Receiver<ClipboardRequest>,
     Option<InitialFrameSize>,
-    std::thread::JoinHandle<()>,
+    std::thread::JoinHandle<io::Result<()>>,
 )> {
     start_logic_with_frames_inner(files, dump_file, arguments, true)
 }
@@ -4672,7 +5085,7 @@ fn start_logic_with_frames_inner(
     smol::channel::Receiver<GuiRequest>,
     smol::channel::Receiver<ClipboardRequest>,
     Option<InitialFrameSize>,
-    std::thread::JoinHandle<()>,
+    std::thread::JoinHandle<io::Result<()>>,
 )> {
     let (events, quit_request, grids, gui_requests, clipboard, initial_frame_size_rx, logic_thread) =
         start_logic_inner(
@@ -4713,8 +5126,9 @@ fn start_logic_inner(
     smol::channel::Receiver<GuiRequest>,
     smol::channel::Receiver<ClipboardRequest>,
     mpsc::Receiver<Option<InitialFrameSize>>,
-    std::thread::JoinHandle<()>,
+    std::thread::JoinHandle<io::Result<()>>,
 )> {
+    let daemon = remacs_runtime::lifecycle::daemon::is_active();
     let wait_for_startup = dump_file.is_some();
     let (startup_tx, startup_rx) = mpsc::channel::<Result<(), String>>();
     let (event_tx, event_rx) = mpsc::channel::<GuiEvent>();
@@ -4735,22 +5149,18 @@ fn start_logic_inner(
         // thread stack (see main.rs's headless worker).
         .stack_size(512 * 1024 * 1024)
         .spawn(move || {
-            let mut i = match dump_file {
-                None => Interp::new(),
-                Some(path) => match remacs_runtime::lisp::dump::load_with_arguments(
-                    std::path::Path::new(&path),
-                    Some(&arguments),
-                ) {
-                    Ok(interpreter) => interpreter,
-                    Err(remacs_runtime::lisp::dump::LoadError::Exit(code)) => {
-                        remacs_runtime::lifecycle::exit(code)
-                    }
-                    Err(error) => {
-                        let _ = startup_tx.send(Err(error.to_string()));
-                        let _ = initial_frame_size_tx.send(None);
-                        return;
-                    }
-                },
+            let interpreter =
+                remacs_cli::startup::create_interpreter(dump_file.as_deref(), &arguments);
+            let mut i = match interpreter {
+                Ok(interpreter) => interpreter,
+                Err(remacs_runtime::lisp::dump::LoadError::Exit(code)) => {
+                    remacs_runtime::lifecycle::exit(code)
+                }
+                Err(error) => {
+                    let _ = startup_tx.send(Err(error.to_string()));
+                    let _ = initial_frame_size_tx.send(None);
+                    return Err(io::Error::other(error.to_string()));
+                }
             };
             i.set_quit_request(Some(logic_quit_request.clone()));
             if enable_gui_selections {
@@ -4764,8 +5174,16 @@ fn start_logic_inner(
                 i.set_x_resource_backend(Some(Rc::new(GuiXResourceBackend)));
             }
             let gui_startup_identity =
-                enable_gui_selections.then(|| configure_gui_window_system(&mut i));
+                (enable_gui_selections && !daemon).then(|| configure_gui_window_system(&mut i));
             if enable_gui_requests {
+                #[cfg(target_os = "macos")]
+                if let Err(flow) = i.install_xwidget_backend(Rc::new(GuiXwidgetBackend {
+                    requests: gui_requests_tx.clone(),
+                })) {
+                    let message = format!("Cannot initialize WebKit: {flow:?}");
+                    let _ = startup_tx.send(Err(message.clone()));
+                    return Err(std::io::Error::other(message));
+                }
                 i.set_bell_backend(Some(Rc::new(GuiBellBackend {
                     requests: gui_requests_tx.clone(),
                 })));
@@ -4812,7 +5230,7 @@ fn start_logic_inner(
                     requests: gui_requests_tx.clone(),
                 })));
             }
-            let initial_frame_size = i.selected_frame.as_ref().map(|frame| {
+            let initial_frame_size = i.selected_frame.as_ref().filter(|_| !daemon).map(|frame| {
                 let has_size_parameter = [
                     "initial-frame-alist",
                     "default-frame-alist",
@@ -4829,6 +5247,7 @@ fn start_logic_inner(
                 let top = frame_position_parameter(&i, frame, "top");
                 let frame_state = frame.borrow();
                 InitialFrameSize {
+                    frame_id: frame_state.id,
                     width: frame_state.width,
                     height: frame_state.height,
                     internal_border_width: frame_minimum(&i, frame, "internal-border-width")
@@ -4843,7 +5262,6 @@ fn start_logic_inner(
                         .truthy(),
                     undecorated: frame_parameter_value(&i, frame, "undecorated").truthy(),
                     no_accept_focus: frame_parameter_value(&i, frame, "no-accept-focus").truthy(),
-                    no_focus_on_map: frame_parameter_value(&i, frame, "no-focus-on-map").truthy(),
                     skip_taskbar: frame_parameter_value(&i, frame, "skip-taskbar").truthy(),
                     sticky: frame_parameter_value(&i, frame, "sticky").truthy(),
                     shaded: frame_parameter_value(&i, frame, "shaded").truthy(),
@@ -4860,12 +5278,20 @@ fn start_logic_inner(
                     frame_sizes.insert(frame_id, (frame.width, frame.height));
                 }
             }
+            #[cfg(target_os = "macos")]
+            let attached_terminals = daemon.then(|| {
+                let devices = Rc::<remacs_cli::terminal::attached::Devices>::default();
+                i.set_attached_terminal_backend(devices.clone());
+                devices
+            });
             let io = ChanIo {
                 events: event_rx,
                 quit_request: Some(logic_quit_request.clone()),
                 grids: grid_tx,
                 legacy_grid_output,
                 gui_requests: enable_gui_requests.then_some(gui_requests_tx.clone()),
+                #[cfg(target_os = "macos")]
+                attached_terminals,
                 pending: Vec::new(),
                 pending_events: VecDeque::new(),
                 pending_open_files: VecDeque::new(),
@@ -4925,12 +5351,11 @@ fn start_logic_inner(
                 // Lisp may now prompt through the installed reader.
                 let _ = startup_tx.send(Ok(()));
             }
-            if wait_for_native_geometry {
+            if wait_for_native_geometry && !daemon {
                 if let Err(error) = term.borrow_mut().wait_for_initial_geometry() {
                     let message = format!("GUI startup: {error}");
-                    eprintln!("remacs: {message}");
-                    let _ = startup_tx.send(Err(message));
-                    return;
+                    let _ = startup_tx.send(Err(message.clone()));
+                    return Err(io::Error::new(error.kind(), message));
                 }
                 let (width, height) = term.borrow().size();
                 if let Some(frame) = i.selected_frame.as_ref() {
@@ -4946,13 +5371,62 @@ fn start_logic_inner(
                 })
                 .collect::<HashMap<_, _>>();
             let startup_frame_sizes = term.borrow().frame_sizes.clone();
-            let startup =
-                apply_startup_arguments(&mut i, &files, &arguments, gui_startup_identity.as_ref());
+            #[cfg(target_os = "macos")]
+            let display_startup = if enable_gui_requests
+                && dump_file.is_none()
+                && (daemon || gui_startup_identity.is_some())
+            {
+                let first_frame = if daemon {
+                    None
+                } else {
+                    i.selected_frame.clone()
+                };
+                initialize_ns_display(&mut i, &arguments, first_frame)
+            } else if enable_gui_requests
+                && gui_startup_identity.is_some()
+                && let Some(frame) = i.selected_frame.clone()
+            {
+                remacs_runtime::editor::ns_frame::initialize_terminal(&mut i, &frame)
+            } else {
+                Ok(remacs_runtime::lisp::Value::Nil)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let display_startup: remacs_runtime::lisp::EvalResult =
+                Ok(remacs_runtime::lisp::Value::Nil);
+            let startup = if let Err(error) = display_startup {
+                Err(error)
+            } else if daemon {
+                if let Err(code) = remacs_cli::startup::initialize_daemon(&mut i, &arguments) {
+                    return if code == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other(format!(
+                            "daemon startup exited with status {code}"
+                        )))
+                    };
+                }
+                remacs_runtime::lifecycle::daemon::install_shutdown_signals()?;
+                Ok(remacs_runtime::lisp::Value::Nil)
+            } else {
+                apply_startup_arguments(&mut i, &files, &arguments, gui_startup_identity.as_ref())
+            };
             if let Err(error) = startup {
-                let message = format!("GUI startup: {error:?}");
-                eprintln!("remacs: {message}");
-                let _ = startup_tx.send(Err(message));
-                return;
+                use remacs_runtime::lisp::Flow;
+                let message = match error {
+                    Flow::Exit(_) => {
+                        // kill-emacs recorded its status before unwinding.
+                        // Closing the UI lets the launcher finish that exit.
+                        let _ = startup_tx.send(Ok(()));
+                        return Ok(());
+                    }
+                    Flow::Signal(signal) => format!(
+                        "GUI startup: {}",
+                        remacs_runtime::lisp::builtins::error_message(&mut i, &signal.condition)
+                    ),
+                    other => format!("GUI startup: {other:?}"),
+                };
+                let _ = startup_tx.send(Err(message.clone()));
+                return Err(io::Error::other(message));
             }
             let changed_frame_sizes = i
                 .frames
@@ -4977,8 +5451,11 @@ fn start_logic_inner(
             if !enable_gui_requests {
                 let _ = startup_tx.send(Ok(()));
             }
-            let _ = remacs_runtime::frontend::run_editor_with_shared(term, &mut i);
             // The GUI request sender drops here → the UI pump quits the app.
+            match remacs_runtime::frontend::run_editor_with_shared(term, &mut i) {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                result => result,
+            }
         })
         .map_err(io::Error::other)?;
     if wait_for_startup {
@@ -5000,6 +5477,50 @@ fn start_logic_inner(
 
 /// Private token proving GUI identity has been installed before startup actions.
 struct GuiStartupIdentity;
+
+#[cfg(target_os = "macos")]
+fn initialize_ns_display(
+    i: &mut Interp,
+    arguments: &[String],
+    first_frame: Option<remacs_runtime::editor::FrameRef>,
+) -> remacs_runtime::lisp::EvalResult {
+    use remacs_runtime::lisp::Value;
+
+    let options = || {
+        remacs_cli::arguments(arguments).filter_map(|argument| {
+            if let remacs_cli::Argument::Option { name, .. } = argument {
+                remacs_cli::normalize_option(name).map(|option| option.name)
+            } else {
+                None
+            }
+        })
+    };
+    let basic = options().any(|name| name == "--basic-display");
+    if let Some(frame) = first_frame.as_ref() {
+        remacs_runtime::editor::ns_frame::initialize_primary_display(i, frame)?;
+        if basic {
+            return Ok(Value::Nil);
+        }
+    }
+    let tool_bar = i.intern("tool-bar-mode");
+    if let Some(frame) = first_frame {
+        i.apply(&Value::Sym(tool_bar), vec![Value::Int(1)])?;
+        let set_parameter = Value::Sym(i.intern("set-frame-parameter"));
+        let scroll_bars = Value::Sym(i.intern("vertical-scroll-bars"));
+        let right = Value::Sym(i.intern("right"));
+        i.apply(
+            &set_parameter,
+            vec![Value::Frame(frame), scroll_bars, right],
+        )?;
+    } else {
+        i.set_symbol_default(tool_bar, Value::t())?;
+    }
+    if !basic && !options().any(|name| name == "--no-blinking-cursor") {
+        let blink = Value::Sym(i.intern("blink-cursor-mode"));
+        i.apply(&blink, vec![Value::Int(1)])?;
+    }
+    Ok(Value::Nil)
+}
 
 fn configure_gui_window_system(i: &mut Interp) -> GuiStartupIdentity {
     let window_system = i.intern("window-system");
@@ -5051,6 +5572,7 @@ mod gui_startup_identity_tests {
                     &mut interp,
                     &[],
                     &[
+                        "-Q".to_owned(),
                         "--eval".to_owned(),
                         "(setq qa-gui-startup-window-system (window-system))".to_owned(),
                     ],

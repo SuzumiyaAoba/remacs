@@ -7,16 +7,16 @@ use super::display::geometry_offsets;
 use crate::lisp::builtins::{arg, want_list, want_string};
 use crate::lisp::{Interp, error::EvalResult, obarray::sym, value::Value};
 
-pub(super) fn f_command_modes(_i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    let _ = args;
-    Ok(Value::Nil)
-}
-
 pub(super) fn f_send_string_to_terminal(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let Value::Str(text) = &args[0] else {
         return Err(i.wrong_type_mut("stringp", &args[0]));
     };
-    crate::stdio::write(&crate::lisp::builtins::strfn::try_gnu_sbytes(i, text)?);
+    let bytes = crate::lisp::builtins::strfn::try_gnu_sbytes(i, text)?;
+    let terminal = arg(&args, 1);
+    if let Some(result) = crate::editor::attached_tty::write(i, &terminal, &bytes) {
+        return result;
+    }
+    crate::stdio::write(&bytes);
     crate::stdio::flush();
     Ok(Value::Nil)
 }
@@ -47,16 +47,7 @@ pub(super) fn f_set_output_flow_control(i: &mut Interp, a: crate::lisp::Argv) ->
 }
 
 pub(super) fn f_format_mode_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fformat_mode_line:
-    // WINDOW (arg3) is CHECK_WINDOW (windowp) when non-nil; batch GNU
-    // yields "" for everything else.
-    match a.get(2) {
-        Some(v) if v.truthy() && !matches!(v, Value::Window(_)) => {
-            return Err(i.wrong_type_mut("windowp", v));
-        }
-        _ => {}
-    }
-    Ok(Value::string(""))
+    crate::frontend::format_mode_line(i, a)
 }
 
 pub(super) fn f_byte_to_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -67,18 +58,31 @@ pub(super) fn f_byte_to_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     crate::lisp::builtins::call_canonical_builtin(i, "unibyte-string", vec![a[0].clone()])
 }
 
-pub(super) fn f_get_load_suffixes(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // macOS module suffixes first, like GNU.
-    Ok(Value::list(
-        [".so", ".dylib", ".elc", ".elc.gz", ".el", ".el.gz"]
-            .iter()
-            .map(|s| Value::string(*s))
-            .collect(),
-    ))
+pub(super) fn f_get_load_suffixes(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(Value::list(crate::lisp::load::load_suffixes(i, true, false)?))
+}
+
+pub(super) fn f_daemonp(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(match crate::lifecycle::daemon::name() {
+        Some(Some(name)) => Value::string(name),
+        Some(None) => Value::t(),
+        None => Value::Nil,
+    })
 }
 
 pub(super) fn f_daemon_initialized(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Err(i.error("This function can only be called if emacs is run as a daemon"))
+    use crate::lifecycle::daemon::{ReadyError, mark_ready};
+    let after_init = i.q("after-init-time");
+    mark_ready(i.symbol_value(after_init).truthy())
+        .map(|()| Value::t())
+        .map_err(|error| {
+            i.error(match error {
+                ReadyError::NotDaemon => "This function can only be called if emacs is run as a daemon",
+                ReadyError::AlreadyReady => "The daemon has already been initialized",
+                ReadyError::BeforeInit => "This function can only be called after loading the init files",
+                ReadyError::Io => "I/O error during daemon initialization",
+            })
+        })
 }
 
 pub(super) fn f_signal_names(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -101,9 +105,7 @@ pub(super) fn f_gui_get_selection(i: &mut Interp, _a: crate::lisp::Argv) -> Eval
     i.call_function(&f, &Value::Nil, None)
 }
 
-/// `x-open-connection' — never connects on a tty batch (nil), but
-/// `xw-*' color functions consult the color database instead of
-/// erroring.
+/// `x-open-connection' — initialize the attached AppKit frontend.
 pub(super) fn f_x_open_connection(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU xfns.c Fx_open_connection: CHECK_STRING(DISPLAY) runs before
     // the connection attempt — a bad arg does NOT count as "attempted"
@@ -111,28 +113,34 @@ pub(super) fn f_x_open_connection(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
     if !matches!(&a[0], Value::Str(_)) {
         return Err(i.wrong_type_mut("stringp", &a[0]));
     }
+    if cfg!(target_os = "macos") && let Some(backend) = i.frame_window_backend.clone() {
+        backend.open_display().map_err(|error| i.error(error))?;
+        crate::editor::ns_frame::ensure_terminal(i, Some(a[0].clone()))?;
+    }
     i.x_display_attempted = true;
     Ok(Value::Nil)
 }
 
+pub(super) fn f_x_display_list(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(crate::editor::ns_terminal_name(i).map_or(Value::Nil, |name| Value::list(vec![name])))
+}
+
 pub(super) fn f_x_close_connection(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU nsfns.m: check_ns_display_info(terminal) — a string looks up
-    // the display name and fails (no multi-display NS), nil reads the
-    // selected frame's terminal (errors in batch), a live frame/terminal
-    // that's not NS reports "not a Nextstep display", and other atoms
-    // need frame-live-p.
-    match a.first() {
-        Some(Value::Str(_)) => {
-            Err(i.error("Emacs for Nextstep does not yet support multi-display"))
-        }
-        Some(Value::Nil) | None => {
-            Err(i.error("Nextstep windows are not in use or not initialized"))
-        }
-        Some(v) if matches!(v, Value::Frame(_)) || crate::editor::is_terminal(i, v) => {
-            Err(i.error("Terminal 0 is not a Nextstep display"))
-        }
-        Some(other) => Err(i.wrong_type_mut("frame-live-p", other)),
+    crate::editor::ns_frame::check_terminal(i, &a[0])?;
+    if i.frame_window_backend.is_some() {
+        // NSApp's terminate: override queues KEY_NS_POWER_OFF on the
+        // selected frame. The text startup terminal exposes its raw name.
+        let event = if i.selected_frame.as_ref()
+            .is_some_and(|frame| crate::editor::frame_is_nextstep(i, frame))
+        {
+            "ns-power-off"
+        } else {
+            "268435457"
+        };
+        let key = crate::editor::event_code_for(event);
+        i.pending_frontend_input.push_back(crate::frontend::InputEvent::Key(key));
     }
+    Ok(Value::Nil)
 }
 
 /// `x-show-tip' — GNU xfns.c Fx_show_tip: CHECK_STRING(STRING),
@@ -353,12 +361,6 @@ pub(super) fn f_x_get_resource(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
         .filter(|value| !value.is_empty())
         .map(Value::string)
         .unwrap_or(Value::Nil))
-}
-
-/// window-scroll-bar-*: decode_live_window → `window-live-p', 0 in batch.
-pub(super) fn f_zero_winlive(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let _ = crate::editor::win_live(i, &arg(&a, 0))?;
-    Ok(Value::Int(0))
 }
 
 /// The three ints in (cddr (tty-color-desc …)), or None.
@@ -886,18 +888,8 @@ pub(super) fn f_bidi_resolved_levels(i: &mut Interp, a: crate::lisp::Argv) -> Ev
     Ok(Value::Nil)
 }
 
-/// `module-load` — no dynamic-module support; GNU signals error with
-/// the dlopen message as data.
 pub(super) fn f_module_load(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let f = want_string(i, &a[0])?;
-    let e = i.q("error");
-    Err(i.signal_data(
-        e,
-        vec![
-            Value::string(f.clone()),
-            Value::string(format!("dlopen({}): module support not in this build", f)),
-        ],
-    ))
+    crate::lisp::module::load(i, &a[0])
 }
 
 /// `completion--flex-cost-gotoh` — GNU's affine-gap flex cost:

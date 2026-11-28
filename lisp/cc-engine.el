@@ -4883,7 +4883,7 @@ initializing CC Mode.  Currently (2020-06) these are `js-mode' and
               (and (looking-at c-overloadable-operators-regexp)
                    (<= start position)
                    (<= position (match-end 0))
-                   start)))))))
+                   start))))))))
 
 (defun c-on-identifier ()
   "Return non-nil if the point is on or directly after an identifier.

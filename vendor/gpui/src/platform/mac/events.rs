@@ -12,8 +12,10 @@ use crate::{
 use cocoa::{
     appkit::{
         NSBeginFunctionKey, NSDeleteFunctionKey, NSDownArrowFunctionKey, NSEndFunctionKey,
-        NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType, NSHelpFunctionKey,
-        NSHomeFunctionKey, NSInsertFunctionKey, NSLeftArrowFunctionKey, NSPageDownFunctionKey,
+        NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
+        NSHelpFunctionKey as NS_HELP_FUNCTION_KEY, NSHomeFunctionKey,
+        NSInsertFunctionKey as NS_INSERT_FUNCTION_KEY, NSLeftArrowFunctionKey,
+        NSPageDownFunctionKey,
         NSPageUpFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey,
     },
     base::{YES, id},
@@ -47,7 +49,7 @@ fn keypad_key_name(key_code: CGKeyCode, first_char: Option<u16>) -> Option<&'sta
         0x4c => Some("kp-enter"),
         0x4e => Some("kp-subtract"),
         0x51 => Some("kp-equal"),
-        0x52 => Some(if matches!(first_char, Some(NSInsertFunctionKey | NSHelpFunctionKey)) {
+        0x52 => Some(if matches!(first_char, Some(NS_INSERT_FUNCTION_KEY | NS_HELP_FUNCTION_KEY)) {
             "kp-insert"
         } else {
             "kp-0"

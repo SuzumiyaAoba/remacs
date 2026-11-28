@@ -3660,7 +3660,7 @@ contain an HTML comment in its first cell.  Markdown renderers hide it."
                  (dotimes (y nrows)
                    (let ((cell (nth 0 (nth y body))))
                      (when (or (null cell) (equal cell ""))
-                       (throw 'empty-first-cell t)))))
+                       (throw 'empty-first-cell t))))))
       (setcar heading-widths
               (max (car heading-widths)
                    (string-width markdown-ts--table-empty-cell-placeholder))))

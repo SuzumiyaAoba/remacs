@@ -75,6 +75,24 @@ impl ShapedLine {
         layout.width = (layout.width + delta).max(px(0.0));
     }
 
+    /// Place glyph clusters at the supplied UTF-8 byte positions and set the line width.
+    pub fn position_glyphs(&mut self, positions: &[(usize, Pixels)]) {
+        let Some((_, width)) = positions.last() else {
+            return;
+        };
+        let layout = Arc::make_mut(&mut self.layout);
+        let mut offsets = std::collections::HashMap::new();
+        for glyph in layout.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
+            let Ok(index) = positions.binary_search_by_key(&glyph.index, |(byte, _)| *byte) else {
+                continue;
+            };
+            let offset = offsets.entry(glyph.index)
+                .or_insert_with(|| positions[index].1 - glyph.position.x);
+            glyph.position.x = glyph.position.x + *offset;
+        }
+        layout.width = *width;
+    }
+
     /// Paint the line of text to the window.
     pub fn paint(
         &self,

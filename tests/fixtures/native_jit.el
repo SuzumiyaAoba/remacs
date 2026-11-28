@@ -1,0 +1,72 @@
+;;; Native compilation from the normal interactive load path. -*- lexical-binding: t; -*-
+(unless (and (display-graphic-p) (native-comp-available-p))
+  (error "A graphical frame and native compiler are required"))
+(setq native-comp-jit-compilation nil)
+(setq native-comp-eln-load-path (list (expand-file-name "cache"))
+      native-comp-async-jobs-number 1
+      native-comp-async-report-warnings-errors nil
+      temporary-file-directory default-directory)
+(defvar qa-jit-inits 0)
+(defvar qa-jit-cus nil)
+(defun qa-jit-log (value)
+  (princ (concat (prin1-to-string value) "\n") #'external-debugging-output))
+(defun qa-jit-write (stem value &optional skip)
+  (let ((file (expand-file-name (concat stem ".el"))))
+    (with-temp-file file
+      (insert (if skip ";;; -*- lexical-binding: t; no-native-compile: t; -*-\n"
+                ";;; -*- lexical-binding: t; -*-\n"))
+      (insert (format "(defun %s () %d)\n" stem value))
+      (when (equal stem "qa-jit-on")
+        (insert "(defun qa-jit-replaced () 12)\n(setq qa-jit-inits (1+ qa-jit-inits))\n")))
+    (byte-compile-file file)
+    file))
+(defun qa-jit-bytecode (name)
+  (byte-code-function-p (symbol-function name)))
+(defun qa-jit-native (name)
+  (native-comp-function-p (symbol-function name)))
+(defvar qa-jit-on-source (qa-jit-write "qa-jit-on" 42))
+(qa-jit-write "qa-jit-disabled" 10)
+(qa-jit-write "qa-jit-explicit" 20)
+(qa-jit-write "qa-jit-bypass" 21)
+(qa-jit-write "qa-jit-skip" 22 t)
+(qa-jit-write "qa-jit-denied" 23)
+(defvar qa-jit-no-source (qa-jit-write "qa-jit-missing" 24))
+(delete-file qa-jit-no-source)
+(setq native-comp-warning-on-missing-source nil
+      native-comp-jit-compilation-deny-list '("qa-jit-denied\\.el\\'"))
+(add-hook 'after-load-functions
+          (lambda (file)
+            (when (string-suffix-p "qa-jit-on.elc" file)
+              (fset 'qa-jit-replaced (lambda () 99)))))
+(add-hook 'native-comp-async-cu-done-functions
+          (lambda (file)
+            (let ((name (file-name-nondirectory file)))
+              (when (string-prefix-p "qa-jit-" name)
+                (push name qa-jit-cus)))))
+(add-hook 'native-comp-async-all-done-hook
+          (lambda ()
+            (qa-jit-log (list :after (qa-jit-native 'qa-jit-on) (qa-jit-on)
+                              (qa-jit-native 'qa-jit-replaced) (qa-jit-replaced)
+                              qa-jit-inits qa-jit-cus
+                              (file-exists-p (comp-el-to-eln-filename qa-jit-on-source))
+                              (mapcar #'qa-jit-bytecode
+                                      '(qa-jit-disabled qa-jit-explicit qa-jit-bypass qa-jit-skip qa-jit-denied qa-jit-missing))))
+            (kill-emacs 0)))
+(load (expand-file-name "qa-jit-disabled") nil t)
+(setq native-comp-jit-compilation t)
+(load (expand-file-name "qa-jit-explicit.elc") nil t)
+(let ((load-no-native t)) (load (expand-file-name "qa-jit-bypass") nil t))
+(load (expand-file-name "qa-jit-skip") nil t)
+(load (expand-file-name "qa-jit-denied") nil t)
+(unless (eq (condition-case problem
+                (load (expand-file-name "qa-jit-missing") nil t)
+              (file-missing (car problem)))
+            'file-missing)
+  (error "Expected missing source with native compiler warnings disabled"))
+(setq native-comp-warning-on-missing-source t)
+(load (expand-file-name "qa-jit-missing") nil t)
+(load (expand-file-name "qa-jit-on") nil t)
+(qa-jit-log (list :before (qa-jit-bytecode 'qa-jit-on) (qa-jit-on) (qa-jit-replaced) qa-jit-inits))
+(run-at-time 105 nil (lambda () (qa-jit-log (list :timed-out noninteractive native-comp-jit-compilation
+                                    (gethash 'qa-jit-on comp-deferred-pending-h)
+                                    (process-list) (bound-and-true-p comp-async-buffer-name))) (kill-emacs 23)))

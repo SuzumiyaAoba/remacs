@@ -1954,7 +1954,7 @@ Always has to fetch, like `vc-hg-incoming-revision' does."
               (vc-hg-command nil 0 nil "--config=extensions.histedit="
                              "histedit" "--abort")
               (error "hg histedit failed while trying to delete %s; aborted"
-                     rev)))
+                     rev))))
       (delete-file commands))))
 
 (defun vc-hg--assert-rev-on-current-branch (rev)

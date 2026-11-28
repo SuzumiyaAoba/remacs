@@ -62,6 +62,7 @@ fn vertical_scroll_bar_click_and_drag_dispatch_to_its_keymap_inner() {
         .unwrap();
     };
     dispatch_scroll_bar(MouseInput {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,
@@ -69,6 +70,7 @@ fn vertical_scroll_bar_click_and_drag_dispatch_to_its_keymap_inner() {
         end: click_position,
     });
     dispatch_scroll_bar(MouseInput {
+        dragged: false,
         button: MouseButton::Left,
         click_count: 1,
         modifiers: 0,

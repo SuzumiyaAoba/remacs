@@ -1,5 +1,21 @@
-//! Native Darwin process metadata, with the SDK's kinfo_proc layout isolated in C.
+//! Native Darwin process metadata and pseudo-terminal control.
 use super::{EvalResult, Interp, Value, q_symv};
+use std::os::fd::RawFd;
+
+pub(super) fn terminal_signal_character(fd: RawFd, signal: libc::c_int) -> Option<u8> {
+    let index = match signal {
+        libc::SIGINT => libc::VINTR,
+        libc::SIGQUIT => libc::VQUIT,
+        libc::SIGTSTP => libc::VSUSP,
+        _ => return None,
+    };
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let byte = unsafe { termios.assume_init() }.c_cc[index];
+    (byte != libc::_POSIX_VDISABLE).then_some(byte)
+}
 
 #[repr(C)]
 struct ProcessInfo {

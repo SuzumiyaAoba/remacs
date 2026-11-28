@@ -104,17 +104,30 @@ fn mode_line_percentages_follow_each_windows_displayed_range() {
     );
     check_single(&interp, "All / All", 0, 0);
 
-    // A wrapped line's visible end is a character position, not its physical EOL.
+    // The terminal reserves the last column of each row for continuation.
+    // The visible end counts the characters that fit before that column.
     eval(
         &mut interp,
         "(progn (insert (make-string 121 ?x)) (setq-local truncate-lines nil) (goto-char 1) (set-window-start nil 1))",
     );
-    check_single(&interp, "Top / Top99%", 0, 120);
+    check_single(&interp, "Top / Top95%", 0, 114);
     eval(
         &mut interp,
-        "(progn (erase-buffer) (insert (make-string 121 ?日)) (goto-char 1) (set-window-start nil 1))",
+        "(progn (erase-buffer) (insert (make-string 121 ?日)) (setq-local bidi-display-reordering t) (goto-char 1) (set-window-start nil 1))",
     );
-    check_single(&interp, "Top / Top50%", 0, 60);
+    // Bidi redisplay records the first cell of the wide character at
+    // the boundary, even though the display continues with that character.
+    check_single(&interp, "Top / Top46%", 0, 55);
+    eval(&mut interp, "(setq-local bidi-display-reordering nil)");
+    check_single(&interp, "Top / Top45%", 0, 54);
+
+    // Horizontal truncation leaves the logical end of each row unchanged.
+    eval(
+        &mut interp,
+        r#"(progn (erase-buffer) (dotimes (_ 12) (insert (make-string 70 ?x) "\n"))
+      (setq-local truncate-lines t) (goto-char 1) (set-window-start nil 1))"#,
+    );
+    check_single(&interp, "Top / Top50%", 0, 426);
 
     // Separate windows on the same buffer have independent display ranges.
     eval(

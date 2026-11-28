@@ -40,6 +40,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
           (setq global-map (make-sparse-keymap)
                 minor-mode-map-alist nil minor-mode-overriding-map-alist nil
                 emulation-mode-map-alists nil)
+          (use-global-map global-map)
           (let ((map (make-sparse-keymap)))
             (define-key map [menu-bar qa-local]
               (cons "Local" (make-sparse-keymap "Local")))
@@ -90,6 +91,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
                     qa-local-map (qa-menu-source 'qa-shared "Ignored local label" qa-local)
                     qa-minor-map (qa-menu-source 'qa-shared "Ignored minor label" qa-minor)
                     qa-minor-on t minor-mode-map-alist (list (cons 'qa-minor-on qa-minor-map)))
+              (use-global-map global-map)
               (define-key qa-local-map [menu-bar qa-shared]
                 (list 'menu-item '(progn (aset qa-global-label 3 ?S) "Ignored local label") qa-local))
               (use-local-map qa-local-map))"#).unwrap();
@@ -121,6 +123,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
               (setq global-map (make-sparse-keymap)
                     qa-parent-top (qa-menu-source 'qa-inherited "Inherited" qa-parent)
                     qa-child-top (qa-menu-source 'qa-inherited "Inherited child" qa-child))
+              (use-global-map global-map)
               (set-keymap-parent qa-child-top qa-parent-top)
               (fset 'qa-menu-alias qa-child-top) (fset 'qa-menu-alias-outer 'qa-menu-alias)
               (setq qa-minor-on t minor-mode-map-alist '((qa-minor-on . qa-menu-alias-outer)))
@@ -133,7 +136,8 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
             interp.eval_str(r#"(progn
               (fset 'qa-pane-alias qa-local) (fset 'qa-pane-alias-outer 'qa-pane-alias)
               (setq global-map (qa-menu-source 'qa-alias "Aliased pane" 'qa-pane-alias-outer)
-                    minor-mode-map-alist nil))"#).unwrap();
+                    minor-mode-map-alist nil)
+              (use-global-map global-map))"#).unwrap();
             prepare_native_menus(&mut interp).unwrap();
             assert_eq!(labels(&menu(&interp, "Aliased pane").items), ["Local duplicate", "Local action"]);
 
@@ -153,6 +157,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
                     minor-mode-overriding-map-alist (list (cons 'qa-minor-on qa-minor-override))
                     qa-emulation-alist (list (cons 'qa-emulation-on qa-emulation))
                     emulation-mode-map-alists '(qa-emulation-alist))
+              (use-global-map global-map)
               (use-local-map qa-major) (erase-buffer) (insert "abc") (goto-char 2)
               (put-text-property 1 4 'keymap qa-point))"#).unwrap();
             prepare_native_menus(&mut interp).unwrap();
@@ -189,6 +194,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
                     minor-mode-map-alist nil minor-mode-overriding-map-alist nil
                     menu-bar-final-items '(help-menu)
                     global-map (qa-menu-source 'file "File" '(keymap (run menu-item "File action" ignore))))
+              (use-global-map global-map)
               (define-key global-map [menu-bar help-menu]
                 '("Help" keymap (run menu-item "Help action" ignore)))
               (use-local-map qa-major))"#).unwrap();
@@ -200,6 +206,7 @@ fn native_menu_collects_the_selected_buffers_active_maps() {
               (setq overriding-terminal-local-map nil overriding-local-map-menu-flag nil
                     emulation-mode-map-alists nil minor-mode-overriding-map-alist nil
                     global-map (qa-menu-source 'qa-shared "Global label" qa-global))
+              (use-global-map global-map)
               (use-local-map qa-local-map)
               (define-key qa-local-map [menu-bar qa-shared] 'undefined)
               (setq minor-mode-map-alist nil))"#).unwrap();

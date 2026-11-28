@@ -2549,7 +2549,7 @@ MESSAGE-BUFFER contains the original message used for body markers."
           (let ((rmail-mime-mbox-buffer message-buffer)
                 (rmail-mime-coding-system nil))
             (rmail-mime-insert-decoded-text entity)
-            (buffer-string))))))
+            (buffer-string)))))))
 
 (defun diary-from-outlook-rmail (&optional noconfirm)
   "Maybe snarf diary entry from Outlook-generated message in Rmail.
@@ -2574,7 +2574,7 @@ user is asked to confirm its addition."
                        (save-excursion
                          (rfc822-goto-eoh)
                          (point))
-                       (point-max)))))
+                       (point-max))))))
       (when (diary-from-outlook-internal subject body t)
         (when (or noconfirm (y-or-n-p "Snarf diary entry? "))
           (diary-from-outlook-internal subject body)

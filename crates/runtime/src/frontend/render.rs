@@ -1,22 +1,37 @@
 //! Resolve faces and render editor state into a frontend-neutral grid.
 use super::{
-    FontAtStyle, FontGlyphKey, FrameFontMetrics, MouseArea, MouseObject, MouseObjectSource,
+    FontAtPosition, FontAtStyle, FontGlyphKey, FrameFontMetrics, MouseArea, MouseObject, MouseObjectSource,
     MousePosition,
 };
 use crate::lisp::text::{EmacsChar, EmacsStr, EmacsText};
 use crate::{
     buffer::Buffer,
-    lisp::{Interp, Value, value::SymId},
+    lisp::{Interp, Value, value::{BufferRef, SymId}},
 };
 use num_traits::{Signed, ToPrimitive};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
+    rc::Rc,
     sync::Arc,
 };
-use unicode_bidi::BidiInfo;
+use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_width::UnicodeWidthChar;
+
+mod tab_bar;
+pub(super) use tab_bar::{measure_native_tab_bar, native_tab_bar_width};
+
+mod pixel_size;
+mod static_composition;
+pub(crate) mod automatic_composition;
+mod terminal_bidi;
+pub use static_composition::{
+    GridCompositionComponent, GridCompositionGlyph, GridCompositionGlyphRun, GridCompositionLayout,
+};
+pub(crate) use static_composition::display_line_bounds as composed_display_line_bounds;
+use static_composition::{DisplayStringComposition, NativeComposition, NativeCompositionFonts};
+pub(crate) use pixel_size::{graphical_buffer_pixel_size, graphical_window_pixel_size};
 
 /// A terminal color: RGB. Face color specs (names, `#rgb' forms) are
 /// resolved to this at render time; the crossterm front-end emits
@@ -58,6 +73,18 @@ impl Default for BoxStyle {
         }
     }
 }
+
+impl BoxStyle {
+    fn line_height_padding(self) -> usize {
+        2 * self.horizontal_width.max(0) as usize
+    }
+
+    fn glyph_width_padding(self, before: Option<Self>, after: Option<Self>) -> usize {
+        usize::from(self.vertical_width.unsigned_abs())
+            * (usize::from(before != Some(self)) + usize::from(after != Some(self)))
+    }
+}
+
 /// The merged face attributes for one screen cell.  `Option' fields
 /// are tri-state during merging (None = unspecified, Some(false) =
 /// explicitly cleared) and collapsed to plain bools once merged.
@@ -357,6 +384,8 @@ pub struct GridFringeBitmap {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum GridImageSource {
+    /// A native view using the same inline display geometry as an image.
+    Xwidget(u64),
     File(String),
     FileWithSvgOptions {
         path: String,
@@ -431,6 +460,15 @@ pub struct GridTabBarItem {
     /// Runtime-owned command object for function-valued format items.
     pub command_id: Option<super::NativeMenuCommandId>,
     pub argument: Option<i128>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GridTabBarRow {
+    pub row: usize,
+    /// UTF-8 byte boundaries and their horizontal offsets in pixels.
+    pub positions: Vec<(usize, usize)>,
+    /// Image indices in `Grid::images` and their horizontal offsets in pixels.
+    pub image_positions: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -587,8 +625,12 @@ enum PendingScrollBarGeometry {
 /// A bottom divider between a window and the screen area below it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GridBottomDivider {
+    pub window_id: usize,
+    pub buffer_id: usize,
+    pub native_window_edges: Option<(i128, i128, i128, i128)>,
     /// Row immediately below the divider.
     pub row_boundary: usize,
+    pub top: usize,
     /// Horizontal position and extent in frame cells.
     pub left: usize,
     pub width: usize,
@@ -596,6 +638,9 @@ pub struct GridBottomDivider {
     pub x_offset: i128,
     /// Pixelwise adjustment to the cell-aligned width.
     pub width_adjustment: i128,
+    /// Pixelwise offset of the bottom edge from the frame row boundary.
+    pub bottom_offset: i128,
+    pub top_offset: i128,
     /// Divider thickness in pixels.
     pub thickness: usize,
     pub style: CellStyle,
@@ -606,22 +651,37 @@ pub struct GridBottomDivider {
 /// A right divider between a window and an adjacent window to its right.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GridRightDivider {
+    pub window_id: usize,
+    pub buffer_id: usize,
+    /// Window edges in frame pixels, ending above its bottom divider.
+    pub native_window_edges: Option<(i128, i128, i128, i128)>,
     /// Column boundary at the window's right edge.
     pub column_boundary: usize,
+    pub left: usize,
     /// Top and bottom row boundaries covered by the divider.
     pub top: usize,
     pub bottom: usize,
-    /// Pixelwise adjustment to the window's right edge.
-    pub width_adjustment: i128,
+    /// Pixelwise offsets from the window's cell-aligned horizontal edges.
+    pub x_offset: i128,
+    pub right_offset: i128,
     /// Pixelwise offset from the cell-aligned top edge.
     pub y_offset: i128,
-    /// Pixelwise adjustment to the bottom edge.
-    pub height_adjustment: i128,
+    /// Pixelwise offset from the cell-aligned bottom edge.
+    pub bottom_offset: i128,
     /// Divider thickness in pixels.
     pub thickness: usize,
     pub style: CellStyle,
     pub first_pixel_style: CellStyle,
     pub last_pixel_style: CellStyle,
+}
+
+/// The grabbable edge of a native window without a right divider.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GridVerticalLine {
+    pub window_id: usize,
+    pub buffer_id: usize,
+    pub bounds: (i128, i128, i128, i128),
+    pub window_origin: (i128, i128),
 }
 
 /// A window's mode-line hit area and buffer-identification local-map extent.
@@ -633,6 +693,8 @@ pub struct GridModeLine {
     pub left: usize,
     pub width: usize,
     pub buffer_name_range: Option<(usize, usize)>,
+    /// Window origin and the mode line's right and bottom edges in frame pixels.
+    pub native_window_edges: Option<(i128, i128, i128, i128)>,
 }
 
 /// A window's visible header-line hit area.
@@ -673,6 +735,60 @@ pub struct GridWindowTextArea {
     /// Buffer-local margins in display cells.
     pub left_margin: usize,
     pub right_margin: usize,
+    /// Exact decoration and text boundaries on native frames.
+    pub native_pixels: Option<GridWindowTextPixels>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GridWindowTextPixels {
+    /// Bounds of the body, including the margins and fringes.
+    pub bounds: (i128, i128, i128, i128),
+    pub window_left: i128,
+    pub text_edges: (i128, i128),
+    pub left_margin_edges: (i128, i128),
+    pub right_margin_edges: (i128, i128),
+}
+
+impl GridWindowTextPixels {
+    pub(crate) fn new(
+        window_left: i128,
+        bounds: (i128, i128, i128, i128),
+        fringes: (i128, i128),
+        margins: (i128, i128),
+        fringes_outside_margins: bool,
+    ) -> Self {
+        let text_left = bounds.0 + fringes.0 + margins.0;
+        let text_right = (bounds.2 - fringes.1 - margins.1).max(text_left);
+        let left_margin_start = bounds.0 + if fringes_outside_margins { fringes.0 } else { 0 };
+        let right_margin_end = bounds.2 - if fringes_outside_margins { fringes.1 } else { 0 };
+        Self {
+            bounds,
+            window_left,
+            text_edges: (text_left, text_right),
+            left_margin_edges: (left_margin_start, left_margin_start + margins.0),
+            right_margin_edges: (right_margin_end - margins.1, right_margin_end),
+        }
+    }
+
+    pub fn area_at_x(self, x: i128) -> Option<super::MouseArea> {
+        use super::MouseArea;
+
+        if x < self.text_edges.0 {
+            Some(if (self.left_margin_edges.0..self.left_margin_edges.1).contains(&x) {
+                MouseArea::LeftMargin
+            } else {
+                MouseArea::LeftFringe
+            })
+        } else if x >= self.text_edges.1 {
+            Some(if (self.right_margin_edges.0..self.right_margin_edges.1).contains(&x) {
+                MouseArea::RightMargin
+            } else {
+                MouseArea::RightFringe
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Pixel heights for the body rows of one window in a shared frame grid.
@@ -707,6 +823,8 @@ pub struct GridComposition {
     pub byte_index: usize,
     pub components: Vec<char>,
     pub style: CellStyle,
+    pub layout: Option<GridCompositionLayout>,
+    pub baseline: usize,
 }
 
 /// A text range in a grid row whose source buffer disables bidirectional
@@ -745,6 +863,32 @@ pub struct GridPixelwiseSegment {
     pub right_column: usize,
     pub x_offset: i128,
     pub width_adjustment: i128,
+}
+
+/// A stretch glyph's replacement width within one window's rendered text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GridStretchGlyph {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+    pub text_end: usize,
+    pub width: usize,
+}
+
+/// Aligns a text run with the native pixel origin inside its window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GridTextOffset {
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+    pub pixels: i128,
+}
+
+/// Native horizontal positions of the visual glyphs in a bidirectional row.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GridBidiGlyphRow {
+    pub row: usize,
+    pub positions: Vec<(usize, i128)>,
 }
 
 /// Builder state for CellStyle while face specs merge — each field is
@@ -919,6 +1063,11 @@ pub struct Grid {
     pub title: String,
     /// Face family names referenced by styles in this snapshot.
     pub font_families: Vec<String>,
+    /// Requested families followed by their Lisp-configured alternatives.
+    pub font_family_alternatives: Vec<Vec<String>>,
+    /// Fontset fallback families for characters present in this snapshot.
+    pub fontset_fallbacks: HashMap<char, Vec<super::FontsetCandidate>>,
+    pub fontset_revision: u64,
     /// The realized default face style for the current frame.
     pub default_style: CellStyle,
     /// The realized `internal-border' face style for the current frame.
@@ -934,6 +1083,7 @@ pub struct Grid {
     pub menus: Vec<GridMenu>,
     pub tool_bar_items: Vec<GridToolBarItem>,
     pub tab_bar_items: Vec<GridTabBarItem>,
+    pub tab_bar_rows: Vec<GridTabBarRow>,
     pub help_echoes: Vec<GridHelpEcho>,
     /// Pointer overrides for formatted mode/header/tab-line cells.
     pub pointer_regions: Vec<GridPointerRegion>,
@@ -943,6 +1093,7 @@ pub struct Grid {
     pub scroll_bars: Vec<GridScrollBar>,
     pub bottom_dividers: Vec<GridBottomDivider>,
     pub right_dividers: Vec<GridRightDivider>,
+    pub vertical_lines: Vec<GridVerticalLine>,
     pub mode_lines: Vec<GridModeLine>,
     pub header_lines: Vec<GridHeaderLine>,
     pub tab_lines: Vec<GridTabLine>,
@@ -955,12 +1106,17 @@ pub struct Grid {
     pub bidi_paragraph_ranges: Vec<GridBidiParagraphRange>,
     /// Whether the GUI native frame may resize by individual pixels.
     pub frame_resize_pixelwise: bool,
+    /// The opened font's canonical column width and line height.
+    pub frame_font_cell_size: Option<(usize, usize)>,
     /// Monotonic request ID for the most recent `set-frame-font' call.
     pub frame_font_size_request_id: i128,
     /// Whether that font change should preserve the native pixel dimensions.
     pub frame_font_keep_size: bool,
     /// Row-local windows with pixelwise horizontal offsets or widths.
     pub pixelwise_segments: Vec<GridPixelwiseSegment>,
+    pub stretch_glyphs: Vec<GridStretchGlyph>,
+    pub text_offsets: Vec<GridTextOffset>,
+    pub bidi_glyph_rows: Vec<GridBidiGlyphRow>,
     /// Cell styles, one entry for each display column in a row.
     pub attrs: Vec<Vec<CellStyle>>,
     /// Character styles, `char_attrs[y][x]` alongside each row's chars.
@@ -1026,6 +1182,28 @@ pub struct GridInputRow {
     pub buffer_start: usize,
     /// Source character boundaries mapped to UTF-8 row byte offsets.
     pub source_offsets: Vec<usize>,
+    /// Buffer positions of a visually wrapped row's noncontiguous characters.
+    pub source_positions: Option<Vec<usize>>,
+    /// Source positions that share a displayed character's caret location.
+    pub source_aliases: Vec<(usize, usize)>,
+}
+
+fn row_source_index(positions: &[usize], aliases: &[(usize, usize)], position: usize) -> Option<usize> {
+    positions.binary_search(&position).ok().or_else(|| {
+        let alias = aliases.binary_search_by_key(&position, |(source, _)| *source).ok()?;
+        Some(aliases[alias].1)
+    })
+}
+
+impl GridInputRow {
+    pub fn byte_at_buffer_position(&self, position: usize) -> Option<usize> {
+        let index = if let Some(source) = &self.source_positions {
+            row_source_index(source, &self.source_aliases, position)?
+        } else {
+            position.checked_sub(self.buffer_start)?
+        };
+        self.source_offsets.get(index).copied()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1052,6 +1230,8 @@ struct GridInputHitTestRow {
     buffer_start: usize,
     ends_logical_line: bool,
     source_offsets: Vec<usize>,
+    source_positions: Option<Vec<usize>>,
+    visual_end: Option<usize>,
     first_visible_source: usize,
     char_offsets: Arc<[usize]>,
     window_id: Option<usize>,
@@ -1145,7 +1325,10 @@ impl GridInput {
                 )
             })?
             .0;
-        let buffer_position = row.buffer_start.saturating_add(character);
+        let buffer_position = row.source_positions.as_ref().map_or_else(
+            || row.buffer_start.saturating_add(character),
+            |positions| positions.get(character).copied().or(row.visual_end).unwrap_or(row.buffer_start),
+        );
         let utf16_offset = row.char_offsets.get(buffer_position).copied()?;
         Some(GridInputPosition {
             buffer_id: row.buffer_id,
@@ -1170,6 +1353,8 @@ impl GridInput {
         buffer_start: usize,
         ends_logical_line: bool,
         source_offsets: Vec<usize>,
+        source_positions: Option<Vec<usize>>,
+        visual_end: Option<usize>,
         first_visible_source: usize,
         window_id: Option<usize>,
         left: usize,
@@ -1216,6 +1401,8 @@ impl GridInput {
             buffer_start,
             ends_logical_line,
             source_offsets,
+            source_positions,
+            visual_end,
             first_visible_source,
             char_offsets,
             window_id,
@@ -1267,6 +1454,9 @@ impl Grid {
         Grid {
             title: "Remacs".to_owned(),
             font_families: Vec::new(),
+            font_family_alternatives: Vec::new(),
+            fontset_fallbacks: HashMap::new(),
+            fontset_revision: 0,
             default_style: CellStyle::default(),
             internal_border_style: CellStyle::default(),
             rows: vec![String::new(); height],
@@ -1277,6 +1467,7 @@ impl Grid {
             menus: Vec::new(),
             tool_bar_items: Vec::new(),
             tab_bar_items: Vec::new(),
+            tab_bar_rows: Vec::new(),
             help_echoes: Vec::new(),
             pointer_regions: Vec::new(),
             tooltip: None,
@@ -1285,6 +1476,7 @@ impl Grid {
             scroll_bars: Vec::new(),
             bottom_dividers: Vec::new(),
             right_dividers: Vec::new(),
+            vertical_lines: Vec::new(),
             mode_lines: Vec::new(),
             header_lines: Vec::new(),
             tab_lines: Vec::new(),
@@ -1294,9 +1486,13 @@ impl Grid {
             bidi_disabled_ranges: Vec::new(),
             bidi_paragraph_ranges: Vec::new(),
             frame_resize_pixelwise: false,
+            frame_font_cell_size: None,
             frame_font_size_request_id: 0,
             frame_font_keep_size: false,
             pixelwise_segments: Vec::new(),
+            stretch_glyphs: Vec::new(),
+            text_offsets: Vec::new(),
+            bidi_glyph_rows: Vec::new(),
             attrs: vec![vec![CellStyle::default(); width]; height],
             char_attrs: vec![Vec::new(); height],
             mode_rows: Vec::new(),
@@ -1510,18 +1706,50 @@ fn wrap_ranges_with_prefix(
     word_wrap: bool,
     word_wrap_by_category: bool,
 ) -> Vec<Range<usize>> {
+    wrap_ranges_from_column(
+        text, width, first_prefix_width as i128, false, continuation_prefix_width,
+        tab_width, ctl_arrow, word_wrap, word_wrap_by_category,
+    )
+}
+
+fn display_advance_at_column(character: EmacsChar, column: i128, tab_width: i128, ctl_arrow: bool) -> i128 {
+    let code = character.code();
+    let unicode = character.unicode().unwrap_or('\u{fffd}');
+    if unicode == '\t' {
+        tab_width - column.rem_euclid(tab_width)
+    } else if character.byte8().is_some() {
+        4
+    } else if ctl_arrow && (code < 0x20 || code == 0x7f) {
+        2
+    } else {
+        display_char_width(unicode) as i128
+    }
+}
+
+fn wrap_ranges_from_column(
+    text: &EmacsText,
+    width: usize,
+    first_column: i128,
+    hinted: bool,
+    continuation_prefix_width: usize,
+    tab_width: usize,
+    ctl_arrow: bool,
+    word_wrap: bool,
+    word_wrap_by_category: bool,
+) -> Vec<Range<usize>> {
     if word_wrap {
         return wrap_ranges_by_word(
             text,
             width,
-            first_prefix_width,
+            first_column,
+            hinted,
             continuation_prefix_width,
             tab_width,
             ctl_arrow,
             word_wrap_by_category,
         );
     }
-    if (first_prefix_width == 0 && continuation_prefix_width == 0) || width == 0 {
+    if (first_column == 0 && continuation_prefix_width == 0) || width == 0 {
         return wrap_ranges(text, width, tab_width, ctl_arrow);
     }
     let chars: Vec<_> = text.chars().collect();
@@ -1531,76 +1759,434 @@ fn wrap_ranges_with_prefix(
 
     let mut ranges = Vec::new();
     let mut start = 0usize;
-    let mut column = first_prefix_width;
-    let tab_width = tab_width.max(1);
-    for (index, character) in chars.iter().enumerate() {
-        let byte8 = character.byte8().is_some();
-        let code = character.code();
-        let character = character.unicode().unwrap_or('\u{fffd}');
-        let control_character = code < 0x20 || code == 0x7f;
-        let mut character_width = if character == '\t' {
-            tab_width - column % tab_width
-        } else if byte8 {
-            4
-        } else if ctl_arrow && control_character {
-            2
-        } else {
-            display_char_width(character)
-        };
-        if index > start && column > 0 && column.saturating_add(character_width) > width {
+    let mut column = first_column;
+    let tab_width = tab_width.max(1) as i128;
+    for (index, character) in chars.iter().copied().enumerate() {
+        let mut character_width = display_advance_at_column(character, column, tab_width, ctl_arrow);
+        let may_wrap = index > start && (hinted || column > 0)
+            || hinted && ranges.is_empty() && column != 0;
+        if may_wrap && column + character_width > width as i128 {
             ranges.push(start..index);
             start = index;
-            column = continuation_prefix_width.min(width);
-            character_width = if character == '\t' {
-                tab_width - column % tab_width
-            } else if byte8 {
-                4
-            } else if ctl_arrow && control_character {
-                2
-            } else {
-                display_char_width(character)
-            };
+            column = continuation_prefix_width.min(width) as i128;
+            character_width = display_advance_at_column(character, column, tab_width, ctl_arrow);
         }
-        column = column.saturating_add(character_width);
+        column += character_width;
     }
     ranges.push(start..chars.len());
     ranges
 }
 
-fn wrap_ranges_with_pixel_metrics<F>(
-    text: &EmacsText,
-    width: usize,
-    first_prefix_width: usize,
-    continuation_prefix_width: usize,
+struct RowWrapMetrics<'a> {
+    fonts: Option<&'a FrameFontMetrics>,
+    cell_width: usize,
+    pixel_limit: Option<usize>,
+    shaped_widths: &'a [Option<usize>],
+    visual: Option<VisualWrapMetrics<'a>>,
+    wrap_visual_rows: bool,
+    include_clipped_composition: bool,
+    word_boundaries: &'a [bool],
+    prefix_width_changes: &'a [(usize, usize)],
+    tab_wrap: Option<TabWrap>,
+    tab_spaces: &'a [Option<usize>],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabWrap {
+    Paint,
+    Move,
+}
+
+struct VisualWrapMetrics<'a> {
+    order: &'a [usize],
+    clusters: &'a [ShapedCluster],
+    direction: GridBidiDirection,
+    motion_start: Option<VisualMotionOrigin>,
+}
+
+#[derive(Clone, Copy)]
+struct VisualMotionOrigin {
+    source: usize,
+    pixel: i32,
+    preceding_pixels: usize,
+    skip_prefix: bool,
+}
+
+struct VisualWrapOptions<'a> {
+    pixel_limit: f32,
+    cell_width: f32,
     tab_width: usize,
-    ctl_arrow: bool,
+    tab_spaces: &'a [Option<usize>],
+    prefix_columns: [usize; 2],
+    prefix_width_changes: &'a [(usize, usize)],
+    word_boundaries: &'a [bool],
+    tab_wrap: Option<TabWrap>,
+    wrap: bool,
     word_wrap: bool,
     word_wrap_by_category: bool,
-    metrics: &FrameFontMetrics,
+}
+
+struct PixelWrapRows {
+    logical: Vec<Range<usize>>,
+    variable_width: bool,
+    visual: Vec<VisualWrapRow>,
+}
+
+struct WordWrapOverflow {
+    source: usize,
+    omitted_glyphs: Vec<usize>,
+}
+
+struct VisualWrapRow {
+    source_indices: Vec<usize>,
+    glyph_order: Vec<usize>,
+    glyph_advances: Vec<usize>,
+    motion_sources: Vec<usize>,
+    motion_start_source: Option<usize>,
+    tab_prefix_pixels: usize,
+    preceding_pixels: usize,
+    paint_tabs: bool,
+    continuing_tab: Option<usize>,
+    next_source: Option<usize>,
+    aliases: Vec<(usize, usize)>,
+    word_wrap_overflow: Option<WordWrapOverflow>,
+    prefix_columns: usize,
+    word_break: bool,
+    clipped_end: bool,
+}
+
+fn visual_word_wrap_end(
+    characters: &[EmacsChar],
+    order: &[usize],
+    start: usize,
+    end: usize,
+    by_category: bool,
+) -> (usize, bool) {
+    let whitespace = |glyph: usize| characters[order[glyph]].unicode().is_some_and(char::is_whitespace);
+    let category_equal = |left: usize, right: usize| {
+        word_wrap_categories_equal(characters[order[left]], characters[order[right]])
+    };
+    let boundary = |index: usize| whitespace(index - 1) || by_category && !category_equal(index - 1, index);
+    if category_equal(end - 1, end) {
+        if let Some(boundary) = (start + 1..end).rev().find(|&index| boundary(index)) {
+            return (boundary, true);
+        }
+    } else if whitespace(end) {
+        return (end + 1, true);
+    } else {
+        return (end, boundary(end));
+    }
+    (end, false)
+}
+
+fn wrap_visual_glyphs(
+    metrics: VisualWrapMetrics<'_>,
+    characters: &[EmacsChar],
+    widths: &[Option<f32>],
+    options: VisualWrapOptions<'_>,
+) -> Vec<VisualWrapRow> {
+    let order = metrics.order;
+    let mut cluster_ends = (1..=widths.len()).collect::<Vec<_>>();
+    for cluster in metrics.clusters {
+        cluster_ends[cluster.characters.start] = cluster.characters.end;
+    }
+    let mut rows = Vec::new();
+    let mut start = metrics.motion_start.map_or(0, |origin| {
+        let source = origin.source;
+        if source == 0 {
+            return 0;
+        }
+        order.iter().position(|&glyph| (glyph..cluster_ends[glyph]).contains(&source))
+            .unwrap_or(order.len())
+    });
+    let mut motion_pixel = metrics.motion_start.map(|origin| origin.pixel);
+    let paint_tabs = options.tab_wrap == Some(TabWrap::Paint);
+    let move_tabs = options.tab_wrap == Some(TabWrap::Move);
+    let native_tabs = (metrics.motion_start.is_some() || options.tab_wrap.is_some())
+        && widths.iter().any(Option::is_none);
+    let mut tab_widths = native_tabs.then(|| widths.to_vec());
+    let native_words = options.tab_wrap.is_some() && options.word_wrap
+        && options.word_boundaries.len() == characters.len();
+    let mut continued_pixels = metrics.motion_start.map_or(0, |origin| origin.preceding_pixels) as f32;
+    let mut tab_remainder = 0.0;
+    let mut previous_overflow: Option<WordWrapOverflow> = None;
+    let tab_dimensions = |source: usize| {
+        let space = options.tab_spaces.get(source).copied().flatten()
+            .map_or(options.cell_width, |width| width as f32);
+        (space, (space * options.tab_width as f32).max(1.0))
+    };
+    while start < order.len() || motion_pixel.is_some() {
+        let continuing = !rows.is_empty() || continued_pixels > 0.0;
+        let skip_prefix = rows.is_empty() && metrics.motion_start.is_some_and(|origin| origin.skip_prefix);
+        let prefix = if skip_prefix {
+            0
+        } else if !continuing {
+            options.prefix_columns[0]
+        } else {
+            continuation_prefix_at(options.prefix_width_changes, order.get(start).copied().unwrap_or(0),
+                options.prefix_columns[1])
+        };
+        let prefix_pixels = prefix as f32 * options.cell_width;
+        let tab_prefix = std::mem::take(&mut tab_remainder);
+        let tab_origin = prefix_pixels + if move_tabs && prefix_pixels > 0.0 { tab_prefix } else { 0.0 };
+        let origin = motion_pixel.take();
+        let mut width = origin.map_or(prefix_pixels + tab_prefix, |pixel| pixel as f32);
+        let mut end = start;
+        let mut continuing_tab = None;
+        let mut word_break = false;
+        let advance_at = |source: usize, width: f32| {
+            widths[source].unwrap_or_else(|| {
+                if !native_tabs {
+                    return 0.0;
+                }
+                let (space, stop_width) = tab_dimensions(source);
+                if space == 0.0 {
+                    return 0.0;
+                }
+                let x = if continuing { continued_pixels + width - tab_origin } else { width };
+                let stop = ((x + stop_width) / stop_width).trunc() * stop_width;
+                let advance = stop - x;
+                advance + if advance < space { stop_width } else { 0.0 }
+            })
+        };
+        while let Some(&source) = order.get(end) {
+            if native_words && end > start && options.word_boundaries[source] {
+                let mut trial = width + advance_at(source, width);
+                for &following in &order[end + 1..] {
+                    if trial > options.pixel_limit || options.word_boundaries[following] {
+                        break;
+                    }
+                    trial += advance_at(following, trial);
+                }
+                if trial > options.pixel_limit {
+                    word_break = true;
+                    break;
+                }
+            }
+            let tab = native_tabs && widths[source].is_none();
+            let advance = advance_at(source, width);
+            if width + advance > options.pixel_limit
+                && (end > start || move_tabs && skip_prefix || !move_tabs && (origin.is_some_and(|pixel| pixel != 0)
+                    || tab_prefix > 0.0 || tab && !paint_tabs))
+            {
+                if let Some(tab_widths) = tab_widths.as_mut().filter(|_| tab && options.wrap)
+                    && (width < options.pixel_limit || !paint_tabs && width != options.pixel_limit)
+                {
+                    tab_widths[source] = Some((options.pixel_limit - width).max(0.0));
+                    if paint_tabs {
+                        // Paint both pieces. The next row recomputes its
+                        // portion from the accumulated pixel width.
+                        continuing_tab = Some(source);
+                    } else {
+                        tab_remainder = width + advance - options.pixel_limit;
+                        let (space, stop_width) = tab_dimensions(source);
+                        if tab_remainder < space {
+                            tab_remainder += stop_width;
+                        }
+                    }
+                    width = options.pixel_limit;
+                    end += 1;
+                }
+                break;
+            }
+            if tab {
+                tab_widths.as_mut().expect("tab widths are available")[source] = Some(advance);
+            }
+            width += advance;
+            end += 1;
+        }
+        let fitted_end = end;
+        if options.word_wrap && !native_words && start < end && end < order.len() {
+            let whitespace = |glyph: usize| {
+                characters[order[glyph]].unicode().is_some_and(char::is_whitespace)
+            };
+            if let Some(boundary) = (start + 1..=end).rev().find(|&index| {
+                !whitespace(index) && (whitespace(index - 1)
+                    || options.word_wrap_by_category && !word_wrap_categories_equal(
+                        characters[order[index - 1]], characters[order[index]],
+                    ))
+            }) {
+                end = boundary;
+                word_break = true;
+            }
+        }
+        if options.tab_wrap.is_none() && metrics.motion_start.is_none() && start == 0 && end == order.len()
+            && options.prefix_columns == [0, 0]
+        {
+            return Vec::new();
+        }
+        let mut row = VisualWrapRow::new(
+            &order[start..end], &cluster_ends, tab_widths.as_deref().unwrap_or(widths),
+            continuing_tab.or_else(|| order.get(end).copied()), metrics.direction,
+        );
+        if origin.is_some() {
+            row.motion_start_source = metrics.motion_start.map(|origin| origin.source);
+        }
+        row.word_wrap_overflow = previous_overflow
+            .filter(|overflow| row.source_indices.binary_search(&overflow.source).is_ok());
+        // A word that backs up from an exact right edge can leave the
+        // position iterator at the next row's leading glyph.
+        previous_overflow = if metrics.direction == GridBidiDirection::LeftToRight
+            && end < fitted_end && width == options.pixel_limit
+        {
+            order.get(fitted_end).map(|&source| WordWrapOverflow {
+                source,
+                omitted_glyphs: order[end..fitted_end].to_vec(),
+            })
+        } else {
+            None
+        };
+        row.prefix_columns = prefix;
+        row.tab_prefix_pixels = tab_prefix as usize;
+        row.preceding_pixels = continued_pixels.max(0.0) as usize;
+        row.paint_tabs = paint_tabs;
+        row.continuing_tab = continuing_tab;
+        row.word_break = word_break;
+        row.clipped_end = !options.wrap && end < order.len();
+        rows.push(row);
+        if !options.wrap {
+            break;
+        }
+        continued_pixels += width;
+        start = end - usize::from(continuing_tab.is_some());
+    }
+    rows
+}
+
+fn painted_tab_row_at(rows: &[VisualWrapRow], source: usize, line_len: usize) -> Option<usize> {
+    rows.iter().position(|row| row.continuing_tab != Some(source) && row.source_index(source).is_some())
+        .or_else(|| (source == line_len).then(|| rows.len().saturating_sub(1)))
+}
+
+impl VisualWrapRow {
+    fn new(
+        order: &[usize],
+        cluster_ends: &[usize],
+        widths: &[Option<f32>],
+        next_source: Option<usize>,
+        direction: GridBidiDirection,
+    ) -> Self {
+        let mut source_indices = order.iter()
+            .flat_map(|&source| source..cluster_ends[source])
+            .collect::<Vec<_>>();
+        source_indices.sort_unstable();
+        let glyph_order = order.iter()
+            .map(|source| source_indices.binary_search(source).expect("glyph in row"))
+            .collect();
+        let glyph_advances = order.iter().map(|&source| widths[source].unwrap_or(0.0) as usize).collect();
+        // Arabic clusters are scanned backwards in a left-to-right row.
+        // Cursor motion enters the cluster at its last source character.
+        let motion_sources = order.iter().map(|&source| match direction {
+            GridBidiDirection::LeftToRight => cluster_ends[source] - 1,
+            GridBidiDirection::RightToLeft => source,
+        }).collect();
+        Self { source_indices, glyph_order, glyph_advances, motion_sources, next_source,
+            motion_start_source: None,
+            tab_prefix_pixels: 0, preceding_pixels: 0, paint_tabs: false, continuing_tab: None,
+            aliases: Vec::new(), word_wrap_overflow: None,
+            prefix_columns: 0, word_break: false, clipped_end: false }
+    }
+
+    fn leading_source(&self) -> usize {
+        self.glyph_order.first().map_or(0, |&glyph| self.source_indices[glyph])
+    }
+
+    fn source_index(&self, position: usize) -> Option<usize> {
+        row_source_index(&self.source_indices, &self.aliases, position)
+    }
+
+    fn buffer_aliases(&self, line_pos: usize) -> Vec<(usize, usize)> {
+        self.aliases.iter().map(|(source, index)| (line_pos + *source, *index)).collect()
+    }
+
+    fn position_at_pixel(&self, pixel: usize) -> Option<usize> {
+        let glyph = self.glyph_at_pixel(pixel)?;
+        self.source_indices.get(self.glyph_order[glyph]).copied()
+    }
+
+    fn glyph_at_pixel(&self, pixel: usize) -> Option<usize> {
+        let mut right = 0usize;
+        for (glyph, advance) in self.glyph_advances.iter().copied().enumerate() {
+            right = right.saturating_add(advance);
+            if pixel < right {
+                return Some(glyph);
+            }
+        }
+        None
+    }
+
+    fn pixel_for_source(&self, source: usize) -> Option<usize> {
+        let index = self.source_index(source)?;
+        let head = self.glyph_order.iter().copied().filter(|&head| head <= index).max()?;
+        let visual_index = self.glyph_order.iter().position(|&index| index == head)?;
+        Some(self.glyph_advances[..visual_index].iter().sum())
+    }
+}
+
+fn visual_row_at_window_start(rows: &[VisualWrapRow], offset: usize) -> usize {
+    if offset == 0 {
+        return 0;
+    }
+    rows.iter().enumerate().skip(1)
+        .filter(|(_, row)| row.leading_source() <= offset)
+        .max_by_key(|(_, row)| row.leading_source())
+        .map_or(0, |(index, _)| index)
+}
+
+fn retain_visible_visual_rows(rows: &mut Vec<VisualWrapRow>, offset: usize) -> usize {
+    let first = visual_row_at_window_start(rows, offset);
+    if first == 0 {
+        return 0;
+    }
+    let (skipped, visible) = rows.split_at_mut(first);
+    let mut visible_sources = Vec::new();
+    for (row_index, row) in visible.iter().enumerate() {
+        visible_sources.extend(row.source_indices.iter().copied().enumerate()
+            .map(|(index, position)| (position, row_index, index)));
+    }
+    visible_sources.sort_unstable();
+    // Positions on skipped rows can lie between buffer positions that are
+    // still displayed. Their cursor is at the next displayed source position.
+    for position in skipped.iter().flat_map(|row| row.source_indices.iter().copied()) {
+        if position >= offset {
+            let next = visible_sources.partition_point(|(source, _, _)| *source < position);
+            if let Some(&(_, row, index)) = visible_sources.get(next) {
+                visible[row].aliases.push((position, index));
+            }
+        }
+    }
+    for row in visible {
+        row.aliases.sort_unstable();
+    }
+    drop(rows.drain(..first));
+    if let Some(row) = rows.first_mut() {
+        row.word_wrap_overflow = None;
+    }
+    first
+}
+
+fn wrap_character_widths<F>(
+    chars: &[EmacsChar],
+    cell_width: f32,
+    ctl_arrow: bool,
+    integer_pixels: bool,
+    metrics: &RowWrapMetrics<'_>,
     mut style_at: F,
-) -> (Vec<Range<usize>>, bool)
+) -> (Vec<Option<f32>>, bool)
 where
     F: FnMut(usize) -> FontAtStyle,
 {
-    let chars: Vec<_> = text.chars().collect();
-    if chars.is_empty() {
-        return (vec![0..0], false);
-    }
-    if width == 0 {
-        return (vec![0..chars.len()], false);
-    }
-
-    let cell_width = metrics.default_cell_width_64.max(1) as f32 / 64.0;
-    let line_width = width as f32 * cell_width;
-    let tab_stop = tab_width.max(1) as f32 * cell_width;
-    let tab_stop = tab_stop.max(1.0);
     let mut char_widths = Vec::with_capacity(chars.len());
     let mut variable_width = false;
     for (index, character) in chars.iter().enumerate() {
         let code = character.code();
         let byte8 = character.byte8().is_some();
         let unicode = character.unicode().unwrap_or('\u{fffd}');
-        let character_width = if unicode == '\t' {
+        let shaped = metrics.shaped_widths.get(index).copied().flatten();
+        let character_width = if let Some(width) = shaped {
+            variable_width = true;
+            Some(width as f32)
+        } else if unicode == '\t' {
             None
         } else if byte8 {
             Some(cell_width * 4.0)
@@ -1613,24 +2199,158 @@ where
                 character: unicode,
             };
             metrics
-                .glyph_widths_64
-                .get(&key)
-                .map(|width| *width as f32 / 64.0)
+                .fonts.and_then(|fonts| fonts.glyph_widths_64.get(&key))
+                .map(|width| {
+                    if integer_pixels { (width.saturating_add(32) / 64) as f32 }
+                    else { *width as f32 / 64.0 }
+                })
                 .inspect(|width| {
                     variable_width |= (*width - fallback).abs() > 0.25;
                 })
                 .or(Some(fallback))
         };
+        let character_width = if integer_pixels && shaped.is_none() && arabic_combining_mark(unicode) {
+            variable_width = true;
+            character_width.map(|width| width.max(1.0))
+        } else {
+            character_width
+        };
         char_widths.push(character_width);
     }
+    (char_widths, variable_width)
+}
 
+struct NativeWrapAdvances {
+    characters: Vec<Option<usize>>,
+    tab_spaces: Vec<Option<usize>>,
+}
+
+fn native_wrap_advances(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    line: &EmacsText,
+    shaped_widths: &[Option<usize>],
+    measure_all: bool,
+    measure_tabs: bool,
+    mut style_at: impl FnMut(usize) -> FontAtStyle,
+) -> NativeWrapAdvances {
+    let mut advances = shaped_widths.to_vec();
+    advances.resize(line.chars().count(), None);
+    let mut tab_spaces = if measure_tabs { vec![None; advances.len()] } else { Vec::new() };
+    let metrics = i.frame_font_metrics.get(&frame.borrow().id);
+    let mut missing = Vec::new();
+    let mut slots = HashMap::new();
+    let mut pending = Vec::new();
+    for (index, character) in line.chars().enumerate() {
+        let Some(character) = character.unicode() else { continue };
+        let tab = measure_tabs && character == '\t';
+        if advances[index].is_some() || !(tab || character_uses_rtl_metrics(character)
+            || measure_all && !character.is_control())
+        {
+            continue;
+        }
+        let mut style = style_at(index);
+        if tab {
+            style.height = style.height.map(appkit_tab_font_height);
+        }
+        let glyph = FontGlyphKey { character: if tab { ' ' } else { character }, style };
+        if let Some(width) = metrics.and_then(|metrics| metrics.glyph_widths_64.get(&glyph)) {
+            let width = (width.saturating_add(32) / 64) as usize;
+            if tab { tab_spaces[index] = Some(width); } else { advances[index] = Some(width); }
+        } else {
+            let slot = *slots.entry(glyph.clone()).or_insert_with(|| {
+                let slot = missing.len();
+                missing.push(glyph);
+                slot
+            });
+            pending.push((index, slot, tab));
+        }
+    }
+    if !missing.is_empty()
+        && let Some(measured) = measure_glyph_advances(i, frame, &missing)
+    {
+        for (index, slot, tab) in pending {
+            if let Some(Some(width)) = measured.get(slot) {
+                let width = (width.saturating_add(32) / 64) as usize;
+                if tab { tab_spaces[index] = Some(width); } else { advances[index] = Some(width); }
+            }
+        }
+    }
+    NativeWrapAdvances { characters: advances, tab_spaces }
+}
+
+fn wrap_ranges_with_pixel_metrics<F>(
+    text: &EmacsText,
+    width: usize,
+    first_prefix_width: usize,
+    continuation_prefix_width: usize,
+    tab_width: usize,
+    ctl_arrow: bool,
+    word_wrap: bool,
+    word_wrap_by_category: bool,
+    metrics: RowWrapMetrics<'_>,
+    style_at: F,
+) -> PixelWrapRows
+where
+    F: FnMut(usize) -> FontAtStyle,
+{
+    let chars: Vec<_> = text.chars().collect();
+    if chars.is_empty() {
+        return PixelWrapRows { logical: vec![0..0], variable_width: false, visual: Vec::new() };
+    }
+    if width == 0 {
+        return PixelWrapRows { logical: vec![0..chars.len()], variable_width: false, visual: Vec::new() };
+    }
+
+    let integer_pixels = metrics.pixel_limit.is_some();
+    let cell_width = if integer_pixels {
+        metrics.cell_width.max(1) as f32
+    } else {
+        metrics.fonts.map_or(metrics.cell_width.max(1) as f32, |fonts| {
+            fonts.default_cell_width_64.max(1) as f32 / 64.0
+        })
+    };
+    let line_width = metrics.pixel_limit.map_or(width as f32 * cell_width, |pixels| pixels as f32);
+    let tab_stop = tab_width.max(1) as f32 * cell_width;
+    let tab_stop = tab_stop.max(1.0);
+    let (char_widths, variable_width) =
+        wrap_character_widths(&chars, cell_width, ctl_arrow, integer_pixels, &metrics, style_at);
+
+    let logical_word_wrap = metrics.visual.is_none() && metrics.word_boundaries.len() == chars.len();
+    let visual = metrics.visual.map_or_else(Vec::new, |visual| {
+        wrap_visual_glyphs(visual, &chars, &char_widths, VisualWrapOptions {
+            pixel_limit: line_width,
+            cell_width,
+            tab_width: tab_width.max(1),
+            tab_spaces: metrics.tab_spaces,
+            prefix_columns: [first_prefix_width, continuation_prefix_width],
+            prefix_width_changes: if metrics.tab_wrap.is_some() { metrics.prefix_width_changes } else { &[] },
+            word_boundaries: metrics.word_boundaries,
+            tab_wrap: metrics.tab_wrap,
+            wrap: metrics.wrap_visual_rows,
+            word_wrap,
+            word_wrap_by_category,
+        })
+    });
+    let mut word_widths = Vec::new();
+    if logical_word_wrap {
+        word_widths.resize(chars.len(), None);
+        let mut width = 0.0;
+        for index in (0..chars.len()).rev() {
+            width += char_widths[index].unwrap_or(0.0);
+            if metrics.word_boundaries[index] {
+                word_widths[index] = Some(width);
+                width = 0.0;
+            }
+        }
+    }
     let mut ranges = Vec::new();
     let mut start = 0usize;
     while start < chars.len() {
         let mut column = if start == 0 {
             first_prefix_width.min(width)
         } else {
-            continuation_prefix_width.min(width)
+            continuation_prefix_at(metrics.prefix_width_changes, start, continuation_prefix_width).min(width)
         } as f32
             * cell_width;
         let mut end = start;
@@ -1638,7 +2358,12 @@ where
             let character_width = char_widths[end].unwrap_or_else(|| {
                 (tab_stop - column.rem_euclid(tab_stop)).max(1.0)
             });
-            if end > start && column > 0.0 && column + character_width > line_width {
+            let clipped_composition = metrics.include_clipped_composition
+                && column < line_width && metrics.shaped_widths.get(end).is_some_and(Option::is_some);
+            let required_width = word_widths.get(end).copied().flatten().unwrap_or(character_width);
+            if end > start && column > 0.0 && required_width > 0.0
+                && column + required_width > line_width && !clipped_composition
+            {
                 break;
             }
             column += character_width;
@@ -1647,11 +2372,14 @@ where
         if end == start {
             end += 1;
         }
-        if word_wrap && end < chars.len() {
+        if word_wrap && word_widths.is_empty() && end < chars.len() {
             if word_wrap_categories_equal(chars[end - 1], chars[end]) {
                 if let Some(boundary) = (start + 1..end)
                     .rev()
-                    .find(|boundary| wrap_word_boundary_before(&chars, *boundary, word_wrap_by_category))
+                    .find(|boundary| {
+                        metrics.shaped_widths.get(*boundary) != Some(&Some(0))
+                            && wrap_word_boundary_before(&chars, *boundary, word_wrap_by_category)
+                    })
                 {
                     end = boundary;
                 }
@@ -1662,13 +2390,14 @@ where
         ranges.push(start..end);
         start = end;
     }
-    (ranges, variable_width)
+    PixelWrapRows { logical: ranges, variable_width, visual }
 }
 
 fn wrap_ranges_by_word(
     text: &EmacsText,
     width: usize,
-    first_prefix_width: usize,
+    first_column: i128,
+    hinted: bool,
     continuation_prefix_width: usize,
     tab_width: usize,
     ctl_arrow: bool,
@@ -1681,46 +2410,47 @@ fn wrap_ranges_by_word(
     if width == 0 {
         return vec![0..chars.len()];
     }
-    let tab_width = tab_width.max(1);
+    let tab_width = tab_width.max(1) as i128;
     let mut ranges = Vec::new();
     let mut start = 0usize;
     while start < chars.len() {
-        let mut column = if start == 0 {
-            first_prefix_width
+        let first_row = ranges.is_empty();
+        let mut column = if first_row && hinted {
+            first_column
+        } else if first_row {
+            first_column.min(width as i128)
         } else {
-            continuation_prefix_width
-        }
-        .min(width);
+            continuation_prefix_width.min(width) as i128
+        };
         let mut end = start;
         while end < chars.len() {
-            let character = chars[end];
-            let code = character.code();
-            let unicode = character.unicode().unwrap_or('\u{fffd}');
-            let char_width = if unicode == '\t' {
-                tab_width - column % tab_width
-            } else if character.byte8().is_some() {
-                4
-            } else if ctl_arrow && (code < 0x20 || code == 0x7f) {
-                2
-            } else {
-                display_char_width(unicode)
-            };
-            if end > start && column.saturating_add(char_width) > width {
+            let char_width = display_advance_at_column(chars[end], column, tab_width, ctl_arrow);
+            let may_wrap = end > start || first_row && hinted && column != 0;
+            if may_wrap && column + char_width > width as i128 {
                 break;
             }
-            column = column.saturating_add(char_width);
+            column += char_width;
             end += 1;
         }
         if end == start {
+            if first_row && hinted {
+                ranges.push(start..start);
+                continue;
+            }
             end += 1;
         }
         if end < chars.len() {
-            let split_inside_word = word_wrap_categories_equal(chars[end - 1], chars[end]);
-            if split_inside_word {
-                let boundary = (start + 1..end)
-                    .rev()
-                    .find(|boundary| wrap_word_boundary_before(&chars, *boundary, by_category));
-                if let Some(boundary) = boundary {
+            if first_row && hinted {
+                if let Some(boundary) = (start + 1..=end).rev().find(|&boundary| {
+                    !chars[boundary].unicode().is_some_and(char::is_whitespace)
+                        && wrap_word_boundary_before(&chars, boundary, by_category)
+                }) {
+                    end = boundary;
+                }
+            } else if word_wrap_categories_equal(chars[end - 1], chars[end]) {
+                if let Some(boundary) = (start + 1..end).rev()
+                    .find(|boundary| wrap_word_boundary_before(&chars, *boundary, by_category))
+                {
                     end = boundary;
                 }
             } else if chars[end].unicode().is_some_and(char::is_whitespace) {
@@ -1733,6 +2463,47 @@ fn wrap_ranges_by_word(
         start = end;
     }
     ranges
+}
+
+fn word_wrap_character_flags(character: EmacsChar, has_category: impl Fn(u8) -> bool) -> (bool, bool) {
+    if matches!(character.unicode(), Some(' ' | '\t')) {
+        (false, true)
+    } else {
+        (!has_category(b'>'), has_category(b'|') && !has_category(b'<'))
+    }
+}
+
+fn native_word_boundaries(
+    i: &Interp,
+    line: &EmacsText,
+    line_pos: usize,
+    faces: &WindowFaces,
+    by_category: bool,
+    allow_tabs: bool,
+    visual_order: Option<&[usize]>,
+) -> Vec<bool> {
+    if !plain_bidi_line(i, line, line_pos, faces, None, allow_tabs, false) {
+        return Vec::new();
+    }
+    let categories = by_category.then(|| crate::editor::re_category_in_buffer(i, faces.buffer_id));
+    let mut previous_can_end = false;
+    let boundary = |character| {
+        let (can_start, can_end) = word_wrap_character_flags(character, |category| {
+            categories.as_ref().is_some_and(|lookup| lookup(character, category))
+        });
+        std::mem::replace(&mut previous_can_end, can_end) && can_start
+    };
+    if let Some(order) = visual_order {
+        let characters = line.chars().collect::<Vec<_>>();
+        let mut boundary = boundary;
+        let mut boundaries = vec![false; characters.len()];
+        for &source in order {
+            boundaries[source] = boundary(characters[source]);
+        }
+        boundaries
+    } else {
+        line.chars().map(boundary).collect()
+    }
 }
 
 fn wrap_word_boundary_before(chars: &[EmacsChar], boundary: usize, by_category: bool) -> bool {
@@ -1802,7 +2573,566 @@ pub(crate) fn visual_line_ranges_for_window(
     line: &EmacsText,
     line_pos: usize,
 ) -> Option<Vec<Range<usize>>> {
-    visual_line_ranges_for_window_with_width(i, buffer_id, window, line, line_pos, None)
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None, WindowLineLayout::Logical,
+    )
+    .map(|rows| rows.ranges)
+}
+
+fn arabic_line_clusters(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    line: &EmacsText,
+    line_pos: usize,
+    context: &mut FaceCtx,
+    faces: &WindowFaces,
+    cache: &mut ArabicClusterCache,
+    reverse: bool,
+) -> Vec<ShapedCluster> {
+    if !line.chars().filter_map(|character| character.unicode()).any(is_arabic_shaping_character) {
+        return Vec::new();
+    }
+    let end = line_pos.saturating_add(line.chars().count());
+    if faces.display_props.iter().any(|(start, stop, _, _)| *start < end && *stop > line_pos)
+        || faces.overlay_strings.keys().any(|position| (line_pos..end).contains(position))
+    {
+        return Vec::new();
+    }
+    let characters = line.chars().enumerate().map(|(index, character)| {
+        let position = line_pos + index;
+        let visible = visibility_at_pos(i, faces, position) == Visibility::Visible;
+        let character = if visible { character.unicode().unwrap_or('\u{fffd}') } else { '\u{200b}' };
+        (character, style_at_pos(i, context, faces, position))
+    }).collect::<Vec<_>>();
+    RenderedRow::shape_arabic_clusters(i, frame, context, &characters, cache, reverse)
+}
+
+fn plain_bidi_glyph_order(
+    i: &Interp,
+    line: &EmacsText,
+    line_pos: usize,
+    faces: &WindowFaces,
+    clusters: &[ShapedCluster],
+    shaped_widths: &[Option<usize>],
+    direction: GridBidiDirection,
+    allow_tabs: bool,
+    allow_covered: bool,
+) -> Option<Vec<usize>> {
+    if direction == GridBidiDirection::LeftToRight && clusters.is_empty() && !contains_right_to_left(line) {
+        return None;
+    }
+    if !plain_bidi_line(i, line, line_pos, faces, Some(shaped_widths), allow_tabs, allow_covered) {
+        return None;
+    }
+    let line_len = line.chars().count();
+    let order = bidi_visual_order(&line.to_unicode_lossy(), direction);
+    let mut order = glyph_order_with_clusters(order, line_len + 1, clusters);
+    order.retain(|index| *index < line_len);
+    if direction == GridBidiDirection::RightToLeft {
+        order.reverse();
+    }
+    Some(order)
+}
+
+fn plain_bidi_line(
+    i: &Interp, line: &EmacsText, line_pos: usize, faces: &WindowFaces,
+    native_widths: Option<&[Option<usize>]>, allow_tabs: bool, allow_covered: bool,
+) -> bool {
+    let line_len = line.chars().count();
+    !(faces.display_props.iter().any(|(start, end, _, _)| {
+            *start < line_pos + line_len && *end > line_pos
+        })
+        || faces.composition_props.iter().any(|(start, end, _, _)| {
+            *start < line_pos + line_len && *end > line_pos
+        })
+        || faces.overlay_strings.keys().any(|position| (line_pos..=line_pos + line_len).contains(position))
+        || !line.chars().enumerate().all(|(index, source)| {
+            if allow_covered && native_widths.and_then(|widths| widths.get(index)) == Some(&Some(0)) {
+                return true;
+            }
+            source.unicode().is_some_and(|character| {
+                (!character.is_control() || allow_tabs && character == '\t')
+                    && !matches!(bidi_class(character), BidiClass::B)
+                    && character != '\u{a0}' && character != '\u{ad}'
+                    && (!matches!(bidi_class(character), BidiClass::AL | BidiClass::NSM)
+                        || native_widths.is_none_or(|widths| widths.get(index).is_some_and(Option::is_some)))
+                    && visibility_at_pos(i, faces, line_pos + index) == Visibility::Visible
+                    && display_table_replacement(i, faces.buffer_id, faces, source).is_none()
+                    && glyphless_display_replacement(i, faces.buffer_id, source, native_widths.is_some(), CellStyle::default()).is_none()
+            })
+        })
+    )
+}
+
+fn motion_paragraph_is_rtl(i: &Interp, buffer: &crate::buffer::Buffer, line_pos: usize) -> bool {
+    if !buffer_setting(i, "bidi-display-reordering", buffer.id).truthy()
+        || !buffer_setting(i, "enable-multibyte-characters", buffer.id).truthy()
+    {
+        return false;
+    }
+    if let Value::Sym(direction) = buffer_setting(i, "bidi-paragraph-direction", buffer.id) {
+        match i.symbol_name(direction).as_str() {
+            "right-to-left" => return true,
+            "left-to-right" => return false,
+            _ => {}
+        }
+    }
+    let line_range = |line| {
+        let start = buffer.text.line_start(line).max(buffer.begv);
+        let end = buffer.text.line_end(start).min(buffer.zv);
+        start..end
+    };
+    let is_blank = |line| {
+        line_range(line).all(|position| buffer.text.char_at(position).unicode().is_some_and(char::is_whitespace))
+    };
+    let mut line = buffer.text.line_of_pos(line_pos);
+    if is_blank(line) {
+        return false;
+    }
+    let first = buffer.text.line_of_pos(buffer.begv);
+    while line > first && !is_blank(line - 1) {
+        line -= 1;
+    }
+    let last = buffer.text.line_of_pos(buffer.zv);
+    let mut isolates = 0usize;
+    for line in line..=last {
+        if is_blank(line) {
+            break;
+        }
+        for character in line_range(line).filter_map(|position| buffer.text.char_at(position).unicode()) {
+            match bidi_class(character) {
+                BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => isolates += 1,
+                BidiClass::PDI => isolates = isolates.saturating_sub(1),
+                BidiClass::R | BidiClass::AL if isolates == 0 => return true,
+                BidiClass::L if isolates == 0 => return false,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn rtl_vertical_motion_offset(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer: &crate::buffer::Buffer,
+    line: &EmacsText,
+    line_pos: usize,
+    range: &Range<usize>,
+    column: f64,
+    at_logical_beginning: bool,
+) -> Option<usize> {
+    let frame = crate::editor::frame_of_window(i, window)?;
+    if !crate::editor::ns_frame::has_native_layout(&frame)
+        || !motion_paragraph_is_rtl(i, buffer, line_pos)
+    {
+        return None;
+    }
+    let buffer_ref = i.buffers.get(buffer.id)?;
+    let window_value = Value::Window(window.clone());
+    if ["line-prefix", "wrap-prefix"].iter()
+        .any(|name| !prefix_value_at_pos(i, buffer.id, &window_value, line_pos, name).is_nil())
+    {
+        return None;
+    }
+    let mut context = FaceCtx::new(i, Some(&frame));
+    context.default_style = Some(context.builtin(i, "default", 0).finish());
+    let faces = window_faces(i, &mut context, &buffer_ref, &window_value, None);
+    let clusters = if automatic_arabic_shaping(i, buffer.id) {
+        arabic_line_clusters(i, &frame, line, line_pos, &mut context, &faces, &mut HashMap::new(), false)
+    } else {
+        Vec::new()
+    };
+    let characters = line.chars().collect::<Vec<_>>();
+    let shaped_widths = shaped_character_widths(&clusters, characters.len());
+    let order = plain_bidi_glyph_order(
+        i, line, line_pos, &faces, &clusters, &shaped_widths, GridBidiDirection::RightToLeft,
+        false, false,
+    )?;
+    let cell_width = crate::editor::frame_char_width(i, &frame).max(1);
+    let metrics = RowWrapMetrics {
+        fonts: i.frame_font_metrics.get(&frame.borrow().id), cell_width,
+        pixel_limit: None, shaped_widths: &shaped_widths, visual: None,
+        wrap_visual_rows: true,
+        include_clipped_composition: false,
+        word_boundaries: &[],
+        prefix_width_changes: &[],
+        tab_wrap: None,
+        tab_spaces: &[],
+    };
+    let (widths, _) = wrap_character_widths(&characters, cell_width as f32, false, true, &metrics, |index| {
+        let style = style_at_pos(i, &mut context, &faces, line_pos + index);
+        font_at_style(&context, style)
+    });
+    let mut glyphs = order.into_iter().filter(|source| range.contains(source)).peekable();
+    let begins_with_reversed_run = at_logical_beginning && range.start == 0 && line_pos > buffer.begv
+        && glyphs.peek().is_some_and(|&source| source != range.start);
+    let pixel = (column * cell_width as f64).round().max(0.0) as usize;
+    let mut right = 0usize;
+    for source in glyphs {
+        right = right.saturating_add(widths[source]? as usize);
+        if pixel < right {
+            return Some(if begins_with_reversed_run { range.start } else { source });
+        }
+    }
+    Some(range.end)
+}
+
+pub(crate) struct WindowLineRows {
+    pub ranges: Vec<Range<usize>>,
+    visual_rows: Vec<VisualWrapRow>,
+    motion_compositions: Vec<MotionComposition>,
+    prefix_width_changes: Vec<(usize, usize)>,
+    cell_width: usize,
+    line_len: usize,
+    prefix_columns: [usize; 2],
+    // Display pixels. On a terminal one pixel is one character cell.
+    motion_origin: Option<i32>,
+    pub(crate) terminal_right_edge: Option<usize>,
+    terminal_bidi: bool,
+    native_visual: bool,
+    pub(crate) word_wrap: bool,
+    pub(crate) tab_motion: Option<TabMotionRows>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TabMotionRows {
+    pub row: usize,
+    pub painted_count: usize,
+    pub crossed_line: bool,
+}
+
+struct MotionComposition {
+    source: Range<usize>,
+    leading_position: usize,
+    interior_uses_following_position: bool,
+}
+
+impl WindowLineRows {
+    pub fn unwrapped(line_len: usize) -> Self {
+        Self {
+            ranges: vec![0..line_len],
+            visual_rows: Vec::new(),
+            motion_compositions: Vec::new(),
+            prefix_width_changes: Vec::new(),
+            cell_width: 0,
+            line_len,
+            prefix_columns: [0; 2],
+            motion_origin: None,
+            terminal_right_edge: None,
+            terminal_bidi: false,
+            native_visual: false,
+            word_wrap: false,
+            tab_motion: None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.visual_rows.is_empty() { self.ranges.len() } else { self.visual_rows.len() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn starts_with_reordered_terminal_run(&self) -> bool {
+        self.terminal_bidi
+            && self.visual_rows.first().is_some_and(|row| row.leading_source() != 0)
+    }
+
+    pub fn uses_visual_row_start_for_backward_motion(&self) -> bool {
+        self.terminal_bidi || self.native_visual
+    }
+
+    fn ends_with_terminal_truncation(&self) -> bool {
+        self.terminal_bidi && self.visual_rows.last().is_some_and(|row| row.clipped_end)
+    }
+
+    pub fn native_truncates_last_row(&self) -> bool {
+        self.native_visual && self.visual_rows.last().is_some_and(|row| row.clipped_end)
+    }
+
+    pub fn row_at_source(&self, offset: usize) -> Option<usize> {
+        let following = self.motion_compositions.iter().find_map(|composition| {
+            (composition.interior_uses_following_position
+                && composition.source.start < offset && offset < composition.source.end)
+                .then_some(composition.source.end)
+        });
+        following.and_then(|position| self.row_for_source(position))
+            .or_else(|| self.row_for_source(offset))
+    }
+
+    fn row_for_source(&self, offset: usize) -> Option<usize> {
+        if self.visual_rows.is_empty() {
+            return self.ranges.iter().position(|range| {
+                range.contains(&offset) || (offset == range.end && offset == self.line_len)
+            });
+        }
+        if offset == self.line_len {
+            return self.visual_rows.len().checked_sub(1);
+        }
+        self.visual_rows.iter().position(|row| row.source_indices.binary_search(&offset).is_ok())
+    }
+
+    fn motion_composition_target(&self, source: usize, fallback: usize) -> usize {
+        self.motion_compositions.iter().find(|composition| composition.source.start == source)
+            .map_or(fallback, |composition| composition.leading_position)
+    }
+
+    pub fn source_at_visual_column(&self, row: usize, column: f64, anchor_prefix: bool) -> Option<usize> {
+        let current = self.visual_rows.get(row)?;
+        let origin = if row == 0 { self.motion_origin } else { None }
+            .map_or_else(
+                || current.prefix_columns as f64 * self.cell_width as f64 + current.tab_prefix_pixels as f64,
+                f64::from,
+            );
+        let relative = (column * self.cell_width as f64 - origin).round();
+        if anchor_prefix && self.native_visual && relative < 0.0
+            && (current.prefix_columns > 0 || current.motion_start_source.is_some())
+        {
+            return current.motion_start_source.or_else(|| self.row_start(row));
+        }
+        let pixel = relative.max(0.0) as usize;
+        let motion_source = |glyph: usize| {
+            self.motion_composition_target(
+                current.source_indices[current.glyph_order[glyph]], current.motion_sources[glyph],
+            )
+        };
+        let source = current.glyph_at_pixel(pixel).map(motion_source);
+        let beyond_row = if self.word_wrap && current.next_source.is_some() {
+            current.glyph_order.len().checked_sub(1).map(motion_source)
+        } else {
+            current.next_source
+        };
+        Some(source.or(beyond_row).unwrap_or(self.line_len))
+    }
+
+    pub fn source_at_visual_pixel(&self, row: usize, pixel: usize) -> Option<usize> {
+        let current = self.visual_rows.get(row)?;
+        let pixel = pixel.saturating_sub(current.prefix_columns.saturating_mul(self.cell_width));
+        Some(current.position_at_pixel(pixel)
+            .or(current.next_source)
+            .unwrap_or(self.line_len))
+    }
+
+    pub fn row_start(&self, row: usize) -> Option<usize> {
+        if let Some(visual) = self.visual_rows.get(row) {
+            let source = visual.leading_source();
+            Some(if row == 0 { 0 } else { self.motion_composition_target(source, source) })
+        } else {
+            self.ranges.get(row).map(|range| range.start)
+        }
+    }
+
+    pub fn column_before_text(&self, row: usize) -> i128 {
+        let origin = if row == 0 { self.motion_origin } else { None };
+        origin.map_or_else(|| {
+            if row == 0 {
+                self.prefix_columns[0] as i128
+            } else {
+                let offset = self.ranges.get(row).map_or(0, |range| range.start);
+                continuation_prefix_at(&self.prefix_width_changes, offset, self.prefix_columns[1]) as i128
+            }
+        }, i128::from)
+    }
+
+    pub fn row_at_window_start(&self, offset: usize) -> Option<usize> {
+        if self.visual_rows.is_empty() {
+            self.row_at_source(offset)
+        } else {
+            Some(visual_row_at_window_start(&self.visual_rows, offset))
+        }
+    }
+
+    pub fn visual_pixel_for_source(&self, row: usize, offset: usize) -> Option<usize> {
+        let visual = self.visual_rows.get(row)?;
+        if offset == self.line_len && row + 1 == self.visual_rows.len() {
+            return Some(visual.glyph_advances.iter().sum());
+        }
+        visual.pixel_for_source(offset)
+    }
+
+    pub fn first_visible_source_at_or_after(&self, first_row: usize, offset: usize) -> Option<usize> {
+        self.visual_rows.get(first_row..)?.iter().filter_map(|visual| {
+            let index = visual.source_indices.partition_point(|&source| source < offset);
+            visual.source_indices.get(index).copied()
+        }).min()
+    }
+
+    fn window_start(&self, offset: usize) -> Option<usize> {
+        if self.visual_rows.is_empty() {
+            return None;
+        }
+        self.row_start(visual_row_at_window_start(&self.visual_rows, offset))
+    }
+}
+
+enum WindowLineLayout {
+    Logical,
+    Visual,
+    Motion(usize),
+    TerminalMotionFromColumn { column: i32, start_source: Option<usize> },
+    NativeMotionFromColumn { offset: usize, pixel: i32, use_prefix: bool },
+    NativeTabMotion { offset: usize, direction: i8 },
+    PrecedingReorderedRun,
+}
+
+pub(crate) fn visual_line_rows_for_window(
+    i: &Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+) -> Option<WindowLineRows> {
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None, WindowLineLayout::Visual,
+    )
+}
+
+pub(crate) fn motion_line_rows_for_window(
+    i: &Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+    point: usize,
+) -> Option<WindowLineRows> {
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None, WindowLineLayout::Motion(point),
+    )
+}
+
+pub(crate) fn native_tab_motion_line_rows(
+    i: &Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+    point: usize,
+    direction: i8,
+) -> Option<WindowLineRows> {
+    if !line.chars().any(|character| character == '\t') {
+        return None;
+    }
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None,
+        WindowLineLayout::NativeTabMotion { offset: point.saturating_sub(line_pos), direction },
+    )
+}
+
+pub(crate) fn terminal_motion_rows_from_column(
+    i: &Interp,
+    buffer: &crate::buffer::Buffer,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+    point: usize,
+    suffix: &EmacsText,
+    column: i32,
+) -> Option<(WindowLineRows, bool)> {
+    let frame = crate::editor::frame_of_window(i, window)?;
+    if crate::editor::frame_is_graphical(i, &frame) {
+        return None;
+    }
+    let bidi = buffer_setting(i, "bidi-display-reordering", buffer.id).truthy()
+        && buffer_setting(i, "enable-multibyte-characters", buffer.id).truthy()
+        && (contains_right_to_left(line) || motion_paragraph_is_rtl(i, buffer, line_pos));
+    let visual = bidi || (!buffer_setting(i, "word-wrap", buffer.id).truthy()
+        && suffix.chars().any(|character| character.unicode() == Some('\t')));
+    let start_source = visual.then(|| point.saturating_sub(line_pos));
+    let motion_line = if visual { line } else { suffix };
+    let column = if column == 0 {
+        let window_value = Value::Window(window.clone());
+        let line_prefix = prefix_value_at_pos(i, buffer.id, &window_value, line_pos, "line-prefix");
+        let wrap_prefix = prefix_value_at_pos(i, buffer.id, &window_value, line_pos, "wrap-prefix");
+        if line_prefix.is_nil() && wrap_prefix.is_nil() {
+            0
+        } else {
+            let continued = visual_line_rows_for_window(i, buffer.id, window, line, line_pos)
+                .and_then(|rows| rows.row_at_source(point - line_pos))
+                .is_some_and(|row| row > 0);
+            let prefix = if continued { &wrap_prefix } else { &line_prefix };
+            let width = display_prefix_value_width(i, prefix, buffer_tab_width(i, buffer.id), 1);
+            i32::try_from(width).unwrap_or(i32::MAX)
+        }
+    } else {
+        column
+    };
+    let rows = visual_line_rows_for_window_with_width(
+        i, buffer.id, window, motion_line, line_pos, None,
+        WindowLineLayout::TerminalMotionFromColumn { column, start_source },
+    )?;
+    Some((rows, visual))
+}
+
+pub(crate) fn native_motion_rows_from_column(
+    i: &Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+    point: usize,
+    pixel: i32,
+) -> Option<WindowLineRows> {
+    let offset = point.saturating_sub(line_pos);
+    let use_prefix = pixel == 0;
+    let pixel = if pixel != 0 {
+        pixel
+    } else {
+        let value = Value::Window(window.clone());
+        let prefixes = ["line-prefix", "wrap-prefix"].map(|name| {
+            prefix_value_at_pos(i, buffer_id, &value, line_pos, name)
+        });
+        if prefixes.iter().all(Value::is_nil) {
+            0
+        } else {
+            let continuation = visual_line_rows_for_window(i, buffer_id, window, line, line_pos)
+                .and_then(|rows| rows.row_at_source(offset))
+                .is_some_and(|row| row != 0);
+            let frame = crate::editor::frame_of_window(i, window)?;
+            let cell_width = crate::editor::frame_char_width(i, &frame).max(1);
+            let columns = display_prefix_value_width(i, &prefixes[usize::from(continuation)],
+                buffer_tab_width(i, buffer_id), cell_width);
+            i32::try_from(columns.saturating_mul(cell_width)).unwrap_or(i32::MAX)
+        }
+    };
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None,
+        WindowLineLayout::NativeMotionFromColumn { offset, pixel, use_prefix },
+    )
+}
+
+pub(crate) fn truncated_terminal_line_rows_for_motion(
+    i: &Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    line: &EmacsText,
+    line_pos: usize,
+) -> Option<WindowLineRows> {
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, None, WindowLineLayout::PrecedingReorderedRun,
+    )
+    .filter(WindowLineRows::ends_with_terminal_truncation)
+}
+
+pub(crate) fn normalize_visual_window_start(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer: &crate::buffer::Buffer,
+    start: usize,
+    width: Option<usize>,
+) -> usize {
+    let line_start = buffer.text.line_start(buffer.text.line_of_pos(start)).max(buffer.begv);
+    if start <= line_start {
+        return start;
+    }
+    let line_end = buffer.text.line_end(line_start).min(buffer.zv);
+    let line = buffer.text.substring(line_start, line_end);
+    visual_line_rows_for_window_with_width(
+        i, buffer.id, window, &line, line_start, width, WindowLineLayout::Visual,
+    )
+    .and_then(|rows| rows.window_start(start - line_start))
+    .map_or(start, |offset| line_start + offset)
 }
 
 pub(crate) fn visual_line_ranges_for_window_at_width(
@@ -1813,26 +3143,29 @@ pub(crate) fn visual_line_ranges_for_window_at_width(
     line_pos: usize,
     width: usize,
 ) -> Option<Vec<Range<usize>>> {
-    visual_line_ranges_for_window_with_width(i, buffer_id, window, line, line_pos, Some(width))
+    visual_line_rows_for_window_with_width(
+        i, buffer_id, window, line, line_pos, Some(width), WindowLineLayout::Logical,
+    )
+    .map(|rows| rows.ranges)
 }
 
-fn visual_line_ranges_for_window_with_width(
+fn visual_line_rows_for_window_with_width(
     i: &Interp,
     buffer_id: usize,
     window: &crate::editor::WindowRef,
     line: &EmacsText,
     line_pos: usize,
     width_override: Option<usize>,
-) -> Option<Vec<Range<usize>>> {
-    let (window_buffer, total_width, hscroll) = {
+    layout: WindowLineLayout,
+) -> Option<WindowLineRows> {
+    // Motion can lay out the current buffer using a different window's
+    // geometry. Keep all buffer settings tied to the supplied buffer.
+    let (total_width, hscroll) = {
         let window = window.borrow();
-        (window.buffer, window.width, window.hscroll)
+        (window.width, window.hscroll)
     };
-    if window_buffer != buffer_id {
-        return None;
-    }
     let width = width_override
-        .unwrap_or_else(|| crate::editor::win_body_width(i, window))
+        .unwrap_or_else(|| window_display_text_columns(i, window, buffer_id))
         .max(1);
     let root_width = crate::editor::frame_of_window(i, window)
         .map(|frame| {
@@ -1844,28 +3177,133 @@ fn visual_line_ranges_for_window_with_width(
                 .unwrap_or(frame.width)
         })
         .unwrap_or(total_width);
-    let partial_width = if total_width < root_width {
-        let setting = buffer_setting(i, "truncate-partial-width-windows", buffer_id);
-        match setting.as_bigint() {
-            Some(threshold) => num_bigint::BigInt::from(total_width) < threshold,
-            None => setting.truthy(),
-        }
-    } else {
-        false
-    };
-    if buffer_setting(i, "truncate-lines", buffer_id).truthy() || partial_width || hscroll > 0 {
+    let partial_width = truncate_for_partial_width(i, buffer_id, total_width, root_width);
+    let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy() && !partial_width && hscroll == 0;
+    let preceding_reordered_run = matches!(layout, WindowLineLayout::PrecedingReorderedRun);
+    if preceding_reordered_run && wrap_lines {
         return None;
     }
-    let tab_width = buffer_setting(i, "tab-width", buffer_id)
-        .int()
-        .and_then(|width| usize::try_from(width).ok())
-        .filter(|width| *width > 0)
-        .unwrap_or(8);
+    let allow_visual_wrap = !matches!(
+        layout, WindowLineLayout::Logical | WindowLineLayout::TerminalMotionFromColumn { start_source: None, .. },
+    );
+    let (origin_column, origin_source) = match layout {
+        WindowLineLayout::TerminalMotionFromColumn { column, start_source } => (Some(column), start_source),
+        _ => (None, None),
+    };
+    let motion_point = match layout {
+        WindowLineLayout::Motion(point) => Some(point),
+        _ => None,
+    };
+    let native_motion = match layout {
+        WindowLineLayout::NativeMotionFromColumn { offset, pixel, .. } => Some((offset, pixel)),
+        _ => None,
+    };
+    let hinted_prefix = matches!(layout, WindowLineLayout::NativeMotionFromColumn { use_prefix: true, .. });
+    let tab_motion = match layout {
+        WindowLineLayout::NativeTabMotion { offset, direction } => Some((offset, direction)),
+        _ => None,
+    };
+    let reorder_terminal = buffer_setting(i, "bidi-display-reordering", buffer_id).truthy()
+        && buffer_setting(i, "enable-multibyte-characters", buffer_id).truthy();
+    if allow_visual_wrap
+        && (reorder_terminal || origin_source.is_some())
+        && let Some(frame) = crate::editor::frame_of_window(i, window)
+        && !crate::editor::frame_is_graphical(i, &frame)
+        && let Some(buffer) = i.buffers.get(buffer_id)
+    {
+        let direction = if motion_paragraph_is_rtl(i, &buffer.borrow(), line_pos) {
+            GridBidiDirection::RightToLeft
+        } else {
+            GridBidiDirection::LeftToRight
+        };
+        if preceding_reordered_run
+            || origin_source.is_some()
+            || direction == GridBidiDirection::RightToLeft
+            || contains_right_to_left(line)
+        {
+            let tab_width = buffer_tab_width(i, buffer_id);
+            let window_value = Value::Window(window.clone());
+            let reserved = if frame_shows_special_glyphs(i, &frame.borrow().params, false) {
+                let kind = if wrap_lines { TerminalMarkerKind::Continuation } else { TerminalMarkerKind::Truncation };
+                terminal_marker(i, window, buffer_id, kind).columns().min(width.saturating_sub(1))
+            } else {
+                0
+            };
+            let width = width - reserved;
+            let prefix = ["line-prefix", "wrap-prefix"].map(|name| {
+                let value = prefix_value_at_pos(i, buffer_id, &window_value, line_pos, name);
+                display_prefix_value_width(i, &value, tab_width, 1).min(width.saturating_sub(1))
+            });
+            let mut context = FaceCtx::new(i, Some(&frame));
+            context.default_style = Some(context.builtin(i, "default", 0).finish());
+            let faces = window_faces(i, &mut context, &buffer, &window_value, None);
+            let word_wrap = buffer_setting(i, "word-wrap", buffer_id).truthy();
+            let word_wrap_by_category = buffer_setting(i, "word-wrap-by-category", buffer_id).truthy();
+            let options = terminal_bidi::Options {
+                direction,
+                reorder: reorder_terminal,
+                width: width.saturating_add(hscroll),
+                prefix_columns: prefix,
+                tab_width,
+                wrap: wrap_lines,
+                word_wrap,
+                word_wrap_by_category,
+                hscroll: 0,
+                start_source: origin_source,
+                initial_column: origin_column,
+            };
+            if let Some(layout) = terminal_bidi::layout(i, line, line_pos, &faces, options) {
+                let line_len = line.chars().count();
+                let ranges = if wrap_lines {
+                    wrap_ranges_with_prefix(line, width, prefix[0], prefix[1], tab_width,
+                        buffer_setting(i, "ctl-arrow", buffer_id).truthy(), word_wrap, word_wrap_by_category)
+                } else {
+                    vec![0..line_len]
+                };
+                return Some(WindowLineRows {
+                    ranges, visual_rows: layout.rows, cell_width: 1, line_len,
+                    motion_compositions: Vec::new(),
+                    prefix_width_changes: Vec::new(),
+                    motion_origin: origin_column,
+                    terminal_right_edge: (!wrap_lines).then_some(width.saturating_add(hscroll)),
+                    prefix_columns: prefix, terminal_bidi: true, native_visual: false, word_wrap: wrap_lines && word_wrap,
+                    tab_motion: None,
+                });
+            }
+        }
+    }
+    if origin_source.is_some() {
+        return None;
+    }
+    if !wrap_lines && native_motion.is_none() {
+        if !matches!(layout, WindowLineLayout::Motion(_) | WindowLineLayout::TerminalMotionFromColumn { .. }) {
+            return None;
+        }
+        let frame = crate::editor::frame_of_window(i, window)?;
+        if crate::editor::frame_is_graphical(i, &frame) {
+            return None;
+        }
+        let mut rows = WindowLineRows::unwrapped(line.chars().count());
+        rows.motion_origin = origin_column;
+        let marker = if frame_shows_special_glyphs(i, &frame.borrow().params, false) {
+            terminal_marker(i, window, buffer_id, TerminalMarkerKind::Truncation)
+                .columns().min(width.saturating_sub(1))
+        } else {
+            0
+        };
+        rows.terminal_right_edge = Some((width - marker).saturating_add(hscroll));
+        return Some(rows);
+    }
+    let width = if wrap_lines {
+        width - window_continuation_columns(i, window, buffer_id).min(width.saturating_sub(1))
+    } else {
+        width
+    };
+    let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
     let window_value = Value::Window(window.clone());
     let line_prefix = prefix_value_at_pos(i, buffer_id, &window_value, line_pos, "line-prefix");
-    let requested_prefix_width =
-        display_prefix_value_width(i, &line_prefix, tab_width, 8).min(width);
+    let requested_prefix_width = display_prefix_value_width(i, &line_prefix, tab_width, 8).min(width);
     let first_character_width = line.chars().next().map_or(0, |character| {
         let code = character.code();
         let unicode = character.unicode().unwrap_or('\u{fffd}');
@@ -1881,6 +3319,7 @@ fn visual_line_ranges_for_window_with_width(
     });
     let first_prefix_width = if !line.is_empty()
         && requested_prefix_width.saturating_add(first_character_width) > width
+        && tab_motion.is_none()
     {
         0
     } else {
@@ -1888,46 +3327,340 @@ fn visual_line_ranges_for_window_with_width(
     };
     let wrap_prefix = prefix_value_at_pos(i, buffer_id, &window_value, line_pos, "wrap-prefix");
     let wrap_prefix_width = display_prefix_value_width(i, &wrap_prefix, tab_width, 8)
-        .min(width.saturating_sub(first_character_width.min(width)));
+        .min(width.saturating_sub(if tab_motion.is_some() { 1 } else { first_character_width.min(width) }));
+    let prefix_columns = [first_prefix_width, wrap_prefix_width];
     let word_wrap = buffer_setting(i, "word-wrap", buffer_id).truthy();
     let word_wrap_by_category = buffer_setting(i, "word-wrap-by-category", buffer_id).truthy();
+    if let Some(column) = origin_column {
+        let line_len = line.chars().count();
+        let mut rows = WindowLineRows::unwrapped(line_len);
+        rows.ranges = wrap_ranges_from_column(
+            line, width, i128::from(column), true, wrap_prefix_width,
+            tab_width, ctl_arrow, word_wrap, word_wrap_by_category,
+        );
+        rows.motion_origin = Some(column);
+        rows.prefix_columns = prefix_columns;
+        rows.word_wrap = word_wrap;
+        return Some(rows);
+    }
     if let Some(frame) = crate::editor::frame_of_window(i, window)
-        && let Some(metrics) = i.frame_font_metrics.get(&frame.borrow().id)
         && let Some(buffer) = i.buffers.get(buffer_id)
     {
-        let mut face_ctx = FaceCtx::new(i, Some(&frame));
-        let default_style = face_ctx.builtin(i, "default", 0).finish();
-        face_ctx.default_style = Some(default_style);
-        let faces = window_faces(i, &mut face_ctx, &buffer, &window_value, None);
-        let (ranges, variable_width) = wrap_ranges_with_pixel_metrics(
-            line,
-            width,
-            first_prefix_width,
-            wrap_prefix_width,
-            tab_width,
-            ctl_arrow,
-            word_wrap,
-            word_wrap_by_category,
-            metrics,
-            |index| {
-                let style = style_at_pos(i, &mut face_ctx, &faces, line_pos + index);
-                font_at_style(&face_ctx, style)
-            },
+        let metrics = i.frame_font_metrics.get(&frame.borrow().id);
+        let native_layout = crate::editor::ns_frame::has_native_layout(&frame);
+        if tab_motion.is_some() && (!native_layout || !wrap_lines) {
+            return None;
+        }
+        let bidi = native_layout && (
+            contains_right_to_left(line) || motion_paragraph_is_rtl(i, &buffer.borrow(), line_pos)
         );
-        if variable_width {
-            return Some(ranges);
+        let shape = native_layout
+            && automatic_arabic_shaping(i, buffer_id)
+            && line.chars().filter_map(|character| character.unicode()).any(is_arabic_shaping_character);
+        let native_composition = native_layout && i.q_soft("composition").is_some_and(|prop| {
+            let line_end = line_pos + line.chars().count();
+            buffer.borrow().text.props.borrow().iter().any(|range| {
+                range.prop == prop && range.start >= line_pos && range.end <= line_end
+            })
+        });
+        let motion_compositions = (native_layout
+            && !native_composition
+            && (motion_point.is_some() || native_motion.is_some()))
+            .then(|| automatic_composition::cached(i, window.borrow().id, buffer_id))
+            .flatten();
+        let native_words = native_layout && wrap_lines && word_wrap && !bidi && !shape && !native_composition;
+        let native_prefixes = native_layout && wrap_lines && !bidi && !shape && !native_composition
+            && native_motion.is_none();
+        if metrics.is_some() || bidi || shape || native_composition || native_motion.is_some() || tab_motion.is_some()
+            || motion_compositions.is_some() || native_words || native_prefixes
+        {
+            let mut face_ctx = FaceCtx::new(i, Some(&frame));
+            let default_style = face_ctx.builtin(i, "default", 0).finish();
+            face_ctx.default_style = Some(default_style);
+            let faces = window_faces(i, &mut face_ctx, &buffer, &window_value, None);
+            let mut clusters = if shape {
+                let reverse = buffer_setting(i, "bidi-display-reordering", buffer_id).truthy()
+                    && buffer_setting(i, "enable-multibyte-characters", buffer_id).truthy()
+                    && !motion_paragraph_is_rtl(i, &buffer.borrow(), line_pos);
+                arabic_line_clusters(i, &frame, line, line_pos, &mut face_ctx, &faces, &mut HashMap::new(), reverse)
+            } else {
+                Vec::new()
+            };
+            let line_len = line.chars().count();
+            let mut automatic_motion = Vec::new();
+            if let Some(compositions) = motion_compositions {
+                let characters = line.chars().collect::<Vec<_>>();
+                let shape_hebrew = buffer_setting(i, "auto-composition-mode", buffer_id).truthy();
+                for (&start, cluster) in compositions.range(line_pos..line_pos + line_len) {
+                    if cluster.shaped.is_none() { continue; }
+                    let characters_range = start - line_pos..cluster.source.end - line_pos;
+                    let Some(source) = characters.get(characters_range.clone()) else { continue };
+                    if !usable_automatic_composition(i, &faces, source, cluster.source.clone(), shape, shape_hebrew) {
+                        continue;
+                    }
+                    let direction = source.iter().filter_map(|character| character.unicode()).find_map(|character| {
+                        match bidi_class(character) {
+                            BidiClass::L => Some(GridBidiDirection::LeftToRight),
+                            BidiClass::R | BidiClass::AL => Some(GridBidiDirection::RightToLeft),
+                            _ => None,
+                        }
+                    });
+                    automatic_motion.push((characters_range.clone(), direction));
+                    replace_shaped_cluster(&mut clusters, ShapedCluster {
+                        characters: characters_range,
+                        advance: cluster.width,
+                        vertical: LineExtents { ascent: cluster.ascent, descent: cluster.descent },
+                    });
+                }
+                clusters.sort_by_key(|cluster| cluster.characters.start);
+            }
+            let automatic_shaped = !automatic_motion.is_empty();
+            let mut shaped_widths = shaped_character_widths(&clusters, line_len);
+            let mut motion_widths = None;
+            if native_composition {
+                let compositions = static_composition::for_range(
+                    i, &frame, &mut face_ctx, &faces, &mut NativeCompositionFonts::default(),
+                    line_pos..line_pos + line_len,
+                );
+                let inside = motion_point.and_then(|point| {
+                    compositions.iter().find_map(|(&start, composition)| {
+                        let end = start + composition.length;
+                        (start < point && point < end && buffer.borrow().text.line_end(start) >= end)
+                            .then_some(start - line_pos..end - line_pos)
+                    })
+                });
+                let original = inside.as_ref().map(|span| {
+                    shaped_widths.get(span.clone()).map_or_else(|| vec![None; span.len()], <[_]>::to_vec)
+                });
+                static_composition::override_advances(&compositions, &mut shaped_widths, line_pos, line_len);
+                if let Some((span, original)) = inside.zip(original) {
+                    let mut uncomposed = shaped_widths.clone();
+                    uncomposed[span.clone()].copy_from_slice(&original);
+                    motion_widths = Some((span, uncomposed));
+                }
+            }
+            if tab_motion.is_some() && word_wrap && !shaped_widths.is_empty() {
+                return None;
+            }
+            let cell_width = crate::editor::frame_char_width(i, &frame).max(1);
+            let reorder = buffer_setting(i, "bidi-display-reordering", buffer_id).truthy();
+            let hinted_native_tabs = native_layout && native_motion.is_some() && wrap_lines
+                && (word_wrap && shaped_widths.is_empty() || !word_wrap && bidi && reorder)
+                && line.chars().any(|character| character == '\t');
+            let mut visual_direction = if allow_visual_wrap && native_layout
+                && reorder
+                && (bidi || !clusters.is_empty())
+                && !matches!(buffer_setting(i, "selective-display", buffer_id), Value::Int(n) if n > 0)
+            {
+                match buffer_setting(i, "bidi-paragraph-direction", buffer_id) {
+                    Value::Sym(symbol) if i.symbol_name(symbol) == "left-to-right" => Some(GridBidiDirection::LeftToRight),
+                    Value::Sym(symbol) if i.symbol_name(symbol) == "right-to-left" => Some(GridBidiDirection::RightToLeft),
+                    _ if buffer_setting(i, "enable-multibyte-characters", buffer_id).truthy() => {
+                        let line = buffer.borrow().text.line_of_pos(line_pos);
+                        automatic_bidi_paragraph_directions(i, buffer_id).get(&line).copied()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let mut visual_order = visual_direction.and_then(|direction| {
+                plain_bidi_glyph_order(i, line, line_pos, &faces, &clusters, &shaped_widths, direction,
+                    tab_motion.is_some() || hinted_native_tabs, automatic_shaped)
+            });
+            if (native_motion.is_some() || tab_motion.is_some()) && visual_order.is_none()
+                && native_layout && (!bidi || !reorder)
+                && plain_bidi_line(i, line, line_pos, &faces, Some(&shaped_widths),
+                    tab_motion.is_some() || hinted_native_tabs || !word_wrap, automatic_shaped)
+            {
+                visual_direction = Some(GridBidiDirection::LeftToRight);
+                visual_order = Some(glyph_order_with_clusters((0..line_len).collect(), line_len, &clusters));
+            }
+            if (native_motion.is_some() || tab_motion.is_some()) && visual_order.is_none() {
+                return None;
+            }
+            let measure_tabs = tab_motion.is_some() || hinted_native_tabs;
+            let word_boundaries = if word_wrap && measure_tabs
+                && let Some(order) = visual_order.as_deref()
+            {
+                native_word_boundaries(i, line, line_pos, &faces, word_wrap_by_category, true, Some(order))
+            } else if native_words && visual_order.is_none() && shaped_widths.is_empty() {
+                native_word_boundaries(i, line, line_pos, &faces, word_wrap_by_category, false, None)
+            } else {
+                Vec::new()
+            };
+            let prefix_width_changes = if native_prefixes && visual_order.is_none() && shaped_widths.is_empty()
+                && plain_bidi_line(i, line, line_pos, &faces, None, false, false)
+            {
+                native_continuation_prefix_widths(
+                    i, &window_value, &buffer, line_pos..line_pos + line_len, tab_width, cell_width,
+                    width.saturating_sub(first_character_width.min(width)), None,
+                )
+            } else {
+                Vec::new()
+            };
+            let measure_native = measure_tabs || !word_boundaries.is_empty() || !prefix_width_changes.is_empty();
+            let native_advances = (visual_order.is_some() || measure_native).then(|| {
+                native_wrap_advances(i, &frame, line, &shaped_widths, measure_native, measure_tabs, |index| {
+                    let style = style_at_pos(i, &mut face_ctx, &faces, line_pos + index);
+                    font_at_style(&face_ctx, style)
+                })
+            });
+            let pixel_limit = (!shaped_widths.is_empty() || visual_order.is_some()
+                || !word_boundaries.is_empty() || !prefix_width_changes.is_empty()).then(|| {
+                let (left, right) = crate::editor::native_window_text_edges(i, &frame, window);
+                let body = (right - left) as usize;
+                let occupied = (body / cell_width).saturating_sub(width).saturating_mul(cell_width);
+                body.saturating_sub(occupied).saturating_add(hscroll.saturating_mul(cell_width))
+            });
+            let tab_spaces = native_advances.as_ref().map_or(&[][..], |advances| advances.tab_spaces.as_slice());
+            let hint_origin = native_motion.map(|(source, pixel)| VisualMotionOrigin {
+                source, pixel, preceding_pixels: 0, skip_prefix: false,
+            });
+            let mut measure = |advances: &[Option<usize>], order: Option<&[usize]>, tab_wrap, motion_start| {
+                wrap_ranges_with_pixel_metrics(
+                    line, width, first_prefix_width, wrap_prefix_width, tab_width, ctl_arrow,
+                    wrap_lines && word_wrap, word_wrap_by_category,
+                    RowWrapMetrics {
+                        fonts: metrics, cell_width, pixel_limit, shaped_widths: advances,
+                        visual: order.zip(visual_direction).map(|(order, direction)| VisualWrapMetrics {
+                            order, clusters: &clusters, direction, motion_start,
+                        }),
+                        wrap_visual_rows: wrap_lines,
+                        include_clipped_composition: false,
+                        word_boundaries: &word_boundaries,
+                        prefix_width_changes: &prefix_width_changes,
+                        tab_wrap,
+                        tab_spaces,
+                    },
+                    |index| {
+                        let style = style_at_pos(i, &mut face_ctx, &faces, line_pos + index);
+                        font_at_style(&face_ctx, style)
+                    },
+                )
+            };
+            if let Some((point, (span, uncomposed))) = motion_point.zip(motion_widths) {
+                let rows = measure(&uncomposed, None, None, hint_origin);
+                let point = point - line_pos;
+                if rows.logical.iter().any(|row| row.contains(&point) && row.start > span.start) {
+                    return Some(WindowLineRows {
+                        ranges: rows.logical, visual_rows: rows.visual, cell_width, line_len,
+                        motion_compositions: Vec::new(),
+                        prefix_width_changes: Vec::new(),
+                        motion_origin: None, terminal_right_edge: None,
+                        prefix_columns, terminal_bidi: false, native_visual: false, word_wrap: false,
+                        tab_motion: None,
+                    });
+                }
+            }
+            let advances = native_advances.as_ref()
+                .map_or(shaped_widths.as_slice(), |advances| advances.characters.as_slice());
+            if let Some((offset, direction)) = tab_motion {
+                let painted = measure(advances, visual_order.as_deref(), Some(TabWrap::Paint), None).visual;
+                let painted_row_at = |source| painted_tab_row_at(&painted, source, line_len);
+                let painted_row = painted_row_at(offset)?;
+                let start = if direction > 0 {
+                    let row = &painted[painted_row];
+                    let pixel = i32::try_from(row.prefix_columns.saturating_mul(cell_width)).unwrap_or(i32::MAX);
+                    Some(VisualMotionOrigin {
+                        source: row.leading_source(), pixel,
+                        preceding_pixels: row.preceding_pixels, skip_prefix: false,
+                    })
+                } else {
+                    None
+                };
+                let rows = measure(advances, visual_order.as_deref(), Some(TabWrap::Move), start);
+                let anchor = match direction {
+                    1 => 0,
+                    -1 => rows.visual.get(painted_row).and_then(|row| painted_row_at(row.leading_source()))
+                        .unwrap_or(painted_row),
+                    _ => painted_row,
+                };
+                let anchor = anchor.min(rows.visual.len());
+                let crossed_line = direction <= 0 && painted_row >= rows.visual.len();
+                return Some(WindowLineRows {
+                    ranges: rows.logical, visual_rows: rows.visual, cell_width, line_len,
+                    motion_compositions: Vec::new(), prefix_width_changes,
+                    motion_origin: None, terminal_right_edge: None,
+                    prefix_columns, terminal_bidi: false, native_visual: true, word_wrap,
+                    tab_motion: Some(TabMotionRows {
+                        row: anchor, painted_count: painted.len(), crossed_line,
+                    }),
+                });
+            }
+            let mut motion_start = hint_origin;
+            if hinted_native_tabs && let Some(origin) = motion_start.as_mut() {
+                let painted = measure(advances, visual_order.as_deref(), Some(TabWrap::Paint), None).visual;
+                if let Some(row) = painted_tab_row_at(&painted, origin.source, line_len).and_then(|row| painted.get(row)) {
+                    origin.preceding_pixels = row.preceding_pixels;
+                    origin.skip_prefix = !hinted_prefix;
+                    if let Some(limit) = pixel_limit
+                        && let Some(pixel) = row.pixel_for_source(origin.source)
+                        && let Some(glyph) = row.glyph_at_pixel(pixel)
+                    {
+                        let x = row.prefix_columns.saturating_mul(cell_width).saturating_add(pixel);
+                        let edge = x.saturating_add(row.glyph_advances[glyph]);
+                        let left = visual_direction == Some(GridBidiDirection::RightToLeft);
+                        let fringe = window.borrow().fringes.and_then(|(a, b, _, _)| if left { a } else { b })
+                            .unwrap_or_else(|| frame_fringe_pixels(i, &frame.borrow().params,
+                                if left { "left-fringe" } else { "right-fringe" }));
+                        // Reseating at the fringe carries this row's width
+                        // up to the current glyph into the scan.
+                        if x != 0 && (edge > limit || edge == limit && fringe != 0) {
+                            origin.preceding_pixels = origin.preceding_pixels.saturating_add(x);
+                        }
+                    }
+                    if hinted_prefix {
+                        let prefix = i32::try_from(row.prefix_columns.saturating_mul(cell_width)).unwrap_or(i32::MAX);
+                        origin.pixel = prefix;
+                    }
+                }
+            }
+            let rows = measure(advances, visual_order.as_deref(), hinted_native_tabs.then_some(TabWrap::Move), motion_start);
+            if native_motion.is_some() && rows.visual.is_empty() {
+                return None;
+            }
+            if rows.variable_width || !rows.visual.is_empty() || !word_boundaries.is_empty()
+                || !prefix_width_changes.is_empty()
+            {
+                let native_visual = !rows.visual.is_empty();
+                let paragraph = visual_direction.unwrap_or(GridBidiDirection::LeftToRight);
+                let motion_compositions = automatic_motion.into_iter().map(|(source, direction)| {
+                    let direction = direction.unwrap_or(paragraph);
+                    let leading_position = if direction == paragraph { source.start } else { source.end - 1 };
+                    MotionComposition {
+                        source,
+                        leading_position,
+                        interior_uses_following_position: paragraph == GridBidiDirection::LeftToRight
+                            && direction == paragraph,
+                    }
+                }).collect();
+                return Some(WindowLineRows {
+                    ranges: rows.logical, visual_rows: rows.visual, cell_width, line_len,
+                    motion_compositions,
+                    prefix_width_changes,
+                    motion_origin: motion_start.map(|origin| origin.pixel), terminal_right_edge: None,
+                    prefix_columns, terminal_bidi: false, native_visual,
+                    word_wrap: wrap_lines && native_visual && word_wrap,
+                    tab_motion: None,
+                });
+            }
         }
     }
-    Some(wrap_ranges_with_prefix(
-        line,
-        width,
-        first_prefix_width,
-        wrap_prefix_width,
-        tab_width,
-        ctl_arrow,
-        word_wrap,
-        word_wrap_by_category,
-    ))
+    if native_motion.is_some() || tab_motion.is_some() {
+        return None;
+    }
+    Some(WindowLineRows {
+        ranges: wrap_ranges_with_prefix(
+            line, width, first_prefix_width, wrap_prefix_width, tab_width, ctl_arrow, word_wrap,
+            word_wrap_by_category,
+        ),
+        visual_rows: Vec::new(), motion_compositions: Vec::new(), prefix_width_changes: Vec::new(),
+        cell_width: 0, line_len: line.chars().count(),
+        motion_origin: None, terminal_right_edge: None,
+        prefix_columns, terminal_bidi: false, native_visual: false, word_wrap,
+        tab_motion: None,
+    })
 }
 
 fn selective_display_hides_line(mode: &Value, text: &EmacsText, tab_width: usize) -> bool {
@@ -1975,7 +3708,7 @@ fn selective_display_next_line_is_hidden(
     )
 }
 
-fn buffer_tab_width(i: &Interp, buffer: usize) -> usize {
+pub(crate) fn buffer_tab_width(i: &Interp, buffer: usize) -> usize {
     let id = i.q_soft("tab-width").unwrap_or(u32::MAX);
     i.buffer_local_toplevel_value(id, buffer)
         .or_else(|| i.default_toplevel_value(id))
@@ -1983,7 +3716,7 @@ fn buffer_tab_width(i: &Interp, buffer: usize) -> usize {
             Value::Int(width) if width > 0 => usize::try_from(width).ok(),
             _ => None,
         })
-        .filter(|width| *width > 0)
+        .filter(|width| (1..=1000).contains(width))
         .unwrap_or(8)
 }
 
@@ -2043,28 +3776,50 @@ fn automatic_bidi_paragraph_directions(
         }
     }
 
-    let last_line = first_line.saturating_add(lines.len().saturating_sub(1));
-    let mut previous = None;
-    for line in first_line..=last_line {
-        if let Some(direction) = directions.get(&line).copied() {
-            previous = Some(direction);
-        } else if let Some(direction) = previous {
-            directions.insert(line, direction);
-        }
-    }
-    let mut next = None;
-    for line in (first_line..=last_line).rev() {
-        if let Some(direction) = directions.get(&line).copied() {
-            next = Some(direction);
-        } else {
-            let direction = next.unwrap_or(GridBidiDirection::LeftToRight);
-            directions.insert(line, direction);
-        }
-    }
     directions
 }
 
-pub(crate) fn line_number_display_settings(i: &Interp, buffer: usize) -> (usize, i128) {
+pub fn character_uses_rtl_metrics(character: char) -> bool {
+    !character.is_ascii()
+        && (matches!(bidi_class(character), BidiClass::R | BidiClass::AL | BidiClass::AN)
+            || native_combining_mark(character))
+}
+
+fn contains_right_to_left(line: &EmacsText) -> bool {
+    line.chars().filter_map(|character| character.unicode())
+        .any(|character| matches!(bidi_class(character), BidiClass::R | BidiClass::AL | BidiClass::AN))
+}
+
+fn bidi_visual_order(text: &str, direction: GridBidiDirection) -> Vec<usize> {
+    BidiInfo::reorder_visual(&bidi_visual_levels(text, direction))
+}
+
+fn bidi_visual_levels(text: &str, direction: GridBidiDirection) -> Vec<Level> {
+    let level = if direction == GridBidiDirection::RightToLeft { Level::rtl() } else { Level::ltr() };
+    let mut line = text.to_owned();
+    line.push('\n');
+    let bidi = BidiInfo::new(&line, Some(level));
+    let Some(paragraph) = bidi.paragraphs.first() else {
+        return Vec::new();
+    };
+    bidi.reordered_levels_per_char(paragraph, paragraph.range.clone())
+}
+
+#[derive(Default)]
+pub(crate) struct LineNumberDisplay {
+    pub(crate) digits: usize,
+    pub(crate) offset: i128,
+    pub(crate) gutter: usize,
+}
+
+pub(crate) fn line_number_display_settings(
+    i: &Interp,
+    buffer: usize,
+    body_width: usize,
+) -> LineNumberDisplay {
+    if !buffer_setting(i, "display-line-numbers", buffer).truthy() {
+        return LineNumberDisplay::default();
+    }
     let line_number_offset = match buffer_setting(i, "display-line-numbers-offset", buffer) {
         Value::Int(offset) => offset,
         _ => 0,
@@ -2090,11 +3845,20 @@ pub(crate) fn line_number_display_settings(i: &Interp, buffer: usize) -> (usize,
                 .max(1)
         })
         .unwrap_or(1);
-    let width = match buffer_setting(i, "display-line-numbers-width", buffer) {
+    let digits = match buffer_setting(i, "display-line-numbers-width", buffer) {
         Value::Int(width) if width > 0 => usize::try_from(width).unwrap_or(default_width),
         _ => default_width,
     };
-    (width, line_number_offset)
+    LineNumberDisplay {
+        digits,
+        offset: line_number_offset,
+        gutter: digits.saturating_add(2).min(body_width.saturating_sub(1)),
+    }
+}
+
+fn window_display_text_columns(i: &Interp, window: &crate::editor::WindowRef, buffer: usize) -> usize {
+    let body_width = crate::editor::win_body_width(i, window).max(1);
+    body_width - line_number_display_settings(i, buffer, body_width).gutter
 }
 
 fn wrap_ranges_for_window(
@@ -2107,7 +3871,7 @@ fn wrap_ranges_for_window(
     tab_width: usize,
     ctl_arrow: bool,
 ) -> Vec<Range<usize>> {
-    visual_line_ranges_for_window(i, buffer_id, window, line, line_pos)
+    visual_line_ranges_for_window_at_width(i, buffer_id, window, line, line_pos, width)
         .unwrap_or_else(|| wrap_ranges(line, width, tab_width, ctl_arrow))
 }
 
@@ -2316,7 +4080,7 @@ fn position_display_text_cell(
         return DisplayTextPosition::NotApplicable;
     }
 
-    let width = crate::editor::win_body_width(i, window).max(1);
+    let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
     let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
@@ -2569,36 +4333,43 @@ pub(crate) fn position_display_cell(
     i: &Interp,
     window: &crate::editor::WindowRef,
     position: usize,
-) -> Option<(usize, usize)> {
-    if let DisplayTextPosition::Position(position) =
-        position_display_text_cell(i, window, position)
+    include_horizontally_hidden: bool,
+) -> Option<(usize, i128)> {
+    if let DisplayTextPosition::Position(position) = position_display_text_cell(i, window, position)
+        && (!include_horizontally_hidden || position.is_some())
     {
-        return position;
+        return position.map(|(row, column)| (row, column as i128));
     }
     let (buffer_id, start, height, hscroll) = {
         let window = window.borrow();
         (window.buffer, window.start, window.height, window.hscroll)
     };
-    let width = crate::editor::win_body_width(i, window).max(1);
+    let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
     let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
     let text_rows = height
-        .saturating_sub(if buffer_setting(i, "mode-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "header-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "tab-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
+        .saturating_sub(
+            if buffer_setting(i, "mode-line-format", buffer_id).is_nil() {
+                0
+            } else {
+                1
+            },
+        )
+        .saturating_sub(
+            if buffer_setting(i, "header-line-format", buffer_id).is_nil() {
+                0
+            } else {
+                1
+            },
+        )
+        .saturating_sub(
+            if buffer_setting(i, "tab-line-format", buffer_id).is_nil() {
+                0
+            } else {
+                1
+            },
+        )
         .max(1);
     if let Some(buffer) = i.buffers.get(buffer_id) {
         let bb = buffer.borrow();
@@ -2625,13 +4396,18 @@ pub(crate) fn position_display_cell(
         if row >= text_rows {
             return None;
         }
-        let line_start = bb.text.line_start(bb.text.line_of_pos(position)).max(bb.begv);
+        let line_start = bb
+            .text
+            .line_start(bb.text.line_of_pos(position))
+            .max(bb.begv);
         let line_end = bb.text.line_end(line_start).min(bb.zv);
         let line = bb.text.substring(line_start, line_end);
         let line_chars = line.chars().collect::<Vec<_>>();
         let offset = position.saturating_sub(line_start).min(line_chars.len());
         let ranges = if wrap_lines {
-            wrap_ranges_for_window(i, buffer_id, window, &line, line_start, width, tab_width, ctl_arrow)
+            wrap_ranges_for_window(
+                i, buffer_id, window, &line, line_start, width, tab_width, ctl_arrow,
+            )
         } else {
             vec![0..line_chars.len()]
         };
@@ -2639,7 +4415,8 @@ pub(crate) fn position_display_cell(
             .iter()
             .find(|range| {
                 offset >= range.start
-                    && (offset < range.end || (offset == range.end && range.end == line_chars.len()))
+                    && (offset < range.end
+                        || (offset == range.end && range.end == line_chars.len()))
             })
             .or_else(|| ranges.iter().rev().find(|range| range.start <= offset))?;
         let mut column = 0usize;
@@ -2658,12 +4435,21 @@ pub(crate) fn position_display_cell(
             };
             column = column.saturating_add(width);
         }
-        if !wrap_lines
+        if !include_horizontally_hidden
+            && !wrap_lines
             && (column < hscroll || column >= hscroll.saturating_add(width))
         {
             return None;
         }
-        Some((row, column.saturating_sub(hscroll)))
+        let visible_column = column as i128 - hscroll as i128;
+        Some((
+            row,
+            if include_horizontally_hidden {
+                visible_column
+            } else {
+                visible_column.max(0)
+            },
+        ))
     } else {
         None
     }
@@ -2677,12 +4463,13 @@ pub(crate) fn position_at_display_cell(
     window: &crate::editor::WindowRef,
     row: usize,
     column: usize,
+    clip_to_text_area: bool,
 ) -> Option<usize> {
     let (buffer_id, start, height, hscroll) = {
         let window = window.borrow();
         (window.buffer, window.start, window.height, window.hscroll)
     };
-    let width = crate::editor::win_body_width(i, window).max(1);
+    let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
     let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
@@ -2691,7 +4478,7 @@ pub(crate) fn position_at_display_cell(
         .saturating_sub(usize::from(!buffer_setting(i, "header-line-format", buffer_id).is_nil()))
         .saturating_sub(usize::from(!buffer_setting(i, "tab-line-format", buffer_id).is_nil()))
         .max(1);
-    if row >= text_rows {
+    if clip_to_text_area && row >= text_rows {
         return None;
     }
     let buffer = i.buffers.get(buffer_id)?;
@@ -3015,7 +4802,7 @@ fn hscroll_step_setting(i: &Interp, buffer: usize) -> HScrollStep {
 fn automatic_hscroll_position(
     column: usize,
     line_columns: usize,
-    point_at_end_of_line: bool,
+    point_at_newline: bool,
     hscroll: usize,
     content_width: usize,
     margin: usize,
@@ -3040,7 +4827,7 @@ fn automatic_hscroll_position(
     }
 
     let target_x = match (step, scrolling_right) {
-        (HScrollStep::Center, true) if point_at_end_of_line => content_width.saturating_sub(4),
+        (HScrollStep::Center, true) if point_at_newline => content_width.saturating_sub(4),
         (HScrollStep::Center, _) => content_width / 2,
         (HScrollStep::Columns(columns), true) => {
             content_width.saturating_sub(columns.saturating_add(margin))
@@ -3085,6 +4872,87 @@ fn buffer_fill_column_indicator(
         .map(|faces| remapped_named_face(i, ctx, faces, "fill-column-indicator", 0).finish())
         .unwrap_or_else(|| ctx.builtin(i, "fill-column-indicator", 0).finish());
     Some((column, character, style))
+}
+
+fn truncate_for_partial_width(i: &Interp, buffer_id: usize, width: usize, root_width: usize) -> bool {
+    if width >= root_width {
+        return false;
+    }
+    let setting = buffer_setting(i, "truncate-partial-width-windows", buffer_id);
+    match setting.as_bigint() {
+        Some(threshold) => num_bigint::BigInt::from(width) < threshold,
+        None => setting.truthy(),
+    }
+}
+
+fn wrap_prefix_changes(
+    i: &Interp,
+    buffer: &BufferRef,
+    window: &Value,
+    start: usize,
+    end: usize,
+) -> Vec<usize> {
+    let Some(property) = i.q_soft("wrap-prefix") else { return Vec::new() };
+    let buffer = buffer.borrow();
+    let mut positions = Vec::new();
+    if !buffer_setting(i, "wrap-prefix", buffer.id).is_nil() {
+        positions.push(start);
+    }
+    let mut add_span = |first: usize, last: usize| {
+        if first <= end && last > start && first < last {
+            positions.push(first.max(start));
+            if last <= end {
+                positions.push(last);
+            }
+        }
+    };
+    for prop in buffer.text.props.borrow().iter().filter(|prop| prop.prop == property) {
+        add_span(prop.start, prop.end);
+    }
+    let property = Value::Sym(property);
+    for overlay in &buffer.overlays {
+        if overlay.buffer == Some(buffer.id) && overlay.matches_window(i, window)
+            && !overlay.property(i, &property).is_nil()
+        {
+            add_span(overlay.start, overlay.end);
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    positions
+}
+
+fn native_continuation_prefix_widths(
+    i: &Interp,
+    window: &Value,
+    buffer: &BufferRef,
+    line: Range<usize>,
+    tab_width: usize,
+    cell_width: usize,
+    limit: usize,
+    positions: Option<&[usize]>,
+) -> Vec<(usize, usize)> {
+    let buffer_id = buffer.borrow().id;
+    let local;
+    let positions = if let Some(positions) = positions {
+        positions
+    } else {
+        local = wrap_prefix_changes(i, buffer, window, line.start, line.end);
+        &local
+    };
+    let first = positions.partition_point(|&position| position <= line.start);
+    let last = positions.partition_point(|&position| position < line.end).max(first);
+    positions[first..last].iter().copied()
+        .map(|position| {
+            let prefix = prefix_value_at_pos(i, buffer_id, window, position, "wrap-prefix");
+            (position - line.start, display_prefix_value_width(i, &prefix, tab_width, cell_width).min(limit))
+        })
+        .collect()
+}
+
+fn continuation_prefix_at(changes: &[(usize, usize)], offset: usize, default: usize) -> usize {
+    changes.partition_point(|&(position, _)| position <= offset)
+        .checked_sub(1).map_or(default, |index| changes[index].1)
 }
 
 fn prefix_value_at_pos(
@@ -3148,6 +5016,10 @@ fn line_prefix_text(value: &Value) -> Option<EmacsText> {
         Value::Str(string) => Some(string.borrow().chars().collect()),
         _ => None,
     }
+}
+
+fn nonempty_display_string(value: &Value) -> bool {
+    matches!(value, Value::Str(string) if !string.borrow().is_empty())
 }
 
 fn symbol_is(i: &Interp, value: &Value, name: &str) -> bool {
@@ -3499,6 +5371,9 @@ struct ModeLineCharacterProperties {
     local_map: bool,
     pointer: Option<GridPointerShape>,
     mouse_face: Option<Value>,
+    display: Option<Value>,
+    source: Option<(crate::lisp::value::StrRef, usize)>,
+    lisp_properties: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -3525,12 +5400,25 @@ pub(super) struct ModeLineContext {
     window_start_offset: usize,
     window_end_offset: usize,
     narrowed: bool,
+    lisp_output: bool,
+    window_columns: usize,
+    cell_width: usize,
+    tab_width: usize,
+    graphical: bool,
+    attached_terminal: Option<usize>,
+    coding_fields: std::cell::OnceCell<(String, String)>,
 }
 
 pub(super) fn mode_line_variable(i: &Interp, buffer_id: usize, name: &str) -> Option<Value> {
     let id = i.q_soft(name)?;
     i.buffer_local_toplevel_value(id, buffer_id)
         .or_else(|| i.default_toplevel_value(id))
+}
+
+pub(super) fn lisp_mode_line_variable(i: &Interp, buffer_id: usize, name: &str) -> Option<Value> {
+    let variable = i.q_soft(name)?;
+    let value = i.symbol_value_in_buffer(variable, buffer_id);
+    (!matches!(value, Value::Sym(crate::lisp::sym::UNBOUND))).then_some(value)
 }
 
 pub(super) fn prepare_mode_line_remote(
@@ -3683,7 +5571,18 @@ fn mode_line_context(
     window_start: usize,
     window_end: usize,
     tab_width: usize,
+    window: &crate::editor::WindowRef,
 ) -> ModeLineContext {
+    let frame = crate::editor::frame_of_window(i, window);
+    let graphical = frame
+        .as_ref()
+        .is_some_and(|frame| crate::editor::frame_is_graphical(i, frame));
+    let attached_terminal = frame
+        .as_ref()
+        .and_then(|frame| crate::editor::attached_tty::frame_index(i, frame));
+    let window_columns = window.borrow().width;
+    let cell_width = frame.as_ref().filter(|_| graphical)
+        .map_or(1, |frame| crate::editor::frame_char_width(i, frame).max(1));
     let Some(buffer) = i.buffers.get(buffer_id) else {
         return ModeLineContext {
             buffer_name: "???".to_owned(),
@@ -3702,6 +5601,13 @@ fn mode_line_context(
             window_start_offset: 0,
             window_end_offset: 0,
             narrowed: false,
+            lisp_output: false,
+            window_columns,
+            cell_width,
+            tab_width,
+            graphical,
+            attached_terminal,
+            coding_fields: Default::default(),
         };
     };
     let buffer = buffer.borrow();
@@ -3739,7 +5645,91 @@ fn mode_line_context(
         window_start_offset: window_start.clamp(buffer.begv, buffer.zv) - buffer.begv,
         window_end_offset: window_end.clamp(buffer.begv, buffer.zv) - buffer.begv,
         narrowed: buffer.begv > 0 || buffer.zv < buffer.size(),
+        lisp_output: false,
+        window_columns,
+        cell_width,
+        tab_width,
+        graphical,
+        attached_terminal,
+        coding_fields: Default::default(),
     }
+}
+
+pub(super) fn format_lisp_mode_line(
+    i: &mut Interp,
+    buffer_id: usize,
+    window: &crate::editor::WindowRef,
+    format: &Value,
+    face: Value,
+    no_properties: bool,
+) -> crate::lisp::EvalResult {
+    let buffer = i
+        .buffers
+        .get(buffer_id)
+        .ok_or_else(|| i.error("Attempt to format a mode line for a dead buffer"))?;
+    let (point, limit, tick) = {
+        let buffer = buffer.borrow();
+        (buffer.point(), buffer.zv, buffer.text.mod_tick.get())
+    };
+    let (start, end) = {
+        let window = window.borrow();
+        let end = window
+            .redisplay_end
+            .filter(|(buffer, stamp, start, _)| {
+                *buffer == buffer_id && *stamp == tick && *start == window.start
+            })
+            .map_or(limit, |(_, _, _, end)| end);
+        (window.start, end)
+    };
+    let tab_width = buffer_setting(i, "tab-width", buffer_id)
+        .int()
+        .and_then(|width| usize::try_from(width).ok())
+        .filter(|width| *width > 0)
+        .unwrap_or(8);
+    let mut context = mode_line_context(i, buffer_id, point, start, end, tab_width, window);
+    context.lisp_output = true;
+    context.mode_name = match lisp_mode_line_variable(i, buffer_id, "mode-name") {
+        Some(Value::Str(name)) => name.borrow().to_unicode_lossy(),
+        _ => String::new(),
+    };
+    if !no_properties {
+        context.properties.replace(Some(ModeLineProperties::default()));
+    }
+    let text = format_mode_line_value(i, buffer_id, format, &context, 0, &mut false);
+    if text.is_empty() {
+        return Ok(i.empty_string(false));
+    }
+    let length = text.chars().count();
+    let result = Value::string(text);
+    if let (Value::Str(string), Some(properties)) = (&result, context.properties.into_inner()) {
+        let mut intervals: Vec<(usize, usize, Vec<Value>)> = Vec::new();
+        for (position, character) in properties.characters.into_iter().enumerate() {
+            let plist = character.lisp_properties;
+            if plist.is_empty() {
+                continue;
+            }
+            if let Some((_, end, previous)) = intervals.last_mut()
+                && *end == position
+                && previous.len() == plist.len()
+                && previous.iter().zip(&plist).all(|(a, b)| crate::lisp::eq_values(a, b))
+            {
+                *end += 1;
+            } else {
+                intervals.push((position, position + 1, plist));
+            }
+        }
+        if !intervals.is_empty() {
+            i.set_str_props(string, intervals);
+        }
+        if face.truthy() {
+            crate::lisp::builtins::call_canonical_builtin(
+                i,
+                "add-face-text-property",
+                vec![Value::Int(0), Value::Int(length as i128), face, Value::t(), result.clone()],
+            )?;
+        }
+    }
+    Ok(result)
 }
 
 fn mode_line_position(context: &ModeLineContext, specifier: char) -> String {
@@ -3749,6 +5739,44 @@ fn mode_line_position(context: &ModeLineContext, specifier: char) -> String {
         context.window_end_offset,
         specifier,
     )
+}
+
+fn mode_line_coding_fields(
+    i: &Interp,
+    buffer: usize,
+    graphical: bool,
+    attached_terminal: Option<usize>,
+) -> (String, String) {
+    let multibyte = i
+        .q_soft("enable-multibyte-characters")
+        .is_none_or(|symbol| i.symbol_value_in_buffer(symbol, buffer).truthy());
+    let coding = lisp_mode_line_variable(i, buffer, "buffer-file-coding-system")
+        .unwrap_or(Value::Nil);
+    let describe = |coding: &Value, include_eol| {
+        crate::lisp::builtins::misc::coding_mode_line(i, coding, buffer, multibyte, include_eol)
+    };
+    let prefix = if graphical {
+        String::new()
+    } else {
+        let modes = attached_terminal
+            .and_then(|index| i.attached_terminals.get(index))
+            .map_or([&i.keyboard_coding, &i.terminal_coding], |terminal| {
+                [&terminal.keyboard_coding, &terminal.terminal_coding]
+            });
+        modes
+            .into_iter()
+            .map(|coding| describe(coding, false))
+            .collect::<String>()
+    };
+    (prefix.clone() + &describe(&coding, false), prefix + &describe(&coding, true))
+}
+
+fn recursive_edit_indicator(depth: usize, bracket: char) -> String {
+    if depth > 5 {
+        if bracket == '[' { "[[[... " } else { " ...]]]" }.to_owned()
+    } else {
+        std::iter::repeat_n(bracket, depth).collect()
+    }
 }
 
 fn buffer_position_indicator(size: usize, start: usize, end: usize, specifier: char) -> String {
@@ -3816,6 +5844,87 @@ fn fringe_pixels_to_cells(pixels: usize, cell_width: usize) -> usize {
     }
 }
 
+fn window_continuation_columns(i: &Interp, window: &crate::editor::WindowRef, buffer_id: usize) -> usize {
+    let Some(frame) = crate::editor::frame_of_window(i, window) else {
+        return 0;
+    };
+    let graphical = crate::editor::frame_is_graphical(i, &frame);
+    if !frame_shows_special_glyphs(i, &frame.borrow().params, graphical) {
+        return 0;
+    }
+    if !graphical {
+        return terminal_marker(i, window, buffer_id, TerminalMarkerKind::Continuation).columns();
+    }
+    if !crate::editor::ns_frame::has_native_layout(&frame) {
+        return 0;
+    }
+    let override_width = window.borrow().fringes.and_then(|(_, right, _, _)| right);
+    usize::from(override_width.unwrap_or_else(|| frame_fringe_pixels(i, &frame.borrow().params, "right-fringe")) == 0)
+}
+
+fn frame_shows_special_glyphs(i: &Interp, params: &Value, graphical: bool) -> bool {
+    let tty_child = !graphical && i.q_soft("parent-frame").is_some_and(|parameter| {
+        matches!(crate::lisp::eval::plist_get(params, parameter), Value::Frame(_))
+    });
+    (!graphical && !tty_child) || i.q_soft("no-special-glyphs")
+        .is_none_or(|parameter| crate::lisp::eval::plist_get(params, parameter).is_nil())
+}
+
+enum TerminalMarkerKind {
+    Continuation,
+    Truncation,
+    VerticalBorder,
+}
+
+struct TerminalMarker {
+    character: char,
+    face: Option<u32>,
+}
+
+impl TerminalMarker {
+    fn columns(&self) -> usize {
+        display_char_width(self.character).max(1)
+    }
+}
+
+fn terminal_marker(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer_id: usize,
+    kind: TerminalMarkerKind,
+) -> TerminalMarker {
+    let (slot, character) = match kind {
+        TerminalMarkerKind::Continuation => (1, '\\'),
+        TerminalMarkerKind::Truncation => (0, '$'),
+        TerminalMarkerKind::VerticalBorder => (5, '|'),
+    };
+    let default = TerminalMarker { character, face: None };
+    let tables = window_display_tables(i, buffer_id, &Value::Window(window.clone()));
+    let Some(glyph) = tables.first().and_then(|table| {
+        crate::lisp::builtins::misc::char_table_extra_slot_value(table, slot)
+    }) else {
+        return default;
+    };
+    // Lisp represents glyph codes as packed integers or (CHAR . FACE-ID) pairs.
+    let (code, face_id) = match &glyph {
+        Value::Cons(glyph) => {
+            let glyph = glyph.borrow();
+            (glyph.car.int(), glyph.cdr.int())
+        }
+        Value::Int(packed) if *packed >= 0 => (Some(packed & 0x3fffff), Some(packed >> 22)),
+        _ => return default,
+    };
+    let Some(character) = code.and_then(|code| u32::try_from(code).ok())
+        .and_then(char::from_u32)
+        .filter(|character| !character.is_control())
+    else {
+        return default;
+    };
+    let face = face_id.filter(|id| *id > 0).and_then(|id| usize::try_from(id).ok())
+        .and_then(|id| i.face_table.get(id)).map(|(name, _)| *name);
+    TerminalMarker { character, face }
+}
+
 fn overlay_arrow_positions(i: &Interp, buffer_id: usize) -> Vec<(usize, String)> {
     fn arrow_marker(value: &Value, buffer_id: usize) -> Option<usize> {
         let Value::Marker(marker) = value else {
@@ -3824,7 +5933,7 @@ fn overlay_arrow_positions(i: &Interp, buffer_id: usize) -> Vec<(usize, String)>
         let marker = marker.borrow();
         (marker.buffer == Some(buffer_id)).then_some(marker.position)
     }
-    fn arrow_string(i: &Interp, value: Value, fallback: &str) -> String {
+    fn arrow_string(_i: &Interp, value: Value, fallback: &str) -> String {
         match value {
             Value::Str(string) => string.borrow().to_unicode_lossy(),
             _ => fallback.to_owned(),
@@ -3956,9 +6065,11 @@ fn format_mode_line_string(
         }
         index += 1;
         if index >= characters.len() {
-            output.push('%');
-            if collect {
-                sources.push(source);
+            if !context.lisp_output {
+                output.push('%');
+                if collect {
+                    sources.push(source);
+                }
             }
             break;
         }
@@ -3966,6 +6077,14 @@ fn format_mode_line_string(
             output.push('%');
             if collect {
                 sources.push(source);
+            }
+            index += 1;
+            continue;
+        }
+        if context.lisp_output && characters[index] == '-' {
+            output.push_str("--");
+            if collect {
+                sources.extend([source, source]);
             }
             index += 1;
             continue;
@@ -3989,7 +6108,7 @@ fn format_mode_line_string(
             index += 1;
         }
         let mut precision = None;
-        if index < characters.len() && characters[index] == '.' {
+        if !context.lisp_output && index < characters.len() && characters[index] == '.' {
             index += 1;
             let mut value = 0usize;
             while index < characters.len() && characters[index].is_ascii_digit() {
@@ -4001,18 +6120,23 @@ fn format_mode_line_string(
             precision = Some(value);
         }
         if index >= characters.len() {
-            output.push('%');
-            if collect {
-                sources.push(source);
+            if !context.lisp_output {
+                output.push('%');
+                if collect {
+                    sources.push(source);
+                }
             }
             break;
         }
         let specifier = characters[index];
         index += 1;
         let mut field = match specifier {
+            '%' => "%".to_owned(),
+            '-' if context.lisp_output => "--".to_owned(),
             'b' => context.buffer_name.clone(),
             'f' => context.file_name.clone(),
-            'm' | 'M' => context.mode_name.clone(),
+            'm' => context.mode_name.clone(),
+            'M' => String::new(),
             'l' => context.line.to_string(),
             'c' => context.column.to_string(),
             'C' => context.column.saturating_add(1).to_string(),
@@ -4035,7 +6159,17 @@ fn format_mode_line_string(
                     String::new()
                 }
             }
-            '[' | ']' | 's' => String::new(),
+            '[' | ']' => recursive_edit_indicator(i.recursion_depth, specifier),
+            's' => crate::lisp::process::buffer_process(i, buffer_id)
+                .map_or("no process", |process| process.borrow().status)
+                .to_owned(),
+            'z' | 'Z' => {
+                let (coding, with_eol) = context.coding_fields.get_or_init(|| {
+                    mode_line_coding_fields(i, buffer_id, context.graphical, context.attached_terminal)
+                });
+                if specifier == 'Z' { with_eol.clone() } else { coding.clone() }
+            }
+            _ if context.lisp_output => String::new(),
             other => other.to_string(),
         };
         if let Some(maximum) = precision {
@@ -4045,7 +6179,23 @@ fn format_mode_line_string(
             // GNU counts the numeric part separately from %I's suffix.
             let width =
                 width.saturating_add(usize::from(specifier == 'I' && context.buffer_size >= 1000));
-            field = fit_mode_line_field(&field, width, left_align);
+            if context.lisp_output {
+                let columns = field.chars().map(|character| {
+                    crate::lisp::builtins::strfn::gnu_char_width_in_buffer(
+                        i, character.into(), buffer_id,
+                    )
+                }).sum::<usize>();
+                let padding = width.saturating_sub(columns);
+                if field.try_reserve(padding).is_ok() {
+                    if matches!(specifier, 'l' | 'L' | 'c' | 'C' | 'i' | 'I') {
+                        field.insert_str(0, &" ".repeat(padding));
+                    } else {
+                        field.extend(std::iter::repeat_n(' ', padding));
+                    }
+                }
+            } else {
+                field = fit_mode_line_field(&field, width, left_align);
+            }
         }
         if collect {
             sources.extend(std::iter::repeat_n(source, field.chars().count()));
@@ -4053,11 +6203,18 @@ fn format_mode_line_string(
         output.push_str(&field);
     }
     if let Some(properties) = context.properties.borrow_mut().as_mut() {
+        let display_property = if context.lisp_output { None } else { i.q_soft("display") };
         let properties_at = |position| {
-            let plist = Value::list(crate::buffer::primitives::str_plist_at(
+            let source_properties = crate::buffer::primitives::str_plist_at(
                 i.str_props(value),
                 position,
-            ));
+            );
+            let lisp_properties = if context.lisp_output {
+                source_properties.clone()
+            } else {
+                Vec::new()
+            };
+            let plist = Value::list(source_properties);
             let help = i.q_soft("help-echo").and_then(|property| {
                 help_echo_text(i, crate::lisp::eval::plist_get(&plist, property))
             });
@@ -4078,6 +6235,9 @@ fn format_mode_line_string(
                 .q_soft("mouse-face")
                 .map(|property| crate::lisp::eval::plist_get(&plist, property))
                 .filter(|value| value.truthy());
+            let display = display_property
+                .map(|property| crate::lisp::eval::plist_get(&plist, property))
+                .filter(|value| value.truthy());
             ModeLineCharacterProperties {
                 help,
                 inhibit_substitution,
@@ -4086,6 +6246,10 @@ fn format_mode_line_string(
                 local_map: local_map.is_some_and(|map| map.truthy()),
                 pointer,
                 mouse_face,
+                display,
+                source: (context.graphical && !context.lisp_output)
+                    .then(|| (value.clone(), position)),
+                lisp_properties,
             }
         };
         properties
@@ -4119,8 +6283,12 @@ fn help_echo_text(i: &Interp, value: Value) -> Option<(String, bool)> {
     }
 }
 
-pub(super) fn mode_line_minor_values(i: &Interp, buffer_id: usize) -> Vec<Value> {
-    let Some(alist) = mode_line_variable(i, buffer_id, "minor-mode-alist") else {
+pub(super) fn mode_line_minor_values(
+    i: &Interp,
+    buffer_id: usize,
+    variable: fn(&Interp, usize, &str) -> Option<Value>,
+) -> Vec<Value> {
+    let Some(alist) = variable(i, buffer_id, "minor-mode-alist") else {
         return Vec::new();
     };
     let Ok(entries) = alist.list_to_vec() else {
@@ -4134,7 +6302,7 @@ pub(super) fn mode_line_minor_values(i: &Interp, buffer_id: usize) -> Vec<Value>
         let Some(Value::Sym(mode)) = parts.first() else {
             continue;
         };
-        let active = mode_line_variable(i, buffer_id, &i.symbol_name(*mode))
+        let active = variable(i, buffer_id, &i.symbol_name(*mode))
             .unwrap_or(Value::Nil)
             .truthy();
         if active {
@@ -4152,7 +6320,7 @@ fn format_mode_line_minor_modes(
     fill_remaining: &mut bool,
 ) -> String {
     let mut output = String::new();
-    for value in mode_line_minor_values(i, buffer_id) {
+    for value in mode_line_minor_values(i, buffer_id, mode_line_variable) {
         if *fill_remaining {
             break;
         }
@@ -4286,6 +6454,7 @@ pub(super) fn format_mode_line_value(
                             let mouse_face = property("mouse-face")
                                 .filter(|value| value.truthy())
                                 .cloned();
+                            let display = property("display");
                             for character in properties.characters[start..]
                                 .iter_mut()
                                 .chain(properties.fill.iter_mut())
@@ -4308,6 +6477,22 @@ pub(super) fn format_mode_line_value(
                                 }
                                 if let Some(mouse_face) = &mouse_face {
                                     character.mouse_face = Some(mouse_face.clone());
+                                }
+                                if !context.lisp_output && let Some(display) = display {
+                                    character.display = display.truthy().then(|| display.clone());
+                                }
+                                if context.lisp_output {
+                                    for pair in elements[2..].chunks_exact(2) {
+                                        if let Some(existing) = character
+                                            .lisp_properties
+                                            .chunks_exact_mut(2)
+                                            .find(|entry| crate::lisp::eq_values(&entry[0], &pair[0]))
+                                        {
+                                            existing[1] = pair[1].clone();
+                                        } else {
+                                            character.lisp_properties.extend_from_slice(pair);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4337,6 +6522,10 @@ pub(super) fn format_mode_line_value(
             } else {
                 0
             };
+            let width = elements[0].int();
+            let property_start = width
+                .and_then(|_| context.properties.borrow().as_ref().map(|props| props.characters.len()))
+                .unwrap_or(0);
             let mut output = String::new();
             for element in &elements[start..] {
                 if *fill_remaining {
@@ -4350,6 +6539,37 @@ pub(super) fn format_mode_line_value(
                     depth + 1,
                     fill_remaining,
                 ));
+            }
+            if let Some(width) = width {
+                let limit = width.unsigned_abs().min(i32::MAX as u128) as usize;
+                if width < 0 {
+                    let mut columns = 0usize;
+                    let tab_width = context.tab_width.max(1);
+                    if let Some(end) = output.char_indices().find_map(|(offset, character)| {
+                        let advance = if character == '\t' {
+                            tab_width - columns % tab_width
+                        } else {
+                            display_char_width(character)
+                        };
+                        columns += advance;
+                        (columns > limit).then_some(offset)
+                    }) {
+                        output.truncate(end);
+                    }
+                } else {
+                    let limit = if context.lisp_output { limit } else { limit.min(context.window_columns) };
+                    let columns = display_columns(&output.as_str().into(), context.tab_width.max(1));
+                    let padding = limit.saturating_sub(columns);
+                    if output.try_reserve(padding).is_ok() {
+                        output.extend(std::iter::repeat_n(' ', padding));
+                    }
+                }
+                if let Some(props) = context.properties.borrow_mut().as_mut() {
+                    props.characters.resize_with(
+                        property_start + output.chars().count(),
+                        ModeLineCharacterProperties::default,
+                    );
+                }
             }
             output
         }
@@ -4565,7 +6785,10 @@ pub(crate) fn tool_bar_rows_for_frame(
     frame: &crate::editor::FrameRef,
     frame_height: usize,
 ) -> usize {
-    if !crate::editor::frame_is_graphical(i, frame) {
+    if !crate::editor::frame_is_graphical(i, frame)
+        || frame.borrow().minibuffer_only()
+        || crate::editor::ns_frame::has_native_layout(frame)
+    {
         return 0;
     }
     let configured = crate::editor::frame_parameter_positive_size(i, frame, "tool-bar-lines", 0);
@@ -4608,6 +6831,7 @@ pub(crate) struct FrameChromeRows {
 pub(crate) struct FrameChromeLayout {
     pub tool_bar_rows: usize,
     pub tab_bar_rows: usize,
+    pub tab_bar_pixels: usize,
     pub top_rows: usize,
     pub bottom_rows: usize,
     pub top_pixels: usize,
@@ -4625,8 +6849,12 @@ pub(crate) fn frame_chrome_rows(
     let graphical = crate::editor::frame_is_graphical(i, frame);
     let tool_bar_rows = tool_bar_rows_for_frame(i, frame, frame_height);
     let tab_bar_rows = if graphical {
-        crate::editor::frame_parameter_positive_size(i, frame, "tab-bar-lines", 0)
-            .min(frame_height.saturating_sub(1 + tool_bar_rows))
+        let lines = if crate::editor::ns_frame::has_native_layout(frame) {
+            crate::editor::ns_frame::tab_bar_size(i, frame).rows
+        } else {
+            crate::editor::frame_parameter_positive_size(i, frame, "tab-bar-lines", 0)
+        };
+        lines.min(frame_height.saturating_sub(1 + tool_bar_rows))
     } else {
         0
     };
@@ -4669,7 +6897,12 @@ pub(crate) fn frame_chrome_layout(
 ) -> FrameChromeLayout {
     let rows = frame_chrome_rows(i, frame, frame_height);
     let char_height = crate::editor::frame_char_height(i, frame).max(1);
-    let tab_bar_pixels = rows.tab_bar_rows.saturating_mul(char_height);
+    let tab_bar_pixels = if crate::editor::ns_frame::has_native_layout(frame) {
+        let size = crate::editor::ns_frame::tab_bar_size(i, frame);
+        size.pixels.saturating_mul(rows.tab_bar_rows) / size.rows.max(1)
+    } else {
+        rows.tab_bar_rows.saturating_mul(char_height)
+    };
     let tool_bar_pixels = tool_bar_pixel_height_for_frame(i, frame, rows.tool_bar_rows);
     let (top_pixels, bottom_pixels) = if rows.tool_bar_at_bottom {
         if rows.tab_bar_at_bottom {
@@ -4686,6 +6919,7 @@ pub(crate) fn frame_chrome_layout(
     FrameChromeLayout {
         tool_bar_rows: rows.tool_bar_rows,
         tab_bar_rows: rows.tab_bar_rows,
+        tab_bar_pixels,
         top_rows: rows.top_rows,
         bottom_rows: rows.bottom_rows,
         top_pixels,
@@ -4931,12 +7165,18 @@ fn tab_entry_parameter(i: &Interp, entry: &Value, name: &str) -> Value {
         .unwrap_or(Value::Nil)
 }
 
+fn tab_bar_button_face(current: bool) -> &'static str {
+    if current { "tab-bar-tab" } else { "tab-bar-tab-inactive" }
+}
+
 fn render_prepared_tab_bar(
     i: &Interp,
     prepared: &[super::menu_commands::PreparedTabBarItem],
     width: usize,
     rows: usize,
     row_offset: usize,
+    tty: bool,
+    native_ns: bool,
     default_style: CellStyle,
     faces: &mut FaceCtx,
     screen: &mut [Vec<ScreenCell>],
@@ -4993,25 +7233,21 @@ fn render_prepared_tab_bar(
         } else {
             0
         };
-        let button_width = label_width.saturating_add(2).min(width.max(1));
-        if column.saturating_add(button_width) > width {
+        let button_width = if tty {
+            label_width.min(width.saturating_sub(column))
+        } else {
+            label_width.saturating_add(2).min(width.max(1))
+        };
+        if !tty && column.saturating_add(button_width) > width {
             row = row.saturating_add(1);
             column = 0;
         }
-        if row >= rows || width == 0 {
+        if row >= rows || column >= width {
             break;
         }
         let mut style = if prepared.button {
             faces
-                .builtin(
-                    i,
-                    if prepared.current {
-                        "tab-bar-tab"
-                    } else {
-                        "tab-bar-tab-inactive"
-                    },
-                    0,
-                )
+                .builtin(i, tab_bar_button_face(prepared.current), 0)
                 .finish()
         } else {
             background
@@ -5022,7 +7258,7 @@ fn render_prepared_tab_bar(
         if style.bg.is_none() {
             style.bg = background.bg;
         }
-        if prepared.button {
+        if prepared.button && !native_ns {
             style.box_style = Some(BoxStyle {
                 vertical_width: 1,
                 horizontal_width: 1,
@@ -5030,7 +7266,7 @@ fn render_prepared_tab_bar(
                 kind: BoxStyleKind::Released,
             });
         }
-        let text = if prepared.button {
+        let text = if prepared.button && !tty {
             format!(" {label} ")
         } else {
             label.clone()
@@ -5088,7 +7324,7 @@ fn render_prepared_tab_bar(
         {
             previous_tab = Some((screen_row, column, button_width, tab_close_width, tab_index));
         }
-        column = column.saturating_add(button_width).saturating_add(1);
+        column = column.saturating_add(button_width).saturating_add(usize::from(!tty));
     }
     items
 }
@@ -5101,6 +7337,8 @@ fn render_tab_bar(
     width: usize,
     rows: usize,
     row_offset: usize,
+    tty: bool,
+    native_ns: bool,
     default_style: CellStyle,
     faces: &mut FaceCtx,
     screen: &mut [Vec<ScreenCell>],
@@ -5130,6 +7368,8 @@ fn render_tab_bar(
             width,
             rows,
             row_offset,
+            tty,
+            native_ns,
             default_style,
             faces,
             screen,
@@ -5312,6 +7552,7 @@ fn render_popup_menu(
     height: usize,
     cell_width: usize,
     cell_height: usize,
+    tty: bool,
     default_style: CellStyle,
     faces: &mut FaceCtx,
     screen: &mut [Vec<ScreenCell>],
@@ -5399,6 +7640,13 @@ fn render_popup_menu(
     let mut selected_style = style;
     selected_style.fg = style.bg.or(Some(CellColor(0, 0, 0)));
     selected_style.bg = style.fg.or(Some(CellColor(0xee, 0xee, 0xee)));
+    let disabled_style = if tty {
+        style = faces.builtin(i, "tty-menu-enabled-face", 0).overlay_on(default_style);
+        selected_style = faces.builtin(i, "tty-menu-selected-face", 0).overlay_on(style);
+        faces.builtin(i, "tty-menu-disabled-face", 0).overlay_on(default_style)
+    } else {
+        style
+    };
     let mut hit_items: Vec<GridPopupMenuItem> = Vec::new();
     for (level, (parent, rows, panel_width)) in panels.iter().enumerate().skip(first) {
         if rows.is_empty() {
@@ -5485,6 +7733,8 @@ fn render_popup_menu(
             let text = fit_text_to_cells_with_tab_width(&text, available_width, 8).0;
             let row_style = if !back && menu.highlighted() == Some(index) {
                 selected_style
+            } else if !back && item.value.is_none() && !item.submenu {
+                disabled_style
             } else {
                 style
             };
@@ -5576,12 +7826,1160 @@ struct RenderedRow {
     source_columns: Vec<usize>,
     cell_offsets: Vec<usize>,
     visible_columns: usize,
+    leading_tab_columns: usize,
     padding_char_start: usize,
+    stretches: Vec<RenderedStretch>,
     images: Vec<RenderedImage>,
     object_hits: Vec<GridInputObjectHit>,
     compositions: Vec<RenderedComposition>,
     fringes: Vec<RenderedFringe>,
     pixel_width: bool,
+    display_text: bool,
+    prefix_characters: usize,
+    clipped_right: bool,
+}
+
+struct RenderedStretch {
+    columns: Range<usize>,
+    characters: Range<usize>,
+    source_index: usize,
+    spec: Value,
+    tab_width: Option<usize>,
+    character: char,
+    style: CellStyle,
+}
+
+struct MeasuredStretch {
+    columns: Range<usize>,
+    width: usize,
+}
+
+struct RowWidths {
+    extents: (usize, usize),
+    advances: Vec<usize>,
+    stretches: Vec<MeasuredStretch>,
+    trailing_glyph: bool,
+}
+
+#[derive(Clone)]
+struct ShapedCluster {
+    characters: Range<usize>,
+    advance: usize,
+    vertical: LineExtents,
+}
+
+type ArabicClusterCache = HashMap<(FontAtStyle, Vec<u32>, bool), Vec<ShapedCluster>>;
+type HebrewClusterCache = HashMap<(FontAtStyle, Vec<u32>), Option<(usize, LineExtents)>>;
+
+fn is_arabic_shaping_character(character: char) -> bool {
+    matches!(character as u32, 0x0600..=0x074f | 0x200c | 0x200d)
+}
+
+fn arabic_combining_mark(character: char) -> bool {
+    is_arabic_shaping_character(character) && bidi_class(character) == BidiClass::NSM
+}
+
+fn hebrew_combining_mark(character: char) -> bool {
+    matches!(character as u32,
+        0x034f | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 | 0x05c4..=0x05c5 | 0x05c7 | 0xfb1e)
+}
+
+fn hebrew_base_character(character: char) -> bool {
+    matches!(character as u32, 0x05d0..=0x05f2 | 0xfb1d | 0xfb1f..=0xfb28 | 0xfb2a..=0xfb4f)
+}
+
+fn native_combining_mark(character: char) -> bool {
+    arabic_combining_mark(character)
+        || (matches!(character as u32, 0x0591..=0x05c7) && hebrew_combining_mark(character))
+}
+
+fn automatic_arabic_shaping(i: &Interp, buffer: usize) -> bool {
+    buffer_setting(i, "auto-composition-mode", buffer).truthy()
+        && buffer_setting(i, "arabic-shaper-ZWNJ-handling", buffer).is_nil()
+}
+
+fn usable_automatic_composition(
+    i: &Interp,
+    faces: &WindowFaces,
+    characters: &[EmacsChar],
+    source: Range<usize>,
+    shape_arabic: bool,
+    shape_hebrew: bool,
+) -> bool {
+    let start = source.start;
+    !characters.iter().filter_map(|character| character.unicode()).any(|character| {
+        shape_arabic && matches!(character as u32, 0x0600..=0x074f)
+            || shape_hebrew && hebrew_combining_mark(character)
+    }) && source.into_iter().all(|position| {
+        visibility_at_pos(i, faces, position) == Visibility::Visible
+            && display_replacement_span(faces, position).is_none()
+            && (position == start || !faces.overlay_strings.contains_key(&position))
+    })
+}
+
+fn replace_shaped_cluster(clusters: &mut Vec<ShapedCluster>, replacement: ShapedCluster) {
+    clusters.retain(|cluster| cluster.characters.end <= replacement.characters.start
+        || cluster.characters.start >= replacement.characters.end);
+    clusters.push(replacement);
+}
+
+fn shaped_character_widths(clusters: &[ShapedCluster], count: usize) -> Vec<Option<usize>> {
+    if clusters.is_empty() {
+        return Vec::new();
+    }
+    let mut widths = vec![None; count];
+    for cluster in clusters {
+        widths[cluster.characters.clone()].fill(Some(0));
+        widths[cluster.characters.start] = Some(cluster.advance);
+    }
+    widths
+}
+
+fn glyph_order_with_clusters(
+    order: Vec<usize>,
+    count: usize,
+    clusters: &[ShapedCluster],
+) -> Vec<usize> {
+    if clusters.is_empty() {
+        return order;
+    }
+    let mut heads = (0..count).collect::<Vec<_>>();
+    for cluster in clusters {
+        heads[cluster.characters.clone()].fill(cluster.characters.start);
+    }
+    let mut seen = vec![false; count];
+    order.into_iter().filter_map(|index| {
+        let head = *heads.get(index)?;
+        (!std::mem::replace(&mut seen[head], true)).then_some(head)
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WindowTextGlyph {
+    pub x: i128,
+    pub y_offset: i128,
+    pub width: usize,
+    pub height: usize,
+    zero_stretch: bool,
+}
+
+pub(crate) struct WindowTextRowPositions {
+    pub row: usize,
+    first_position: usize,
+    glyphs: Vec<WindowTextGlyph>,
+    bidi: Option<BidiTextRow>,
+    source_positions: Option<Vec<usize>>,
+    source_aliases: Vec<(usize, usize)>,
+    word_wrap_overflow_glyph: Option<(usize, WindowTextGlyph)>,
+    interior_of_display_string: Option<(Range<usize>, WindowTextGlyph)>,
+    composition_boundary: Option<(i128, usize, usize)>,
+    continuing_tab: Option<usize>,
+    position_height: Option<usize>,
+}
+
+pub(crate) struct WindowTextHit {
+    pub position: usize,
+    pub x_offset: i128,
+    pub width: usize,
+    pub height: usize,
+}
+
+struct BidiTextRow {
+    right_to_left: bool,
+    width: usize,
+    scan: Vec<(usize, usize)>,
+    visual_sizes: Vec<(usize, usize)>,
+    height: usize,
+}
+
+struct VisualRowPositions<'a> {
+    row: &'a VisualWrapRow,
+    glyph_order: &'a [usize],
+    buffer_positions: Vec<usize>,
+    line_start: usize,
+    prefix_position: usize,
+    rtl_padding_height: Option<usize>,
+    word_wrap_y_offset: usize,
+    left_fringe: bool,
+}
+
+impl BidiTextRow {
+    fn position_at_pixel(&self, x: usize) -> Option<WindowTextHit> {
+        let x = if self.right_to_left { self.width.checked_sub(x.saturating_add(1))? } else { x };
+        let index = self.scan.partition_point(|(start, _)| *start <= x).checked_sub(1)?;
+        let (start, position) = self.scan[index];
+        let (width, height) = self.visual_sizes.get(index).copied().unwrap_or((0, self.height));
+        Some(WindowTextHit { position, x_offset: (x - start) as i128, width, height })
+    }
+}
+
+impl WindowTextRowPositions {
+    pub fn has_visual_source_positions(&self) -> bool {
+        self.source_positions.is_some()
+    }
+
+    pub fn x_offset_at_glyph(&self, x: i128, glyph: WindowTextGlyph) -> i128 {
+        if self.bidi.as_ref().is_some_and(|row| row.right_to_left) {
+            glyph.x - x
+        } else {
+            x - glyph.x
+        }
+    }
+
+    pub fn glyph_at_position(&self, position: usize) -> Option<WindowTextGlyph> {
+        if self.continuing_tab == Some(position) {
+            return None;
+        }
+        if let Some((_, glyph)) = self.interior_of_display_string.as_ref().filter(|(range, _)| range.contains(&position)) {
+            return Some(*glyph);
+        }
+        if let Some((_, glyph)) = self.word_wrap_overflow_glyph.filter(|(source, _)| *source == position) {
+            return Some(glyph);
+        }
+        let index = if let Some(source) = &self.source_positions {
+            row_source_index(source, &self.source_aliases, position)?
+        } else {
+            position.checked_sub(self.first_position)?
+        };
+        self.glyphs.get(index).copied()
+    }
+
+    pub fn visual_glyph_at_position(&self, position: usize) -> Option<WindowTextGlyph> {
+        self.source_positions.as_ref()?;
+        self.glyph_at_position(position)
+    }
+
+    pub fn position_at_pixel(&self, x: usize) -> Option<WindowTextHit> {
+        let x = x as i128;
+        if let Some((origin, position, height)) = self.composition_boundary
+            && x >= origin
+        {
+            return Some(WindowTextHit { position, x_offset: x - origin, width: 0, height });
+        }
+        if let Some(bidi) = &self.bidi {
+            return bidi.position_at_pixel(x as usize);
+        }
+        let first = self.glyphs.partition_point(|glyph| glyph.x < x);
+        let end = self.glyphs.partition_point(|glyph| glyph.x <= x);
+        let zero = (first..end).find(|index| self.glyphs[*index].zero_stretch);
+        let index = zero.or_else(|| end.checked_sub(1))?;
+        let glyph = self.glyphs[index];
+        Some(WindowTextHit {
+            position: self.first_position + index,
+            x_offset: x - glyph.x,
+            width: glyph.width,
+            height: glyph.height,
+        })
+    }
+}
+
+impl RenderedStretch {
+    fn offset(&mut self, columns: usize, characters: usize) {
+        self.columns.start += columns;
+        self.columns.end += columns;
+        self.characters.start += characters;
+        self.characters.end += characters;
+    }
+}
+
+fn native_glyph_extents(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    metrics: Option<&FrameFontMetrics>,
+    cached: &mut HashMap<FontGlyphKey, Option<LineExtents>>,
+    key: FontGlyphKey,
+) -> Option<LineExtents> {
+    if let Some(&(ascent, descent)) = metrics.and_then(|metrics| metrics.glyph_line_metrics.get(&key)) {
+        return Some(LineExtents { ascent, descent });
+    }
+    *cached.entry(key).or_insert_with_key(|key| {
+        let backend = i.font_family_list_backend.as_ref()?;
+        let frame_id = frame.borrow().id;
+        let fallbacks = crate::editor::fontsets::fallbacks_for_characters(
+            i, frame, std::iter::once(key.character),
+        );
+        let fallbacks = fallbacks.get(&key.character).map_or(&[][..], Vec::as_slice);
+        let font = backend.native_font_at(frame_id, &key.style, Some(key.character), fallbacks)
+            .ok().flatten()?;
+        Some(LineExtents {
+            ascent: usize::try_from(font.info.ascent).ok()?,
+            descent: usize::try_from(font.info.descent).ok()?,
+        })
+    })
+}
+
+impl RenderedRow {
+    fn hebrew_clusters(
+        &self,
+        i: &Interp,
+        frame: &crate::editor::FrameRef,
+        faces: &FaceCtx,
+        cache: &mut HebrewClusterCache,
+    ) -> Vec<ShapedCluster> {
+        let Some(backend) = i.font_family_list_backend.as_ref() else { return Vec::new() };
+        if !self.text.chars().any(hebrew_combining_mark) {
+            return Vec::new();
+        }
+        let characters: Vec<_> = self.text.chars().take(self.padding_char_start).collect();
+        let mut clusters = Vec::new();
+        let frame_id = frame.borrow().id;
+        let mut start = 0;
+        while start < characters.len() {
+            let character = characters[start];
+            let standalone = matches!(character as u32, 0x0591..=0x05c7) && hebrew_combining_mark(character);
+            let mut end = start + 1;
+            if hebrew_base_character(character) {
+                let join = usize::from(characters.get(end) == Some(&'\u{200d}'));
+                let marks = characters.get(end + join..).unwrap_or_default().iter()
+                    .take_while(|&&character| hebrew_combining_mark(character)).count();
+                if marks > 0 {
+                    end += join + marks;
+                }
+            }
+            if standalone || end > start + 1 {
+                let style = font_at_style(faces, self.char_attrs[start]);
+                let codes = characters[start..end].iter().map(|&character| character as u32).collect::<Vec<_>>();
+                let metrics = cache.entry((style, codes)).or_insert_with_key(|(style, codes)| {
+                    let fallbacks = crate::editor::fontsets::fallbacks_for_characters(
+                        i, frame, std::iter::once(character),
+                    );
+                    let fallbacks = fallbacks.get(&character).map_or(&[][..], Vec::as_slice);
+                    let font = backend.native_font_at(frame_id, style, Some(character), fallbacks).ok().flatten()?;
+                    let glyphs = backend.font_glyphs(&font.face.postscript_name, font.info.size as f64, codes)
+                        .ok().flatten()?;
+                    let first = glyphs.first()?.as_ref()?;
+                    let mut vertical = LineExtents {
+                        ascent: font.info.ascent.max(0) as usize,
+                        descent: font.info.descent.max(0) as usize,
+                    };
+                    for glyph in glyphs.iter().flatten() {
+                        vertical.include(LineExtents {
+                            ascent: glyph.ascent.max(0) as usize,
+                            descent: glyph.descent.max(0) as usize,
+                        });
+                    }
+                    let advance = if standalone {
+                        // The Hebrew singleton rule pads an independent mark
+                        // so its bearings don't obscure the adjacent glyph.
+                        if first.right_bearing > first.width { first.right_bearing }
+                        else { first.width - first.left_bearing.min(0) }
+                    } else {
+                        first.width
+                    };
+                    Some((advance.max(1) as usize, vertical))
+                });
+                if let Some((advance, vertical)) = *metrics {
+                    clusters.push(ShapedCluster { characters: start..end, advance, vertical });
+                }
+            }
+            start = end;
+        }
+        clusters
+    }
+
+    fn arabic_clusters(
+        &self,
+        i: &Interp,
+        frame: &crate::editor::FrameRef,
+        faces: &FaceCtx,
+        cache: &mut ArabicClusterCache,
+        reverse: bool,
+    ) -> Vec<ShapedCluster> {
+        if !self.text.chars().any(is_arabic_shaping_character) {
+            return Vec::new();
+        }
+        let characters = self.text.chars().zip(self.char_attrs.iter().copied()).take(self.padding_char_start)
+            .collect::<Vec<_>>();
+        Self::shape_arabic_clusters(i, frame, faces, &characters, cache, reverse)
+    }
+
+    fn shape_arabic_clusters(
+        i: &Interp,
+        frame: &crate::editor::FrameRef,
+        faces: &FaceCtx,
+        characters: &[(char, CellStyle)],
+        cache: &mut ArabicClusterCache,
+        reverse: bool,
+    ) -> Vec<ShapedCluster> {
+        let Some(backend) = i.font_family_list_backend.as_ref() else {
+            return Vec::new();
+        };
+        let frame_id = frame.borrow().id;
+        let mut shaped = Vec::new();
+        let mut start = 0;
+        while start < characters.len() {
+            let (first, style) = characters[start];
+            if !is_arabic_shaping_character(first) {
+                start += 1;
+                continue;
+            }
+            let font_style = font_at_style(faces, style);
+            let run = characters[start..].iter().take_while(|(character, style)| {
+                is_arabic_shaping_character(*character) && font_at_style(faces, *style) == font_style
+            }).map(|(character, _)| *character as u32).collect::<Vec<_>>();
+            let length = run.len();
+            let clusters = cache.entry((font_style, run, reverse)).or_insert_with_key(|(style, run, reverse)| {
+                let shape = |run: &[u32]| {
+                    let mut run_characters = run.iter().filter_map(|code| char::from_u32(*code));
+                    let first = run_characters.clone().find(|character| bidi_class(*character) == BidiClass::AL)
+                        .or_else(|| run_characters.next())?;
+                    let fallbacks = crate::editor::fontsets::fallbacks_for_characters(i, frame, std::iter::once(first));
+                    let fallbacks = fallbacks.get(&first).map_or(&[][..], Vec::as_slice);
+                    let opened = backend.native_font_at(frame_id, style, Some(first), fallbacks).ok().flatten()?;
+                    let mut glyphs = backend.shape_font_glyphs(&opened.face.postscript_name, opened.info.size as f64, run)
+                        .ok().flatten()?;
+                    if !crate::lisp::builtins::misc::adjust_clusters(&mut glyphs)
+                        || glyphs.last()?.to.saturating_add(1) != run.len()
+                    {
+                        return None;
+                    }
+                    let default_vertical = LineExtents {
+                        ascent: usize::try_from(opened.info.ascent).ok()?,
+                        descent: usize::try_from(opened.info.descent).ok()?,
+                    };
+                    let mut clusters: Vec<ShapedCluster> = Vec::new();
+                    for glyph in glyphs {
+                        let [_, y, width] = glyph.adjustment.unwrap_or([0, 0, glyph.metrics.width]);
+                        let extent = LineExtents {
+                            ascent: glyph.metrics.ascent.saturating_sub(y).max(0) as usize,
+                            descent: glyph.metrics.descent.saturating_add(y).max(0) as usize,
+                        };
+                        if clusters.last().is_none_or(|cluster| cluster.characters.start != glyph.from) {
+                            clusters.push(ShapedCluster {
+                                characters: glyph.from..glyph.to.saturating_add(1),
+                                advance: 0,
+                                vertical: default_vertical,
+                            });
+                        }
+                        let cluster = clusters.last_mut()?;
+                        cluster.advance = cluster.advance.saturating_add(width.max(0) as usize);
+                        cluster.vertical.include(extent);
+                    }
+                    Some(clusters)
+                };
+                // If composition fails, redisplay emits one ordinary glyph
+                // and retries at the next position in the visual scan.
+                (0..run.len()).find_map(|discarded| {
+                    let range = if *reverse { 0..run.len() - discarded } else { discarded..run.len() };
+                    let mut clusters = shape(&run[range.clone()])?;
+                    for cluster in &mut clusters {
+                        cluster.characters.start += range.start;
+                        cluster.characters.end += range.start;
+                    }
+                    Some(clusters)
+                }).unwrap_or_default()
+            });
+            shaped.extend(clusters.iter().cloned().map(|mut cluster| {
+                cluster.characters = (start + cluster.characters.start)..(start + cluster.characters.end);
+                cluster
+            }));
+            start += length;
+        }
+        shaped
+    }
+
+    fn styled_line_metrics(
+        &self,
+        i: &Interp,
+        frame: &crate::editor::FrameRef,
+        faces: &FaceCtx,
+        default_style: CellStyle,
+        default_height: usize,
+        font_heights: &mut HashMap<FontAtStyle, usize>,
+        font_metrics: Option<&FrameFontMetrics>,
+        rtl_metrics: &mut HashMap<FontGlyphKey, Option<LineExtents>>,
+        clusters: &[ShapedCluster],
+        baseline: &mut Option<Baseline>,
+    ) -> (usize, usize) {
+        let frame_id = frame.borrow().id;
+        let mut style_height = |style: CellStyle| {
+            let height = if style.font_height == default_style.font_height {
+                default_height
+            } else {
+                let font = font_at_style(faces, style);
+                let measure = |font: &FontAtStyle| {
+                    i.font_family_list_backend
+                        .as_ref()
+                        .and_then(|backend| backend.native_font_at(frame_id, font, None, &[]).ok())
+                        .flatten()
+                        .and_then(|opened| usize::try_from(opened.info.height).ok())
+                        .unwrap_or_else(|| {
+                            let size = usize::from(font.height.unwrap_or(140));
+                            let default_size =
+                                usize::from(default_style.font_height.unwrap_or(140)).max(1);
+                            default_height
+                                .saturating_mul(size)
+                                .saturating_add(default_size / 2)
+                                / default_size
+                        })
+                };
+                *font_heights.entry(font).or_insert_with_key(measure)
+            };
+            height.saturating_add(style.box_style.map_or(0, BoxStyle::line_height_padding))
+        };
+        let ordinary_height = self.char_attrs[..self.padding_char_start]
+            .iter()
+            .copied()
+            .map(&mut style_height)
+            .fold(default_height, usize::max);
+        let mut native = LineExtents::default();
+        for cluster in clusters {
+            native.include(cluster.vertical);
+        }
+        let compositions = self.compositions.iter().filter_map(|composition| composition.native.as_ref());
+        let mut static_extents = LineExtents::default();
+        for composition in compositions {
+            static_extents.include(composition.layout.vertical());
+        }
+        let native_layout = crate::editor::ns_frame::has_native_layout(frame);
+        let display_text = self.display_text && native_layout;
+        if (display_text || !self.text.is_ascii()) && i.font_family_list_backend.is_some() {
+            for (character, style) in self.text.chars().zip(&self.char_attrs).take(self.padding_char_start) {
+                if native_layout && !character.is_ascii()
+                    || character_uses_rtl_metrics(character) || display_text
+                    && (!character.is_ascii() || style.font_height != default_style.font_height)
+                {
+                    let key = FontGlyphKey { character, style: font_at_style(faces, *style) };
+                    if let Some(vertical) = native_glyph_extents(i, frame, font_metrics, rtl_metrics, key) {
+                        native.include(vertical);
+                    }
+                }
+            }
+        }
+        let mut stretch_heights = self.stretches.iter().filter_map(|stretch| {
+            let height = display_space_height(i, &stretch.spec, style_height(stretch.style), default_height);
+            matches!(height, GlyphHeight::Stretch { .. }).then_some(height)
+        });
+        let first = stretch_heights.next();
+        if first.is_none() && native.height() == 0 && static_extents.height() == 0 {
+            return (ordinary_height, 0);
+        }
+        let baseline = *baseline.get_or_insert_with(|| {
+            Baseline::native(i, frame_id, &font_at_style(faces, default_style), default_height)
+        });
+        let mut vertical = GlyphHeight::Ordinary(ordinary_height).vertical(baseline);
+        vertical.include(native);
+        let ordinary_ascent = vertical.ascent;
+        vertical.include(static_extents);
+        for height in first.into_iter().chain(stretch_heights) {
+            vertical.include(height.vertical(baseline));
+        }
+        (vertical.height(), vertical.ascent - ordinary_ascent)
+    }
+
+    fn pixel_widths(
+        &self,
+        i: &Interp,
+        frame: &crate::editor::FrameRef,
+        faces: &FaceCtx,
+        cell_width: usize,
+        text_width: usize,
+        gutter_width: usize,
+        trailing_glyph: bool,
+        bidi_direction: Option<GridBidiDirection>,
+        clusters: &[ShapedCluster],
+        glyph_order: Option<&[usize]>,
+    ) -> RowWidths {
+        // The frontend can still have advances from the previous frame font.
+        let frame_id = frame.borrow().id;
+        let native = crate::editor::ns_frame::has_native_layout(frame);
+        let display_text = native && self.display_text;
+        let metrics = i.frame_font_metrics.get(&frame_id).filter(|metrics| {
+            (metrics.default_cell_width_64.saturating_add(32) / 64) as usize == cell_width
+        });
+        let default_font = font_at_style(faces, faces.default_style.unwrap_or_default());
+        let glyphs = self
+            .text
+            .chars()
+            .zip(&self.char_attrs)
+            .take(self.padding_char_start)
+            .map(|(character, style)| FontGlyphKey {
+                character,
+                style: font_at_style(faces, *style),
+            })
+            .collect::<Vec<_>>();
+        let stretches = self.stretches.iter().map(|stretch| {
+            let space = DisplaySpace::new(i, &stretch.spec, text_width, cell_width);
+            let tab = native && stretch.tab_width.is_some();
+            let reference = (tab || space.relative()).then(|| FontGlyphKey {
+                character: if tab { ' ' } else { stretch.character },
+                style: font_at_style(faces, stretch.style),
+            });
+            (stretch, space, reference)
+        }).collect::<Vec<_>>();
+        let cached = |glyph: &FontGlyphKey| {
+            metrics.and_then(|metrics| metrics.glyph_widths_64.get(glyph).copied())
+        };
+        let mut measured = HashMap::new();
+        if i.font_family_list_backend.is_some() {
+            let missing = glyphs
+                .iter()
+                .filter(|glyph| glyph.style != default_font || character_uses_rtl_metrics(glyph.character)
+                    || native && !glyph.character.is_ascii()
+                    || display_text && !glyph.character.is_ascii())
+                .chain(stretches.iter().filter_map(|(_, _, reference)| reference.as_ref()))
+                .filter(|glyph| cached(glyph).is_none())
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !missing.is_empty()
+                && let Some(advances) = measure_glyph_advances(i, frame, &missing)
+            {
+                measured.extend(
+                    missing.into_iter().zip(advances)
+                        .filter_map(|(glyph, width)| width.map(|width| (glyph, width))),
+                );
+            }
+        }
+        let glyph_advance = |glyph: &FontGlyphKey, variable| {
+            let width = if variable || glyph.style != default_font || character_uses_rtl_metrics(glyph.character)
+                || native && !glyph.character.is_ascii()
+            {
+                cached(glyph).or_else(|| measured.get(glyph).copied())
+            } else {
+                None
+            };
+            width.map_or_else(
+                || display_char_width(glyph.character).saturating_mul(cell_width),
+                |width| (width.saturating_add(32) / 64) as usize,
+            )
+        };
+        let mut advances = glyphs.iter().map(|glyph| {
+            let advance = glyph_advance(glyph, self.pixel_width || display_text);
+            if native && native_combining_mark(glyph.character) { advance.max(1) } else { advance }
+        }).collect::<Vec<_>>();
+        for cluster in clusters {
+            if let Some((first, rest)) = advances[cluster.characters.clone()].split_first_mut() {
+                *first = cluster.advance;
+                rest.fill(0);
+            }
+        }
+        let compositions = self.compositions.iter().filter_map(|composition| {
+            Some((composition.column, composition.native.as_ref()?))
+        }).collect::<Vec<_>>();
+        for &(_, composition) in &compositions {
+            advances[composition.character_index] = composition.layout.width;
+        }
+        let styles = &self.char_attrs[..self.padding_char_start];
+        for (index, (style, advance)) in styles.iter().zip(&mut advances).enumerate() {
+            if let Some(border) = style.box_style {
+                let before = index.checked_sub(1).and_then(|index| styles[index].box_style);
+                let after = styles.get(index + 1).and_then(|style| style.box_style);
+                *advance = advance.saturating_add(border.glyph_width_padding(before, after));
+            }
+        }
+        let mut first = advances.first().copied().unwrap_or(0);
+        let has_rtl = glyphs.iter().any(|glyph| character_uses_rtl_metrics(glyph.character));
+        let has_variable_width = self.pixel_width
+            || display_text
+            || has_rtl
+            || native && glyphs.iter().any(|glyph| !glyph.character.is_ascii())
+            || !compositions.is_empty()
+            || glyphs.iter().any(|glyph| glyph.style != default_font)
+            || styles.iter().any(|style| style.box_style.is_some());
+        let mut measured_stretches = Vec::with_capacity(stretches.len());
+        let sum = |advances: &[usize]| advances.iter().copied().fold(0, usize::saturating_add);
+        let mut width = if stretches.is_empty() {
+            if has_variable_width {
+                sum(&advances)
+            } else {
+                self.visible_columns.saturating_mul(cell_width)
+            }
+        } else {
+            let mut x = 0usize;
+            let mut prior_end = 0;
+            for (stretch, space, reference) in &stretches {
+                x = x.saturating_add(sum(&advances[prior_end..stretch.characters.start]));
+                let reference = reference.as_ref().map_or(0, |glyph| glyph_advance(glyph, true));
+                let width = if let Some(columns) = stretch.tab_width {
+                    let space = if native { reference } else { cell_width };
+                    if space == 0 {
+                        0
+                    } else {
+                        let stop = columns.saturating_mul(space).max(1);
+                        let advance = stop - x % stop;
+                        if native && advance < space { advance.saturating_add(stop) } else { advance }
+                    }
+                } else {
+                    space.advance(x, text_width, reference)
+                };
+                if stretch.characters.start == 0 && !stretch.characters.is_empty() {
+                    first = width;
+                }
+                measured_stretches.push(MeasuredStretch { columns: stretch.columns.clone(), width });
+                if let Some((first, rest)) = advances[stretch.characters.clone()].split_first_mut() {
+                    *first = width;
+                    rest.fill(0);
+                }
+                x = x.saturating_add(width);
+                prior_end = stretch.characters.end;
+            }
+            x.saturating_add(sum(&advances[prior_end..]))
+        };
+        for image in &self.images {
+            if let Some(pixels) = image.visible_dimensions().0 {
+                let cells = pixels
+                    .div_ceil(cell_width)
+                    .min(self.visible_columns.saturating_sub(image.column));
+                let reserved = cells.saturating_mul(cell_width);
+                width = width.saturating_sub(reserved.saturating_sub(pixels));
+                if image.column == 0 {
+                    first = pixels;
+                }
+            }
+        }
+        measured_stretches.extend(compositions.into_iter().map(|(column, composition)| MeasuredStretch {
+            columns: column..column + 1,
+            width: advances[composition.character_index],
+        }));
+        if self.leading_tab_columns > 0 {
+            first = self.leading_tab_columns.saturating_mul(cell_width);
+        }
+        if let Some(order) = glyph_order {
+            let leading = if bidi_direction == Some(GridBidiDirection::RightToLeft) {
+                order.last()
+            } else {
+                order.first()
+            };
+            first = leading.and_then(|&index| advances.get(index)).copied().unwrap_or(first);
+        } else if (has_rtl || self.compositions.iter().any(|comp| comp.native.is_some()))
+            && let Some(direction) = bidi_direction
+        {
+            if let Some(index) = self.bidi_order(advances.len(), direction).into_iter()
+                .find(|index| advances.get(*index).is_some_and(|advance| *advance > 0))
+                && index != 0
+            {
+                first = advances[index];
+            }
+        }
+        let trailing_glyph = trailing_glyph && if native {
+            width < text_width
+        } else {
+            clusters.is_empty() || width.saturating_add(cell_width) <= text_width
+        };
+        width = width.saturating_add(
+            (gutter_width + usize::from(trailing_glyph)).saturating_mul(cell_width),
+        );
+        if gutter_width > 0 || (first == 0 && trailing_glyph) {
+            first = cell_width;
+        }
+        if bidi_direction == Some(GridBidiDirection::RightToLeft) {
+            let available = text_width.saturating_add(gutter_width.saturating_mul(cell_width));
+            if available > width {
+                first = available - width;
+                width = available;
+            }
+        }
+        RowWidths { extents: (width, first), advances, stretches: measured_stretches, trailing_glyph }
+    }
+
+    fn rtl_glyph_positions(
+        &self,
+        advances: &[usize],
+        right: i128,
+        clusters: &[ShapedCluster],
+        visual_order: Option<&[usize]>,
+    ) -> Vec<(usize, i128)> {
+        let width = advances.iter().copied().fold(0, usize::saturating_add);
+        let order = match visual_order {
+            Some(order) => order.iter().rev().copied().collect(),
+            None => {
+                let order = self.bidi_order(advances.len(), GridBidiDirection::RightToLeft);
+                glyph_order_with_clusters(order, advances.len().saturating_add(1), clusters)
+            }
+        };
+        self.grid_glyph_positions(advances, right.saturating_sub(width as i128), &order)
+    }
+
+    fn visual_order_with_prefix(
+        &self,
+        row: &VisualWrapRow,
+        direction: GridBidiDirection,
+        map_source_offsets: bool,
+    ) -> Vec<usize> {
+        let prefix_len = self.prefix_characters;
+        let end = self.text.char_indices().nth(prefix_len).map_or(self.text.len(), |(byte, _)| byte);
+        let mut order = bidi_visual_order(&self.text[..end], direction);
+        order.retain(|&index| index < prefix_len);
+        if direction == GridBidiDirection::RightToLeft {
+            order.reverse();
+        }
+        if map_source_offsets {
+            let bytes = self.text.char_indices().take(self.padding_char_start)
+                .map(|(byte, _)| byte).collect::<Vec<_>>();
+            order.extend(row.glyph_order.iter().filter_map(|&index| {
+                let byte = self.source_offsets.get(index)?;
+                bytes.binary_search(byte).ok()
+            }));
+        } else {
+            order.extend(row.glyph_order.iter().map(|index| index + prefix_len));
+        }
+        order
+    }
+
+    fn bidi_order(&self, count: usize, direction: GridBidiDirection) -> Vec<usize> {
+        let mut compositions = self.compositions.iter().filter_map(|composition| composition.native.as_ref()).peekable();
+        if compositions.peek().is_none() {
+            let end = self.text.char_indices().nth(count).map_or(self.text.len(), |(byte, _)| byte);
+            return bidi_visual_order(&self.text[..end], direction);
+        }
+        let source = self.text.chars().take(count).enumerate().map(|(index, character)| {
+            compositions.next_if(|composition| composition.character_index == index)
+                .map_or(character, |composition| composition.bidi_character)
+        }).collect::<String>();
+        bidi_visual_order(&source, direction)
+    }
+
+    fn grid_glyph_positions(&self, advances: &[usize], mut x: i128, order: &[usize]) -> Vec<(usize, i128)> {
+        let bytes = self.text.char_indices().take(advances.len()).map(|(byte, _)| byte)
+            .collect::<Vec<_>>();
+        let mut positions = Vec::with_capacity(bytes.len());
+        for &index in order {
+            if let Some(&byte) = bytes.get(index) {
+                positions.push((byte, x));
+                x += advances[index] as i128;
+            }
+        }
+        positions
+    }
+
+    fn glyph_positions(
+        &self,
+        i: &Interp,
+        row: usize,
+        source: Range<usize>,
+        advances: &[usize],
+        gutter_px: usize,
+        cell_width: usize,
+        baseline: Baseline,
+        row_height: usize,
+        track_source_positions: bool,
+        word_wrapped: bool,
+        vertical_metrics: impl Fn(char, CellStyle) -> LineExtents,
+    ) -> WindowTextRowPositions {
+        let mut x = gutter_px;
+        let mut max_ascent = 0usize;
+        let mut last_ascent = baseline.ascent;
+        let mut spans = self.stretches.iter().filter(|span| !span.characters.is_empty()).peekable();
+        let mut compositions = self.compositions.iter().filter_map(|composition| composition.native.as_ref()).peekable();
+        let mut offsets = Vec::with_capacity(advances.len() + 1);
+        let mut composition_interiors = Vec::new();
+        let boxed_word = word_wrapped && self.char_attrs.iter().any(|style| style.box_style.is_some());
+        for (index, ((byte, character), width)) in self.text.char_indices().zip(advances).enumerate() {
+            if index == self.prefix_characters && self.prefix_characters != 0 {
+                last_ascent = baseline.ascent;
+            }
+            let stretch = spans.next_if(|span| span.characters.start == index);
+            let composition = compositions.next_if(|composition| composition.character_index == index);
+            let measured_character = !character.is_ascii();
+            let style = self.char_attrs[index];
+            let mut vertical = if let Some(stretch) = stretch {
+                display_space_height(i, &stretch.spec, baseline.line, baseline.line).vertical(baseline)
+            } else if let Some(composition) = composition {
+                composition.layout.vertical()
+            } else if self.display_text || measured_character || boxed_word {
+                vertical_metrics(character, style)
+            } else {
+                GlyphHeight::Ordinary(baseline.line).vertical(baseline)
+            };
+            if boxed_word && let Some(border) = style.box_style {
+                let padding = border.line_height_padding() / 2;
+                vertical.ascent = vertical.ascent.saturating_add(padding);
+                vertical.descent = vertical.descent.saturating_add(padding);
+            }
+            let special = stretch.is_some() || composition.is_some() || measured_character || boxed_word;
+            let glyph_ascent = if special && *width > 0 { max_ascent.max(vertical.ascent) } else { max_ascent };
+            let ascent = if special { vertical.ascent } else { last_ascent };
+            let y_offset = glyph_ascent.saturating_sub(ascent) as i128;
+            offsets.push((byte, WindowTextGlyph {
+                x: x as i128,
+                y_offset,
+                width: *width,
+                height: vertical.height(),
+                zero_stretch: false,
+            }));
+            if *width > 0 {
+                max_ascent = max_ascent.max(vertical.ascent);
+                if (!measured_character || self.display_text)
+                    && composition.is_none_or(|composition| composition.source_index.is_none() && !composition.prefix)
+                {
+                    last_ascent = vertical.ascent;
+                }
+            }
+            x = x.saturating_add(*width);
+            if let Some(composition) = composition && let Some(start) = composition.source_index {
+                composition_interiors.push((start + 1..start + composition.layout.length, x, y_offset));
+            }
+        }
+        let line_end = self.text.char_indices().nth(advances.len()).map_or(self.text.len(), |(byte, _)| byte);
+        let end = WindowTextGlyph {
+            x: x as i128,
+            y_offset: max_ascent.saturating_sub(last_ascent) as i128,
+            width: cell_width,
+            height: row_height,
+            zero_stretch: false,
+        };
+        offsets.push((line_end, end));
+        let source_count = if composition_interiors.is_empty() {
+            source.len().min(self.source_offsets.len())
+        } else {
+            source.len()
+        };
+        let glyphs = self.source_offsets.iter().copied().chain(std::iter::repeat(line_end))
+            .take(source_count).enumerate().map(|(index, byte)| {
+            let mut glyph = offsets.binary_search_by_key(&byte, |(byte, _)| *byte)
+                .ok().map_or(end, |index| offsets[index].1);
+            glyph.zero_stretch = self.stretches.iter().any(|stretch| {
+                stretch.source_index == index && stretch.characters.is_empty()
+            });
+            if let Some((_, x, y)) = composition_interiors.iter().find(|(range, _, _)| range.contains(&index)) {
+                glyph.x = *x as i128;
+                glyph.y_offset = *y;
+            }
+            glyph
+        }).collect();
+        let source_positions = track_source_positions.then(|| source.clone().collect());
+        WindowTextRowPositions {
+            row, first_position: source.start, glyphs, bidi: None, source_positions, source_aliases: Vec::new(),
+            word_wrap_overflow_glyph: None,
+            interior_of_display_string: None,
+            composition_boundary: None,
+            continuing_tab: None,
+            position_height: None,
+        }
+    }
+
+    fn bidi_glyph_positions(
+        &self,
+        row: usize,
+        source: Range<usize>,
+        advances: &[usize],
+        text_width: usize,
+        gutter_px: usize,
+        cell_width: usize,
+        direction: Option<GridBidiDirection>,
+        trailing_glyph: bool,
+        row_height: usize,
+        baseline: Baseline,
+        clusters: &[ShapedCluster],
+        visual_row: Option<VisualRowPositions<'_>>,
+        vertical_metrics: impl Fn(char, CellStyle) -> LineExtents,
+    ) -> (WindowTextRowPositions, LineExtents) {
+        let right_to_left = direction == Some(GridBidiDirection::RightToLeft);
+        let tab_row = visual_row.as_ref().is_some_and(|visual| visual.row.paint_tabs);
+        let mut elements = self.text.char_indices().zip(&self.char_attrs).zip(advances)
+            .map(|(((byte, character), style), width)| (byte, *width, vertical_metrics(character, *style), false))
+            .collect::<Vec<_>>();
+        for cluster in clusters {
+            let element = &mut elements[cluster.characters.start];
+            element.2 = cluster.vertical;
+            element.3 = true;
+        }
+        let native_compositions = self.compositions.iter().filter_map(|composition| composition.native.as_ref())
+            .map(|composition| (composition.character_index, composition)).collect::<Vec<_>>();
+        for &(index, composition) in &native_compositions {
+            elements[index].2 = composition.layout.vertical();
+            elements[index].3 = true;
+        }
+        if tab_row {
+            for stretch in self.stretches.iter().filter(|stretch| stretch.character == '\t') {
+                if let Some(element) = elements.get_mut(stretch.characters.start) {
+                    element.2 = vertical_metrics('\t', stretch.style);
+                }
+            }
+        }
+        let end_byte = self.text.char_indices().nth(elements.len()).map_or(self.text.len(), |(byte, _)| byte);
+        let end_index = elements.len();
+        let end_width = usize::from(trailing_glyph).saturating_mul(cell_width);
+        let end_height = if right_to_left { baseline.line } else { row_height };
+        let end_vertical = GlyphHeight::Ordinary(end_height).vertical(baseline);
+        elements.push((end_byte, end_width, end_vertical, false));
+
+        let visual_source = visual_row.is_some();
+        let visual_padding_height = visual_row.as_ref().and_then(|visual| visual.rtl_padding_height);
+        let newline_can_overflow = visual_row.as_ref().is_some_and(|visual| visual.left_fringe);
+        let wraps_at_word = visual_row.as_ref().is_some_and(|visual| visual.row.word_break);
+        let prefix_buffer_position = visual_row.as_ref().map(|visual| visual.prefix_position);
+        let continuing_tab = visual_row.as_ref().and_then(|visual| {
+            visual.row.continuing_tab.map(|source| visual.line_start + source)
+        });
+        let word_wrap_overflow = visual_row.as_ref().and_then(|visual| {
+            let source = visual.line_start + visual.row.word_wrap_overflow.as_ref()?.source;
+            let &leading = visual.glyph_order.get(self.prefix_characters)?;
+            Some((source, leading, visual.word_wrap_y_offset))
+        });
+        let (mut order, source_positions, source_aliases) = if let Some(visual) = visual_row {
+            let mut order = visual.glyph_order.to_vec();
+            order.push(end_index);
+            if right_to_left {
+                order.reverse();
+            }
+            let aliases = visual.row.buffer_aliases(visual.line_start);
+            (order, Some(visual.buffer_positions), aliases)
+        } else {
+            let order = direction.map_or_else(
+                || (0..elements.len()).collect(),
+                |direction| self.bidi_order(end_index, direction),
+            );
+            let positions = (!native_compositions.is_empty()).then(|| source.clone().collect());
+            (glyph_order_with_clusters(order, elements.len(), clusters), positions, Vec::new())
+        };
+        let content_width = elements.iter().map(|(_, width, _, _)| *width).fold(0, usize::saturating_add);
+        let padding = if right_to_left { text_width.saturating_sub(content_width) } else { 0 };
+        let mut visual_sizes = Vec::with_capacity(elements.len() + 1);
+        if padding > 0 {
+            visual_sizes.push((padding, visual_padding_height.unwrap_or(baseline.line)));
+        }
+        for index in order.iter().copied() {
+            let (_, width, vertical, _) = elements[index];
+            if !(visual_source && right_to_left && index == end_index && width == 0) {
+                visual_sizes.push((width, vertical.height()));
+            }
+        }
+        if right_to_left {
+            order.reverse();
+        }
+        let width = text_width.saturating_add(gutter_px);
+        let mut scan = Vec::with_capacity(elements.len());
+        let mut points = vec![WindowTextGlyph { x: 0, y_offset: 0, width: 0, height: 0, zero_stretch: false }; elements.len()];
+        let source_count = if visual_source { self.source_offsets.len() }
+            else { source.len().min(self.source_offsets.len()) };
+        let source_offsets = &self.source_offsets[..source_count];
+        let mut from_edge = gutter_px;
+        let mut max_ascent = 0usize;
+        let mut last_ascent = baseline.ascent;
+        let mut row_extents = GlyphHeight::Ordinary(baseline.line).vertical(baseline);
+        let mut position_extents = row_extents;
+        for index in order {
+            let (byte, glyph_width, vertical, composed) = elements[index];
+            let source_index = source_offsets.partition_point(|offset| *offset <= byte).saturating_sub(1);
+            let end_of_line = index == end_index;
+            let position = source_positions.as_ref().map_or_else(
+                || source.start.saturating_add(source_index),
+                |positions| positions.get(source_index).copied().unwrap_or(source.end.saturating_sub(1)),
+            );
+            let position = if index < self.prefix_characters {
+                prefix_buffer_position.unwrap_or(position)
+            } else {
+                position
+            };
+            if !end_of_line || trailing_glyph {
+                row_extents.include(vertical);
+                if index < self.prefix_characters || continuing_tab != Some(position) {
+                    position_extents.include(vertical);
+                }
+            }
+            let automatic = native_compositions.iter().find_map(|(start, composition)| {
+                (*start == index && composition.layout.layout.shaped.is_some())
+                    .then_some(*composition)
+            });
+            let composed_rtl = composed && right_to_left && automatic.is_none();
+            let inherit_ascent = end_of_line && !(visual_source && right_to_left)
+                || !visual_source && self.text[byte..].starts_with(' ');
+            let ascent = if tab_row && end_of_line && trailing_glyph {
+                baseline.ascent
+            } else if composed_rtl || inherit_ascent {
+                last_ascent
+            } else {
+                vertical.ascent
+            };
+            let prior_ascent = max_ascent;
+            max_ascent = max_ascent.max(ascent);
+            let reordered_hebrew = !right_to_left && composed
+                && self.text.get(byte..).and_then(|text| text.chars().next()).is_some_and(|ch| {
+                    matches!(ch as u32, 0x0590..=0x05ff | 0xfb1d..=0xfb4f)
+                });
+            let reordered_automatic = right_to_left && automatic.is_some_and(|composition| {
+                bidi_class(composition.bidi_character) == BidiClass::L
+            });
+            let y_offset = if reordered_hebrew || reordered_automatic {
+                prior_ascent as i128 - ascent as i128
+            } else {
+                max_ascent.saturating_sub(ascent) as i128
+            };
+            if !(wraps_at_word && self.prefix_characters == 0 && end_of_line && !trailing_glyph) {
+                scan.push((from_edge, position));
+            }
+            let x = if right_to_left {
+                let mirrored = width as i128 - from_edge as i128 - 1;
+                if newline_can_overflow && end_of_line && !trailing_glyph {
+                    mirrored.max(-1)
+                } else {
+                    mirrored.max(0)
+                }
+            } else {
+                from_edge as i128
+            };
+            points[index] = WindowTextGlyph {
+                x,
+                y_offset,
+                width: glyph_width,
+                height: vertical.height(),
+                zero_stretch: false,
+            };
+            from_edge = from_edge.saturating_add(glyph_width);
+            if composed_rtl {
+                max_ascent = max_ascent.max(vertical.ascent);
+            }
+            if !native_compositions.iter().any(|(start, _)| *start == index) {
+                last_ascent = vertical.ascent;
+            }
+        }
+        let glyphs = source_offsets.iter().enumerate().map(|(source_index, byte)| {
+            let source_glyph = elements.binary_search_by_key(byte, |(byte, _, _, _)| *byte).unwrap_or(end_index);
+            let index = source_glyph;
+            let index = clusters.iter().find(|cluster| {
+                index != cluster.characters.start && cluster.characters.contains(&index)
+            }).map_or(index, |cluster| {
+                if direction == Some(GridBidiDirection::LeftToRight) {
+                    cluster.characters.start
+                } else {
+                    cluster.characters.end.min(end_index)
+                }
+            });
+            let mut point = points[index];
+            if index != source_glyph {
+                point.y_offset = point.y_offset.max(0);
+            }
+            if let Some(&(start, composition)) = native_compositions.iter().find(|(_, composition)| {
+                composition.source_index.is_some_and(|first| {
+                    (first + 1..first + composition.layout.length).contains(&source_index)
+                })
+            }) {
+                let first = points[start];
+                let reversed_automatic = right_to_left && composition.layout.layout.shaped.is_some()
+                    && bidi_class(composition.bidi_character) == BidiClass::L;
+                point.x = if reversed_automatic { first.x }
+                    else if right_to_left { (first.x - first.width as i128).max(0) }
+                    else { first.x + first.width as i128 };
+                point.y_offset = if reversed_automatic { first.y_offset.max(0) } else { first.y_offset };
+            }
+            point
+        }).collect();
+        let word_wrap_overflow_glyph = word_wrap_overflow.map(|(source, leading, y_offset)| {
+            let mut glyph = points[leading];
+            glyph.y_offset = y_offset as i128;
+            (source, glyph)
+        });
+        // A clipped tab contributes to redisplay but not to the iterator's
+        // height when it steps to the next screen row.
+        let partial_tab_height = row_extents.height().saturating_sub(position_extents.height());
+        let position_height = (partial_tab_height > 0).then(|| row_height.saturating_sub(partial_tab_height).max(1));
+        (WindowTextRowPositions {
+            row,
+            first_position: source.start,
+            glyphs,
+            bidi: Some(BidiTextRow { right_to_left, width, scan, visual_sizes, height: row_height }),
+            source_positions,
+            source_aliases,
+            word_wrap_overflow_glyph,
+            interior_of_display_string: None,
+            composition_boundary: None,
+            continuing_tab,
+            position_height,
+        }, row_extents)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -5717,6 +9115,16 @@ struct RenderedComposition {
     column: usize,
     components: Vec<char>,
     style: CellStyle,
+    native: Option<RenderedNativeComposition>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RenderedNativeComposition {
+    character_index: usize,
+    source_index: Option<usize>,
+    prefix: bool,
+    bidi_character: char,
+    layout: Rc<NativeComposition>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5730,10 +9138,11 @@ enum Visibility {
 enum DisplayReplacement {
     Text(String),
     StyledText(DisplayText),
-    Space(usize),
+    Space { columns: usize, spec: Value },
     Fringe(RenderedFringe),
     GlyphlessText(String, CellStyle),
     CompositionDefault(usize),
+    NativeComposition(Rc<NativeComposition>),
     Image {
         source: GridImageSource,
         object_source: Option<MouseObjectSource>,
@@ -5743,6 +9152,7 @@ enum DisplayReplacement {
         transform_smoothing: Option<bool>,
         width: Option<usize>,
         height: Option<usize>,
+        margins: (usize, usize),
         masked: bool,
         intrinsic_width: Option<usize>,
         intrinsic_height: Option<usize>,
@@ -5760,6 +9170,31 @@ struct DisplayText {
     mouse_face_styles: Vec<StyleMix>,
     mouse_face_active: Vec<bool>,
     mouse_sources: Vec<Option<MouseObjectSource>>,
+    compositions: BTreeMap<usize, DisplayStringComposition>,
+}
+
+struct DisplayTextAtom<'a> {
+    range: Range<usize>,
+    text: &'a str,
+    character: char,
+    composition: Option<&'a DisplayStringComposition>,
+}
+
+impl DisplayTextAtom<'_> {
+    fn is_line_break(&self) -> bool {
+        self.character == '\n' && self.composition.is_none()
+    }
+
+    fn columns(&self, column: usize, tab_width: usize) -> usize {
+        if let Some(composition) = self.composition {
+            return composition.columns;
+        }
+        match self.character {
+            '\n' | '\r' => 1,
+            '\t' => tab_width - column % tab_width,
+            character => display_char_width(character),
+        }
+    }
 }
 
 impl DisplayText {
@@ -5771,42 +9206,45 @@ impl DisplayText {
             mouse_face_styles: vec![StyleMix::default(); char_count],
             mouse_face_active: vec![false; char_count],
             mouse_sources: vec![None; char_count],
+            compositions: BTreeMap::new(),
         }
-    }
-
-    fn concat(parts: Vec<DisplayText>) -> DisplayText {
-        let char_count = parts.iter().map(|part| part.text.chars().count()).sum();
-        let mut combined = DisplayText {
-            text: String::new(),
-            face_styles: Vec::with_capacity(char_count),
-            mouse_face_styles: Vec::with_capacity(char_count),
-            mouse_face_active: Vec::with_capacity(char_count),
-            mouse_sources: Vec::with_capacity(char_count),
-        };
-        for part in parts {
-            combined.text.push_str(&part.text);
-            combined.face_styles.extend(part.face_styles);
-            combined.mouse_face_styles.extend(part.mouse_face_styles);
-            combined.mouse_face_active.extend(part.mouse_face_active);
-            combined.mouse_sources.extend(part.mouse_sources);
-        }
-        combined
     }
 
     fn columns_after(&self, mut column: usize, tab_width: usize) -> usize {
-        for character in self.text.chars() {
-            let display = match character {
-                '\n' | '\r' => ' ',
-                other => other,
-            };
-            let columns = if display == '\t' {
-                tab_width.max(1) - column % tab_width.max(1)
-            } else {
-                display_char_width(display)
-            };
-            column = column.saturating_add(columns);
+        for atom in self.atoms() {
+            column = column.saturating_add(atom.columns(column, tab_width.max(1)));
         }
         column
+    }
+
+    fn atoms(&self) -> impl Iterator<Item = DisplayTextAtom<'_>> {
+        let mut chars = self.text.char_indices().enumerate().peekable();
+        std::iter::from_fn(move || {
+            let (start, (byte, character)) = chars.next()?;
+            let composition = self.compositions.get(&start);
+            let length = composition.map_or(1, |composition| composition.layout.length);
+            if length > 1 {
+                chars.nth(length - 2)?;
+            }
+            let end_byte = chars.peek().map_or(self.text.len(), |(_, (byte, _))| *byte);
+            Some(DisplayTextAtom {
+                range: start..start + length,
+                text: &self.text[byte..end_byte],
+                character,
+                composition,
+            })
+        })
+    }
+
+    fn push_atom(&mut self, source: &DisplayText, atom: DisplayTextAtom<'_>) {
+        if let Some(composition) = atom.composition {
+            self.compositions.insert(self.face_styles.len(), composition.clone());
+        }
+        self.text.push_str(atom.text);
+        self.face_styles.extend_from_slice(&source.face_styles[atom.range.clone()]);
+        self.mouse_face_styles.extend_from_slice(&source.mouse_face_styles[atom.range.clone()]);
+        self.mouse_face_active.extend_from_slice(&source.mouse_face_active[atom.range.clone()]);
+        self.mouse_sources.extend_from_slice(&source.mouse_sources[atom.range]);
     }
 
     fn split_to_columns(
@@ -5819,103 +9257,52 @@ impl DisplayText {
             return (false, vec![(self.clone(), self.columns_after(start_column, tab_width))]);
         }
         let mut parts = Vec::new();
-        let mut text = String::new();
-        let mut face_styles = Vec::new();
-        let mut mouse_face_styles = Vec::new();
-        let mut mouse_face_active = Vec::new();
-        let mut mouse_sources = Vec::new();
+        let mut part = DisplayText::plain(String::new());
         let mut column = start_column;
         let mut first_row = true;
         let mut leading_break = false;
         let tab_width = tab_width.max(1);
-        for (index, character) in self.text.chars().enumerate() {
-            let display = match character {
-                '\n' | '\r' => ' ',
-                other => other,
-            };
-            let mut columns = if display == '\t' {
-                tab_width - column % tab_width
-            } else {
-                display_char_width(display)
-            };
+        for atom in self.atoms() {
+            let mut columns = atom.columns(column, tab_width);
             if column.saturating_add(columns) > width && column > 0 {
-                if text.is_empty() {
+                if part.text.is_empty() {
                     if first_row && start_column > 0 {
                         leading_break = true;
                         column = 0;
-                        columns = if display == '\t' { tab_width } else { columns };
+                        columns = atom.columns(0, tab_width);
                     }
                 } else {
                     parts.push((
-                        DisplayText {
-                            text: std::mem::take(&mut text),
-                            face_styles: std::mem::take(&mut face_styles),
-                            mouse_face_styles: std::mem::take(&mut mouse_face_styles),
-                            mouse_face_active: std::mem::take(&mut mouse_face_active),
-                            mouse_sources: std::mem::take(&mut mouse_sources),
-                        },
+                        std::mem::replace(&mut part, DisplayText::plain(String::new())),
                         column,
                     ));
                     column = 0;
-                    columns = if display == '\t' { tab_width } else { columns };
+                    columns = atom.columns(0, tab_width);
                 }
             }
-            text.push(character);
-            face_styles.push(self.face_styles[index]);
-            mouse_face_styles.push(self.mouse_face_styles[index]);
-            mouse_face_active.push(self.mouse_face_active[index]);
-            mouse_sources.push(self.mouse_sources[index]);
+            part.push_atom(self, atom);
             column = column.saturating_add(columns);
             first_row = false;
         }
-        parts.push((
-            DisplayText {
-                text,
-                face_styles,
-                mouse_face_styles,
-                mouse_face_active,
-                mouse_sources,
-            },
-            column,
-        ));
+        parts.push((part, column));
         (leading_break, parts)
     }
 
     fn contains_newline(&self) -> bool {
-        self.text.contains('\n')
+        self.text.contains('\n') && self.atoms().any(|atom| atom.is_line_break())
     }
 
     fn split_newlines(&self) -> Vec<DisplayText> {
         let mut parts = Vec::new();
-        let mut text = String::new();
-        let mut face_styles = Vec::new();
-        let mut mouse_face_styles = Vec::new();
-        let mut mouse_face_active = Vec::new();
-        let mut mouse_sources = Vec::new();
-        for (index, character) in self.text.chars().enumerate() {
-            if character == '\n' {
-                parts.push(DisplayText {
-                    text: std::mem::take(&mut text),
-                    face_styles: std::mem::take(&mut face_styles),
-                    mouse_face_styles: std::mem::take(&mut mouse_face_styles),
-                    mouse_face_active: std::mem::take(&mut mouse_face_active),
-                    mouse_sources: std::mem::take(&mut mouse_sources),
-                });
+        let mut part = DisplayText::plain(String::new());
+        for atom in self.atoms() {
+            if atom.is_line_break() {
+                parts.push(std::mem::replace(&mut part, DisplayText::plain(String::new())));
             } else {
-                text.push(character);
-                face_styles.push(self.face_styles[index]);
-                mouse_face_styles.push(self.mouse_face_styles[index]);
-                mouse_face_active.push(self.mouse_face_active[index]);
-                mouse_sources.push(self.mouse_sources[index]);
+                part.push_atom(self, atom);
             }
         }
-        parts.push(DisplayText {
-            text,
-            face_styles,
-            mouse_face_styles,
-            mouse_face_active,
-            mouse_sources,
-        });
+        parts.push(part);
         parts
     }
 }
@@ -5923,6 +9310,28 @@ impl DisplayText {
 impl DisplayReplacement {
     fn is_text(&self) -> bool {
         matches!(self, DisplayReplacement::Text(_) | DisplayReplacement::StyledText(_))
+    }
+
+    fn text_end_pixel(&self, i: &Interp, ctx: &FaceCtx, style: CellStyle, start: usize, cell: usize, tab_width: usize) -> usize {
+        let advance = |x: usize, character, style| {
+            if character == '\t' {
+                let stop = cell.saturating_mul(tab_width.max(1)).max(1);
+                stop - x % stop
+            } else {
+                static_composition::display_font_advance(i, ctx, character, style)
+                    .unwrap_or_else(|| display_char_width(character).saturating_mul(cell))
+            }
+        };
+        match self {
+            DisplayReplacement::Text(text) => text.chars().fold(start, |x, ch| x.saturating_add(advance(x, ch, style))),
+            DisplayReplacement::StyledText(text) => text.atoms().fold(start, |x, atom| {
+                let style = text.face_styles[atom.range.start].overlay_on(style);
+                x.saturating_add(atom.composition.map_or_else(
+                    || advance(x, atom.character, style), |composition| composition.layout.width,
+                ))
+            }),
+            _ => start,
+        }
     }
 
     fn contains_newline(&self) -> bool {
@@ -5959,7 +9368,10 @@ impl DisplayReplacement {
             DisplayReplacement::CompositionDefault(source_width) => {
                 column.saturating_add(*source_width)
             }
-            DisplayReplacement::Space(columns) => column.saturating_add(*columns),
+            DisplayReplacement::NativeComposition(composition) => column.saturating_add(
+                composition.width.div_ceil(cell_width.max(1)),
+            ),
+            DisplayReplacement::Space { columns, .. } => column.saturating_add(*columns),
             DisplayReplacement::Image {
                 width,
                 height,
@@ -6029,8 +9441,11 @@ struct DisplayRowPlan {
     boundaries: HashMap<usize, Vec<DisplayText>>,
     include_end_boundary: bool,
     hard_break: bool,
+    newline_in_display: bool,
+    continuing_replacement: Option<usize>,
     repeated_start: bool,
     continued: bool,
+    visual: Option<VisualWrapRow>,
 }
 
 impl DisplayRowPlan {
@@ -6041,9 +9456,22 @@ impl DisplayRowPlan {
             replacements: HashMap::new(),
             boundaries: HashMap::new(),
             hard_break: false,
+            newline_in_display: false,
+            continuing_replacement: None,
             repeated_start: false,
             continued: false,
+            visual: None,
         }
+    }
+
+    fn visually_wrapped(row: VisualWrapRow, line_len: usize, first: bool, last: bool) -> Self {
+        let start = row.source_indices.first().copied().unwrap_or(line_len);
+        let end = if last { line_len } else { row.source_indices.last().copied().unwrap_or(start) + 1 };
+        let mut plan = Self::new(start..end, line_len);
+        plan.visual = Some(row);
+        plan.include_end_boundary = last;
+        plan.continued = !first;
+        plan
     }
 }
 
@@ -6072,21 +9500,16 @@ fn display_row_plans(
     };
     let first = line_pos + range.start;
     let end = line_pos + range.end;
-    let has_newline = faces.display_props.iter().any(|(start, stop, replacement, _)| {
-        *start < end && *stop > first
-            && replacement
-                .as_ref()
-                .is_some_and(DisplayReplacement::contains_newline)
-    }) || faces.overlay_strings.iter().any(|(position, strings)| {
+    let has_overlay_text = faces.overlay_strings.iter().any(|(position, strings)| {
         *position >= first && (*position < end || (*position == end && range.end == line_len))
-            && strings.iter().any(DisplayText::contains_newline)
+            && strings.iter().any(|text| !text.text.is_empty())
     });
     let has_display_text = faces.display_props.iter().any(|(start, stop, replacement, _)| {
         *start < end
             && *stop > first
             && replacement.as_ref().is_some_and(DisplayReplacement::is_text)
     });
-    if !has_newline && !has_display_text {
+    if !has_overlay_text && !has_display_text {
         return vec![DisplayRowPlan::new(range, line_len)];
     }
     let source_end = range.end;
@@ -6100,10 +9523,14 @@ fn display_row_plans(
     let characters = line.chars().collect::<Vec<_>>();
 
     macro_rules! finish_before_source {
-        ($index:expr) => {{
+        ($index:expr) => {
+            finish_before_source!($index, false, false)
+        };
+        ($index:expr, $boundary:expr, $newline:expr) => {{
             current.range.end = $index;
-            current.include_end_boundary = false;
+            current.include_end_boundary = $boundary;
             current.hard_break = true;
+            current.newline_in_display = $newline;
             rows.push(current);
             if rows.len() == max_rows {
                 return rows;
@@ -6115,10 +9542,12 @@ fn display_row_plans(
     }
 
     macro_rules! finish_after_replacement {
-        ($index:expr) => {{
+        ($index:expr, $newline:expr) => {{
             current.range.end = $index + 1;
             current.include_end_boundary = false;
             current.hard_break = true;
+            current.newline_in_display = $newline;
+            current.continuing_replacement = Some($index);
             rows.push(current);
             if rows.len() == max_rows {
                 return rows;
@@ -6137,30 +9566,30 @@ fn display_row_plans(
             break;
         }
         let position = line_pos + index;
-        let strings = overlay_strings_at(faces, position);
-        if strings.iter().any(DisplayText::contains_newline) {
-            let text = DisplayText::concat(strings);
-            let parts = text.split_newlines();
+        for string in overlay_strings_at(faces, position) {
+            let parts = if string.contains_newline() { string.split_newlines() } else { vec![string] };
             let part_count = parts.len();
             for (part_index, part) in parts.into_iter().enumerate() {
-                column = part.columns_after(column, tab_width);
-                current.boundaries.insert(index, vec![part]);
-                if part_index + 1 < part_count {
-                    current.range.end = index;
-                    current.include_end_boundary = true;
-                    current.hard_break = true;
-                    rows.push(current);
-                    if rows.len() == max_rows {
-                        return rows;
-                    }
-                    current = DisplayRowPlan::new(index..source_end, line_len);
-                    current.continued = true;
-                    column = continuation_prefix_width;
+                let (leading_break, fragments) = if wrap_lines {
+                    part.split_to_columns(column, width, tab_width)
+                } else {
+                    let end_column = part.columns_after(column, tab_width);
+                    (false, vec![(part, end_column)])
+                };
+                if leading_break {
+                    let boundary = current.boundaries.contains_key(&index);
+                    finish_before_source!(index, boundary, false);
                 }
-            }
-        } else {
-            for string in strings {
-                column = string.columns_after(column, tab_width);
+                let fragment_count = fragments.len();
+                for (fragment_index, (fragment, end_column)) in fragments.into_iter().enumerate() {
+                    current.boundaries.entry(index).or_default().push(fragment);
+                    column = end_column;
+                    let continues = fragment_index + 1 < fragment_count;
+                    let newline = !continues && part_index + 1 < part_count;
+                    if continues || newline {
+                        finish_before_source!(index, true, newline);
+                    }
+                }
             }
         }
         if at_end {
@@ -6199,8 +9628,9 @@ fn display_row_plans(
                     {
                         current.replacements.insert(index, fragment);
                         column = end_column;
-                        if fragment_index + 1 < fragment_count || break_after_part {
-                            finish_after_replacement!(index);
+                        let continues = fragment_index + 1 < fragment_count;
+                        if continues || break_after_part {
+                            finish_after_replacement!(index, !continues && break_after_part);
                         }
                     }
                 } else {
@@ -6212,7 +9642,7 @@ fn display_row_plans(
                     current.replacements.insert(index, part);
                     column = end_column;
                     if break_after_part {
-                        finish_after_replacement!(index);
+                        finish_after_replacement!(index, true);
                     }
                 }
             }
@@ -6382,7 +9812,6 @@ enum FringeIndicatorPosition {
     Hidden,
     Left,
     Right,
-    Both,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6546,10 +9975,6 @@ fn set_fringe_indicator(
         FringeIndicatorPosition::Hidden => {}
         FringeIndicatorPosition::Left => *left = glyph.to_owned(),
         FringeIndicatorPosition::Right => *right = glyph.to_owned(),
-        FringeIndicatorPosition::Both => {
-            *left = glyph.to_owned();
-            *right = glyph.to_owned();
-        }
     }
 }
 
@@ -6628,15 +10053,25 @@ fn place_formatted_window_row(
     buffer_id: usize,
     format: &Value,
     context: &ModeLineContext,
+    geometry: FormattedRowGeometry,
     face_name: &str,
     mouse_face_column: Option<usize>,
     help_echoes: &mut Vec<GridHelpEcho>,
     pointer_regions: &mut Vec<GridPointerRegion>,
+    stretch_cells: &mut Vec<(usize, usize, usize, usize, usize)>,
+    mut displayed: Option<&mut super::FormattedLine>,
 ) -> Option<(usize, usize)> {
     let mouse_highlight = i
         .q_soft("mouse-highlight")
         .is_some_and(|symbol| i.symbol_value(symbol).truthy());
     let screen_row = screen.get_mut(row)?;
+    if let Some(line) = &mut displayed
+        && let Value::Str(source) = format
+        && i.str_props(source).is_empty()
+        && !source.borrow().chars().any(|ch| ch.unicode() == Some('%'))
+    {
+        line.plain = Some(source.clone());
+    }
     *context.properties.borrow_mut() = Some(ModeLineProperties::default());
     let mut fill_remaining = false;
     let mut text = format_mode_line_value(i, buffer_id, format, context, 0, &mut fill_remaining);
@@ -6653,21 +10088,75 @@ fn place_formatted_window_row(
     // Use the same column conversion and clipping as the visible row. In
     // particular, tabs cover several cells and a clipped wide glyph covers none.
     let mut column = 0usize;
+    let mut pixel = 0usize;
+    let cell_width = context.cell_width.max(1);
+    let pixel_width = geometry.area.bounds.2 as usize;
+    let left_scroll_bar = geometry.scroll_bar.filter(|(on_left, _)| *on_left)
+        .map_or(0, |(_, width)| width);
+    let space_symbol = i.q_soft("space");
+    let mut row_text = String::new();
     let mut buffer_name_range = None;
     let mut mouse_face_ranges = Vec::<(usize, usize, Value)>::new();
-    for (character, properties) in text.chars().zip(properties.characters) {
+    let mut properties = properties.characters.into_iter();
+    let mut characters = text.chars()
+        .map(|character| (character, properties.next().unwrap_or_default()))
+        .peekable();
+    while let Some((character, properties)) = characters.next() {
         let character = match character {
             '\n' | '\r' => ' ',
             other => other,
         };
-        let cells = if character == '\t' {
+        let natural_cells = if character == '\t' {
             let tab_width = tab_width.max(1);
             tab_width - column % tab_width
         } else {
             display_char_width(character)
         };
+        let space = properties.display.as_ref().and_then(|display| {
+            let Value::Cons(spec) = display else { return None; };
+            let spec = spec.borrow();
+            space_symbol.filter(|symbol| i.sym_is(&spec.car, *symbol))?;
+            Some(DisplaySpace::with_geometry(i, &spec.cdr, pixel_width, cell_width, Some(geometry)))
+        });
+        let natural_pixels = natural_cells.saturating_mul(cell_width);
+        let pixels = space.map_or(natural_pixels, |space| {
+            space.advance(pixel, pixel_width, natural_pixels).min(pixel_width.saturating_sub(pixel))
+        });
+        let cells = if space.is_some() {
+            pixels.div_ceil(cell_width).min(width.saturating_sub(column))
+        } else {
+            natural_cells
+        };
         if column.saturating_add(cells) > width {
             break;
+        }
+        let pixel_end = pixel.saturating_add(pixels);
+        if pixel < pixel_end.min(pixel_width)
+            && let Some(line) = &mut displayed
+            && line.plain.is_none()
+        {
+            let start = left_scroll_bar.saturating_add(pixel);
+            let end = left_scroll_bar.saturating_add(pixel_end.min(pixel_width));
+            line.glyphs.push(super::FormattedLineGlyph {
+                pixels: start..end,
+                source: properties.source,
+            });
+        }
+        if space.is_some() {
+            let display = properties.display.as_ref().expect("stretch display property");
+            while characters.peek().is_some_and(|(_, next)| {
+                next.display.as_ref().is_some_and(|other| crate::lisp::eq_values(display, other))
+            }) {
+                characters.next();
+            }
+            if context.graphical && cells > 0 {
+                stretch_cells.push((row, left + column, left + column + cells, left + width, pixels));
+            }
+            row_text.extend(std::iter::repeat_n(' ', cells));
+        } else if character == '\t' {
+            row_text.extend(std::iter::repeat_n(' ', cells));
+        } else {
+            row_text.push(character);
         }
         if mouse_highlight
             && cells > 0
@@ -6715,6 +10204,7 @@ fn place_formatted_window_row(
             );
         }
         column += cells;
+        pixel = pixel_end;
     }
     push_pointer_region(
         pointer_regions,
@@ -6725,7 +10215,7 @@ fn place_formatted_window_row(
             shape: GridPointerShape::Arrow,
         },
     );
-    let row_text = fit_text_to_cells_with_tab_width(&text, width, tab_width).0;
+    row_text.extend(std::iter::repeat_n(' ', width.saturating_sub(column)));
     let mut style = if let Some(window_faces) = window_faces {
         remapped_named_face(i, faces, window_faces, face_name, 0).finish()
     } else {
@@ -6961,8 +10451,10 @@ fn append_rendered_styled_text(
     char_attrs: &mut Vec<CellStyle>,
     cell_offsets: &mut [usize],
     object_hits: &mut Vec<GridInputObjectHit>,
+    compositions: &mut Vec<RenderedComposition>,
 ) -> bool {
-    for (index, raw_display) in text.text.chars().enumerate() {
+    for atom in text.atoms() {
+        let index = atom.range.start;
         let mut style = text
             .face_styles
             .get(index)
@@ -6982,11 +10474,13 @@ fn append_rendered_styled_text(
                 .unwrap_or_default()
                 .overlay_on(style);
         }
-        let display = match raw_display {
+        let display = match atom.character {
+            _ if atom.composition.is_some() => ' ',
             '\n' | '\r' => ' ',
             other => other,
         };
         let column_before = *column;
+        let character_index = char_attrs.len();
         if !append_rendered_character(
             display,
             style,
@@ -7002,6 +10496,22 @@ fn append_rendered_styled_text(
             cell_offsets,
         ) {
             return false;
+        }
+        if let Some(composition) = atom.composition
+            && column_before >= hscroll && character_index < char_attrs.len()
+        {
+            compositions.push(RenderedComposition {
+                column: column_before - hscroll,
+                components: Vec::new(),
+                style,
+                native: Some(RenderedNativeComposition {
+                    character_index,
+                    source_index: None,
+                    prefix: false,
+                    bidi_character: atom.character,
+                    layout: composition.layout.clone(),
+                }),
+            });
         }
         if let Some(source) = text.mouse_sources.get(index).copied().flatten() {
             let start = column_before.max(hscroll);
@@ -7061,6 +10571,7 @@ where
     let hscroll = hscroll.saturating_add(column_offset);
     let mut column = column_offset;
     let mut visible_columns = 0usize;
+    let mut leading_tab_columns = 0usize;
     let end_column = if pixel_width {
         usize::MAX
     } else {
@@ -7068,14 +10579,18 @@ where
     };
     let tab_width = tab_width.max(1);
     let mut hidden_run = false;
+    let mut stretches = Vec::new();
     let mut images = Vec::new();
     let mut object_hits = Vec::new();
     let mut compositions = Vec::new();
     let mut fringes = Vec::new();
+    let mut display_text = false;
+    let mut clipped_right = false;
 
     for (index, ch) in chars.iter().enumerate() {
         let mut keep_rendering = true;
         for string in boundary_strings_at(index) {
+            display_text |= !string.text.is_empty();
             if !append_rendered_styled_text(
                 &string,
                 default_style,
@@ -7090,12 +10605,18 @@ where
                 &mut char_attrs,
                 &mut cell_offsets,
                 &mut object_hits,
+                &mut compositions,
             ) {
                 keep_rendering = false;
+                clipped_right = true;
                 break;
             }
+            if graphical && !string.text.is_empty() && column >= hscroll {
+                source_offsets[index] = rendered.len();
+                source_columns[index] = column;
+            }
         }
-        let offset = if column <= hscroll { 0 } else { rendered.len() };
+        let offset = if column < hscroll { 0 } else { rendered.len() };
         source_offsets[index] = offset;
         source_columns[index] = column;
         if !keep_rendering {
@@ -7118,6 +10639,7 @@ where
         } else {
             display_at(index)
         };
+        display_text |= replacement.as_ref().is_some_and(DisplayReplacement::is_text);
         let keep_rendering = match replacement {
             Some(DisplayReplacement::Hidden) => true,
             Some(DisplayReplacement::Fringe(fringe)) => {
@@ -7157,9 +10679,12 @@ where
                     &mut char_attrs,
                     &mut cell_offsets,
                     &mut object_hits,
+                    &mut compositions,
                 )
             }
-            Some(DisplayReplacement::Space(columns)) => {
+            Some(DisplayReplacement::Space { columns, spec }) => {
+                let first_column = visible_columns;
+                let first_character = char_attrs.len();
                 let mut keep_rendering = true;
                 for _ in 0..columns {
                     if !append_rendered_character(
@@ -7179,6 +10704,17 @@ where
                         keep_rendering = false;
                         break;
                     }
+                }
+                if graphical && (first_character < char_attrs.len() || columns == 0) {
+                    stretches.push(RenderedStretch {
+                        columns: first_column..visible_columns,
+                        characters: first_character..char_attrs.len(),
+                        source_index: index,
+                        spec,
+                        tab_width: None,
+                        character: ch.unicode().unwrap_or('\u{fffd}'),
+                        style,
+                    });
                 }
                 keep_rendering
             }
@@ -7234,6 +10770,7 @@ where
                                 column: base_column.saturating_sub(hscroll),
                                 components,
                                 style,
+                                native: None,
                             });
                         }
                         keep_rendering
@@ -7258,6 +10795,29 @@ where
                     )
                 }
             }
+            Some(DisplayReplacement::NativeComposition(layout)) => {
+                let base_column = column;
+                let character_index = char_attrs.len();
+                let keep_rendering = append_rendered_character(
+                    ' ', style, hscroll, width, end_column, tab_width, &mut column,
+                    &mut visible_columns, &mut rendered, &mut cell_attrs, &mut char_attrs, &mut cell_offsets,
+                );
+                if base_column >= hscroll && character_index < char_attrs.len() {
+                    compositions.push(RenderedComposition {
+                        column: base_column - hscroll,
+                        components: Vec::new(),
+                        style,
+                        native: Some(RenderedNativeComposition {
+                            character_index,
+                            source_index: Some(index),
+                            prefix: false,
+                            bidi_character: ch.unicode().unwrap_or('\u{fffd}'),
+                            layout,
+                        }),
+                    });
+                }
+                keep_rendering
+            }
             Some(DisplayReplacement::Image {
                 source,
                 object_source,
@@ -7272,6 +10832,7 @@ where
                 intrinsic_height,
                 map,
                 slice,
+                ..
             }) => {
                 let image_column = column;
                 // Reserve full grid cells for the image before placing later text.
@@ -7336,7 +10897,15 @@ where
                         other => other,
                     }
                 };
-                append_rendered_character(
+                if display == '\t' && rendered.is_empty() {
+                    let columns = tab_width - column % tab_width;
+                    if column.saturating_add(columns).min(end_column) > hscroll.max(column) {
+                        leading_tab_columns = columns;
+                    }
+                }
+                let first_column = visible_columns;
+                let first_character = char_attrs.len();
+                let keep_rendering = append_rendered_character(
                     display,
                     style,
                     hscroll,
@@ -7349,13 +10918,28 @@ where
                     &mut cell_attrs,
                     &mut char_attrs,
                     &mut cell_offsets,
-                )
+                );
+                if display == '\t' && first_character < char_attrs.len()
+                    && compositions.iter().any(|composition| composition.native.is_some())
+                {
+                    stretches.push(RenderedStretch {
+                        columns: first_column..visible_columns,
+                        characters: first_character..char_attrs.len(),
+                        source_index: index,
+                        spec: Value::Nil,
+                        tab_width: Some(tab_width),
+                        character: display,
+                        style,
+                    });
+                }
+                keep_rendering
             }
         };
-        let offset = if column <= hscroll { 0 } else { rendered.len() };
+        let offset = if column < hscroll { 0 } else { rendered.len() };
         source_offsets[index + 1] = offset;
         source_columns[index + 1] = column;
         if !keep_rendering {
+            clipped_right = true;
             source_offsets[index + 2..].fill(offset);
             source_columns[index + 2..].fill(column);
             break;
@@ -7364,6 +10948,7 @@ where
 
     if include_end_boundary {
         for string in boundary_strings_at(chars.len()) {
+            display_text |= !string.text.is_empty();
             if !append_rendered_styled_text(
                 &string,
                 default_style,
@@ -7378,12 +10963,18 @@ where
                 &mut char_attrs,
                 &mut cell_offsets,
                 &mut object_hits,
+                &mut compositions,
             ) {
+                clipped_right = true;
                 break;
+            }
+            if graphical && !string.text.is_empty() && column >= hscroll {
+                source_offsets[chars.len()] = rendered.len();
+                source_columns[chars.len()] = column;
             }
         }
     }
-    let offset = if column <= hscroll { 0 } else { rendered.len() };
+    let offset = if column < hscroll { 0 } else { rendered.len() };
     source_offsets[chars.len()] = offset;
     source_columns[chars.len()] = column;
 
@@ -7409,12 +11000,17 @@ where
         source_columns,
         cell_offsets,
         visible_columns,
+        leading_tab_columns,
         padding_char_start,
+        stretches,
         images,
         object_hits,
         compositions,
         fringes,
         pixel_width,
+        display_text,
+        prefix_characters: 0,
+        clipped_right: clipped_right || column > end_column,
     }
 }
 
@@ -7425,8 +11021,10 @@ fn render_display_prefix(
     tab_width: usize,
     default_style: CellStyle,
     graphical: bool,
+    native: bool,
 ) -> RenderedRow {
-    render_text_row(
+    let pixel_width = native && replacement.is_text();
+    let mut row = render_text_row(
         &EmacsText::from(" "),
         0,
         width,
@@ -7440,8 +11038,46 @@ fn render_display_prefix(
         |_| Vec::new(),
         false,
         graphical,
-        false,
-    )
+        pixel_width,
+    );
+    let text = match replacement {
+        DisplayReplacement::Text(text) => Some(text.as_str()),
+        DisplayReplacement::StyledText(text) if text.compositions.is_empty() => Some(text.text.as_str()),
+        _ => None,
+    };
+    if native && let Some(text) = text.filter(|text| text.contains('\t')) {
+        let mut column = 0usize;
+        let mut character_index = 0usize;
+        let tab_width = tab_width.max(1);
+        for character in text.chars() {
+            let tab = character == '\t';
+            let columns = if tab { tab_width - column % tab_width } else { display_char_width(character) };
+            let next_column = column.saturating_add(columns);
+            let next_character = character_index.saturating_add(if tab { columns } else { 1 });
+            if tab && character_index < row.padding_char_start && column < row.visible_columns
+                && column < row.cell_attrs.len()
+            {
+                let characters = character_index..next_character.min(row.padding_char_start);
+                let columns = column..next_column.min(row.visible_columns).min(row.cell_attrs.len());
+                for style in &mut row.char_attrs[characters.clone()] {
+                    style.box_style = None;
+                    style.font_height = style.font_height.map(appkit_tab_font_height);
+                }
+                for style in &mut row.cell_attrs[columns.clone()] {
+                    style.box_style = None;
+                    style.font_height = style.font_height.map(appkit_tab_font_height);
+                }
+                row.stretches.push(RenderedStretch {
+                    columns, characters, source_index: 0, spec: Value::Nil, tab_width: Some(tab_width),
+                    character, style: row.char_attrs[character_index],
+                });
+            }
+            column = next_column;
+            character_index = next_character;
+        }
+        row.stretches.sort_by_key(|stretch| stretch.characters.start);
+    }
+    row
 }
 
 fn prepend_rendered_prefix_row(
@@ -7458,6 +11094,10 @@ fn prepend_rendered_prefix_row(
     text.push_str(&prefix.text);
     text.push_str(&row.text);
     row.text = text;
+    row.leading_tab_columns = prefix.leading_tab_columns;
+    row.display_text |= prefix.display_text;
+    row.prefix_characters = prefix_char_count;
+    row.clipped_right |= prefix.clipped_right;
 
     prefix.cell_attrs.truncate(prefix_width);
     prefix.cell_attrs.extend(row.cell_attrs);
@@ -7478,6 +11118,11 @@ fn prepend_rendered_prefix_row(
     row.visible_columns = row.visible_columns.saturating_add(prefix_width);
     row.padding_char_start = prefix_char_count.saturating_add(row.padding_char_start);
 
+    for stretch in &mut row.stretches {
+        stretch.offset(prefix_width, prefix_char_count);
+    }
+    prefix.stretches.append(&mut row.stretches);
+    row.stretches = prefix.stretches;
     for image in &mut row.images {
         image.column = image.column.saturating_add(prefix_width);
     }
@@ -7485,6 +11130,14 @@ fn prepend_rendered_prefix_row(
     row.images = prefix.images;
     for composition in &mut row.compositions {
         composition.column = composition.column.saturating_add(prefix_width);
+        if let Some(native) = &mut composition.native {
+            native.character_index = native.character_index.saturating_add(prefix_char_count);
+        }
+    }
+    for composition in &mut prefix.compositions {
+        if let Some(native) = &mut composition.native {
+            native.prefix = true;
+        }
     }
     prefix.compositions.append(&mut row.compositions);
     row.compositions = prefix.compositions;
@@ -7528,6 +11181,7 @@ fn prepend_rendered_prefix(
     text.push_str(&prefix);
     text.push_str(&row.text);
     row.text = text;
+    row.prefix_characters = prefix_char_count;
     let mut cell_attrs = vec![default_style; prefix_width];
     cell_attrs.extend(row.cell_attrs);
     row.cell_attrs = cell_attrs;
@@ -7546,11 +11200,17 @@ fn prepend_rendered_prefix(
     row.cell_offsets = cell_offsets;
     row.visible_columns = row.visible_columns.saturating_add(prefix_width);
     row.padding_char_start = row.padding_char_start.saturating_add(prefix_char_count);
+    for stretch in &mut row.stretches {
+        stretch.offset(prefix_width, prefix_char_count);
+    }
     for image in &mut row.images {
         image.column = image.column.saturating_add(prefix_width);
     }
     for composition in &mut row.compositions {
         composition.column = composition.column.saturating_add(prefix_width);
+        if let Some(native) = &mut composition.native {
+            native.character_index = native.character_index.saturating_add(prefix_char_count);
+        }
     }
     row
 }
@@ -7566,6 +11226,13 @@ pub fn fit_text_to_cells_with_tab_width(
     width: usize,
     tab_width: usize,
 ) -> (String, usize, usize) {
+    let (mut rendered, columns) = clip_text_to_cells(text, width, tab_width);
+    let visible_bytes = rendered.len();
+    rendered.push_str(&" ".repeat(width.saturating_sub(columns)));
+    (rendered, columns, visible_bytes)
+}
+
+pub(super) fn clip_text_to_cells(text: &str, width: usize, tab_width: usize) -> (String, usize) {
     let mut rendered = String::new();
     let mut columns = 0usize;
     let tab_width = tab_width.max(1);
@@ -7590,9 +11257,7 @@ pub fn fit_text_to_cells_with_tab_width(
         }
         columns = next;
     }
-    let visible_bytes = rendered.len();
-    rendered.push_str(&" ".repeat(width.saturating_sub(columns)));
-    (rendered, columns, visible_bytes)
+    (rendered, columns)
 }
 // ---------- face resolution ----------
 //
@@ -7649,6 +11314,9 @@ struct FaceCtx {
     frame_default_background: Option<CellColor>,
     /// Face attribute overrides stored on the rendered frame.
     frame_face_attributes: Vec<(crate::lisp::value::SymId, Value)>,
+    native_frame: Option<crate::editor::FrameRef>,
+    native_string_composition_fonts: std::cell::RefCell<NativeCompositionFonts>,
+    terminal_encoder: Option<Rc<super::TerminalEncoder>>,
 }
 
 impl FaceCtx {
@@ -7720,6 +11388,14 @@ impl FaceCtx {
         let frame_face_attributes = frame
             .map(|frame| frame.borrow().face_attributes.clone())
             .unwrap_or_default();
+        let terminal_encoder = frame.and_then(|frame| {
+            let value = Value::Frame(frame.clone());
+            if let Some(index) = crate::editor::attached_tty::index(i, &value) {
+                return i.attached_terminals[index].terminal_encoder.clone();
+            }
+            crate::editor::winxtra::local_terminal(i, &value)?;
+            i.terminal_encoder.clone()
+        });
         let mut ctx = FaceCtx {
             face: sym("face"),
             font_lock_face: sym("font-lock-face"),
@@ -7746,6 +11422,9 @@ impl FaceCtx {
             frame_default_foreground: None,
             frame_default_background: None,
             frame_face_attributes,
+            native_frame: frame.filter(|frame| crate::editor::ns_frame::has_native_layout(frame)).cloned(),
+            native_string_composition_fonts: std::cell::RefCell::default(),
+            terminal_encoder,
             default_style: None,
         };
         if let Some(frame) = frame {
@@ -7945,19 +11624,28 @@ impl FaceCtx {
         // The realized value: face_table plist (defface/theme layer)
         // over the new-frame defaults layer over built-in defaults.
         let mut mix = builtin_face_defaults(i, crate::editor::builtin_face_name(i, *name).unwrap_or(""));
-        if let Some((_, plist)) = i.face_t_table.iter().find(|(n, _)| n == name) {
-            mix.merge(&self.face_plist(i, plist, depth));
-        }
-        if let Some((_, plist)) = i.face_table.iter().find(|(n, _)| n == name) {
-            mix.merge(&self.face_plist(i, plist, depth));
-        }
         let frame_face = self
             .frame_face_attributes
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, plist)| plist.clone());
-        if let Some(plist) = frame_face {
-            mix.merge(&self.face_plist(i, &plist, depth));
+        if depth < 16 {
+            let mut inherit = Value::Nil;
+            let mut attributes = StyleMix::default();
+            let defaults = i.face_t_table.iter().find(|(face, _)| face == name).map(|(_, plist)| plist);
+            let global = i.face_table.iter().find(|(face, _)| face == name).map(|(_, plist)| plist);
+            let unspecified = i.q_soft("unspecified");
+            for plist in [defaults, global, frame_face.as_ref()].into_iter().flatten() {
+                if let Some(value) = crate::lisp::eval::plist_lookup(plist, self.inherit)
+                    && !matches!(value, Value::Sym(symbol) if Some(symbol) == unspecified)
+                {
+                    inherit = value;
+                }
+                attributes.merge(&self.attrs(i, plist));
+            }
+            // Resolve the effective inheritance before applying explicit attributes.
+            mix.merge(&self.face_value(i, &inherit, depth + 1));
+            mix.merge(&attributes);
         }
         if i.symbol_name(*name) == "default" {
             // Cache the realized default size, so inheriting it cannot apply
@@ -8184,7 +11872,7 @@ impl FaceCtx {
                     None => StyleMix::default(),
                 }
             }
-            Value::Str(s) => {
+            Value::Str(_) => {
                 match crate::editor::face_symbol(i, v).and_then(|face| crate::editor::face_resolve(i, &face)) {
                     Some(t) => self.named(i, &t, depth + 1),
                     None => StyleMix::default(),
@@ -8320,10 +12008,14 @@ fn builtin_face_defaults(i: &Interp, name: &str) -> StyleMix {
             mix.inverse = Some(false);
             mix.extend = Some(false);
         }
-        "bold" => mix.bold = Some(true),
+        "bold" => {
+            mix.bold = Some(true);
+            mix.font_weight = Some(Some(700));
+        }
         "italic" => mix.italic = Some(true),
         "bold-italic" => {
             mix.bold = Some(true);
+            mix.font_weight = Some(Some(700));
             mix.italic = Some(true);
         }
         "underline" => mix.underline = Some(true),
@@ -8336,6 +12028,7 @@ fn builtin_face_defaults(i: &Interp, name: &str) -> StyleMix {
         | "trailing-whitespace"
         | "match"
         | "query-replace"
+        | "menu"
         | "mode-line"
         | "mode-line-active"
         | "mode-line-inactive" => mix.inverse = Some(true),
@@ -8391,6 +12084,7 @@ struct WindowFaces {
     composition_props: Vec<(usize, usize, Option<DisplayReplacement>, usize)>,
     /// Per-window, per-buffer, and standard display tables in precedence order.
     display_tables: Vec<Value>,
+    terminal_encoder: Option<Rc<super::TerminalEncoder>>,
     /// Overlay strings positioned at the overlay's start/end boundaries.
     overlay_strings: HashMap<usize, Vec<DisplayText>>,
     /// Invisible text ranges and visible overlays carrying `invisible`.
@@ -8573,7 +12267,7 @@ fn window_faces(
         .collect();
     let before_string = i.q_soft("before-string");
     let after_string = i.q_soft("after-string");
-    let mut overlay_strings: Vec<(usize, crate::buffer::Overlay, OverlayStrings)> = bb
+    let overlay_strings: Vec<(usize, crate::buffer::Overlay, OverlayStrings)> = bb
         .overlays
         .iter()
         .enumerate()
@@ -8777,7 +12471,7 @@ fn window_faces(
                     (
                         tp.start,
                         tp.end,
-                        composition_display_replacement(&tp.value),
+                        composition_display_replacement(i, &tp.value),
                         idx,
                     )
                 })
@@ -8910,26 +12604,7 @@ fn window_faces(
         .or_else(|| i.default_toplevel_value(ctx.buffer_invisibility_spec))
         .or_else(|| bb.locals.get(&ctx.buffer_invisibility_spec).cloned())
         .unwrap_or(Value::Nil);
-    let window_display_table = match win {
-        Value::Window(window) => i
-            .q_soft("display-table")
-            .map(|property| crate::lisp::eval::plist_get(&window.borrow().params, property))
-            .unwrap_or(Value::Nil),
-        _ => Value::Nil,
-    };
-    let buffer_display_table = buffer_setting(i, "buffer-display-table", bb.id);
-    let standard_display_table = i
-        .q_soft("standard-display-table")
-        .and_then(|id| i.default_toplevel_value(id))
-        .unwrap_or(Value::Nil);
-    let display_tables = [
-        window_display_table,
-        buffer_display_table,
-        standard_display_table,
-    ]
-    .into_iter()
-    .filter(|table| crate::lisp::builtins::misc::is_char_table(i, table))
-    .collect();
+    let display_tables = window_display_tables(i, bb.id, win);
     WindowFaces {
         window: win.clone(),
         buffer_id: bb.id,
@@ -8947,6 +12622,7 @@ fn window_faces(
         display_props,
         composition_props,
         display_tables,
+        terminal_encoder: ctx.terminal_encoder.clone(),
         overlay_strings,
         invisible_overlays,
         invisible_props,
@@ -8955,6 +12631,21 @@ fn window_faces(
         show_trailing_whitespace: buffer_setting(i, "show-trailing-whitespace", bb.id).truthy(),
         trailing_whitespace: None,
     }
+}
+
+pub(crate) fn window_display_tables(i: &Interp, buffer: usize, window: &Value) -> Vec<Value> {
+    let window_table = match window {
+        Value::Window(window) => i.q_soft("display-table")
+            .map(|property| crate::lisp::eval::plist_get(&window.borrow().params, property))
+            .unwrap_or(Value::Nil),
+        _ => Value::Nil,
+    };
+    let buffer_table = buffer_setting(i, "buffer-display-table", buffer);
+    let standard_table = i.q_soft("standard-display-table")
+        .and_then(|id| i.default_toplevel_value(id)).unwrap_or(Value::Nil);
+    [window_table, buffer_table, standard_table].into_iter()
+        .filter(|table| crate::lisp::builtins::misc::is_char_table(i, table))
+        .collect()
 }
 
 fn overlay_strings_at(faces: &WindowFaces, position: usize) -> Vec<DisplayText> {
@@ -9462,10 +13153,7 @@ fn svg_pixel_dimension(value: &[u8]) -> Option<usize> {
 fn svg_intrinsic_dimensions(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
     use quick_xml::events::Event;
 
-    let Ok(source) = std::str::from_utf8(bytes) else {
-        return (None, None);
-    };
-    let mut reader = quick_xml::Reader::from_str(source);
+    let mut reader = quick_xml::Reader::from_reader(bytes);
     loop {
         match reader.read_event() {
             Ok(Event::Start(element) | Event::Empty(element))
@@ -9490,6 +13178,20 @@ fn svg_intrinsic_dimensions(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
             Ok(Event::Eof) | Err(_) => return (None, None),
             _ => {}
         }
+    }
+}
+
+fn svg_file_intrinsic_dimensions(path: &str) -> (Option<usize>, Option<usize>) {
+    use std::io::Read;
+
+    let path = std::path::Path::new(path);
+    let mut header = Vec::new();
+    if path.is_file() && std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut header)).is_ok()
+    {
+        svg_intrinsic_dimensions(&header)
+    } else {
+        (None, None)
     }
 }
 
@@ -9911,6 +13613,11 @@ fn image_display_replacement(
         let declared_svg =
             matches!(image_property(i, &plist, ":type"), Value::Sym(id) if i.symbol_name(id) == "svg");
         let is_svg = declared_svg || path.to_ascii_lowercase().ends_with(".svg");
+        let (intrinsic_width, intrinsic_height) = if is_svg && (width.is_none() || height.is_none()) {
+            svg_file_intrinsic_dimensions(&path)
+        } else {
+            (None, None)
+        };
         let base_uri = if is_svg {
             match image_property(i, &plist, ":base-uri") {
                 Value::Str(base_uri) => Some(image_file_for_buffer(
@@ -9946,9 +13653,10 @@ fn image_display_replacement(
             transform_smoothing,
             width,
             height,
+            margins: image_margins(i, value),
             masked,
-            intrinsic_width: None,
-            intrinsic_height: None,
+            intrinsic_width,
+            intrinsic_height,
             map,
             slice,
         });
@@ -10042,6 +13750,7 @@ fn image_display_replacement(
         transform_smoothing,
         width,
         height,
+        margins: image_margins(i, value),
         masked,
         intrinsic_width,
         intrinsic_height,
@@ -10055,6 +13764,7 @@ pub(crate) struct ImageSpecInfo {
     pub(crate) index: Option<usize>,
     pub(crate) width: Option<usize>,
     pub(crate) height: Option<usize>,
+    pub(crate) margins: (usize, usize),
     pub(crate) mask_requested: bool,
 }
 
@@ -10069,6 +13779,7 @@ pub(crate) fn image_spec_info(
         index,
         width,
         height,
+        margins,
         masked,
         ..
     } = image_display_replacement(
@@ -10087,8 +13798,32 @@ pub(crate) fn image_spec_info(
         index,
         width,
         height,
+        margins,
         mask_requested: masked,
     })
+}
+
+fn image_margins(i: &Interp, spec: &Value) -> (usize, usize) {
+    let Value::Cons(spec) = spec else {
+        return (0, 0);
+    };
+    let plist = &spec.borrow().cdr;
+    let pixels = |value: &Value| {
+        value.int().and_then(|width| usize::try_from(width).ok()).unwrap_or(0)
+    };
+    let (horizontal, vertical) = match image_property(i, plist, ":margin") {
+        Value::Cons(pair) => {
+            let pair = pair.borrow();
+            (pixels(&pair.car), pixels(&pair.cdr))
+        }
+        value => {
+            let margin = pixels(&value);
+            (margin, margin)
+        }
+    };
+    let relief = image_property(i, plist, ":relief").int()
+        .and_then(|relief| usize::try_from(relief.unsigned_abs()).ok()).unwrap_or(0);
+    (horizontal.saturating_add(relief), vertical.saturating_add(relief))
 }
 
 pub(super) fn toolbar_grid_image(
@@ -10136,64 +13871,260 @@ pub(super) fn toolbar_grid_image(
     })
 }
 
-pub(crate) fn display_image_pixel_height(
-    i: &Interp,
-    value: &Value,
-    buffer_id: usize,
-    default_font_height: u16,
-    position: usize,
-) -> Option<usize> {
-    if let Some((condition, spec)) = display_when_spec(i, value) {
-        let applies = display_condition_result(i, buffer_id, position, &condition).unwrap_or_else(|| {
-            match &condition {
-                Value::Nil => false,
-                Value::Sym(symbol) => i.symbol_name(*symbol) == "t",
-                Value::Cons(_) => false,
-                _ => true,
-            }
-        });
-        if !applies {
-            return None;
-        }
-        return display_image_pixel_height(i, &spec, buffer_id, default_font_height, position);
-    }
-    let (slice, image_desc) = image_slice_spec(i, value)
-        .map(|(slice, image_desc)| (Some(slice), image_desc))
-        .unwrap_or_else(|| (None, value.clone()));
-    let DisplayReplacement::Image {
-        width,
-        height,
-        intrinsic_width,
-        intrinsic_height,
-        slice,
-        ..
-    } = image_display_replacement(
-        i,
-        &image_desc,
-        buffer_id,
-        default_font_height,
-        None,
-        slice,
-    )?
-    else {
-        return None;
-    };
-    image_visible_dimensions(width, height, intrinsic_width, intrinsic_height, slice).1
-}
-
 fn display_spec_number(i: &Interp, value: &Value, depth: usize) -> Option<f64> {
     if depth >= 8 {
         return None;
     }
+    if let Value::Sym(symbol) = value {
+        return display_spec_number(i, &i.symbol_value(*symbol), depth + 1);
+    }
+    display_number(value)
+}
+
+fn display_number(value: &Value) -> Option<f64> {
     match value {
         Value::Int(number) => Some(*number as f64),
         Value::BigInt(number) => number.to_f64(),
         Value::Float(number) if number.is_finite() => Some(**number),
-        Value::Sym(symbol) => {
-            display_spec_number(i, &i.symbol_value(*symbol), depth + 1)
-        }
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct FormattedRowGeometry {
+    area: GridWindowTextPixels,
+    fringes_outside_margins: bool,
+    scroll_bar: Option<(bool, usize)>,
+}
+
+impl FormattedRowGeometry {
+    fn alignment(self, name: &str) -> Option<(i128, Option<i128>)> {
+        let (text_left, text_right) = self.area.text_edges;
+        let (left_margin, left_margin_end) = self.area.left_margin_edges;
+        let (right_margin, right_margin_end) = self.area.right_margin_edges;
+        let right = self.area.bounds.2;
+        let left_fringe = text_left - (left_margin_end - left_margin);
+        let right_fringe = right - text_right - (right_margin_end - right_margin);
+        let (left_fringe_start, right_fringe_start) = if self.fringes_outside_margins {
+            (0, right_margin_end)
+        } else {
+            (left_margin_end, text_right)
+        };
+        Some(match name {
+            "left" => (text_left, None),
+            "center" => (text_left + (text_right - text_left) / 2, None),
+            "right" => (text_right, None),
+            "left-margin" => (left_margin, Some(left_margin_end - left_margin)),
+            "right-margin" => (right_margin, Some(right_margin_end - right_margin)),
+            "left-fringe" => (left_fringe_start, Some(left_fringe)),
+            "right-fringe" => (right_fringe_start, Some(right_fringe)),
+            "scroll-bar" => {
+                let (on_left, pixels) = self.scroll_bar.unwrap_or_default();
+                let pixels = pixels as i128;
+                (if on_left { -pixels } else { right }, Some(pixels))
+            }
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DisplaySpace {
+    Width(usize),
+    RelativeWidth(f64),
+    AlignTo(usize),
+}
+
+impl DisplaySpace {
+    fn new(i: &Interp, spec: &Value, width: usize, cell: usize) -> Self {
+        Self::with_geometry(i, spec, width, cell, None)
+    }
+
+    fn with_geometry(
+        i: &Interp,
+        spec: &Value,
+        width: usize,
+        cell: usize,
+        geometry: Option<FormattedRowGeometry>,
+    ) -> Self {
+        let advance = image_property(i, spec, ":width");
+        if let Some(pixels) = display_pixel_spec(i, &advance, width, cell, 0) {
+            return Self::Width(stretch_pixel_size(pixels));
+        }
+        let relative = image_property(i, spec, ":relative-width");
+        if let Some(factor) = display_number(&relative).filter(|factor| *factor > 0.0) {
+            return Self::RelativeWidth(factor);
+        }
+        let align = image_property(i, spec, ":align-to");
+        let mut anchor = None;
+        if let Some(offset) = display_pixel_spec_with_alignment(
+            i, &align, width, cell, 0, geometry, &mut anchor,
+        ) {
+            // Formatted rows start at the window edge; numeric anchors start at the text edge.
+            let origin = anchor.or_else(|| geometry.map(|geometry| geometry.area.text_edges.0)).unwrap_or(0);
+            return Self::AlignTo((offset.trunc() + origin as f64) as usize);
+        }
+        Self::Width(cell)
+    }
+
+    fn relative(self) -> bool {
+        matches!(self, Self::RelativeWidth(_))
+    }
+
+    fn advance(self, x: usize, available: usize, reference: usize) -> usize {
+        match self {
+            Self::Width(pixels) => pixels,
+            Self::RelativeWidth(factor) => stretch_pixel_size(reference as f64 * factor).max(1),
+            Self::AlignTo(position) => position.min(available).saturating_sub(x),
+        }
+    }
+}
+
+fn stretch_pixel_size(pixels: f64) -> usize {
+    let pixels = pixels as i32;
+    if pixels < 0 { 1 } else { pixels as usize }
+}
+
+#[derive(Clone, Copy)]
+enum GlyphHeight {
+    Ordinary(usize),
+    Stretch { height: usize, ascent: Option<usize> },
+}
+
+impl GlyphHeight {
+    fn vertical(self, baseline: Baseline) -> LineExtents {
+        let (height, ascent) = match self {
+            Self::Ordinary(height) => (height, None),
+            Self::Stretch { height, ascent } => (height, ascent),
+        };
+        let ascent = ascent.unwrap_or_else(|| height.saturating_mul(baseline.ascent) / baseline.line);
+        LineExtents {
+            ascent,
+            descent: height.saturating_sub(ascent),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Baseline {
+    ascent: usize,
+    line: usize,
+}
+
+impl Baseline {
+    fn native(i: &Interp, frame_id: usize, default_font: &FontAtStyle, line: usize) -> Self {
+        let ascent = i.font_family_list_backend
+            .as_ref()
+            .and_then(|backend| backend.native_font_at(frame_id, default_font, None, &[]).ok())
+            .flatten()
+            .and_then(|opened| usize::try_from(opened.info.ascent).ok())
+            .unwrap_or_else(|| line.saturating_mul(4) / 5)
+            .min(line);
+        Self { ascent, line }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LineExtents {
+    ascent: usize,
+    descent: usize,
+}
+
+impl LineExtents {
+    fn height(self) -> usize {
+        self.ascent.saturating_add(self.descent)
+    }
+
+    fn include(&mut self, other: Self) {
+        self.ascent = self.ascent.max(other.ascent);
+        self.descent = self.descent.max(other.descent);
+    }
+}
+
+fn display_space_height(i: &Interp, spec: &Value, default_height: usize, line: usize) -> GlyphHeight {
+    let absolute = image_property(i, spec, ":height");
+    let relative = image_property(i, spec, ":relative-height");
+    let ascent_spec = image_property(i, spec, ":ascent");
+    if absolute.is_nil() && relative.is_nil() && ascent_spec.is_nil() {
+        return GlyphHeight::Ordinary(default_height);
+    }
+    let height = if let Some(pixels) = display_pixel_spec(i, &absolute, line, line, 0) {
+        stretch_pixel_size(pixels)
+    } else if let Some(factor) = display_number(&relative).filter(|factor| *factor > 0.0) {
+        stretch_pixel_size(default_height as f64 * factor).max(1)
+    } else {
+        default_height
+    };
+    let ascent = if let Some(percent) = display_number(&ascent_spec)
+        .filter(|percent| *percent > 0.0 && *percent <= 100.0)
+    {
+        Some((height as f64 * percent / 100.0) as usize)
+    } else {
+        display_pixel_spec(i, &ascent_spec, line, line, 0)
+            .map(|pixels| (pixels as usize).min(height))
+    };
+    GlyphHeight::Stretch { height, ascent }
+}
+
+fn display_pixel_spec(i: &Interp, value: &Value, width: usize, cell: usize, depth: usize) -> Option<f64> {
+    display_pixel_spec_with_alignment(i, value, width, cell, depth, None, &mut None)
+}
+
+fn display_pixel_spec_with_alignment(
+    i: &Interp,
+    value: &Value,
+    width: usize,
+    cell: usize,
+    depth: usize,
+    geometry: Option<FormattedRowGeometry>,
+    anchor: &mut Option<i128>,
+) -> Option<f64> {
+    if depth == 8 {
+        return None;
+    }
+    if let Value::Cons(_) = value {
+        let values = value.list_to_vec().ok()?;
+        return match values.as_slice() {
+            [number] => display_spec_number(i, number, 0),
+            [Value::Sym(operator), first, rest @ ..] => {
+                let mut position = display_pixel_spec_with_alignment(
+                    i, first, width, cell, depth + 1, geometry, anchor,
+                )?;
+                let sign = match i.symbol_name(*operator).as_str() {
+                    "+" => 1.0,
+                    "-" => -1.0,
+                    _ => return None,
+                };
+                for part in rest {
+                    position += sign * display_pixel_spec_with_alignment(
+                        i, part, width, cell, depth + 1, geometry, anchor,
+                    )?;
+                }
+                Some(position)
+            }
+            _ => None,
+        };
+    }
+    if let Value::Sym(symbol) = value {
+        let name = i.symbol_name(*symbol);
+        if let Some(geometry) = geometry {
+            if let Some((edge, pixels)) = geometry.alignment(&name) {
+                if anchor.is_none() {
+                    *anchor = Some(edge);
+                    return Some(0.0);
+                }
+                return pixels.map(|pixels| pixels as f64);
+            }
+        } else {
+            match name.as_str() {
+                "left" => return Some(0.0),
+                "center" => return Some(width as f64 / 2.0),
+                "right" => return Some(width as f64),
+                _ => {}
+            }
+        }
+    }
+    display_spec_number(i, value, 0).map(|value| value * cell as f64)
 }
 
 fn display_space_spec_width(i: &Interp, plist: &Value) -> usize {
@@ -10331,13 +14262,15 @@ impl Drop for DynamicHelpEchoCacheGuard {
 pub(crate) struct FrontendRenderCacheGuard {
     _display: DisplayConditionCacheGuard,
     _help_echo: DynamicHelpEchoCacheGuard,
+    _automatic_compositions: automatic_composition::AutomaticCompositionCacheGuard,
 }
 
 pub(crate) fn prepare_frontend_render_cache(
     i: &mut Interp,
     targets: &[(crate::editor::FrameRef, MousePosition)],
-) -> FrontendRenderCacheGuard {
+) -> Result<FrontendRenderCacheGuard, crate::lisp::Flow> {
     let display = prepare_display_condition_cache(i);
+    let automatic_compositions = automatic_composition::prepare_frames(i)?;
     let interpreter_key = display_condition_cache_key(i);
     let dynamic_help_echoes = targets
         .iter()
@@ -10348,10 +14281,11 @@ pub(crate) fn prepare_frontend_render_cache(
             .borrow_mut()
             .insert(interpreter_key, dynamic_help_echoes);
     });
-    FrontendRenderCacheGuard {
+    Ok(FrontendRenderCacheGuard {
         _display: display,
         _help_echo: DynamicHelpEchoCacheGuard { interpreter_key },
-    }
+        _automatic_compositions: automatic_compositions,
+    })
 }
 
 fn evaluate_display_condition(
@@ -10623,6 +14557,27 @@ fn display_value_replacement_with_eval(
         };
         if let Value::Sym(head) = head {
             let name = i.symbol_name(head);
+            if name == "xwidget" {
+                let keyword = i.q_soft(":xwidget")?;
+                let model = crate::lisp::eval::plist_get(&tail, keyword);
+                let (widget, width, height) = crate::lisp::builtins::xwidget::display_size(&model)?;
+                return Some(DisplayReplacement::Image {
+                    source: GridImageSource::Xwidget(widget),
+                    object_source: None,
+                    pointer: None,
+                    index: None,
+                    conversion: None,
+                    transform_smoothing: None,
+                    width: Some(width),
+                    height: Some(height),
+                    margins: (0, 0),
+                    masked: false,
+                    intrinsic_width: None,
+                    intrinsic_height: None,
+                    map: Vec::new(),
+                    slice: None,
+                });
+            }
             if matches!(name.as_str(), "left-fringe" | "right-fringe") {
                 let Value::Cons(arguments) = tail else {
                     return None;
@@ -10655,7 +14610,10 @@ fn display_value_replacement_with_eval(
                 }));
             }
             if name == "space" {
-                return Some(DisplayReplacement::Space(display_space_spec_width(i, &tail)));
+                return Some(DisplayReplacement::Space {
+                    columns: display_space_spec_width(i, &tail),
+                    spec: tail,
+                });
             }
         }
     }
@@ -10745,6 +14703,11 @@ fn display_text_from_string(
             style.merge(&mouse_face_style);
         }
     }
+    let base_style = faces.default_style.unwrap_or_default();
+    let compositions = static_composition::for_display_string(i, faces, string, |position| {
+        face_styles[position].overlay_on(base_style)
+    });
+    let has_compositions = !compositions.is_empty();
     (
         DisplayText {
             text,
@@ -10752,51 +14715,38 @@ fn display_text_from_string(
             mouse_face_styles,
             mouse_face_active,
             mouse_sources: vec![None; char_count],
+            compositions,
         },
-        has_face || has_mouse_face,
+        has_face || has_mouse_face || has_compositions,
     )
 }
 
-fn display_replacement_at(
+fn display_replacement_span(
     faces: &WindowFaces,
     position: usize,
-) -> Option<DisplayReplacement> {
+) -> Option<(usize, usize, &DisplayReplacement)> {
     fn from_property_run(
         properties: &[(usize, usize, Option<DisplayReplacement>, usize)],
         position: usize,
-    ) -> Option<DisplayReplacement> {
-        let (start, _, replacement, _) = properties
+    ) -> Option<(usize, usize, &DisplayReplacement)> {
+        let (start, end, replacement, _) = properties
             .iter()
             .filter(|(start, end, _, _)| position >= *start && position < *end)
             .max_by_key(|(_, _, _, insertion)| insertion)?;
-        let replacement = replacement.as_ref()?;
-        if position == *start {
-            Some(replacement.clone())
-        } else {
-            Some(DisplayReplacement::Hidden)
-        }
+        Some((*start, *end, replacement.as_ref()?))
     }
 
     from_property_run(&faces.display_props, position)
         .or_else(|| from_property_run(&faces.composition_props, position))
 }
 
-fn composition_display_replacement(value: &Value) -> Option<DisplayReplacement> {
-    let Value::Cons(outer) = value else {
-        return None;
-    };
-    let composition_spec = outer.borrow().car.clone();
-    let (width, components) = match composition_spec {
-        Value::Int(width) => (usize::try_from(width).ok()?, Value::Nil),
-        Value::Cons(spec) => {
-            let spec = spec.borrow();
-            let Value::Int(width) = &spec.car else {
-                return None;
-            };
-            (usize::try_from(*width).ok()?, spec.cdr.clone())
-        }
-        _ => return None,
-    };
+fn display_replacement_at(faces: &WindowFaces, position: usize) -> Option<DisplayReplacement> {
+    let (start, _, replacement) = display_replacement_span(faces, position)?;
+    Some(if start == position { replacement.clone() } else { DisplayReplacement::Hidden })
+}
+
+fn composition_display_replacement(i: &Interp, value: &Value) -> Option<DisplayReplacement> {
+    let (width, components, _) = crate::lisp::builtins::misc::static_composition_display_components(i, value)?;
     if width == 0 {
         return None;
     }
@@ -10906,7 +14856,12 @@ fn display_table_replacement(
             return Some(DisplayReplacement::Text(text));
         }
     }
-    None
+    let encoder = faces.terminal_encoder.as_ref()?;
+    let character = character.unicode()?;
+    if character.is_control() || display_char_width(character) == 0 || encoder.encodes(character) {
+        return None;
+    }
+    Some(DisplayReplacement::Text(super::TerminalEncoder::display_escape(character)))
 }
 
 fn raw_byte_replacement(
@@ -11101,6 +15056,10 @@ fn c1_control_replacement(
         .then(|| DisplayReplacement::GlyphlessText(format!("\\{code:03o}"), escape_glyph_style))
 }
 
+pub(crate) fn invisibly_displayed(property: &Value, spec: &Value) -> bool {
+    invisibility_for_property(property, spec) != Visibility::Visible
+}
+
 fn invisibility_for_property(property: &Value, spec: &Value) -> Visibility {
     if matches!(spec, Value::Sym(symbol) if *symbol == crate::lisp::obarray::sym::T) {
         return if property.is_nil() {
@@ -11161,21 +15120,29 @@ fn visibility_at_pos(i: &Interp, faces: &WindowFaces, pos: usize) -> Visibility 
         .map(|(index, (overlay, _))| (overlay, index))
         .collect();
     crate::buffer::sort_overlays_by_priority(i, &mut overlays);
-    if let Some((_, index)) = overlays.into_iter().next_back() {
-        return invisibility_for_property(
-            &faces.invisible_overlays[index].1,
-            &faces.invisibility_spec,
-        );
-    }
-    if let Some((_, _, property)) = faces
-        .invisible_props
-        .iter()
-        .rev()
-        .find(|(start, end, _)| pos >= *start && pos < *end)
+    let property = if let Some((_, index)) = overlays.into_iter().next_back() {
+        Some(&faces.invisible_overlays[index].1)
+    } else {
+        faces.invisible_props.iter().rev()
+            .find(|(start, end, _)| pos >= *start && pos < *end)
+            .map(|(_, _, property)| property)
+    };
+    let visibility = property.map_or(Visibility::Visible, |property| {
+        invisibility_for_property(property, &faces.invisibility_spec)
+    });
+    // xwidget.el keeps the URL invisible and places the native glyph on its
+    // first character. The glyph must take the place of that hidden text.
+    if visibility != Visibility::Visible
+        && let Some((start, _, Some(DisplayReplacement::Image {
+            source: GridImageSource::Xwidget(_), ..
+        }), _)) = faces.display_props.iter()
+            .filter(|(start, end, _, _)| pos >= *start && pos < *end)
+            .max_by_key(|(_, _, _, insertion)| insertion)
+        && *start == pos
     {
-        return invisibility_for_property(property, &faces.invisibility_spec);
+        return Visibility::Visible;
     }
-    Visibility::Visible
+    visibility
 }
 
 fn visibility_at_window_position(
@@ -11260,26 +15227,135 @@ fn font_at_style(ctx: &FaceCtx, style: CellStyle) -> FontAtStyle {
     }
 }
 
+fn appkit_tab_font_height(tenths: u16) -> u16 {
+    // The AppKit font driver opens each tab's font at an integer pixel size.
+    (((u32::from(tenths) + 5) / 10).clamp(1, u32::from(u16::MAX) / 10) * 10) as u16
+}
+
+fn font_family_alternatives(i: &Interp) -> Vec<Vec<String>> {
+    let Some(variable) = i.q_soft("face-font-family-alternatives") else {
+        return Vec::new();
+    };
+    i.symbol_value(variable).list_to_vec().unwrap_or_default().into_iter().filter_map(|entry| {
+        let mut names = entry.list_to_vec().ok()?.into_iter().map(|name| match name {
+            Value::Str(name) => Some(name.borrow().to_unicode_lossy()),
+            _ => None,
+        });
+        let family = names.next()??;
+        Some(std::iter::once(family).chain(names.flatten()).collect())
+    }).collect()
+}
+
+fn measure_glyph_advances(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    glyphs: &[FontGlyphKey],
+) -> Option<Vec<Option<u32>>> {
+    let backend = i.font_family_list_backend.as_ref()?;
+    let fallbacks = crate::editor::fontsets::fallbacks_for_characters(
+        i, frame, glyphs.iter().map(|glyph| glyph.character),
+    );
+    backend.glyph_advances(frame.borrow().id, glyphs, &font_family_alternatives(i), &fallbacks).ok()
+}
+
+fn ensure_frame_glyph_metrics(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+    glyphs: impl IntoIterator<Item = FontGlyphKey>,
+) -> bool {
+    if i.font_family_list_backend.is_none() {
+        return false;
+    }
+    let id = frame.borrow().id;
+    let cached = i.frame_font_metrics.get(&id);
+    let missing = glyphs.into_iter()
+        .filter(|glyph| cached.is_none_or(|metrics| !metrics.glyph_widths_64.contains_key(glyph)))
+        .collect::<HashSet<_>>().into_iter().collect::<Vec<_>>();
+    if missing.is_empty() {
+        return false;
+    }
+    let Some(widths) = measure_glyph_advances(i, frame, &missing) else {
+        return false;
+    };
+    if widths.len() != missing.len() {
+        return false;
+    }
+    let cell = crate::editor::frame_char_width(i, frame);
+    let fontset_revision = crate::editor::fontsets::revision(i);
+    let metrics = i.frame_font_metrics.entry(id).or_insert_with(|| FrameFontMetrics {
+        signature: 0,
+        default_cell_width_64: cell.saturating_mul(64).min(u32::MAX as usize) as u32,
+        glyph_widths_64: HashMap::new(),
+        glyph_line_metrics: HashMap::new(),
+        fontset_revision,
+        opened_fontset_candidates: Vec::new(),
+    });
+    metrics.glyph_widths_64.extend(missing.into_iter().zip(widths)
+        .filter_map(|(glyph, width)| width.map(|width| (glyph, width))));
+    true
+}
+
+pub(crate) fn default_face_font_style(i: &Interp, frame: &crate::editor::FrameRef) -> FontAtStyle {
+    let mut ctx = FaceCtx::new(i, Some(frame));
+    let style = ctx.builtin(i, "default", 0).finish();
+    font_at_style(&ctx, style)
+}
+
+/// Resolve a named line face using the same base font as redisplay.
+pub(crate) fn line_face_style(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    face: &str,
+) -> (FontAtStyle, Option<BoxStyle>) {
+    let mut ctx = FaceCtx::new(i, Some(frame));
+    let mut mix = ctx.builtin(i, "default", 0);
+    ctx.default_style = Some(mix.finish());
+    mix.merge(&ctx.builtin(i, face, 0));
+    let style = mix.finish();
+    (font_at_style(&ctx, style), style.box_style)
+}
+
+pub(crate) fn future_default_face_font_style(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    defaults: &Value,
+) -> FontAtStyle {
+    let mut ctx = FaceCtx::new(i, Some(frame));
+    let mut style = ctx.builtin(i, "default", 0);
+    style.merge(&ctx.face_plist(i, defaults, 0));
+    font_at_style(&ctx, style.finish())
+}
+
 /// Resolve the same face stack used by redisplay at a buffer position.
 pub(crate) fn font_at_style_for_buffer_position(
     i: &Interp,
     frame: &crate::editor::FrameRef,
     window: &crate::lisp::value::WindowRef,
+    buffer: &crate::lisp::value::BufferRef,
     position: usize,
-) -> Option<FontAtStyle> {
-    let buffer_id = window.borrow().buffer;
-    let buffer = i.buffers.get(buffer_id)?;
+) -> Option<FontAtPosition> {
     let mut ctx = FaceCtx::new(i, Some(frame));
     ctx.default_style = Some(ctx.builtin(i, "default", 0).finish());
     let faces = window_faces(
         i,
         &mut ctx,
-        &buffer,
+        buffer,
         &Value::Window(window.clone()),
         None,
     );
     let style = style_at_pos(i, &mut ctx, &faces, position);
-    Some(font_at_style(&ctx, style))
+    let mut height_specified = |value: &Value| {
+        let mix = ctx.face_value(i, value, 0);
+        mix.font_height.is_some() || mix.font_height_scale.is_some()
+    };
+    let explicit_height = faces.prop_faces.iter()
+        .any(|(start, end, face, _)| (*start..*end).contains(&position) && height_specified(face))
+        || faces.overlays.iter().any(|(overlay, face)| {
+            (overlay.start..overlay.end).contains(&position) && height_specified(face)
+        });
+    let b = buffer.borrow();
+    let character = (position < b.zv).then(|| b.text.char_at(position).unicode()).flatten();
+    Some(FontAtPosition { style: font_at_style(&ctx, style), character, explicit_height })
 }
 
 /// Resolve the frame's default face with and without this window's face
@@ -11312,10 +15388,11 @@ pub(crate) fn font_at_style_for_string_position(
     frame: &crate::editor::FrameRef,
     string: &crate::lisp::value::StrRef,
     position: usize,
-) -> Option<FontAtStyle> {
+) -> Option<FontAtPosition> {
     let mut ctx = FaceCtx::new(i, Some(frame));
     ctx.default_style = Some(ctx.builtin(i, "default", 0).finish());
     let mut style = ctx.builtin(i, "default", 0);
+    let mut explicit_height = false;
     let properties = i.str_props(string);
     for (start, end, plist) in properties {
         if position < *start || position >= *end {
@@ -11326,11 +15403,14 @@ pub(crate) fn font_at_style_for_string_position(
                 continue;
             };
             if property == ctx.face || property == ctx.font_lock_face {
-                style.merge(&ctx.face_value(i, &pair[1], 0));
+                let face = ctx.face_value(i, &pair[1], 0);
+                explicit_height |= face.font_height.is_some() || face.font_height_scale.is_some();
+                style.merge(&face);
             }
         }
     }
-    Some(font_at_style(&ctx, style.finish()))
+    let character = string.borrow().chars().nth(position).and_then(EmacsChar::unicode);
+    Some(FontAtPosition { style: font_at_style(&ctx, style.finish()), character, explicit_height })
 }
 
 fn echo_message_style(
@@ -11695,12 +15775,25 @@ fn grid_pointer_shape(i: &Interp, value: Option<&Value>) -> GridPointerShape {
 /// minimal amount to show point, and recentered when point sits more
 /// than a window-height away (scrolling can't reach it cheaply).
 pub fn render_grid(i: &Interp, width: usize, height: usize) -> Grid {
-    render_grid_internal(i, width, height, false, None, None, None, None)
+    render_grid_internal(i, width, height, false, None, None, None, None, None)
+}
+
+pub fn render_terminal_frame(i: &Interp, frame: &crate::editor::FrameRef) -> Grid {
+    let (mut width, mut height) = {
+        let frame = frame.borrow();
+        (frame.width, frame.height)
+    };
+    if let Some((physical_width, physical_height)) = crate::editor::tty_layout::physical_size(frame) {
+        width = width.min(physical_width);
+        height = height.min(physical_height);
+    }
+    render_grid_internal(i, width, height, false, None, Some(frame), None, None, None)
 }
 
 /// Render the selected frame while allowing display conditions to evaluate Lisp.
 pub fn render_grid_mut(i: &mut Interp, width: usize, height: usize) -> Grid {
     let _condition_cache = prepare_display_condition_cache(i);
+    let _automatic_compositions = automatic_composition::prepare_frames(i).ok();
     render_grid(i, width, height)
 }
 
@@ -11712,7 +15805,7 @@ pub fn render_grid_with_input_cached(
     height: usize,
     cached: Option<&GridInput>,
 ) -> Grid {
-    render_grid_internal(i, width, height, true, cached, None, None, None)
+    render_grid_internal(i, width, height, true, cached, None, None, None, None)
 }
 
 /// Render a GUI input grid with mouse-face highlighting at MOUSE_POSITION.
@@ -11723,7 +15816,7 @@ pub fn render_grid_with_mouse_position_cached(
     cached: Option<&GridInput>,
     mouse_position: Option<MousePosition>,
 ) -> Grid {
-    render_grid_internal(i, width, height, true, cached, None, mouse_position, None)
+    render_grid_internal(i, width, height, true, cached, None, mouse_position, None, None)
 }
 
 /// Render a GUI input grid and evaluate a dynamic `help-echo` at the hovered
@@ -11749,6 +15842,7 @@ pub fn render_grid_with_mouse_position_cached_mut(
         None,
         mouse_position,
         dynamic_help_echo.as_ref(),
+        None,
     )
 }
 
@@ -11761,7 +15855,39 @@ pub fn render_frame_grid_with_input_cached(
     height: usize,
     cached: Option<&GridInput>,
 ) -> Grid {
-    render_grid_internal(i, width, height, true, cached, Some(frame), None, None)
+    render_grid_internal(i, width, height, true, cached, Some(frame), None, None, None)
+}
+
+fn visible_buffer_row_range(buffer: &Buffer, start: usize, rows: usize) -> Range<usize> {
+    let start = start.clamp(buffer.begv, buffer.zv);
+    let first_line = buffer.text.line_of_pos(start);
+    let last_line = first_line
+        .saturating_add(rows.max(1))
+        .min(buffer.text.line_of_pos(buffer.zv));
+    let first = buffer.text.line_start(first_line).max(buffer.begv);
+    let last = buffer.text.line_end(buffer.text.line_start(last_line));
+    first..last.saturating_add(1).min(buffer.zv)
+}
+
+fn buffer_range_has_rtl_text(buffer: &Buffer, mut range: Range<usize>) -> bool {
+    range.any(|position| buffer.text.char_at(position).unicode().is_some_and(character_uses_rtl_metrics))
+}
+
+fn buffer_is_explicitly_rtl(i: &Interp, buffer: usize) -> bool {
+    buffer_setting(i, "bidi-display-reordering", buffer).truthy()
+        && matches!(buffer_setting(i, "bidi-paragraph-direction", buffer),
+                    Value::Sym(symbol) if i.symbol_name(symbol) == "right-to-left")
+}
+
+fn window_has_bidi_positions(i: &Interp, window: &crate::editor::WindowRef) -> bool {
+    let (buffer, start, height) = {
+        let window = window.borrow();
+        (window.buffer, window.start, window.height)
+    };
+    buffer_is_explicitly_rtl(i, buffer) || i.buffers.get(buffer).is_some_and(|buffer| {
+        let buffer = buffer.borrow();
+        buffer_range_has_rtl_text(&buffer, visible_buffer_row_range(&buffer, start, height))
+    })
 }
 
 fn window_has_visible_display_property(i: &Interp, window: &crate::editor::WindowRef) -> bool {
@@ -11775,39 +15901,53 @@ fn window_has_visible_display_property(i: &Interp, window: &crate::editor::Windo
     let Some(buffer) = i.buffers.get(buffer_id) else {
         return false;
     };
-    let (range_start, range_end, text_has_display, overlays) = {
+    let native = crate::editor::frame_of_window(i, window)
+        .is_some_and(|frame| crate::editor::ns_frame::has_native_layout(&frame));
+    let composition = native.then(|| i.q_soft("composition")).flatten();
+    let prefixes = [i.q_soft("line-prefix"), i.q_soft("wrap-prefix")];
+    let (range, text_has_display, overlays) = {
         let buffer = buffer.borrow();
-        let start = start.clamp(buffer.begv, buffer.zv);
-        let first_line = buffer.text.line_of_pos(start);
-        let last_line = first_line
-            .saturating_add(height.max(1))
-            .min(buffer.text.line_of_pos(buffer.zv));
-        let range_start = buffer.text.line_start(first_line).max(buffer.begv);
-        let range_end = buffer.text.line_end(last_line).min(buffer.zv);
-        let text_has_display = buffer.text.props.borrow().iter().any(|property| {
-            property.prop == display
-                && property.start < range_end
-                && property.end > range_start
+        let range = visible_buffer_row_range(&buffer, start, height);
+        let native_tabs = native && range.clone().any(|position| buffer.text.char_at(position) == '\t');
+        let text_has_display = native_tabs || buffer.text.props.borrow().iter().any(|property| {
+            (property.prop == display || composition == Some(property.prop)
+                || native && prefixes.contains(&Some(property.prop)) && nonempty_display_string(&property.value))
+                && property.start < range.end
+                && property.end > range.start
         });
-        (
-            range_start,
-            range_end,
-            text_has_display,
-            buffer.overlays.clone(),
-        )
+        (range, text_has_display, buffer.overlays.clone())
     };
+    let window_value = Value::Window(window.clone());
     text_has_display
+        || native && ["line-prefix", "wrap-prefix"].into_iter().any(|name| {
+            let prefix = prefix_value_at_pos(i, buffer_id, &window_value, start, name);
+            nonempty_display_string(&prefix)
+        })
         || overlays.iter().any(|overlay| {
-            overlay.buffer == Some(buffer_id)
-                && overlay.start < range_end
-                && overlay.end > range_start
-                && overlay.matches_window(i, &Value::Window(window.clone()))
-                && !overlay.property(i, &Value::Sym(display)).is_nil()
+            if overlay.buffer != Some(buffer_id) || !overlay.matches_window(i, &window_value) {
+                return false;
+            }
+            (overlay.start < range.end
+                && overlay.end > range.start
+                && (!overlay.property(i, &Value::Sym(display)).is_nil()
+                    || native && prefixes.iter().flatten().any(|property| {
+                        nonempty_display_string(&overlay.property(i, &Value::Sym(*property)))
+                    })))
+                || native && [("before-string", overlay.start), ("after-string", overlay.end)]
+                    .into_iter().any(|(name, position)| {
+                        (range.start..=range.end).contains(&position)
+                            && i.q_soft(name).is_some_and(|property| {
+                                nonempty_display_string(&overlay.property(i, &Value::Sym(property)))
+                            })
+                    })
         })
 }
 
 fn window_has_variable_line_metrics(i: &Interp, window: &crate::editor::WindowRef) -> bool {
-    let buffer_id = window.borrow().buffer;
+    let (buffer_id, start, height) = {
+        let window = window.borrow();
+        (window.buffer, window.start, window.height)
+    };
     let Some(frame) = crate::editor::frame_of_window(i, window) else {
         return false;
     };
@@ -11835,17 +15975,44 @@ fn window_has_variable_line_metrics(i: &Interp, window: &crate::editor::WindowRe
     } else {
         return false;
     }
+    if !buffer_setting(i, "face-remapping-alist", buffer_id).is_nil() {
+        return true;
+    }
     let line_spacing = i.q_soft("line-spacing");
     let line_height = i.q_soft("line-height");
-    if line_spacing.is_none() && line_height.is_none() {
-        return false;
-    }
+    let face = i.q_soft("face");
+    let font_lock_face = i.q_soft("font-lock-face");
     let Some(buffer) = i.buffers.get(buffer_id) else {
         return false;
     };
     let bb = buffer.borrow();
+    let range = visible_buffer_row_range(&bb, start, height);
+    if i.font_family_list_backend.is_some() && crate::editor::ns_frame::has_native_layout(&frame)
+        && range.clone().any(|position| bb.text.char_at(position).unicode()
+            .is_some_and(|character| !character.is_ascii()))
+    {
+        return true;
+    }
+    let mut faces = None;
+    let mut changes_height = |value: &Value| {
+        let ctx = faces.get_or_insert_with(|| {
+            let mut ctx = FaceCtx::new(i, Some(&frame));
+            ctx.default_style = Some(ctx.builtin(i, "default", 0).finish());
+            ctx
+        });
+        let style = ctx.face_value(i, value, 0).finish();
+        style.font_height.is_some_and(|height| {
+            Some(height) != ctx.default_style.and_then(|style| style.font_height)
+        }) || style.box_style.is_some_and(|style| style.horizontal_width > 0)
+    };
     if bb.text.props.borrow().iter().any(|property| {
-        Some(property.prop) == line_spacing || Some(property.prop) == line_height
+        if property.start >= range.end || property.end <= range.start {
+            return false;
+        }
+        let name = Some(property.prop);
+        name == line_spacing
+            || name == line_height
+            || ((name == face || name == font_lock_face) && changes_height(&property.value))
     }) {
         return true;
     }
@@ -11853,29 +16020,91 @@ fn window_has_variable_line_metrics(i: &Interp, window: &crate::editor::WindowRe
     bb.overlays.iter().any(|overlay| {
         overlay.buffer == Some(buffer_id)
             && overlay.start < overlay.end
+            && overlay.start < range.end
+            && overlay.end > range.start
             && overlay.matches_window(i, &win)
             && (line_spacing.is_some_and(|property| {
                 !overlay.property(i, &Value::Sym(property)).is_nil()
             }) || line_height.is_some_and(|property| {
                 !overlay.property(i, &Value::Sym(property)).is_nil()
-            }))
+            }) || face.is_some_and(|property| changes_height(&overlay.property(i, &Value::Sym(property)))))
     })
+}
+
+/// The dimensions of the text rows emitted by the renderer for one window.
+pub(crate) struct RenderedWindowRowMetrics {
+    pub heights: Vec<usize>,
+    pub pixel_widths: Vec<(usize, usize)>,
+}
+
+struct WindowRowCapture<'a> {
+    window_id: usize,
+    widths: Option<&'a mut Vec<(usize, usize)>>,
+    glyph_positions: Option<&'a mut Vec<WindowTextRowPositions>>,
+}
+
+pub(crate) fn window_rendered_row_metrics(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    window: &crate::editor::WindowRef,
+) -> Option<RenderedWindowRowMetrics> {
+    let (width, height) = {
+        let frame = frame.borrow();
+        (frame.width.max(1), frame.height.max(1))
+    };
+    let window_id = window.borrow().id;
+    let mut pixel_widths = Vec::new();
+    let capture = WindowRowCapture { window_id, widths: Some(&mut pixel_widths), glyph_positions: None };
+    let measured = render_grid_internal(i, width, height, false, None, Some(frame), None, None, Some(capture))
+        .window_row_heights
+        .into_iter()
+        .find(|rows| rows.window_id == window_id)?;
+    Some(RenderedWindowRowMetrics { heights: measured.heights, pixel_widths })
 }
 
 /// Return the rendered pixel heights of WINDOW's decoration rows and text
 /// rows when display properties or line metrics may make rows nonuniform.
-/// Position queries then use the same measurements as the GUI painter without
-/// rebuilding a grid for ordinary text-only windows.
 pub(crate) fn window_text_pixel_rows(
     i: &Interp,
     window: &crate::editor::WindowRef,
 ) -> Option<(usize, Vec<usize>)> {
+    window_text_geometry(i, window, false).map(|geometry| (geometry.prefix_height, geometry.heights))
+}
+
+pub(crate) struct WindowTextGeometry {
+    pub prefix_height: usize,
+    pub heights: Vec<usize>,
+    pub glyph_positions: Vec<WindowTextRowPositions>,
+    position_heights: Option<Vec<usize>>,
+}
+
+impl WindowTextGeometry {
+    pub fn position_heights(&self) -> &[usize] {
+        self.position_heights.as_deref().unwrap_or(&self.heights)
+    }
+}
+
+pub(crate) fn window_text_geometry(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    track_positions: bool,
+) -> Option<WindowTextGeometry> {
+    let (window_id, buffer) = {
+        let window = window.borrow();
+        (window.id, window.buffer)
+    };
+    let frame = crate::editor::frame_of_window(i, window)?;
+    let explicit_rtl = track_positions && buffer_is_explicitly_rtl(i, buffer);
+    let word_positions = track_positions && crate::editor::ns_frame::has_native_layout(&frame)
+        && buffer_setting(i, "word-wrap", buffer).truthy();
     if !window_has_visible_display_property(i, window)
         && !window_has_variable_line_metrics(i, window)
+        && !explicit_rtl
+        && !word_positions
+        && automatic_composition::cached(i, window_id, buffer).is_none()
     {
         return None;
     }
-    let frame = crate::editor::frame_of_window(i, window)?;
     let (width, height) = {
         let frame = frame.borrow();
         (frame.width.max(1), frame.height.max(1))
@@ -11884,7 +16113,13 @@ pub(crate) fn window_text_pixel_rows(
         let window = window.borrow();
         (window.id, window.top)
     };
-    let grid = render_grid_internal(i, width, height, false, None, Some(&frame), None, None);
+    let mut glyph_positions = Vec::new();
+    let capture = WindowRowCapture {
+        window_id,
+        widths: None,
+        glyph_positions: track_positions.then_some(&mut glyph_positions),
+    };
+    let grid = render_grid_internal(i, width, height, false, None, Some(&frame), None, None, Some(capture));
     let area = grid
         .window_text_areas
         .iter()
@@ -11904,7 +16139,7 @@ pub(crate) fn window_text_pixel_rows(
     let prefix_height = (window_top..area.top)
         .map(row_height)
         .fold(0usize, usize::saturating_add);
-    let text_rows = window_metrics
+    let text_rows: Vec<usize> = window_metrics
         .filter(|metrics| metrics.top == area.top)
         .map(|metrics| metrics.heights.iter().take(area.rows).copied().collect())
         .unwrap_or_else(|| {
@@ -11912,7 +16147,15 @@ pub(crate) fn window_text_pixel_rows(
                 .map(|row| row_height(area.top.saturating_add(row)))
                 .collect()
         });
-    Some((prefix_height, text_rows))
+    let mut position_heights = None;
+    for positions in &glyph_positions {
+        if let Some(height) = positions.position_height
+            && let Some(row) = position_heights.get_or_insert_with(|| text_rows.clone()).get_mut(positions.row)
+        {
+            *row = height;
+        }
+    }
+    Some(WindowTextGeometry { prefix_height, heights: text_rows, glyph_positions, position_heights })
 }
 
 pub(crate) fn window_text_display_pixel_size(
@@ -12100,7 +16343,7 @@ pub(crate) fn window_text_display_pixel_size(
                         default_row_height,
                     );
                 }
-                DisplayReplacement::Space(columns) => add_columns(
+                DisplayReplacement::Space { columns, .. } => add_columns(
                     columns,
                     cell_width,
                     &mut line_columns,
@@ -12112,6 +16355,13 @@ pub(crate) fn window_text_display_pixel_size(
                     &mut line_columns,
                     &mut line_width,
                 ),
+                DisplayReplacement::NativeComposition(composition) => {
+                    line_columns = line_columns.saturating_add(composition.width.div_ceil(cell_width.max(1)));
+                    line_width = line_width.saturating_add(composition.width);
+                    if let Some(height) = row_heights.last_mut() {
+                        *height = (*height).max(composition.layout.ascent.saturating_add(composition.layout.descent));
+                    }
+                }
                 DisplayReplacement::Image {
                     width,
                     height,
@@ -12208,6 +16458,7 @@ pub fn render_frame_grid_with_mouse_position_cached(
         Some(frame),
         mouse_position,
         None,
+        None,
     )
 }
 
@@ -12231,6 +16482,7 @@ pub fn render_frame_grid_with_mouse_position_cached_mut(
         Some(frame),
         mouse_position,
         dynamic_help_echo.as_ref(),
+        None,
     )
 }
 
@@ -12512,6 +16764,7 @@ fn minibuffer_display_height(
     requested_rows: usize,
     frame_height: usize,
     chrome_rows: usize,
+    tty: bool,
 ) -> usize {
     let available = frame_height.saturating_sub(chrome_rows);
     if available == 0 {
@@ -12525,16 +16778,22 @@ fn minibuffer_display_height(
     if resize_mode.is_nil() {
         return current_height;
     }
+    if tty && requested_rows == 0 {
+        return 1;
+    }
 
     let configured_max = i
         .q_soft("max-mini-window-height")
         .map(|id| i.symbol_value(id))
         .map_or(1, |value| match value {
             Value::Int(lines) => usize::try_from(lines).unwrap_or(1),
-            Value::Float(ratio) if ratio.is_finite() => (ratio.max(0.0) * frame_height as f64)
-                .ceil()
-                .min(usize::MAX as f64)
-                as usize,
+            Value::Float(ratio) if ratio.is_finite() => {
+                if tty {
+                    (ratio.max(0.0) * available as f64) as usize
+                } else {
+                    (ratio.max(0.0) * frame_height as f64).ceil() as usize
+                }
+            }
             _ => 1,
         });
     let grow_capacity = available.saturating_sub(1).max(1).min(available);
@@ -12545,6 +16804,57 @@ fn minibuffer_display_height(
         current_height.max(requested).min(available)
     } else {
         requested
+    }
+}
+
+fn echo_area_wraps(i: &Interp) -> bool {
+    !i.q_soft("message-truncate-lines")
+        .is_some_and(|symbol| i.symbol_value(symbol).truthy())
+}
+
+pub(crate) fn update_tty_echo_area(i: &Interp) {
+    if i.noninteractive
+        || i.minibuf_level != 0
+        || i.q_soft("inhibit-redisplay").is_some_and(|symbol| {
+            i.bound_p(symbol) && i.symbol_value(symbol).truthy()
+        })
+    {
+        return;
+    }
+    let Some(frame) = &i.selected_frame else {
+        return;
+    };
+    let (minibuffer, width, height, chrome_rows) = {
+        let Ok(state) = frame.try_borrow_mut() else {
+            return;
+        };
+        let (Some(layout), Some(minibuffer)) = (&state.tty_layout, state.separate_minibuffer()) else {
+            return;
+        };
+        let (menu, tabs) = layout.visible_rows(state.height);
+        (minibuffer.clone(), state.width, state.height, menu + tabs)
+    };
+    let (buffer, current_height) = {
+        let minibuffer = minibuffer.borrow();
+        (minibuffer.buffer, minibuffer.height)
+    };
+    let rows = if i.echo_message.is_empty() {
+        0
+    } else {
+        let characters: Vec<_> = i.echo_message.chars().collect();
+        minibuffer_display_rows(
+            &characters,
+            width,
+            buffer_tab_width(i, buffer),
+            echo_area_wraps(i),
+            buffer_setting(i, "ctl-arrow", buffer).truthy(),
+        )
+        .len()
+    };
+    let desired = minibuffer_display_height(i, current_height, rows, height, chrome_rows, true);
+    if current_height != desired {
+        minibuffer.borrow_mut().height = desired;
+        crate::editor::reflow_frame_windows(frame, width, height);
     }
 }
 
@@ -12578,10 +16888,13 @@ fn render_grid_internal(
     frame_override: Option<&crate::editor::FrameRef>,
     mouse_position: Option<MousePosition>,
     dynamic_help_echo: Option<&DynamicHelpEcho>,
+    mut row_capture: Option<WindowRowCapture<'_>>,
 ) -> Grid {
+    let record_formatted_lines = row_capture.is_none();
     let max_image_size = image_size_limit(i);
     let frame = frame_override.cloned().or_else(|| i.selected_frame.clone());
     let frame_id = frame.as_ref().map(|frame| frame.borrow().id);
+    let frame_font_cell_size = frame.as_ref().and_then(|frame| frame.borrow().font_cell_size);
     let frame_font_metrics = frame_id.and_then(|frame_id| i.frame_font_metrics.get(&frame_id));
     let frame_resize_pixelwise = i
         .q_soft("frame-resize-pixelwise")
@@ -12629,11 +16942,12 @@ fn render_grid_internal(
     let mut fringe_bitmaps = Vec::new();
     let mut bidi_paragraph_cell_ranges =
         Vec::<(usize, usize, usize, GridBidiDirection)>::new();
-    let mut pending_compositions = Vec::<(usize, usize, Vec<char>, CellStyle)>::new();
+    let mut pending_compositions = Vec::<(usize, usize, Vec<char>, CellStyle, Option<GridCompositionLayout>, usize)>::new();
     let mut fill_column_indicators = Vec::new();
     let menus = render_menu_bar(i);
     let mut tool_bar_items = Vec::new();
     let mut tab_bar_items = Vec::new();
+    let mut native_tab_rows = Vec::new();
     let mut help_echoes = Vec::new();
     let mut pointer_regions = Vec::new();
     let tooltip = (i.gui_tip_frame_id == frame_id)
@@ -12645,6 +16959,7 @@ fn render_grid_internal(
     let mut pending_scrollbar_geometry = Vec::new();
     let mut bottom_dividers = Vec::new();
     let mut right_dividers = Vec::new();
+    let mut vertical_lines = Vec::new();
     let mut mode_lines = Vec::new();
     let mut header_lines = Vec::new();
     let mut tab_lines = Vec::new();
@@ -12683,6 +16998,9 @@ fn render_grid_internal(
             return Grid {
                 title: "Remacs".to_owned(),
                 font_families: fctx.font_families,
+                font_family_alternatives: Vec::new(),
+                fontset_fallbacks: HashMap::new(),
+                fontset_revision: 0,
                 default_style,
                 internal_border_style,
                 rows,
@@ -12693,6 +17011,7 @@ fn render_grid_internal(
                 menus,
                 tool_bar_items,
                 tab_bar_items,
+                tab_bar_rows: Vec::new(),
                 help_echoes,
                 pointer_regions,
                 tooltip,
@@ -12701,6 +17020,7 @@ fn render_grid_internal(
                 scroll_bars,
                 bottom_dividers,
                 right_dividers,
+                vertical_lines,
                 mode_lines,
                 header_lines,
                 tab_lines,
@@ -12717,9 +17037,13 @@ fn render_grid_internal(
                 bidi_disabled_ranges: Vec::new(),
                 bidi_paragraph_ranges: Vec::new(),
                 frame_resize_pixelwise,
+                frame_font_cell_size,
                 frame_font_size_request_id,
                 frame_font_keep_size,
                 pixelwise_segments: Vec::new(),
+                stretch_glyphs: Vec::new(),
+                text_offsets: Vec::new(),
+                bidi_glyph_rows: Vec::new(),
                 blink_cursor,
                 blink_interval,
                 blink_delay,
@@ -12751,14 +17075,20 @@ fn render_grid_internal(
     } else {
         CellStyle::default()
     };
-    let frame_char_width = i
-        .q_soft("char-width")
-        .map(|id| crate::lisp::eval::plist_get(&fb.params, id))
-        .and_then(|value| match value {
-            Value::Int(width) if width > 0 => usize::try_from(width).ok(),
-            _ => None,
-        })
-        .unwrap_or(8);
+    let tty = fb.tty_layout.is_some();
+    let frame_char_width = if tty {
+        1
+    } else if let Some((width, _)) = frame_font_cell_size {
+        width.max(1)
+    } else {
+        i.q_soft("char-width")
+            .map(|id| crate::lisp::eval::plist_get(&fb.params, id))
+            .and_then(|value| match value {
+                Value::Int(width) if width > 0 => usize::try_from(width).ok(),
+                _ => None,
+            })
+            .unwrap_or(8)
+    };
     let frame_char_height = crate::editor::frame_char_height(i, &frame).max(1);
     row_heights.fill(frame_char_height);
     default_line_height = frame_char_height;
@@ -12819,8 +17149,7 @@ fn render_grid_internal(
         .map(|buffer| buffer_tab_width(i, buffer.borrow().id))
         .unwrap_or(8);
     let mini_wrap_lines = if mini_styled.is_none() {
-        !i.q_soft("message-truncate-lines")
-            .is_some_and(|symbol| i.symbol_value(symbol).truthy())
+        echo_area_wraps(i)
     } else {
         mini_buf.as_ref().is_none_or(|buffer| {
             !buffer_setting(i, "truncate-lines", buffer.borrow().id).truthy()
@@ -12838,11 +17167,13 @@ fn render_grid_internal(
         mini_ctl_arrow,
     );
     let chrome = frame_chrome_layout(i, &frame, height);
+    let (tty_menu_rows, tty_tab_rows) = fb.tty_layout.as_ref()
+        .map_or((0, 0), |layout| layout.visible_rows(height));
     let tool_bar_rows = chrome.tool_bar_rows;
-    let tab_bar_rows = chrome.tab_bar_rows;
+    let tab_bar_rows = chrome.tab_bar_rows + tty_tab_rows;
     let tab_bar_at_bottom = chrome.tab_bar_at_bottom;
     let tool_bar_at_bottom = chrome.tool_bar_at_bottom;
-    let top_chrome_rows = chrome.top_rows;
+    let top_chrome_rows = chrome.top_rows.saturating_add(tty_menu_rows + tty_tab_rows);
     let bottom_chrome_rows = chrome.bottom_rows;
     let chrome_rows = top_chrome_rows.saturating_add(bottom_chrome_rows);
     let current_minibuffer_height = fb
@@ -12850,13 +17181,14 @@ fn render_grid_internal(
         .as_ref()
         .map(|window| window.borrow().height)
         .unwrap_or(1);
-    let mini_height = minibuffer_display_height(
-        i,
-        current_minibuffer_height,
-        mini_rows.len(),
-        height,
-        chrome_rows,
-    );
+    let mini_height = if fb.minibuffer_only() {
+        height.saturating_sub(chrome_rows)
+    } else if fb.minibuffer.is_none() && crate::editor::frame_is_nextstep(i, &frame) {
+        0
+    } else {
+        let rows = if tty && mini_message.is_empty() { 0 } else { mini_rows.len() };
+        minibuffer_display_height(i, current_minibuffer_height, rows, height, chrome_rows, tty)
+    };
     let minibuffer_scroll_bar = fb.minibuffer.as_ref().and_then(|window| {
         if !graphical || i.minibuf_level == 0 || mini_wrap_lines {
             return None;
@@ -12914,11 +17246,14 @@ fn render_grid_internal(
     let body_height = height
         .saturating_sub(mini_height)
         .saturating_sub(chrome_rows);
+    let body_bottom = top_chrome_rows.saturating_add(body_height);
     let mut popup_pixel_position = i
         .gui_popup_menu
         .as_ref()
         .filter(|menu| {
-            menu.position.frame_id == fb.id && menu.position.anchor == super::PopupMenuAnchor::Frame
+            menu.position.frame_id == fb.id
+                && matches!(menu.position.anchor,
+                    super::PopupMenuAnchor::Frame | super::PopupMenuAnchor::TerminalMenuBar)
         })
         .map(|menu| (menu.position.x, menu.position.y));
     let (root_left, root_top, root_width, root_height) = fb
@@ -12945,10 +17280,33 @@ fn render_grid_internal(
     let mut screen_rows: Vec<Vec<ScreenCell>> = (0..height)
         .map(|_| (0..width).map(|_| ScreenCell::new(default_style)).collect())
         .collect();
+    if tty_menu_rows > 0 && let Some(layout) = &fb.tty_layout {
+        let row = &mut screen_rows[0];
+        let style = fctx.builtin(i, "menu", 0).finish();
+        row.fill(ScreenCell::new(style));
+        for item in layout.menu.iter().filter(|item| item.column < width) {
+            let (label, columns) = clip_text_to_cells(&item.label, width - item.column, 8);
+            let characters = label.chars().count();
+            place_text_row(
+                row,
+                item.column,
+                &label,
+                &vec![style; columns],
+                &vec![style; characters],
+                false,
+            );
+        }
+    }
     let mut pixelwise_row_boundaries = Vec::<(usize, i128)>::new();
     let mut pixelwise_cell_segments = Vec::<(usize, usize, usize, i128, i128)>::new();
+    let mut stretch_cells = Vec::new();
+    let mut text_cell_offsets = Vec::new();
+    let mut bidi_cell_positions = Vec::new();
+    let native_layout = crate::editor::ns_frame::has_native_layout(&frame);
     if tab_bar_rows > 0 {
-        let row_offset = if tool_bar_at_bottom {
+        let row_offset = if tty {
+            tty_menu_rows
+        } else if tool_bar_at_bottom {
             if tab_bar_at_bottom {
                 height.saturating_sub(chrome_rows)
             } else {
@@ -12959,18 +17317,44 @@ fn render_grid_internal(
         } else {
             0
         };
-        tab_bar_items = render_tab_bar(
-            i,
-            fb.id,
-            &fb.params,
-            fb.selected.borrow().buffer,
-            width,
-            tab_bar_rows,
-            row_offset,
-            default_style,
-            &mut fctx,
-            &mut screen_rows,
-        );
+        if native_layout {
+            let row_height = chrome.tab_bar_pixels / tab_bar_rows;
+            let extra = chrome.tab_bar_pixels % tab_bar_rows;
+            for (row, height) in row_heights.iter_mut().skip(row_offset).take(tab_bar_rows).enumerate() {
+                *height = row_height + usize::from(row < extra);
+            }
+        }
+        if native_layout && i.gui_popup_menu.is_none()
+            && let Some(bar) = i.native_menu_commands.prepared_tab_bar(fb.id)
+        {
+            (native_tab_rows, tab_bar_items) = tab_bar::render(
+                i, &frame, &mut fctx, bar, row_offset, tab_bar_rows, &mut images,
+            );
+            let rendered_height = native_tab_rows.iter().map(|row| row.height)
+                .fold(0, usize::saturating_add);
+            if rendered_height == chrome.tab_bar_pixels {
+                for row in &native_tab_rows {
+                    if let Some(height) = row_heights.get_mut(row.layout.row) {
+                        *height = row.height;
+                    }
+                }
+            }
+        } else {
+            tab_bar_items = render_tab_bar(
+                i,
+                fb.id,
+                &fb.params,
+                fb.selected.borrow().buffer,
+                width,
+                tab_bar_rows,
+                row_offset,
+                tty,
+                native_layout,
+                default_style,
+                &mut fctx,
+                &mut screen_rows,
+            );
+        }
     }
     if tool_bar_rows > 0 {
         let row_offset = if tool_bar_at_bottom {
@@ -12996,6 +17380,7 @@ fn render_grid_internal(
         );
     }
     let mut selected_cursor: Option<(usize, usize, usize, usize)> = None;
+    let pixelwise_cell_size = (frame_char_width as i128, frame_char_height as i128);
     let mut pixelwise_windows = fb.root.iter().cloned().collect::<Vec<_>>();
     while let Some(window) = pixelwise_windows.pop() {
         let (top, window_height, children) = {
@@ -13020,7 +17405,7 @@ fn render_grid_internal(
             .min(height);
             if bottom > top_row {
                 let (_, top_offset) =
-                    crate::editor::winxtra::pixelwise_window_origin_offset(&window);
+                    crate::editor::winxtra::pixelwise_window_origin_offset(&window, pixelwise_cell_size);
                 let height_adjustment = crate::editor::winxtra::pixelwise_window_extent_adjustment(
                     &window, false,
                 );
@@ -13031,6 +17416,12 @@ fn render_grid_internal(
 
     let mut automatic_bidi_directions_by_buffer =
         HashMap::<usize, HashMap<usize, GridBidiDirection>>::new();
+    let mut font_heights = HashMap::new();
+    let mut rtl_font_metrics = HashMap::new();
+    let mut arabic_clusters = HashMap::new();
+    let mut hebrew_clusters = HashMap::new();
+    let mut static_composition_fonts = NativeCompositionFonts::default();
+    let mut font_baseline = None;
     for w in &fb.windows {
         let (
             window_id,
@@ -13082,56 +17473,62 @@ fn render_grid_internal(
         let raw_window_height = raw_window_bottom
             .saturating_sub(raw_window_top)
             .max(2)
-            .min(body_height.saturating_sub(raw_window_top));
-        if !minibuffer_window
-            && raw_window_width > 0
+            .min(body_bottom.saturating_sub(raw_window_top));
+        let (window_right_divider, window_bottom_divider) =
+            crate::editor::winxtra::window_divider_widths(i, &frame, w);
+        let native_window_edges = native_layout
+            .then(|| crate::editor::winxtra::window_pixel_edges_in_frame(i, &frame, w));
+        let native_text_edges = native_layout.then(|| crate::editor::native_window_text_edges(i, &frame, w));
+        let (x_offset, y_offset) =
+            crate::editor::winxtra::pixelwise_window_origin_offset(w, pixelwise_cell_size);
+        let width_adjustment = crate::editor::winxtra::pixelwise_window_extent_adjustment(w, true);
+        if raw_window_width > 0
             && raw_window_bottom > 0
+            && window_bottom_divider > 0
             && let Some((style, first_pixel_style, last_pixel_style)) = bottom_divider_styles
         {
-            let (x_offset, _) =
-                crate::editor::winxtra::pixelwise_window_origin_offset(w);
-            let width_adjustment =
-                crate::editor::winxtra::pixelwise_window_extent_adjustment(w, true);
+            let height_adjustment =
+                crate::editor::winxtra::pixelwise_window_extent_adjustment(w, false);
             bottom_dividers.push(GridBottomDivider {
+                window_id,
+                buffer_id: buf_id,
+                native_window_edges,
                 row_boundary: raw_window_bottom,
+                top: raw_window_top,
                 left: raw_window_left,
                 width: raw_window_width,
                 x_offset,
                 width_adjustment,
-                thickness: bottom_divider_width,
+                bottom_offset: y_offset + height_adjustment,
+                top_offset: y_offset,
+                thickness: window_bottom_divider,
                 style,
                 first_pixel_style,
                 last_pixel_style,
             });
         }
-        let has_right_neighbor = fb.windows.iter().any(|other| {
-            let other = other.borrow();
-            other.id != window_id
-                && !other.minibuffer
-                && other.left == raw_left.saturating_add(raw_width)
-                && other.top < raw_top.saturating_add(raw_height)
-                && raw_top < other.top.saturating_add(other.height)
-        });
-        if !minibuffer_window
-            && raw_window_width > 0
+        if raw_window_width > 0
             && raw_window_height > 0
-            && has_right_neighbor
+            && window_right_divider > 0
             && let Some((style, first_pixel_style, last_pixel_style)) = right_divider_styles
         {
-            let (_, y_offset) = crate::editor::winxtra::pixelwise_window_origin_offset(w);
-            let width_adjustment =
-                crate::editor::winxtra::pixelwise_window_extent_adjustment(w, true);
             let height_adjustment =
-                crate::editor::winxtra::pixelwise_window_extent_adjustment(w, false)
-                    .saturating_sub(bottom_divider_width as i128);
+                crate::editor::winxtra::pixelwise_window_extent_adjustment(w, false);
             right_dividers.push(GridRightDivider {
+                window_id,
+                buffer_id: buf_id,
+                native_window_edges: native_window_edges.map(|(left, top, right, bottom)| {
+                    (left, top, right, bottom - window_bottom_divider as i128)
+                }),
                 column_boundary: raw_window_right,
+                left: raw_window_left,
                 top: raw_window_top,
                 bottom: raw_window_bottom,
-                width_adjustment,
+                x_offset,
+                right_offset: x_offset + width_adjustment,
                 y_offset,
-                height_adjustment,
-                thickness: right_divider_width,
+                bottom_offset: y_offset + height_adjustment - window_bottom_divider as i128,
+                thickness: window_right_divider,
                 style,
                 first_pixel_style,
                 last_pixel_style,
@@ -13145,10 +17542,13 @@ fn render_grid_internal(
             _,
         ) = crate::editor::winxtra::window_scroll_bar_settings(i, w);
         let vertical_scroll_cells = if vertical_scroll_side.is_some() {
-            scroll_width
-                .unwrap_or(0)
-                .div_ceil(frame_char_width)
-                .min(raw_window_width)
+            let pixels = scroll_width.unwrap_or(0);
+            let cells = if native_layout {
+                pixels / frame_char_width
+            } else {
+                pixels.div_ceil(frame_char_width)
+            };
+            cells.min(raw_window_width)
         } else {
             0
         };
@@ -13172,12 +17572,26 @@ fn render_grid_internal(
         };
         let window_left = raw_window_left.saturating_add(left_scroll_cells);
         let window_top = raw_window_top.saturating_add(top_scroll_rows);
-        let window_width = raw_window_width.saturating_sub(vertical_scroll_cells);
+        let terminal_border = !graphical && raw_window_width > 0
+            && raw_left.saturating_add(raw_width) < root_left.saturating_add(root_width);
+        let window_width = raw_window_width.saturating_sub(vertical_scroll_cells)
+            .saturating_sub(usize::from(terminal_border));
         let window_height = raw_window_height.saturating_sub(horizontal_scroll_rows);
-        let (pixelwise_x_offset, _) =
-            crate::editor::winxtra::pixelwise_window_origin_offset(w);
-        let pixelwise_width_adjustment =
-            crate::editor::winxtra::pixelwise_window_extent_adjustment(w, true);
+        if terminal_border {
+            let marker = terminal_marker(i, w, buf_id, TerminalMarkerKind::VerticalBorder);
+            let character = if marker.columns() == 1 { marker.character } else { '|' };
+            let glyph = character.to_string();
+            let style = match marker.face {
+                Some(face) => fctx.face_value(i, &Value::Sym(face), 0),
+                None => fctx.builtin(i, "vertical-border", 0),
+            }.overlay_on(default_style);
+            let column = raw_window_right - 1;
+            for row in raw_window_top..raw_window_bottom.min(height) {
+                place_fringe_glyph(&mut screen_rows, row, column, 1, &glyph, style);
+            }
+        }
+        let pixelwise_x_offset = x_offset;
+        let pixelwise_width_adjustment = width_adjustment;
         if pixelwise_x_offset != 0 || pixelwise_width_adjustment != 0 {
             let left = window_left.min(width);
             let right = window_left.saturating_add(window_width).min(width);
@@ -13203,9 +17617,16 @@ fn render_grid_internal(
         } else {
             (0, 0)
         };
-        let fringe_left_cells = fringe_pixels_to_cells(fringe_left_pixels, frame_char_width)
+        let fringe_cells = |pixels: usize| {
+            if native_layout {
+                (pixels / frame_char_width).max(usize::from(pixels > 0))
+            } else {
+                fringe_pixels_to_cells(pixels, frame_char_width)
+            }
+        };
+        let fringe_left_cells = fringe_cells(fringe_left_pixels)
             .min(window_width.saturating_sub(1));
-        let fringe_right_cells = fringe_pixels_to_cells(fringe_right_pixels, frame_char_width)
+        let fringe_right_cells = fringe_cells(fringe_right_pixels)
             .min(window_width.saturating_sub(fringe_left_cells.saturating_add(1)));
         let right_fringe_left = window_left
             .saturating_add(window_width.saturating_sub(fringe_right_cells));
@@ -13218,7 +17639,7 @@ fn render_grid_internal(
         let content_left_with_margin = window_left
             .saturating_add(fringe_left_cells)
             .saturating_add(margin_left);
-        let content_width_with_margins =
+        let available_text_columns =
             width_after_fringes.saturating_sub(margin_left.saturating_add(margin_right));
         if window_width == 0 || window_height == 0 {
             continue;
@@ -13233,6 +17654,7 @@ fn render_grid_internal(
         let cursor_style = cursor_type_for_window(i, w, buf_id, selected_frame && selected_window);
         let bidi_display_reordering =
             buffer_setting(i, "bidi-display-reordering", buf_id).truthy();
+        let inhibit_bidi_mirroring = buffer_setting(i, "inhibit-bidi-mirroring", buf_id).truthy();
         let bidi_paragraph_direction = match buffer_setting(i, "bidi-paragraph-direction", buf_id)
         {
             Value::Sym(symbol) if i.symbol_name(symbol) == "left-to-right" => {
@@ -13247,22 +17669,29 @@ fn render_grid_internal(
             && bidi_paragraph_direction.is_none()
             && buffer_setting(i, "enable-multibyte-characters", buf_id).truthy();
         let stretch_cursor = buffer_setting(i, "x-stretch-cursor", buf_id).truthy();
+        let shape_arabic = native_layout && automatic_arabic_shaping(i, buf_id);
+        let shape_hebrew = native_layout && buffer_setting(i, "auto-composition-mode", buf_id).truthy();
+        let automatic_compositions = if native_layout {
+            automatic_composition::cached(i, window_id, buf_id)
+        } else {
+            None
+        };
         let tab_width = buffer_tab_width(i, buf_id);
         let ctl_arrow = buffer_setting(i, "ctl-arrow", buf_id).truthy();
         let nobreak_char_display = buffer_setting(i, "nobreak-char-display", buf_id);
-        let partial_width_setting =
-            buffer_setting(i, "truncate-partial-width-windows", buf_id);
-        let partial_width_truncation = if raw_window_width < root_width {
-            match partial_width_setting.as_bigint() {
-                Some(threshold) => num_bigint::BigInt::from(raw_window_width) < threshold,
-                None => partial_width_setting.truthy(),
-            }
-        } else {
-            false
-        };
+        let partial_width_truncation = truncate_for_partial_width(i, buf_id, raw_width, root_width);
         let wrap_lines = !buffer_setting(i, "truncate-lines", buf_id).truthy()
             && !partial_width_truncation
             && hscroll == 0;
+        let body_pixel_width = native_text_edges.map(|(left, right)| (right - left) as usize);
+        let content_width_with_margins = body_pixel_width.map_or(available_text_columns, |pixels| {
+            let columns = if wrap_lines {
+                pixels / frame_char_width
+            } else {
+                pixels.div_ceil(frame_char_width)
+            };
+            columns.min(available_text_columns)
+        });
         let mode_line_format = super::mode_line::format(i, buf_id, window_id, "mode-line-format");
         let mode_line_enabled = !buffer_setting(i, "mode-line-format", buf_id).is_nil();
         let tab_line_format = super::mode_line::format(i, buf_id, window_id, "tab-line-format");
@@ -13270,21 +17699,38 @@ fn render_grid_internal(
         let header_line_format = super::mode_line::format(i, buf_id, window_id, "header-line-format");
         let header_line_enabled = !buffer_setting(i, "header-line-format", buf_id).is_nil();
         let line_number_mode = buffer_setting(i, "display-line-numbers", buf_id);
-        let (line_number_width, line_number_offset) =
-            line_number_display_settings(i, buf_id);
+        let numbering = line_number_display_settings(i, buf_id, content_width_with_margins);
+        let line_number_width = numbering.digits;
+        let line_number_offset = numbering.offset;
         let line_numbers_widen =
             buffer_setting(i, "display-line-numbers-widen", buf_id).truthy()
                 || line_number_offset != 0;
-        let gutter_width = if line_number_mode.truthy() {
-            line_number_width
-                .saturating_add(1)
-                .min(content_width_with_margins.saturating_sub(1))
-        } else {
-            0
-        };
+        let gutter_width = numbering.gutter;
         let gutter_left = content_left_with_margin;
         let content_left = gutter_left.saturating_add(gutter_width);
         let content_width = content_width_with_margins.saturating_sub(gutter_width);
+        let special_glyphs = frame_shows_special_glyphs(i, &fb.params, graphical);
+        let terminal_marker = (!graphical && special_glyphs).then(|| {
+            let kind = if wrap_lines { TerminalMarkerKind::Continuation } else { TerminalMarkerKind::Truncation };
+            terminal_marker(i, w, buf_id, kind)
+        });
+        let continuation_columns = if special_glyphs && wrap_lines
+            && (!graphical || native_layout && fringe_right_pixels == 0)
+        {
+            terminal_marker.as_ref().map_or(1, TerminalMarker::columns).min(content_width.saturating_sub(1))
+        } else {
+            0
+        };
+        let truncation_columns = if !wrap_lines {
+            terminal_marker.as_ref().map_or(0, TerminalMarker::columns).min(content_width.saturating_sub(1))
+        } else {
+            0
+        };
+        let wrap_width = content_width - continuation_columns;
+        let text_pixel_width = body_pixel_width.map_or_else(
+            || content_width.saturating_mul(frame_char_width),
+            |pixels| pixels.saturating_sub(gutter_width.saturating_mul(frame_char_width)),
+        );
         let line_numbers_visual =
             matches!(&line_number_mode, Value::Sym(symbol) if i.symbol_name(*symbol) == "visual");
         let line_numbers_relative = matches!(
@@ -13364,8 +17810,95 @@ fn render_grid_internal(
             .saturating_sub(top_rows + usize::from(mode_line_enabled));
         let content_top = window_top + top_rows;
         let content_bottom = content_top.saturating_add(text_rows);
+        if let Some((left, _)) = native_text_edges {
+            let grid_left = (gutter_left.saturating_mul(frame_char_width)) as i128 + pixelwise_x_offset;
+            let offset = left - grid_left;
+            if offset != 0 {
+                let right = content_left.saturating_add(content_width).min(width);
+                for row in content_top..content_bottom.min(height) {
+                    text_cell_offsets.push((row, gutter_left, right, offset));
+                }
+            }
+        }
+        let native_text_pixels = native_window_edges.map(|(left, top, right, bottom)| {
+            let scroll_width = scroll_width.unwrap_or(0) as i128;
+            let scroll_height = scroll_height.unwrap_or(0) as i128;
+            let body_left = left + if vertical_scroll_side == Some(true) { scroll_width } else { 0 };
+            let body_right = right - window_right_divider as i128
+                - if vertical_scroll_side == Some(false) { scroll_width } else { 0 };
+            let body_top = top + top_rows as i128 * frame_char_height as i128
+                + if horizontal_scroll_side == Some(true) { scroll_height } else { 0 };
+            let body_bottom = bottom
+                - window_bottom_divider as i128
+                - i128::from(mode_line_enabled) * frame_char_height as i128
+                - if horizontal_scroll_side == Some(false) { scroll_height } else { 0 };
+            let left_margin = margins.0 as i128 * frame_char_width as i128;
+            let right_margin = margins.1 as i128 * frame_char_width as i128;
+            GridWindowTextPixels::new(
+                left,
+                (body_left, body_top, body_right, body_bottom),
+                (fringe_left_pixels as i128, fringe_right_pixels as i128),
+                (left_margin, right_margin),
+                fringes.is_some_and(|(_, _, outside, _)| outside),
+            )
+        });
+        if window_right_divider == 0 && !minibuffer_window
+            && let Some((left, top, right, bottom)) = native_window_edges
+        {
+            let right_neighbor = crate::editor::winxtra::has_window_neighbor(w, true);
+            let column = frame_char_width as i128;
+            let line = frame_char_height as i128;
+            let bottom = bottom - window_bottom_divider as i128;
+            let after_header = top + top_rows as i128 * line;
+            let before_mode = bottom - i128::from(mode_line_enabled) * line;
+            let mut add_line = |x0: i128, y0: i128, x1: i128, y1: i128| {
+                if x0 < x1 && y0 < y1 {
+                    vertical_lines.push(GridVerticalLine {
+                        window_id,
+                        buffer_id: buf_id,
+                        bounds: (x0, y0, x1, y1),
+                        window_origin: (left, top),
+                    });
+                }
+            };
+            if vertical_scroll_side.is_none() && right_neighbor {
+                let scroll = scroll_height.unwrap_or(0) as i128;
+                let mut body_top = after_header;
+                let mut body_bottom = before_mode;
+                match horizontal_scroll_side {
+                    Some(true) => body_top += scroll,
+                    Some(false) => body_bottom -= scroll,
+                    None => {}
+                }
+                add_line((right - column).max(left), body_top, right, body_bottom);
+            }
+            let decorated_edge = match vertical_scroll_side {
+                Some(true) if left > 0 => Some((left, (left + column).min(right))),
+                Some(true) => None,
+                _ if right_neighbor => Some(((right - column + 1).max(left), right)),
+                _ => None,
+            };
+            if let Some((x0, x1)) = decorated_edge {
+                add_line(x0, top, x1, after_header);
+                add_line(x0, before_mode, x1, bottom);
+            }
+        }
         let mut current_window_row_heights = vec![frame_char_height; text_rows];
         let mut current_window_row_text_offsets = vec![0; text_rows];
+        let mut capture = row_capture.as_mut().filter(|capture| capture.window_id == window_id);
+        let window_bidi_positions = capture.as_ref().is_some_and(|capture| capture.glyph_positions.is_some())
+            && window_has_bidi_positions(i, w);
+        let mut current_window_row_widths = if capture.as_ref().is_some_and(|capture| capture.widths.is_some()) {
+            let empty_width = if (margins.0 != 0 || margins.1 != 0) && body_pixel_width.is_some() {
+                body_pixel_width.unwrap_or(0).saturating_add(frame_char_width)
+            } else {
+                gutter_width.saturating_add(1).saturating_mul(frame_char_width)
+            };
+            vec![(empty_width, frame_char_width); text_rows]
+        } else {
+            Vec::new()
+        };
+        let mut rtl_tail = None;
         if !minibuffer_window && text_rows > 0 && width_after_fringes > 0 {
             window_text_areas.push(GridWindowTextArea {
                 window_id,
@@ -13379,6 +17912,7 @@ fn render_grid_internal(
                 text_width: content_width,
                 left_margin: margin_left,
                 right_margin: margin_right,
+                native_pixels: native_text_pixels,
             });
         }
         if let Some(menu) = &i.gui_popup_menu
@@ -13395,7 +17929,7 @@ fn render_grid_internal(
                 _ => None,
             };
             if let Some((left, top)) = origin {
-                let (x_offset, y_offset) = crate::editor::winxtra::pixelwise_window_origin_offset(w);
+                let (x_offset, y_offset) = crate::editor::winxtra::pixelwise_window_origin_offset(w, pixelwise_cell_size);
                 popup_pixel_position = Some((
                     (left.saturating_mul(frame_char_width) as i128)
                         .saturating_add(x_offset)
@@ -13423,13 +17957,14 @@ fn render_grid_internal(
         let mut hide_offscreen_cursor = false;
         let (start, hscroll) = match i.buffers.get(buf_id) {
             Some(b) if text_rows > 0 => {
-                let (suspend_hs, suspend_vs, old_pt, min_hs) = {
+                let (suspend_hs, suspend_vs, old_pt, min_hs, start_pending) = {
                     let wb = w.borrow();
                     (
                         wb.suspend_hscroll,
                         wb.suspend_vscroll,
                         wb.old_point_position(),
                         wb.min_hscroll,
+                        wb.start_request.is_some(),
                     )
                 };
                 let bb = b.borrow();
@@ -13452,7 +17987,7 @@ fn render_grid_internal(
                 wb_mut.record_old_point(pt);
                 drop(wb_mut);
                 let suspend_hs = suspend_hs && pt == old_pt;
-                let suspend_vs = suspend_vs && pt == old_pt;
+                let suspend_vs = start_pending || (suspend_vs && pt == old_pt);
                 let pt_line = bb.text.line_of_pos(pt);
                 let margin = effective_scroll_margin(i, buf_id, text_rows);
                 let scroll_conservatively = if minibuffer_window
@@ -13543,6 +18078,9 @@ fn render_grid_internal(
                         )
                     })
                 };
+                if native_layout && wrap_lines && !start_pending && new_start > bb.begv {
+                    new_start = normalize_visual_window_start(i, w, &bb, new_start, Some(content_width));
+                }
                 if wrap_lines && content_width > 0 && !suspend_vs {
                     let new_start_line = bb.text.line_of_pos(new_start);
                     let new_start_line_pos = bb.text.line_start(new_start_line).max(bb.begv);
@@ -13647,7 +18185,7 @@ fn render_grid_internal(
                         automatic_hscroll_position(
                             col,
                             line_columns,
-                            pt >= line_end,
+                            pt == line_end && line_end < bb.zv && bb.text.char_at(line_end) == '\n',
                             base_hscroll,
                             content_width,
                             margin,
@@ -13673,7 +18211,7 @@ fn render_grid_internal(
                     automatic_hscroll_position(
                         col,
                         line_columns,
-                        pt >= line_end,
+                        pt == line_end && line_end < bb.zv && bb.text.char_at(line_end) == '\n',
                         hscroll,
                         content_width,
                         margin,
@@ -13872,18 +18410,41 @@ fn render_grid_internal(
             ));
         }
         let mut visible_end = start;
+        let mut terminal_redisplay_end = None;
         let mut screen_row = content_top;
         let selective_display = buffer_setting(i, "selective-display", buf_id);
-        let logical_rows = i.buffers.get(buf_id).map_or(text_rows, |buffer| {
+        let (first_line, last_line) = i.buffers.get(buf_id).map_or((0, text_rows.saturating_sub(1)), |buffer| {
             let bb = buffer.borrow();
+            let start = if native_layout && wf.as_ref().is_some_and(|faces| !faces.composition_props.is_empty()) {
+                composed_display_line_bounds(i, &bb.text, bb.begv..bb.zv, start).start
+            } else {
+                start
+            };
             let first = bb.text.line_of_pos(start);
             let last = bb.text.line_of_pos(bb.zv);
-            last.saturating_sub(first).saturating_add(1)
+            (first, last)
         });
-        for row in 0..logical_rows {
-            if screen_row >= body_height || screen_row >= content_bottom {
+        let window_prefix_positions = if native_layout && wrap_lines {
+            i.buffers.get(buf_id).map_or_else(Vec::new, |buffer| {
+                let (begin, end) = {
+                    let buffer = buffer.borrow();
+                    (buffer.begv, buffer.zv)
+                };
+                wrap_prefix_changes(i, &buffer, &Value::Window(w.clone()), begin, end)
+            })
+        } else {
+            Vec::new()
+        };
+        let mut next_line = first_line;
+        let mut track_following_rows = false;
+        let mut track_tab_rows = false;
+        while next_line <= last_line {
+            if screen_row >= body_bottom || screen_row >= content_bottom {
                 break;
             }
+            let line_index = next_line;
+            next_line += 1;
+            let row = line_index - first_line;
             let (
                 mut line,
                 line_pos,
@@ -13896,20 +18457,29 @@ fn render_grid_internal(
                 match i.buffers.get(buf_id) {
                 Some(b) => {
                     let bb = b.borrow();
-                    let line_index = bb.text.line_of_pos(start) + row;
                     let physical_start = bb.text.line_start(line_index);
                     if physical_start > bb.zv {
                         break;
                     }
                     let physical_end = bb.text.line_end(physical_start);
+                    let logical_end = if native_layout && wf.as_ref().is_some_and(|faces| !faces.composition_props.is_empty()) {
+                        composed_display_line_bounds(i, &bb.text, bb.begv..bb.zv, physical_start.max(bb.begv)).end
+                    } else {
+                        physical_end.min(bb.zv)
+                    };
+                    let composed_newline = logical_end > physical_end;
+                    if composed_newline {
+                        next_line = bb.text.line_of_pos(logical_end) + 1;
+                        track_following_rows = true;
+                    }
                     let line_is_complete = physical_end <= bb.zv;
                     let ls = physical_start.max(bb.begv);
-                    let le = physical_end.min(bb.zv);
-                    let row_end = if le == physical_end
-                        && physical_end < bb.text_len()
-                        && bb.text.char_at(physical_end) == '\n'
+                    let le = logical_end;
+                    let row_end = if line_is_complete
+                        && le < bb.text_len()
+                        && bb.text.char_at(le) == '\n'
                     {
-                        physical_end + 1
+                        le + 1
                     } else {
                         le
                     };
@@ -13928,7 +18498,7 @@ fn render_grid_internal(
                         .text
                         .line_of_pos(point)
                         .saturating_sub(line_number_base);
-                    let point_index = (point_line_number == line_index && point >= ls)
+                    let point_index = (point >= ls && (point_line_number == line_index || composed_newline && point <= le))
                         .then(|| point - ls);
                     (
                         bb.text.substring(ls, le),
@@ -14011,9 +18581,8 @@ fn render_grid_internal(
                     "line-prefix",
                 )
             });
-            let line_prefix = line_prefix_value.as_ref().and_then(line_prefix_text);
             let line_prefix_replacement = line_prefix_value.as_ref().and_then(|value| {
-                if matches!(value, Value::Str(_)) {
+                if matches!(value, Value::Str(_)) && !native_layout {
                     None
                 } else {
                     display_value_replacement(
@@ -14028,6 +18597,11 @@ fn render_grid_internal(
                     )
                 }
             });
+            let line_prefix = if line_prefix_replacement.is_none() {
+                line_prefix_value.as_ref().and_then(line_prefix_text)
+            } else {
+                None
+            };
             let requested_prefix_width = line_prefix
                 .as_ref()
                 .map(|prefix| display_columns(prefix, tab_width))
@@ -14120,7 +18694,7 @@ fn render_grid_internal(
             });
             let line_prefix_width = if wrap_lines
                 && line_len > 0
-                && requested_prefix_width.saturating_add(first_character_width) > content_width
+                && requested_prefix_width.saturating_add(first_character_width) > wrap_width
             {
                 0
             } else {
@@ -14147,33 +18721,200 @@ fn render_grid_internal(
             } else {
                 None
             };
-            let wrap_prefix_width = wrap_prefix_replacement
+            let requested_wrap_prefix_width = wrap_prefix_replacement
                 .as_ref()
                 .map(|prefix| prefix.columns_after(0, tab_width, frame_char_width))
-                .unwrap_or(0)
-                .min(content_width.saturating_sub(
-                    if line_len > 0 {
-                        first_character_width.min(content_width)
-                    } else {
-                        0
-                    },
-                ));
+                .unwrap_or(0);
             let word_wrap = buffer_setting(i, "word-wrap", buf_id).truthy();
             let word_wrap_by_category = buffer_setting(i, "word-wrap-by-category", buf_id).truthy();
+            let row_bidi_paragraph_direction = bidi_paragraph_direction.filter(|_| bidi_display_reordering).or_else(|| {
+                if !automatic_bidi_paragraph_direction {
+                    return None;
+                }
+                let line_number = i
+                    .buffers
+                    .get(buf_id)
+                    .map(|buffer| buffer.borrow().text.line_of_pos(line_pos))?;
+                let directions = automatic_bidi_directions_by_buffer
+                    .entry(buf_id)
+                    .or_insert_with(|| automatic_bidi_paragraph_directions(i, buf_id));
+                directions.get(&line_number).copied()
+            });
+            let reverse_arabic = row_bidi_paragraph_direction == Some(GridBidiDirection::LeftToRight);
+            let mut line_clusters = if shape_arabic && wrap_lines && let Some(faces) = wf.as_ref() {
+                arabic_line_clusters(
+                    i, &frame, metric_line, line_pos, &mut fctx, faces, &mut arabic_clusters, reverse_arabic,
+                )
+            } else {
+                Vec::new()
+            };
+            let mut native_compositions = if native_layout && let Some(faces) = wf.as_ref() {
+                static_composition::for_range(
+                    i, &frame, &mut fctx, faces, &mut static_composition_fonts, line_pos..line_pos + line_len,
+                )
+            } else {
+                HashMap::new()
+            };
+            let omitted_compositions = static_composition::omit_backward_runs(
+                &mut native_compositions, &line, line_pos, row_bidi_paragraph_direction,
+            );
+            let has_static_compositions = !native_compositions.is_empty();
+            let plan_automatic_bidi = native_layout && wrap_lines && row_bidi_paragraph_direction.is_some()
+                && (row_bidi_paragraph_direction == Some(GridBidiDirection::RightToLeft)
+                    || contains_right_to_left(metric_line));
+            let mut automatic_bidi = false;
+            let mut automatic_interiors = Vec::new();
+            if let Some(automatic) = &automatic_compositions
+                && let Some(faces) = &wf
+                && std::ptr::eq(metric_line, &line)
+            {
+                let cell_characters = line.chars().collect::<Vec<_>>();
+                for (&start, cluster) in automatic.range(line_pos..line_pos + line_len) {
+                    let Some(shaped) = &cluster.shaped else { continue };
+                    let Some(source) = cell_characters.get(
+                        start - line_pos..cluster.source.end - line_pos,
+                    ) else { continue };
+                    if !usable_automatic_composition(
+                        i, faces, source, cluster.source.clone(), shape_arabic, shape_hebrew,
+                    ) || cluster.source.clone().any(|position| native_compositions.contains_key(&position)) {
+                        continue;
+                    }
+                    if cluster.source.len() > 1 {
+                        automatic_interiors.push(start + 1..cluster.source.end);
+                    }
+                    if plan_automatic_bidi && !has_static_compositions {
+                        automatic_bidi = true;
+                        let characters = start - line_pos..cluster.source.end - line_pos;
+                        // A join control inside this composition may also
+                        // have been shaped on its own in the Arabic pass.
+                        replace_shaped_cluster(&mut line_clusters, ShapedCluster {
+                            characters,
+                            advance: cluster.width,
+                            vertical: LineExtents { ascent: cluster.ascent, descent: cluster.descent },
+                        });
+                    }
+                    native_compositions.insert(start, Rc::new(static_composition::NativeComposition {
+                        length: cluster.source.len(),
+                        width: cluster.width,
+                        layout: GridCompositionLayout {
+                            components: Vec::new(),
+                            shaped: Some(shaped.clone()),
+                            ascent: cluster.ascent,
+                            descent: cluster.descent,
+                        },
+                    }));
+                }
+            }
+            if automatic_bidi {
+                line_clusters.sort_by_key(|cluster| cluster.characters.start);
+            }
+            let mut shaped_widths = shaped_character_widths(&line_clusters, line_len);
+            static_composition::override_advances(&native_compositions, &mut shaped_widths, line_pos, line_len);
+            let scrolled_line_has_prefix = native_layout && start_offset != 0
+                && !prefix_value_at_pos(i, buf_id, &Value::Window(w.clone()), line_pos, "line-prefix").is_nil();
+            let visual_wrap = native_layout && wrap_lines && !scrolled_line_has_prefix
+                && (native_compositions.is_empty() || automatic_bidi)
+                && !selective_ellipsis && std::ptr::eq(metric_line, &line);
+            let has_tabs = visual_wrap && metric_line.chars().any(|character| character == '\t');
+            let reorder_tabs = has_tabs && (!word_wrap || shaped_widths.is_empty());
+            let mut visual_order = visual_wrap.then(|| plain_bidi_glyph_order(
+                i, metric_line, line_pos, wf.as_ref()?, &line_clusters, &shaped_widths,
+                row_bidi_paragraph_direction?, reorder_tabs, automatic_bidi,
+            )).flatten();
+            let logical_tabs = has_tabs && visual_order.is_none()
+                && shaped_widths.is_empty()
+                && row_bidi_paragraph_direction != Some(GridBidiDirection::RightToLeft)
+                && (!bidi_display_reordering || !contains_right_to_left(metric_line))
+                && wf.as_ref().is_some_and(|faces| {
+                    plain_bidi_line(i, metric_line, line_pos, faces, None, true, false)
+                });
+            let paint_tabs = logical_tabs || reorder_tabs && visual_order.is_some();
+            let visual_direction = if logical_tabs {
+                visual_order = Some((0..line_len).collect());
+                Some(GridBidiDirection::LeftToRight)
+            } else {
+                row_bidi_paragraph_direction
+            };
+            let line_prefix_width = if paint_tabs && requested_prefix_width < wrap_width {
+                requested_prefix_width
+            } else {
+                line_prefix_width
+            };
+            let max_wrap_prefix = if paint_tabs {
+                wrap_width.saturating_sub(1)
+            } else {
+                wrap_width.saturating_sub(first_character_width.min(wrap_width))
+            };
+            let wrap_prefix_width = requested_wrap_prefix_width.min(max_wrap_prefix);
+            let word_boundaries = if native_layout && wrap_lines && word_wrap
+                && (visual_order.is_none() || paint_tabs) && shaped_widths.is_empty()
+                && (paint_tabs || row_bidi_paragraph_direction != Some(GridBidiDirection::RightToLeft)
+                    && !contains_right_to_left(metric_line))
+                && let Some(faces) = wf.as_ref()
+            {
+                let order = (paint_tabs && !logical_tabs).then_some(visual_order.as_deref()).flatten();
+                native_word_boundaries(i, metric_line, line_pos, faces, word_wrap_by_category, paint_tabs, order)
+            } else {
+                Vec::new()
+            };
+            let prefix_width_changes = if !window_prefix_positions.is_empty() && start_offset == 0
+                && (visual_order.is_none() || paint_tabs) && shaped_widths.is_empty()
+                && row_bidi_paragraph_direction != Some(GridBidiDirection::RightToLeft)
+                && !contains_right_to_left(metric_line)
+                && let Some(faces) = wf.as_ref()
+                && plain_bidi_line(i, metric_line, line_pos, faces, None, paint_tabs, false)
+                && let Some(buffer) = i.buffers.get(buf_id)
+            {
+                native_continuation_prefix_widths(
+                    i, &Value::Window(w.clone()), &buffer, line_pos..line_pos + line_len,
+                    tab_width, frame_char_width, max_wrap_prefix,
+                    Some(&window_prefix_positions),
+                )
+            } else {
+                Vec::new()
+            };
+            let measure_native = paint_tabs || !word_boundaries.is_empty() || !prefix_width_changes.is_empty();
+            let native_advances = (visual_order.is_some() || measure_native).then(|| {
+                let faces = wf.as_ref().expect("native rows have window faces");
+                native_wrap_advances(i, &frame, metric_line, &shaped_widths, measure_native, paint_tabs, |index| {
+                    let style = style_at_pos(i, &mut fctx, faces, line_pos + index);
+                    font_at_style(&fctx, style)
+                })
+            });
             let pixel_metric_ranges = if hscroll == 0
-                && let Some(metrics) = frame_font_metrics
+                && (frame_font_metrics.is_some() || !shaped_widths.is_empty() || visual_order.is_some()
+                    || !word_boundaries.is_empty() || !prefix_width_changes.is_empty())
             {
                 let metric_characters = metric_line.chars().collect::<Vec<_>>();
-                let (ranges, variable_width) = wrap_ranges_with_pixel_metrics(
+                let rows = wrap_ranges_with_pixel_metrics(
                     metric_line,
-                    content_width,
+                    wrap_width,
                     line_prefix_width,
                     wrap_prefix_width,
                     tab_width,
                     ctl_arrow,
                     word_wrap,
                     word_wrap_by_category,
-                    metrics,
+                    RowWrapMetrics {
+                        fonts: frame_font_metrics,
+                        cell_width: frame_char_width,
+                        pixel_limit: (!shaped_widths.is_empty() || visual_order.is_some()
+                            || !word_boundaries.is_empty() || !prefix_width_changes.is_empty()).then(|| {
+                            text_pixel_width.saturating_sub(continuation_columns.saturating_mul(frame_char_width))
+                        }),
+                        shaped_widths: native_advances.as_ref()
+                            .map_or(shaped_widths.as_slice(), |advances| advances.characters.as_slice()),
+                        wrap_visual_rows: wrap_lines,
+                        include_clipped_composition: !wrap_lines && !native_compositions.is_empty(),
+                        word_boundaries: &word_boundaries,
+                        prefix_width_changes: &prefix_width_changes,
+                        tab_wrap: paint_tabs.then_some(TabWrap::Paint),
+                        tab_spaces: native_advances.as_ref().map_or(&[][..], |advances| advances.tab_spaces.as_slice()),
+                        visual: visual_order.as_deref().zip(visual_direction)
+                            .map(|(order, direction)| VisualWrapMetrics {
+                                order, clusters: &line_clusters, direction, motion_start: None,
+                            }),
+                    },
                     |index| {
                         let style = wf.as_ref().map_or(default_style, |faces| {
                             let position = line_pos + index;
@@ -14197,21 +18938,38 @@ fn render_grid_internal(
                         font_at_style(&fctx, style)
                     },
                 );
-                variable_width.then_some(ranges)
+                (rows.variable_width || !rows.visual.is_empty() || !word_boundaries.is_empty()
+                    || !prefix_width_changes.is_empty()).then_some(rows)
             } else {
                 None
             };
-            let (ranges, pixel_width_line) = if let Some(ranges) = pixel_metric_ranges {
+            let terminal_bidi_layout = if !graphical && !selective_ellipsis
+                && let Some(direction) = row_bidi_paragraph_direction
+                && (direction == GridBidiDirection::RightToLeft || contains_right_to_left(&line))
+                && let Some(faces) = wf.as_ref()
+            {
+                let width = if wrap_lines { wrap_width } else { content_width.saturating_sub(truncation_columns) };
+                terminal_bidi::layout(i, &line, line_pos, faces, terminal_bidi::Options {
+                    direction, reorder: true, width, prefix_columns: [line_prefix_width, wrap_prefix_width],
+                    tab_width, wrap: wrap_lines, word_wrap, word_wrap_by_category, hscroll,
+                    start_source: None, initial_column: None,
+                })
+            } else {
+                None
+            };
+            let (ranges, pixel_width_line, mut visual_rows, terminal_levels) = if let Some(layout) = terminal_bidi_layout {
+                (Vec::new(), false, layout.rows, Some(layout.levels))
+            } else if let Some(rows) = pixel_metric_ranges {
                 if wrap_lines {
-                    (ranges, true)
+                    (rows.logical, true, rows.visual, None)
                 } else {
-                    (vec![ranges.first().cloned().unwrap_or(0..line_len)], true)
+                    (vec![rows.logical.first().cloned().unwrap_or(0..line_len)], true, Vec::new(), None)
                 }
             } else if wrap_lines {
                 (
                     wrap_ranges_with_prefix(
                         metric_line,
-                        content_width,
+                        wrap_width,
                         line_prefix_width,
                         wrap_prefix_width,
                         tab_width,
@@ -14220,15 +18978,22 @@ fn render_grid_internal(
                         word_wrap_by_category,
                     ),
                     false,
+                    Vec::new(),
+                    None,
                 )
             } else {
-                (vec![0..line_len], false)
+                (vec![0..line_len], false, Vec::new(), None)
             };
-            let max_rows = body_height
+            let max_rows = body_bottom
                 .min(content_bottom)
                 .saturating_sub(screen_row);
             let mut plans = Vec::new();
-            for mut range in ranges {
+            let first_visual_row = retain_visible_visual_rows(&mut visual_rows, start_offset);
+            let visual_row_count = visual_rows.len();
+            plans.extend(visual_rows.into_iter().enumerate().take(max_rows).map(|(index, row)| {
+                DisplayRowPlan::visually_wrapped(row, line_len, first_visual_row + index == 0, index + 1 == visual_row_count)
+            }));
+            for mut range in ranges.into_iter().filter(|_| visual_row_count == 0) {
                 if range.end < start_offset || (range.end == start_offset && range.end < line_len) {
                     continue;
                 }
@@ -14245,7 +19010,7 @@ fn render_grid_internal(
                     range,
                     line_len,
                     max_rows - plans.len(),
-                    content_width,
+                    wrap_width,
                     line_prefix_width,
                     wrap_prefix_width,
                     tab_width,
@@ -14265,51 +19030,58 @@ fn render_grid_internal(
                     .or_default()
                     .push(DisplayText::plain("…".to_owned()));
             }
-            let row_bidi_paragraph_direction = bidi_paragraph_direction.or_else(|| {
-                if !automatic_bidi_paragraph_direction {
-                    return None;
-                }
-                let line_number = i
-                    .buffers
-                    .get(buf_id)
-                    .map(|buffer| buffer.borrow().text.line_of_pos(line_pos))?;
-                let directions = automatic_bidi_directions_by_buffer
-                    .entry(buf_id)
-                    .or_insert_with(|| automatic_bidi_paragraph_directions(i, buf_id));
-                directions.get(&line_number).copied()
-            });
+            let source_characters = (visual_row_count > 0).then(|| line.chars().collect::<Vec<_>>());
+            let mut previous_visual_extents: Option<LineExtents> = None;
             for plan in plans {
                 let range = &plan.range;
-                if range.end < start_offset
+                if plan.visual.is_none() && (range.end < start_offset
                     || (range.end == start_offset && range.end < line_len
-                        && !(range.is_empty() && plan.include_end_boundary))
+                        && !(range.is_empty() && plan.include_end_boundary)))
                 {
                     continue;
                 }
-                if screen_row >= body_height || screen_row >= content_bottom {
+                if screen_row >= body_bottom || screen_row >= content_bottom {
                     break;
                 }
-                let segment_start = range.start.max(start_offset);
+                let segment_start = if plan.visual.is_some() { range.start } else { range.start.max(start_offset) };
                 let segment_end = range.end;
-                let segment_len = segment_end.saturating_sub(segment_start);
-                let continuation_row =
-                    segment_start > 0 || plan.continued || plan.repeated_start;
+                let segment_len = plan.visual.as_ref().map_or_else(
+                    || segment_end.saturating_sub(segment_start),
+                    |visual| visual.source_indices.len(),
+                );
+                let ends_line = if plan.visual.is_some() { plan.include_end_boundary }
+                    else { segment_end == line_len && !plan.hard_break };
+                let continuation_row = if plan.visual.is_some() { plan.continued }
+                    else { segment_start > 0 || plan.continued || plan.repeated_start };
                 let prefix_width = if continuation_row {
-                    wrap_prefix_width
-                } else if segment_start == 0 {
+                    continuation_prefix_at(&prefix_width_changes, segment_start, wrap_prefix_width)
+                } else if segment_start == 0 || plan.visual.is_some() {
                     line_prefix_width
                 } else {
                     0
                 };
-                let text_width = content_width.saturating_sub(prefix_width);
-                let segment_text: EmacsText = line
-                    .chars()
-                    .skip(segment_start)
-                    .take(segment_len)
-                    .collect();
+                let text_width = content_width.saturating_sub(prefix_width).saturating_sub(truncation_columns);
+                let segment_text: EmacsText = if let Some(visual) = &plan.visual {
+                    let characters = source_characters.as_ref().expect("visual row source");
+                    visual.source_indices.iter().map(|&index| {
+                        let character = characters[index];
+                        if terminal_levels.is_some() && character == '\t' { EmacsChar::from(' ') }
+                        else { character }
+                    }).collect()
+                } else {
+                    line.chars().skip(segment_start).take(segment_len).collect()
+                };
                 let segment_chars: Vec<_> = segment_text.chars().collect();
                 let segment_pos = line_pos + segment_start;
+                let buffer_position = |index| line_pos + plan.visual.as_ref().map_or(
+                    segment_start + index,
+                    |visual| visual.source_indices.get(index).copied().or(visual.next_source).unwrap_or(line_len),
+                );
                 let point_index = point_index.and_then(|point| {
+                    if let Some(visual) = &plan.visual {
+                        return visual.source_index(point).filter(|_| visual.continuing_tab != Some(point))
+                            .or_else(|| (ends_line && point == line_len).then_some(segment_len));
+                    }
                     (point >= segment_start
                         && !(plan.repeated_start && point == range.start)
                         && (point < segment_end
@@ -14318,8 +19090,7 @@ fn render_grid_internal(
                 });
                 let y = screen_row;
                 let newline_spacing = if graphical
-                    && !plan.hard_break
-                    && segment_end == line_len
+                    && ends_line
                     && row_end > line_pos.saturating_add(line_len)
                 {
                     wf.as_ref()
@@ -14337,8 +19108,7 @@ fn render_grid_internal(
                     default_line_spacing
                 };
                 let explicit_line_height = if graphical
-                    && !plan.hard_break
-                    && segment_end == line_len
+                    && ends_line
                     && row_end > line_pos.saturating_add(line_len)
                 {
                     wf.as_ref().and_then(|faces| {
@@ -14353,40 +19123,16 @@ fn render_grid_internal(
                 } else {
                     None
                 };
-                let (display_row_height, display_text_offset) = match explicit_line_height {
-                    Some(LineHeightProperty::ContentsOnly) => (frame_char_height, 0),
-                    Some(LineHeightProperty::Total { height, total }) => (
-                        frame_char_height.max(height).max(total),
-                        height.saturating_sub(frame_char_height),
-                    ),
-                    Some(LineHeightProperty::Minimum(height)) => (
-                        frame_char_height
-                            .max(height)
-                            .saturating_add(newline_spacing),
-                        0,
-                    ),
-                    None => (frame_char_height.saturating_add(newline_spacing), 0),
-                };
-                if let Some(row_height) = row_heights.get_mut(y) {
-                    // Grid rows are shared across side-by-side windows, so
-                    // reserve enough height for the tallest row at this y.
-                    *row_height = (*row_height).max(display_row_height);
-                }
-                if let Some(row_height) = current_window_row_heights
-                    .get_mut(y.saturating_sub(content_top))
-                {
-                    *row_height = display_row_height;
-                }
-                if let Some(text_offset) = current_window_row_text_offsets
-                    .get_mut(y.saturating_sub(content_top))
-                {
-                    *text_offset = display_text_offset;
-                }
-                visible_end = if segment_end == line_len && !plan.hard_break {
+                visible_end = if ends_line {
                     row_end
                 } else {
                     line_pos + segment_end
                 };
+                if !graphical && !wrap_lines {
+                    // Horizontal clipping does not change the terminal row's
+                    // buffer extent. Keep it for window-end and the mode line.
+                    terminal_redisplay_end = Some(visible_end);
+                }
                 let row_hscroll = if wrap_lines {
                     0
                 } else if let Some((point_line, point_scroll, other_scroll)) = point_line_hscroll {
@@ -14459,7 +19205,7 @@ fn render_grid_internal(
                         } else {
                             absolute
                         };
-                        format!("{value:>line_number_width$} ")
+                        format!(" {value:>line_number_width$} ")
                     } else {
                         String::new()
                     };
@@ -14480,17 +19226,18 @@ fn render_grid_internal(
                         false,
                     );
                 }
+                let tab_row = plan.visual.as_ref().filter(|row| row.paint_tabs);
                 let mut rendered = render_text_row(
                     &segment_text,
-                    row_hscroll,
+                    if terminal_levels.is_some() { 0 } else { row_hscroll },
                     text_width,
                     frame_char_width,
                     prefix_width,
                     tab_width,
                     default_style,
                     |index| {
-                        wf.as_ref().map_or(default_style, |wf| {
-                            let position = segment_pos + index;
+                        let mut style = wf.as_ref().map_or(default_style, |wf| {
+                            let position = buffer_position(index);
                             let extra_face = segment_chars.get(index).and_then(|character| {
                                 let has_display_override = display_replacement_at(wf, position)
                                     .is_some()
@@ -14512,17 +19259,49 @@ fn render_grid_internal(
                                 position,
                                 extra_face,
                             )
-                        })
+                        });
+                        if tab_row.is_some() && segment_chars.get(index) == Some(&EmacsChar::from('\t')) {
+                            style.box_style = None;
+                            style.font_height = style.font_height.map(appkit_tab_font_height);
+                        }
+                        style
                     },
                     |index| {
                         wf.as_ref()
-                            .map(|wf| visibility_at_pos(i, wf, segment_pos + index))
+                            .map(|wf| visibility_at_pos(i, wf, buffer_position(index)))
                             .unwrap_or(Visibility::Visible)
                     },
                     |index| {
-                        plan.replacements.get(&(segment_start + index)).cloned()
-                            .or_else(|| wf.as_ref()
-                                .and_then(|wf| display_replacement_at(wf, segment_pos + index)))
+                        let position = buffer_position(index);
+                        native_compositions.get(&position).map(|layout| {
+                            DisplayReplacement::NativeComposition(layout.clone())
+                        })
+                            .or_else(|| automatic_interiors.iter().any(|range| range.contains(&position))
+                                .then_some(DisplayReplacement::Hidden))
+                            .or_else(|| plan.replacements.get(&(segment_start + index)).cloned())
+                            .or_else(|| {
+                                if segment_chars.get(index).is_none_or(|character| *character != '\t') {
+                                    return None;
+                                }
+                                let row = tab_row?;
+                                let glyph = row.glyph_order.iter().position(|&source| source == index)?;
+                                let width = row.glyph_advances[glyph];
+                                let property = Value::Sym(i.q_soft(":width")?);
+                                Some(DisplayReplacement::Space {
+                                    columns: 1,
+                                    spec: Value::list(vec![property, Value::list(vec![Value::Int(width as i128)])]),
+                                })
+                            })
+                            .or_else(|| {
+                                let (start, _, replacement) = display_replacement_span(wf.as_ref()?, position)?;
+                                if omitted_compositions.iter().any(|range| start == range.start && range.contains(&position)) {
+                                    None
+                                } else if start == position {
+                                    Some(replacement.clone())
+                                } else {
+                                    Some(DisplayReplacement::Hidden)
+                                }
+                            })
                             .or_else(|| {
                                 let wf = wf.as_ref()?;
                                 let character = *segment_chars.get(index)?;
@@ -14561,7 +19340,7 @@ fn render_grid_internal(
                     |index| {
                         plan.boundaries.get(&(segment_start + index)).cloned()
                             .unwrap_or_else(|| wf.as_ref()
-                                .map(|wf| overlay_strings_at(wf, segment_pos + index))
+                                .map(|wf| overlay_strings_at(wf, buffer_position(index)))
                                 .unwrap_or_default())
                     },
                     plan.include_end_boundary,
@@ -14570,7 +19349,23 @@ fn render_grid_internal(
                 );
                 if prefix_width > 0 {
                     if continuation_row {
-                        if let Some(prefix) = wrap_prefix_replacement.as_ref() {
+                        let row_prefix = if prefix_width_changes.is_empty() {
+                            None
+                        } else {
+                            let value = prefix_value_at_pos(
+                                i, buf_id, &Value::Window(w.clone()), segment_pos, "wrap-prefix",
+                            );
+                            display_value_replacement(
+                                i, &mut fctx, &value, buf_id, segment_pos,
+                                default_style.font_height.unwrap_or(140), false, None,
+                            )
+                        };
+                        let active_prefix = if prefix_width_changes.is_empty() {
+                            wrap_prefix_replacement.as_ref()
+                        } else {
+                            row_prefix.as_ref()
+                        };
+                        if let Some(prefix) = active_prefix {
                             let prefix_row = render_display_prefix(
                                 prefix,
                                 prefix_width,
@@ -14578,6 +19373,7 @@ fn render_grid_internal(
                                 tab_width,
                                 default_style,
                                 graphical,
+                                native_layout,
                             );
                             rendered = prepend_rendered_prefix_row(
                                 prefix_row,
@@ -14601,6 +19397,7 @@ fn render_grid_internal(
                             tab_width,
                             default_style,
                             graphical,
+                            native_layout,
                         );
                         rendered = prepend_rendered_prefix_row(
                             prefix_row,
@@ -14609,18 +19406,90 @@ fn render_grid_internal(
                         );
                     }
                 }
-                if let Some(row_height) = row_heights.get_mut(y) {
-                    for image in &rendered.images {
-                        if let Some(image_height) = image.visible_dimensions().1 {
-                            *row_height = (*row_height).max(image_height);
-                        }
-                    }
-                }
-                if segment_end == line_len
-                    && !wrap_lines
-                    && display_columns(&line, tab_width)
-                        > row_hscroll.saturating_add(text_width)
+
+                let terminal_painted = terminal_levels.as_ref().and_then(|levels| {
+                    terminal_bidi::PaintedRow::new(&rendered, plan.visual.as_ref()?, levels,
+                        row_bidi_paragraph_direction?, content_width, inhibit_bidi_mirroring)
+                });
+                let terminal_rtl = terminal_painted.is_some()
+                    && row_bidi_paragraph_direction == Some(GridBidiDirection::RightToLeft);
+                let tab_clusters = tab_row.is_some() && rendered.compositions.is_empty() && rendered.images.is_empty();
+                let mut contextual_clusters = if !line_clusters.is_empty()
+                    && (tab_clusters || (prefix_width == 0 && rendered.text == segment_text.to_unicode_lossy()))
                 {
+                    line_clusters.iter().filter_map(|cluster| {
+                        let start = if let Some(visual) = &plan.visual {
+                            visual.source_indices.binary_search(&cluster.characters.start).ok()?
+                        } else {
+                            if cluster.characters.end > segment_end { return None; }
+                            cluster.characters.start.checked_sub(segment_start)?
+                        };
+                        let start = if tab_clusters {
+                            let byte = *rendered.source_offsets.get(start)?;
+                            rendered.text.get(..byte)?.chars().count()
+                        } else {
+                            start
+                        };
+                        Some(ShapedCluster { characters: start..start + cluster.characters.len(), ..cluster.clone() })
+                    }).collect()
+                } else if shape_arabic && !rendered.text.is_ascii()
+                    && rendered.images.is_empty() && rendered.stretches.is_empty()
+                {
+                    rendered.arabic_clusters(i, &frame, &fctx, &mut arabic_clusters, reverse_arabic)
+                } else {
+                    Vec::new()
+                };
+                if shape_hebrew && rendered.images.is_empty() && rendered.stretches.is_empty() {
+                    contextual_clusters.extend(rendered.hebrew_clusters(i, &frame, &fctx, &mut hebrew_clusters));
+                }
+                let (contents_height, stretch_offset) = if graphical {
+                    rendered.styled_line_metrics(
+                        i,
+                        &frame,
+                        &fctx,
+                        default_style,
+                        frame_char_height,
+                        &mut font_heights,
+                        frame_font_metrics,
+                        &mut rtl_font_metrics,
+                        &contextual_clusters,
+                        &mut font_baseline,
+                    )
+                } else {
+                    (frame_char_height, 0)
+                };
+                let (line_height, text_offset) = match explicit_line_height {
+                    Some(LineHeightProperty::ContentsOnly) => (contents_height, 0),
+                    Some(LineHeightProperty::Total { height, total }) => (
+                        contents_height.max(height).max(total),
+                        height.saturating_sub(contents_height),
+                    ),
+                    Some(LineHeightProperty::Minimum(height)) => {
+                        (contents_height.max(height).saturating_add(newline_spacing), 0)
+                    }
+                    None => (contents_height.saturating_add(newline_spacing), 0),
+                };
+                let row_height = rendered
+                    .images
+                    .iter()
+                    .filter_map(|image| image.visible_dimensions().1)
+                    .fold(line_height, usize::max);
+                if let Some(height) = row_heights.get_mut(y) {
+                    // Each window retains its own height for the shared grid row.
+                    *height = (*height).max(row_height);
+                }
+                let text_row = y.saturating_sub(content_top);
+                if let Some(height) = current_window_row_heights.get_mut(text_row) {
+                    *height = row_height;
+                }
+                if let Some(offset) = current_window_row_text_offsets.get_mut(text_row) {
+                    *offset = text_offset.saturating_add(stretch_offset);
+                }
+                let truncated_columns = (segment_end == line_len && !wrap_lines)
+                    .then(|| display_columns(&line, tab_width));
+                if native_layout && truncated_columns.is_some_and(|columns| columns < row_hscroll) {
+                    visible_end = line_pos;
+                } else if truncated_columns.is_some_and(|columns| columns > row_hscroll.saturating_add(text_width)) {
                     // For a truncated line, the logical row ends beyond the
                     // last glyph in the display row.  Limit `window-end' to
                     // the last source character that produced visible text.
@@ -14651,6 +19520,8 @@ fn render_grid_internal(
                                 column,
                                 composition.components.clone(),
                                 composition.style,
+                                composition.native.as_ref().map(|native| native.layout.layout.clone()),
+                                font_baseline.map_or(0, |baseline| baseline.ascent),
                             )
                         })
                     },
@@ -14660,7 +19531,7 @@ fn render_grid_internal(
                         let Some((text, inhibit_substitution)) = help_echo_at(
                             i,
                             wf,
-                            segment_pos + index,
+                            buffer_position(index),
                             dynamic_help_echo,
                         ) else {
                             continue;
@@ -14692,8 +19563,8 @@ fn render_grid_internal(
                             source: Some(GridHelpEchoSource {
                                 buffer_id: buf_id,
                                 window_id,
-                                start: segment_pos + index,
-                                end: segment_pos + index + 1,
+                                start: buffer_position(index),
+                                end: buffer_position(index) + 1,
                             }),
                         });
                     }
@@ -14703,7 +19574,8 @@ fn render_grid_internal(
                 let scrolls_above = y == content_top && start > buffer_begv;
                 let scrolls_below = content_bottom > content_top
                     && y.saturating_add(1) == content_bottom
-                    && (segment_end < line_len || row_end < buffer_zv);
+                    && ((if plan.visual.is_some() { !ends_line } else { segment_end < line_len })
+                        || row_end < buffer_zv);
                 let last_line_without_newline = last_line
                     && i.buffers.get(buf_id).is_some_and(|buffer| {
                         let buffer = buffer.borrow();
@@ -14711,12 +19583,15 @@ fn render_grid_internal(
                             && buffer.zv > 0
                             && buffer.text.char_at(buffer.zv - 1).unicode() != Some('\n')
                     });
-                let continuation_indicator = wrap_lines && segment_start > 0;
+                let continuation_indicator = wrap_lines
+                    && if plan.visual.is_some() { continuation_row } else { segment_start > 0 };
                 let empty_line_indicator = indicate_empty_lines && line_len == 0 && last_line;
-                let truncation_indicator = !wrap_lines
+                let truncation_indicator = graphical && !wrap_lines
                     && display_columns(metric_line, tab_width)
                         > row_hscroll.saturating_add(text_width);
-                let mut left_indicator = if continuation_indicator {
+                let mut left_indicator = if continuation_indicator && graphical && special_glyphs
+                    && (fringe_left_cells > 0 || prefix_width == 0)
+                {
                     "↪".to_owned()
                 } else {
                     String::new()
@@ -14773,7 +19648,82 @@ fn render_grid_internal(
                 if truncation_indicator {
                     right_indicator = "›".to_owned();
                 }
+                let word_boundary = if terminal_painted.is_some() {
+                    plan.visual.as_ref().is_some_and(|row| row.word_break)
+                } else {
+                    !graphical && word_wrap && !plan.hard_break
+                    && segment_chars.last().is_some_and(|&previous| {
+                        previous.unicode().is_some_and(char::is_whitespace)
+                            || word_wrap_by_category && segment_end < line_len
+                                && i.buffers.get(buf_id).is_some_and(|buffer| {
+                                    let next = buffer.borrow().text.char_at(line_pos + segment_end);
+                                    !word_wrap_categories_equal(previous, next)
+                                })
+                    })
+                };
+                let continuation_in_text = continuation_columns != 0 && !ends_line
+                    && (if graphical { !plan.hard_break } else { !plan.newline_in_display && !word_boundary });
+                if !graphical && continuation_in_text && bidi_display_reordering
+                    && plan.visual.is_none() && y + 1 == content_bottom.min(body_bottom)
+                {
+                    let remaining = wrap_width.saturating_sub(rendered.visible_columns);
+                    let next = metric_line.chars().nth(segment_end).and_then(EmacsChar::unicode);
+                    if remaining > 0 && next.is_some_and(|ch| {
+                        !ch.is_control() && display_char_width(ch) > remaining
+                    }) {
+                        // The bidi row records the first cell of a wide glyph before
+                        // replacing the glyph with continuation markers. Motion still
+                        // resumes at the deferred character on the next row.
+                        terminal_redisplay_end = Some(visible_end.saturating_add(1).min(row_end));
+                    }
+                }
+                let clipped_end = if terminal_painted.is_some() {
+                    plan.visual.as_ref().is_some_and(|row| row.clipped_end)
+                } else {
+                    rendered.clipped_right
+                };
+                let truncated_on_right = truncation_columns > 0 && clipped_end;
+                let truncated_on_left = truncation_columns > 0 && row_hscroll > 0
+                    && row_end > line_pos;
+                let mut left_indicator_style = fringe_style;
+                let mut right_indicator_style = fringe_style;
+                if let Some(marker) = &terminal_marker {
+                    let style = marker.face.map_or(default_style, |face| {
+                        fctx.face_value(i, &Value::Sym(face), 0).overlay_on(default_style)
+                    });
+                    if continuation_in_text || truncated_on_right {
+                        if terminal_rtl {
+                            let character = if marker.character == '\\' {
+                                '/'
+                            } else {
+                                unicode_bidi_mirroring::get_mirrored(marker.character).unwrap_or(marker.character)
+                            };
+                            left_indicator = character.to_string();
+                            left_indicator_style = style;
+                        } else {
+                            right_indicator = marker.character.to_string();
+                            right_indicator_style = style;
+                        }
+                    }
+                    if truncated_on_left {
+                        if terminal_rtl {
+                            right_indicator = marker.character.to_string();
+                            right_indicator_style = style;
+                        } else {
+                            left_indicator = marker.character.to_string();
+                            left_indicator_style = style;
+                        }
+                    }
+                } else if continuation_in_text {
+                    right_indicator = "\\".to_owned();
+                }
                 let overlay_arrow = overlay_arrows.iter().find(|(position, _)| {
+                    if let Some(visual) = &plan.visual {
+                        return position.checked_sub(line_pos).is_some_and(|index| {
+                            visual.source_indices.binary_search(&index).is_ok()
+                                || (ends_line && index == line_len)
+                        });
+                    }
                     !(plan.repeated_start && *position == segment_pos)
                         && !(plan.hard_break && *position == segment_pos + segment_len)
                         && *position >= segment_pos
@@ -14783,6 +19733,7 @@ fn render_grid_internal(
                 });
                 if let Some((_, arrow)) = overlay_arrow {
                     left_indicator = arrow.clone();
+                    left_indicator_style = fringe_style;
                     if graphical {
                         remove_fringe_bitmap_at(&mut fringe_bitmaps, y, window_left);
                     }
@@ -14799,7 +19750,7 @@ fn render_grid_internal(
                             };
                             if matches!(
                                 position,
-                                FringeIndicatorPosition::Left | FringeIndicatorPosition::Both
+                                FringeIndicatorPosition::Left
                             ) {
                                 if fringe_left_cells > 0 {
                                     left_indicator.clear();
@@ -14826,7 +19777,7 @@ fn render_grid_internal(
                             }
                             if matches!(
                                 position,
-                                FringeIndicatorPosition::Right | FringeIndicatorPosition::Both
+                                FringeIndicatorPosition::Right
                             ) {
                                 if fringe_right_cells > 0 {
                                     right_indicator.clear();
@@ -14901,17 +19852,29 @@ fn render_grid_internal(
                 } else {
                     window_left
                 };
-                let left_indicator_width = if fringe_left_cells == 0 {
+                let left_indicator_width = if terminal_rtl && continuation_in_text && overlay_arrow.is_none() {
+                    continuation_columns
+                } else if (truncated_on_left && !terminal_rtl || terminal_rtl && truncated_on_right)
+                    && overlay_arrow.is_none() {
+                    truncation_columns
+                } else if fringe_left_cells == 0 {
                     usize::from(content_width > 0)
                 } else {
                     fringe_left_cells
                 };
-                let right_indicator_column = if fringe_right_cells == 0 {
+                let right_marker_columns = if terminal_rtl { if truncated_on_left { truncation_columns } else { 0 } }
+                    else if continuation_in_text { continuation_columns }
+                    else if truncated_on_right { truncation_columns } else { 0 };
+                let right_indicator_column = if right_marker_columns > 0 {
+                    content_left + content_width - right_marker_columns
+                } else if fringe_right_cells == 0 {
                     content_left.saturating_add(content_width.saturating_sub(1))
                 } else {
                     right_fringe_left
                 };
-                let right_indicator_width = if fringe_right_cells == 0 {
+                let right_indicator_width = if right_marker_columns > 0 {
+                    right_marker_columns
+                } else if fringe_right_cells == 0 {
                     usize::from(content_width > 0)
                 } else {
                     fringe_right_cells
@@ -14980,56 +19943,281 @@ fn render_grid_internal(
                         slice: image.slice,
                     })
                 }));
-                // Empty tail of the row: the line-end face extends its
-                // background over it iff the face's :extend holds (GNU
-                // extend_face_to_end_of_line).
-                if segment_end == line_len {
-                    if let Some(wf) = &wf {
-                        let end_pos = line_pos + line_len;
-                        let end_face = style_at_pos(i, &mut fctx, wf, end_pos);
-                        let tail = if end_face.extend || line_len == 0 {
-                            end_face
+                // The newline's face determines the background of the row tail.
+                let end_pos = line_pos + line_len;
+                let has_newline = (if plan.visual.is_some() { ends_line } else { segment_end == line_len })
+                    && end_pos < row_end
+                    && i.buffers.get(buf_id).is_some_and(|buffer| end_pos < buffer.borrow().zv);
+                let row_widths = current_window_row_widths.get_mut(y.saturating_sub(content_top));
+                let rtl_row = row_bidi_paragraph_direction == Some(GridBidiDirection::RightToLeft);
+                rtl_tail = rtl_row.then_some(y.saturating_sub(content_top).saturating_add(1));
+                let map_source_offsets = rendered.compositions.iter().any(|composition| {
+                    composition.native.as_ref().is_some_and(|native| native.layout.layout.shaped.is_some())
+                });
+                let prefixed_order = plan.visual.as_ref()
+                    .filter(|_| native_layout && (rendered.prefix_characters > 0 || map_source_offsets))
+                    .zip(visual_direction)
+                    .map(|(visual, direction)| rendered.visual_order_with_prefix(visual, direction, map_source_offsets));
+                let visual_order = prefixed_order.as_deref().or_else(|| {
+                    plan.visual.as_ref().map(|visual| visual.glyph_order.as_slice())
+                });
+                let direct_glyphs = (window_bidi_positions || (native_layout && rtl_row) || visual_order.is_some())
+                    && rendered.stretches.is_empty() && rendered.images.is_empty()
+                    && !rendered.text.chars().enumerate().any(|(index, character)| {
+                        !character.is_ascii()
+                            && matches!(bidi_class(character), BidiClass::AL | BidiClass::NSM)
+                            && !(native_layout && row_bidi_paragraph_direction.is_some()
+                                && (is_arabic_shaping_character(character) || native_combining_mark(character)))
+                            && !contextual_clusters.iter().any(|cluster| cluster.characters.contains(&index))
+                    });
+                let native_tab_positions = plan.visual.as_ref().is_some_and(|row| row.paint_tabs);
+                track_tab_rows |= native_tab_positions;
+                let following_prefix_positions = track_tab_rows && !rtl_row
+                    && rendered.prefix_characters > 0 && rendered.stretches.is_empty() && rendered.images.is_empty();
+                let bidi_positions = native_tab_positions || following_prefix_positions
+                    || direct_glyphs && window_bidi_positions;
+                let align_rtl = (direct_glyphs || native_tab_positions) && native_layout && rtl_row;
+                let native_composition_positions = rendered.compositions.iter().any(|composition| composition.native.is_some());
+                track_following_rows |= rendered.compositions.iter().any(|composition| {
+                    composition.native.as_ref().is_some_and(|native| {
+                        native.source_index.is_none() || native.layout.layout.shaped.is_some()
+                    })
+                }) || native_layout && rendered.display_text;
+                let track_native_glyphs = native_layout && rendered.text.chars()
+                    .take(rendered.padding_char_start).any(|character| !character.is_ascii());
+                let native_word_wrapped = !word_boundaries.is_empty();
+                track_following_rows |= track_native_glyphs || native_word_wrapped || native_tab_positions;
+                let track_source_positions = native_composition_positions
+                    || ((track_following_rows || track_native_glyphs)
+                        && capture.as_ref().is_some_and(|capture| capture.glyph_positions.is_some()));
+                let trailing_glyph = (ends_line || native_layout && plan.newline_in_display)
+                    && (native_layout || rendered.visible_columns < content_width || !contextual_clusters.is_empty());
+                if row_widths.is_some() || !rendered.stretches.is_empty() || track_source_positions
+                    || bidi_positions || align_rtl || visual_order.is_some() {
+                    let widths = rendered.pixel_widths(
+                        i,
+                        &frame,
+                        &fctx,
+                        frame_char_width,
+                        text_pixel_width,
+                        gutter_width,
+                        trailing_glyph,
+                        row_bidi_paragraph_direction,
+                        &contextual_clusters,
+                        visual_order,
+                    );
+                    if let Some(row_widths) = row_widths {
+                        *row_widths = widths.extents;
+                        if right_marker_columns > 0 {
+                            row_widths.0 = row_widths.0.saturating_add(right_marker_columns.saturating_mul(frame_char_width));
+                        }
+                    }
+                    if align_rtl && let Some((_, right)) = native_text_edges {
+                        let positions = rendered.rtl_glyph_positions(
+                            &widths.advances, right - pixelwise_x_offset, &contextual_clusters, visual_order,
+                        );
+                        bidi_cell_positions.push((y, content_left, positions));
+                    } else if let Some(order) = visual_order && let Some((left, _)) = native_text_edges {
+                        let origin = left + gutter_width.saturating_mul(frame_char_width) as i128 - pixelwise_x_offset;
+                        let positions = rendered.grid_glyph_positions(&widths.advances, origin, order);
+                        bidi_cell_positions.push((y, content_left, positions));
+                    }
+                    if (bidi_positions || !rendered.stretches.is_empty() || track_source_positions)
+                        && let Some(positions) = capture.as_mut().and_then(|capture| capture.glyph_positions.as_deref_mut())
+                    {
+                        let baseline = *font_baseline.get_or_insert_with(|| {
+                            Baseline::native(i, fb.id, &font_at_style(&fctx, default_style), frame_char_height)
+                        });
+                        let boundary = buffer_position(segment_len);
+                        let boundary_after_string = native_layout && plan.hard_break
+                            && plan.continuing_replacement.is_none() && !plan.include_end_boundary
+                            && boundary.checked_sub(1).and_then(|previous| display_replacement_span(wf.as_ref()?, previous))
+                                .is_some_and(|(start, end, display)| end == boundary && display.is_text()
+                                    && !native_compositions.contains_key(&start));
+                        let source_end = if track_source_positions && plan.visual.is_none() {
+                            let overflow = native_composition_positions && !wrap_lines
+                                && widths.extents.0 > text_pixel_width + gutter_width.saturating_mul(frame_char_width);
+                            if overflow { line_pos + line_len + 1 }
+                            else { boundary.min(visible_end) + usize::from(ends_line || boundary_after_string) }
                         } else {
-                            style_at_pos(i, &mut fctx, wf, end_pos - 1)
+                            (if plan.visual.is_some() { boundary } else { boundary.min(visible_end) }) + 1
                         };
-                        if tail.extend {
-                            // `:extend` carries the background, while its
-                            // synthetic tail keeps the grid's base font metrics.
-                            for cell in rendered.visible_columns..content_width {
-                                let mut t = tail;
-                                t.box_style = None;
-                                t.font_family = None;
-                                t.font_weight = None;
-                                t.font_width = None;
-                                t.font_height = None;
-                                t.fg = None;
-                                t.bold = false;
-                                t.italic = false;
-                                t.underline = false;
-                                t.overline = false;
-                                t.strike = false;
-                                t.inverse = false;
-                                t.extend = false;
-                                rendered.cell_attrs[cell] = t;
+                        let row = y.saturating_sub(content_top);
+                        let source = segment_pos..source_end;
+                        let gutter = gutter_width.saturating_mul(frame_char_width);
+                        let visual_geometry = plan.visual.as_ref().map(|visual| {
+                            let padding_source = if visual.word_break {
+                                visual.glyph_order.last().map(|&index| visual.source_indices[index])
+                            } else {
+                                visual.next_source
+                            };
+                            let padding_composition = if rtl_row && visual.word_break {
+                                visual.glyph_order.iter().rev()
+                                    .map(|&index| visual.source_indices[index])
+                                    .find(|&source| {
+                                        source_characters.as_ref()
+                                            .and_then(|characters| characters.get(source))
+                                            .and_then(|character| character.unicode())
+                                            .is_some_and(|character| !matches!(character, ' ' | '\t'))
+                                    })
+                                    .and_then(|source| native_compositions.get(&(line_pos + source)))
+                                    .filter(|composition| composition.layout.shaped.is_some())
+                            } else {
+                                None
+                            };
+                            let padding_height = if let Some(composition) = padding_composition {
+                                Some(composition.vertical().height())
+                            } else if rtl_row
+                                && let Some(next) = padding_source
+                                && let Some(character) = source_characters.as_ref()
+                                    .and_then(|characters| characters.get(next))
+                                    .and_then(|character| character.unicode())
+                                && let Some(faces) = wf.as_ref()
+                            {
+                                let style = style_at_pos(i, &mut fctx, faces, line_pos + next);
+                                let key = FontGlyphKey { character, style: font_at_style(&fctx, style) };
+                                native_glyph_extents(i, &frame, frame_font_metrics, &mut rtl_font_metrics, key)
+                                    .map(LineExtents::height)
+                            } else {
+                                None
+                            };
+                            let word_wrap_y_offset = if let Some(previous) = previous_visual_extents
+                                && let Some(overflow) = &visual.word_wrap_overflow
+                                && let Some(characters) = &source_characters
+                                && let Some(faces) = &wf
+                            {
+                                let mut trial = previous;
+                                for &source in &overflow.omitted_glyphs {
+                                    let metrics = line_clusters.iter()
+                                        .find(|cluster| cluster.characters.start == source)
+                                        .map(|cluster| cluster.vertical)
+                                        .or_else(|| {
+                                            let character = characters.get(source)?.unicode()?;
+                                            let style = style_at_pos(i, &mut fctx, faces, line_pos + source);
+                                            let key = FontGlyphKey { character, style: font_at_style(&fctx, style) };
+                                            native_glyph_extents(
+                                                i, &frame, frame_font_metrics, &mut rtl_font_metrics, key,
+                                            )
+                                        });
+                                    if let Some(metrics) = metrics {
+                                        trial.include(metrics);
+                                    }
+                                }
+                                trial.height().saturating_sub(previous.height())
+                            } else {
+                                0
+                            };
+                            let count = segment_len + usize::from(ends_line);
+                            VisualRowPositions {
+                                row: visual,
+                                glyph_order: visual_order.expect("visual glyph order"),
+                                buffer_positions: (0..count).map(buffer_position).collect(),
+                                line_start: line_pos,
+                                prefix_position: if continuation_row {
+                                    line_pos + visual.leading_source()
+                                } else {
+                                    line_pos
+                                },
+                                rtl_padding_height: padding_height,
+                                word_wrap_y_offset,
+                                left_fringe: fringe_left_pixels > 0,
                             }
-                            let mut tail = tail;
-                            tail.box_style = None;
-                            tail.font_family = None;
-                            tail.font_weight = None;
-                            tail.font_width = None;
-                            tail.font_height = None;
-                            tail.fg = None;
-                            tail.bold = false;
-                            tail.italic = false;
-                            tail.underline = false;
-                            tail.overline = false;
-                            tail.strike = false;
-                            tail.inverse = false;
-                            tail.extend = false;
-                            for style in &mut rendered.char_attrs[rendered.padding_char_start..] {
-                                *style = tail;
+                        });
+                        let glyph_vertical = |character, style| {
+                            let font = font_at_style(&fctx, style);
+                            let tab = character == '\t';
+                            let character = if tab { ' ' } else { character };
+                            if tab && font != font_at_style(&fctx, default_style)
+                                && let Some(vertical) = static_composition::display_font_line(i, &fctx, character, style)
+                            {
+                                return vertical;
+                            }
+                            let key = FontGlyphKey { character, style: font };
+                            frame_font_metrics.and_then(|metrics| metrics.glyph_line_metrics.get(&key))
+                                .map(|&(ascent, descent)| LineExtents { ascent, descent })
+                                .or_else(|| rtl_font_metrics.get(&key).copied().flatten())
+                                .unwrap_or_else(|| GlyphHeight::Ordinary(frame_char_height).vertical(baseline))
+                        };
+                        let mut positions_for_row = if bidi_positions
+                            && (!native_composition_positions || rtl_row || map_source_offsets && plan.visual.is_some())
+                        {
+                            let (positions, extents) = rendered.bidi_glyph_positions(
+                                row, source, &widths.advances, text_pixel_width, gutter,
+                                frame_char_width, row_bidi_paragraph_direction, widths.trailing_glyph,
+                                row_height, baseline, &contextual_clusters, visual_geometry,
+                                glyph_vertical,
+                            );
+                            previous_visual_extents = Some(extents);
+                            positions
+                        } else {
+                            previous_visual_extents = None;
+                            rendered.glyph_positions(
+                                i, row, source, &widths.advances, gutter,
+                                frame_char_width, baseline, row_height, track_source_positions,
+                                native_word_wrapped, glyph_vertical,
+                            )
+                        };
+                        if native_layout && !plan.newline_in_display
+                            && let Some(index) = plan.continuing_replacement
+                            && !(plan.repeated_start && index == range.start)
+                            && let Some(faces) = &wf
+                        {
+                            let position = line_pos + index;
+                            if let Some((start, end, display)) = display_replacement_span(faces, position)
+                                && start == position && end - start > 1 && display.is_text()
+                                && !native_compositions.contains_key(&start)
+                                && let Some(mut glyph) = positions_for_row.glyph_at_position(start)
+                            {
+                                let style = style_at_pos(i, &mut fctx, faces, start);
+                                glyph.x = display.text_end_pixel(
+                                    i, &fctx, style, glyph.x.max(0) as usize, frame_char_width, tab_width,
+                                ) as i128;
+                                positions_for_row.interior_of_display_string = Some((start + 1..end, glyph));
                             }
                         }
+                        if !ends_line && !rtl_row
+                            && let Some((&start, _)) = native_compositions.iter().find(|(start, composition)| {
+                                composition.layout.shaped.is_some() && **start + composition.length == boundary
+                            })
+                            && let Some(glyph) = positions_for_row.glyph_at_position(start)
+                        {
+                            positions_for_row.composition_boundary =
+                                Some((glyph.x + glyph.width as i128, boundary, row_height));
+                        }
+                        positions.push(positions_for_row);
+                    }
+                    stretch_cells.extend(widths.stretches.into_iter().map(|stretch| {
+                        (
+                            y,
+                            content_left + stretch.columns.start,
+                            content_left + stretch.columns.end,
+                            content_left + content_width,
+                            stretch.width,
+                        )
+                    }));
+                }
+                if has_newline
+                    && let Some(wf) = &wf
+                {
+                    let mut tail = style_at_pos(i, &mut fctx, wf, end_pos);
+                    if tail.extend {
+                        // Synthetic cells keep the grid's base font metrics.
+                        tail.box_style = None;
+                        tail.font_family = None;
+                        tail.font_weight = None;
+                        tail.font_width = None;
+                        tail.font_height = None;
+                        tail.fg = None;
+                        tail.bold = false;
+                        tail.italic = false;
+                        tail.underline = false;
+                        tail.overline = false;
+                        tail.strike = false;
+                        tail.inverse = false;
+                        tail.extend = false;
+                        let padding = rendered.visible_columns.min(content_width);
+                        rendered.cell_attrs[padding..content_width].fill(tail);
+                        rendered.char_attrs[rendered.padding_char_start..].fill(tail);
                     }
                 }
                 if let Some(point_index) = point_index
@@ -15043,7 +20231,7 @@ fn render_grid_internal(
                     let col = point_col
                         .saturating_sub(row_hscroll)
                         .min(content_width - 1);
-                    let byte_index = if pixel_width_line {
+                    let byte_index = if pixel_width_line || terminal_painted.is_some() {
                         rendered
                             .source_offsets
                             .get(point_index)
@@ -15060,10 +20248,11 @@ fn render_grid_internal(
                             .copied()
                             .unwrap_or(rendered.text.len())
                     };
-                    let point_visible = pixel_width_line
+                    let point_visible = pixel_width_line || terminal_painted.is_some()
                         || (point_col >= row_hscroll
                             && point_col.saturating_sub(row_hscroll) < content_width);
                     let hide_cursor = hide_offscreen_cursor && !point_visible;
+                    let col = terminal_painted.as_ref().map_or(col, |row| row.column_at(byte_index));
                     if selected_frame && selected_window && !hide_cursor {
                         selected_cursor = Some((y, content_left, col, byte_index));
                     }
@@ -15134,13 +20323,18 @@ fn render_grid_internal(
                             columns[0] >= scroll_origin || columns[1] > scroll_origin
                         })
                         .unwrap_or_else(|| rendered.source_columns.len().saturating_sub(1));
+                    let source_positions = plan.visual.as_ref().map(|_| {
+                        (0..segment_len + usize::from(ends_line)).map(buffer_position).collect::<Vec<_>>()
+                    });
                     snapshot.add_hit_test_row(
                         i,
                         y,
                         buf_id,
                         segment_pos,
-                        segment_end == line_len && !plan.hard_break,
+                        ends_line,
                         rendered.source_offsets.clone(),
+                        source_positions.clone(),
+                        plan.visual.as_ref().map(|_| buffer_position(segment_len)),
                         first_visible_source,
                         Some(window_id),
                         content_left,
@@ -15148,30 +20342,31 @@ fn render_grid_internal(
                         content_left,
                         rendered.object_hits.clone(),
                     );
-                }
-                if selected_window
-                    && input
-                        .as_ref()
-                        .is_some_and(|snapshot| snapshot.buffer_id == buf_id)
-                {
-                    if let Some(snapshot) = input.as_mut() {
+                    if selected_window && snapshot.buffer_id == buf_id {
                         let row_index = snapshot.rows.len();
                         snapshot.rows.push(GridInputRow {
                             row: y,
                             buffer_start: segment_pos,
                             source_offsets: rendered.source_offsets.clone(),
+                            source_positions,
+                            source_aliases: plan.visual.as_ref()
+                                .map_or_else(Vec::new, |visual| visual.buffer_aliases(line_pos)),
                         });
                         input_screen_lefts.push((row_index, content_left));
                     }
                 }
-                place_rendered_row(&mut screen_rows[y], content_left, &rendered);
+                if let Some(painted) = terminal_painted {
+                    painted.place(&mut screen_rows[y], content_left);
+                } else {
+                    place_rendered_row(&mut screen_rows[y], content_left, &rendered);
+                }
                 place_fringe_glyph(
                     &mut screen_rows,
                     y,
                     left_indicator_column,
                     left_indicator_width,
                     &left_indicator,
-                    fringe_style,
+                    left_indicator_style,
                 );
                 place_fringe_glyph(
                     &mut screen_rows,
@@ -15179,7 +20374,7 @@ fn render_grid_internal(
                     right_indicator_column,
                     right_indicator_width,
                     &right_indicator,
-                    fringe_style,
+                    right_indicator_style,
                 );
                 if !bidi_display_reordering && content_width > 0 {
                     bidi_disabled_cell_ranges.push((
@@ -15221,13 +20416,68 @@ fn render_grid_internal(
                 screen_row += 1;
             }
         }
+        let blank_end = content_bottom.min(body_bottom);
+        if let Some(first_empty) = rtl_tail
+            && let Some(tail) = current_window_row_widths.get_mut(first_empty..)
+        {
+            let width = text_pixel_width.saturating_add(gutter_width.saturating_mul(frame_char_width));
+            tail.fill((width, width.saturating_sub(frame_char_width)));
+        }
+        if native_layout && screen_row < blank_end {
+            let prefix = prefix_value_at_pos(i, buf_id, &Value::Window(w.clone()), buffer_zv, "line-prefix");
+            if nonempty_display_string(&prefix)
+                && let Some(replacement) = display_value_replacement(
+                    i, &mut fctx, &prefix, buf_id, buffer_zv, default_style.font_height.unwrap_or(140), false, None,
+                ).filter(DisplayReplacement::is_text)
+            {
+                let columns = replacement.columns_after(0, tab_width, frame_char_width).min(content_width);
+                let rendered = render_display_prefix(&replacement, columns, frame_char_width, tab_width, default_style, true, true);
+                let (height, text_offset) = rendered.styled_line_metrics(
+                    i, &frame, &fctx, default_style, frame_char_height, &mut font_heights,
+                    frame_font_metrics, &mut rtl_font_metrics, &[], &mut font_baseline,
+                );
+                let height = height.saturating_add(default_line_spacing);
+                let direction = rtl_tail.map(|_| GridBidiDirection::RightToLeft);
+                let widths = rendered.pixel_widths(
+                    i, &frame, &fctx, frame_char_width, text_pixel_width, gutter_width,
+                    columns < content_width, direction, &[], None,
+                );
+                for row in screen_row..blank_end {
+                    if direction.is_some() && let Some((_, right)) = native_text_edges {
+                        let positions = rendered.rtl_glyph_positions(
+                            &widths.advances, right - pixelwise_x_offset, &[], None,
+                        );
+                        bidi_cell_positions.push((row, content_left, positions));
+                    }
+                    place_rendered_row(&mut screen_rows[row], content_left, &rendered);
+                    row_heights[row] = row_heights[row].max(height);
+                    let row_index = row - content_top;
+                    current_window_row_heights[row_index] = height;
+                    current_window_row_text_offsets[row_index] = text_offset;
+                    if let Some(row_width) = current_window_row_widths.get_mut(row_index) {
+                        *row_width = widths.extents;
+                    }
+                    for composition in &rendered.compositions {
+                        pending_compositions.push((
+                            row, content_left + composition.column, composition.components.clone(), composition.style,
+                            composition.native.as_ref().map(|native| native.layout.layout.clone()),
+                            font_baseline.map_or(0, |baseline| baseline.ascent),
+                        ));
+                    }
+                    stretch_cells.extend(widths.stretches.iter().map(|stretch| (
+                        row, content_left + stretch.columns.start, content_left + stretch.columns.end,
+                        content_left + content_width, stretch.width,
+                    )));
+                }
+            }
+        }
         if indicate_empty_lines && fringe_right_cells > 0 {
             let empty_line_bitmaps = if graphical {
                 fringe_indicator_bitmaps(i, buf_id, "empty-line")
             } else {
                 None
             };
-            for row in screen_row..content_bottom.min(body_height) {
+            for row in screen_row..content_bottom.min(body_bottom) {
                 if let Some(bitmaps) = empty_line_bitmaps {
                     remove_fringe_bitmap_at(&mut fringe_bitmaps, row, right_fringe_left);
                     if let Some(bitmap) = bitmaps.right {
@@ -15260,7 +20510,8 @@ fn render_grid_internal(
             .get(buf_id)
             .map(|b| b.borrow().text.mod_tick.get())
             .unwrap_or(0);
-        w.borrow_mut().redisplay_end = Some((buf_id, tick, start, visible_end));
+        let redisplay_end = terminal_redisplay_end.map_or(visible_end, |end| end.max(visible_end));
+        w.borrow_mut().redisplay_end = Some((buf_id, tick, start, redisplay_end));
         let mode_point = i.buffers.get(buf_id).map_or(0, |buffer| {
             let bb = buffer.borrow();
             (if use_buffer_point {
@@ -15270,7 +20521,34 @@ fn render_grid_internal(
             })
             .clamp(bb.begv, bb.zv)
         });
-        let mode_context = mode_line_context(i, buf_id, mode_point, start, visible_end, tab_width);
+        let mode_context = mode_line_context(
+            i, buf_id, mode_point, start, redisplay_end, tab_width, &w,
+        );
+        let fringes_outside_margins = fringes.is_some_and(|(_, _, outside, _)| outside);
+        let scroll_bar = vertical_scroll_side.map(|on_left| (on_left, scroll_width.unwrap_or(0)));
+        let formatted_width = native_window_edges.map_or_else(
+            || window_width.saturating_mul(mode_context.cell_width),
+            |(left, _, right, _)| {
+                let scroll_width = scroll_bar.map_or(0, |(_, pixels)| pixels);
+                (right - left - window_right_divider as i128 - scroll_width as i128).max(0) as usize
+            },
+        );
+        let formatted_geometry = FormattedRowGeometry {
+            area: GridWindowTextPixels::new(
+                0,
+                (0, 0, formatted_width as i128, 0),
+                (fringe_left_pixels as i128, fringe_right_pixels as i128),
+                (
+                    (margin_left * mode_context.cell_width) as i128,
+                    (margin_right * mode_context.cell_width) as i128,
+                ),
+                fringes_outside_margins,
+            ),
+            fringes_outside_margins,
+            scroll_bar,
+        };
+        let mut formatted_lines =
+            (native_layout && record_formatted_lines).then(super::FormattedWindowLines::default);
         let mut auxiliary_row = window_top;
         if tab_line_enabled && auxiliary_row < content_top {
             let _ = place_formatted_window_row(
@@ -15285,6 +20563,7 @@ fn render_grid_internal(
                 buf_id,
                 &tab_line_format,
                 &mode_context,
+                formatted_geometry,
                 "tab-line",
                 formatted_row_mouse_column(
                     mouse_position,
@@ -15295,6 +20574,8 @@ fn render_grid_internal(
                 ),
                 &mut help_echoes,
                 &mut pointer_regions,
+                &mut stretch_cells,
+                formatted_lines.as_mut().map(|lines| &mut lines.tab),
             );
             tab_lines.push(GridTabLine {
                 window_id,
@@ -15318,6 +20599,7 @@ fn render_grid_internal(
                 buf_id,
                 &header_line_format,
                 &mode_context,
+                formatted_geometry,
                 "header-line",
                 formatted_row_mouse_column(
                     mouse_position,
@@ -15328,6 +20610,8 @@ fn render_grid_internal(
                 ),
                 &mut help_echoes,
                 &mut pointer_regions,
+                &mut stretch_cells,
+                formatted_lines.as_mut().map(|lines| &mut lines.header),
             );
             header_lines.push(GridHeaderLine {
                 window_id,
@@ -15339,7 +20623,7 @@ fn render_grid_internal(
         }
         // Mode line.
         let my = content_bottom;
-        if mode_line_enabled && my < body_height {
+        if mode_line_enabled && my < body_bottom {
             // GNU draws mode lines under `mode-line-active' on the
             // selected window, `mode-line-inactive' elsewhere — both
             // resolve through `mode-line' (inverse on a mono tty).
@@ -15362,6 +20646,7 @@ fn render_grid_internal(
                 buf_id,
                 &mode_line_format,
                 &mode_context,
+                formatted_geometry,
                 ml_name,
                 formatted_row_mouse_column(
                     mouse_position,
@@ -15372,6 +20657,8 @@ fn render_grid_internal(
                 ),
                 &mut help_echoes,
                 &mut pointer_regions,
+                &mut stretch_cells,
+                formatted_lines.as_mut().map(|lines| &mut lines.mode),
             );
             mode_lines.push(crate::frontend::GridModeLine {
                 window_id,
@@ -15380,8 +20667,15 @@ fn render_grid_internal(
                 left: window_left,
                 width: window_width,
                 buffer_name_range,
+                native_window_edges: native_window_edges.map(|(left, top, right, bottom)| {
+                    (left, top, right - window_right_divider as i128,
+                        bottom - window_bottom_divider as i128)
+                }),
             });
             mode_rows.push(my);
+        }
+        if let Some(formatted_lines) = formatted_lines {
+            w.borrow_mut().formatted_lines = formatted_lines;
         }
         window_row_heights.push(GridWindowRowHeights {
             window_id,
@@ -15389,23 +20683,9 @@ fn render_grid_internal(
             heights: current_window_row_heights,
             text_offsets: current_window_row_text_offsets,
         });
-    }
-    // A divider belongs to the window above it. Reserve its pixels at
-    // that row boundary, counting a shared boundary only once even when
-    // side-by-side windows meet above the same screen area.
-    let mut divider_rows = HashMap::<usize, usize>::new();
-    for divider in &bottom_dividers {
-        if divider.width == 0 || divider.thickness == 0 || divider.row_boundary == 0 {
-            continue;
-        }
-        divider_rows
-            .entry(divider.row_boundary)
-            .and_modify(|thickness| *thickness = (*thickness).max(divider.thickness))
-            .or_insert(divider.thickness);
-    }
-    for (row_boundary, thickness) in divider_rows {
-        if let Some(row_height) = row_heights.get_mut(row_boundary.saturating_sub(1)) {
-            *row_height = row_height.saturating_add(thickness);
+        if let Some(widths) = capture.and_then(|capture| capture.widths.as_deref_mut())
+        {
+            *widths = current_window_row_widths;
         }
     }
     // Render visible minibuffer lines at the bottom of the frame. When
@@ -15475,6 +20755,7 @@ fn render_grid_internal(
             text_width: width,
             left_margin: 0,
             right_margin: 0,
+            native_pixels: None,
         });
     }
     if let Some(menu) = &i.gui_popup_menu
@@ -15557,6 +20838,8 @@ fn render_grid_internal(
                             composition.column,
                             composition.components.clone(),
                             composition.style,
+                            composition.native.as_ref().map(|native| native.layout.layout.clone()),
+                            0,
                         )
                     })
                 },
@@ -15597,6 +20880,8 @@ fn render_grid_internal(
                     buffer_start,
                     true,
                     source_offsets,
+                    None,
+                    None,
                     0,
                     fb.minibuffer.as_ref().map(|window| window.borrow().id),
                     0,
@@ -15609,6 +20894,8 @@ fn render_grid_internal(
                         row: y,
                         buffer_start: range.start,
                         source_offsets: rendered.source_offsets.clone(),
+                        source_positions: None,
+                        source_aliases: Vec::new(),
                     });
                     input_screen_lefts.push((snapshot.rows.len() - 1, 0));
                 }
@@ -15616,10 +20903,11 @@ fn render_grid_internal(
             place_rendered_row(&mut screen_rows[y], 0, &rendered);
         }
     }
-    if graphical
+    if (graphical || tty)
         && let Some(menu) = &i.gui_popup_menu
-        && let Some(pixel_position) = popup_pixel_position
+        && let Some((x, y)) = popup_pixel_position
     {
+        let pixel_position = if tty { (x.max(1) - 1, y.max(1) - 1) } else { (x, y) };
         popup_menu_items = render_popup_menu(
             i,
             menu,
@@ -15628,6 +20916,7 @@ fn render_grid_internal(
             height.saturating_sub(mini_height),
             frame_char_width,
             frame_char_height,
+            tty,
             default_style,
             &mut fctx,
             &mut screen_rows,
@@ -15662,8 +20951,19 @@ fn render_grid_internal(
         }
         previous_offset = offset;
     }
-    let (composed_rows, composed_attrs, composed_char_attrs, cell_offsets) =
+    let (mut composed_rows, composed_attrs, mut composed_char_attrs, cell_offsets) =
         compose_screen_rows(&screen_rows, width, default_style);
+    let mut tab_bar_rows = Vec::new();
+    for row in native_tab_rows {
+        let index = row.layout.row;
+        if let (Some(text), Some(styles)) =
+            (composed_rows.get_mut(index), composed_char_attrs.get_mut(index))
+        {
+            *text = row.text;
+            *styles = row.styles;
+            tab_bar_rows.push(row.layout);
+        }
+    }
     if graphical {
         let default_font_height = default_style
             .font_height
@@ -15715,15 +21015,37 @@ fn render_grid_internal(
             width_adjustment,
         });
     }
+    let stretch_glyphs = stretch_cells.into_iter().filter_map(|(row, start, end, text_end, width)| {
+        let offsets = cell_offsets.get(row)?;
+        let (start, end, text_end) = (*offsets.get(start)?, *offsets.get(end)?, *offsets.get(text_end)?);
+        (start < end).then_some(GridStretchGlyph { row, start, end, text_end, width })
+    }).collect();
+    let text_offsets = text_cell_offsets.into_iter().filter_map(|(row, start, end, pixels)| {
+        let offsets = cell_offsets.get(row)?;
+        let (start, end) = (*offsets.get(start)?, *offsets.get(end)?);
+        (start < end).then_some(GridTextOffset { row, start, end, pixels })
+    }).collect();
+    let mut bidi_rows = BTreeMap::<usize, Vec<(usize, i128)>>::new();
+    for (row, column, positions) in bidi_cell_positions {
+        if let Some(&first_byte) = cell_offsets.get(row).and_then(|offsets| offsets.get(column)) {
+            bidi_rows.entry(row).or_default().extend(positions.into_iter().map(|(byte, x)| (first_byte + byte, x)));
+        }
+    }
+    let bidi_glyph_rows = bidi_rows.into_iter().map(|(row, mut positions)| {
+        positions.sort_unstable_by_key(|(byte, _)| *byte);
+        GridBidiGlyphRow { row, positions }
+    }).collect();
     let compositions = pending_compositions
         .into_iter()
-        .filter_map(|(row, column, components, style)| {
+        .filter_map(|(row, column, components, style, layout, baseline)| {
             Some(GridComposition {
                 row,
                 column,
                 byte_index: *cell_offsets.get(row)?.get(column)?,
                 components,
                 style,
+                layout,
+                baseline,
             })
         })
         .collect();
@@ -15833,7 +21155,8 @@ fn render_grid_internal(
         }
     }
     for item in &mut tab_bar_items {
-        if let Some(offsets) = cell_offsets.get(item.row)
+        if item.byte_range.is_none()
+            && let Some(offsets) = cell_offsets.get(item.row)
             && let (Some(start), Some(end)) = (
                 offsets.get(item.left),
                 offsets.get(item.left.saturating_add(item.width)),
@@ -15925,11 +21248,21 @@ fn render_grid_internal(
         }
     }
     let mouse_color = frame_mouse_color(i, &mut fctx, &frame.borrow());
+    let fontset_fallbacks = if crate::editor::ns_frame::has_native_layout(&frame) {
+        crate::editor::fontsets::fallbacks_for_characters(
+            i, &frame, rows.iter().flat_map(|row| row.chars().filter(|ch| !ch.is_ascii())),
+        )
+    } else {
+        HashMap::new()
+    };
     let mut grid = Grid {
         // Redisplay has now published each window's actual endpoint, including
         // wrapping, narrowing, header rows and scrolling in inactive frames.
         title: frame_title(i, &frame, graphical, None),
         font_families: fctx.font_families,
+        font_family_alternatives: if graphical { font_family_alternatives(i) } else { Vec::new() },
+        fontset_fallbacks,
+        fontset_revision: crate::editor::fontsets::revision(i),
         default_style,
         internal_border_style,
         rows,
@@ -15940,6 +21273,7 @@ fn render_grid_internal(
         menus,
         tool_bar_items,
         tab_bar_items,
+        tab_bar_rows,
         help_echoes,
         pointer_regions,
         tooltip,
@@ -15948,6 +21282,7 @@ fn render_grid_internal(
         scroll_bars,
         bottom_dividers,
         right_dividers,
+        vertical_lines,
         mode_lines,
         header_lines,
         tab_lines,
@@ -15958,9 +21293,13 @@ fn render_grid_internal(
         bidi_disabled_ranges,
         bidi_paragraph_ranges,
         frame_resize_pixelwise,
+        frame_font_cell_size,
         frame_font_size_request_id,
         frame_font_keep_size,
         pixelwise_segments,
+        stretch_glyphs,
+        text_offsets,
+        bidi_glyph_rows,
         attrs,
         char_attrs,
         mode_rows,
@@ -16049,7 +21388,7 @@ mod mode_line_size_tests {
 #[cfg(test)]
 mod box_padding_tests {
     use super::render_grid;
-    use crate::{editor::Frame, lisp::Interp};
+    use crate::{editor::Frame, lisp::{Interp, Value}};
 
     fn interp_with_frame(text: &str) -> Interp {
         let mut i = Interp::new();
@@ -16080,6 +21419,28 @@ mod box_padding_tests {
         assert!(grid.attrs[0][1..]
             .iter()
             .all(|style| style.box_style.is_none()));
+    }
+
+    #[test]
+    fn stretch_ascent_offsets_the_text_drawn_on_its_baseline() {
+        let mut i = interp_with_frame("aXc\n");
+        let frame = i.selected_frame.clone().unwrap();
+        let window_system = i.q("window-system");
+        let gui = i.q("gpui");
+        {
+            let mut frame = frame.borrow_mut();
+            frame.params = Value::list(vec![Value::Sym(window_system), Value::Sym(gui)]);
+            frame.font_cell_size = Some((7, 14));
+        }
+        i.eval_str("(put-text-property 2 3 'display '(space :width (17) :relative-height 2.5))")
+            .unwrap();
+
+        let grid = render_grid(&i, 80, 25);
+        let window_id = frame.borrow().selected.borrow().id;
+        let metrics = grid.window_row_heights.iter().find(|metrics| metrics.window_id == window_id)
+            .unwrap();
+        assert_eq!(metrics.heights[0], 35);
+        assert_eq!(metrics.text_offsets[0], 16);
     }
 }
 

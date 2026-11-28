@@ -36,9 +36,11 @@ def main():
         if name == "remacs-libraries" and deps:
             errors.append("remacs-libraries must remain data-only with no dependencies")
         if name == "remacs-gui":
-            cli = next(d for d in deps if d["name"] == "remacs-cli")
-            if cli["uses_default_features"] or "terminal" in cli["features"]:
-                errors.append("GUI must use CLI startup without the terminal feature")
+            for cli in (dep for dep in deps if dep["name"] == "remacs-cli"):
+                if cli["uses_default_features"] or (
+                    "terminal" in cli["features"] and cli["target"] != 'cfg(target_os = "macos")'
+                ):
+                    errors.append("GUI may enable CLI terminal support only for macOS daemon clients")
         if name == "remacs":
             gui = next(d for d in deps if d["name"] == "remacs-gui")
             if not gui["optional"]:

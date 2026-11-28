@@ -175,9 +175,7 @@ fn image_spec_info(
     spec: &Value,
     frame: &crate::editor::FrameRef,
 ) -> Result<crate::frontend::ImageSpecInfo, crate::lisp::error::Flow> {
-    let font_height = crate::editor::frame_char_height(i, frame)
-        .max(1)
-        .min(u16::MAX as usize) as u16;
+    let font_height = crate::frontend::default_face_font_style(i, frame).height.unwrap_or(140);
     crate::frontend::image_spec_info(i, spec, i.current_buffer, font_height)
         .ok_or_else(|| i.error("Invalid image specification"))
 }
@@ -236,6 +234,8 @@ pub(super) fn f_image_size(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return Ok(Value::Nil);
     };
     let (width, height) = image_display_size(&spec, &info);
+    let width = width.saturating_add(spec.margins.0.saturating_mul(2));
+    let height = height.saturating_add(spec.margins.1.saturating_mul(2));
     if arg(&a, 1).truthy() {
         Ok(Value::cons(
             Value::Int(width as i128),

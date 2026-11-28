@@ -5,7 +5,7 @@ GNU Emacs との観測可能な互換性を維持しながら、変更箇所と�
 
 ```text
 remacs（統合実行ファイル・既存 API）
- ├─ remacs-gui ── remacs-cli（terminal feature なし）
+ ├─ remacs-gui ── remacs-cli（共通起動処理、macOS のデーモン接続端末）
  │      └────────────┐
  ├─ remacs-cli ──────┤
  └─ remacs-runtime ◀─┘
@@ -152,16 +152,20 @@ GNU 互換の CLI オプションや端末初期化に依存しない。評価�
 `application.rs` が起動モード、イメージ復元、実行スレッドとフロントエンドを選ぶ。
 GUI の起動関数は外側から渡し、このクレートから GUI には依存しない。
 
-`startup/mod.rs` は引数に応じたアクションを順番に実行する。
-`queue.rs` は Lisp 側の変更を反映する引数キューを所有し、各アクションの直前に
-live な値を取り出す。operand の Lisp 文字列と処理前のキューを保持する。
-`actions.rs` は評価・関数呼び出し・ロード・ファイル訪問、`shutdown.rs` は終了・cleanup、
-`diagnostics.rs` はエラー・バックトレースと `--ieval` の診断を担当する。
-評価順、Lisp の entry frame、終了フックを維持する。
+`arguments/order.rs` は GNU の起動優先順位に従い、各オプションとその引数を一緒に並べる。
+通常起動では `startup/mod.rs` から同梱の `startup.el` の `command-line-1` を呼ぶ。
+Lisp が `command-line-args-left` を読みながら、独自スイッチ、ファイル訪問、位置指定、
+評価やロードを実行する。端末と GUI は同じ関数を使う。部分的な prelude の調査と
+`--ieval` には `queue.rs` と `actions.rs` の起動経路を使う。
+`shutdown.rs` は終了フック、`diagnostics.rs` はエラー報告とバックトレースを担当する。
 
 `terminal.rs` が crossterm と ANSI 出力を所有する。
 セッションと `KeyIo` の接続を入口に残し、キー変換を `terminal/keys.rs`、
 画面グリッドと echo-area の ANSI 出力を `terminal/render.rs` に置く。
+macOS のデーモンが `emacsclient --tty` から受け付ける端末は
+`terminal/attached.rs` が開き、セッションごとの termios と入出力を管理する。
+フレームと端末の対応や Lisp から見える端末情報は runtime が保持する。
+GUI は macOS でこの端末アダプターを共有する。
 `terminal` feature を無効にすれば端末アダプターをリンクせずに起動処理を利用できる。
 `remacs-cli` バイナリはこの feature を必要とする。
 

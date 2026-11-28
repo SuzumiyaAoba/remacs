@@ -782,7 +782,7 @@ The songs are returned as alists."
       (mpc-proc-error
        (if (mpc--unknown-tag-error-p err)
            (mpc-assq-all tag (mpc-proc-cmd-to-alist "listallinfo"))
-         (signal (car err) (cdr err)))))
+         (signal (car err) (cdr err))))))
    (t
     (condition-case err
         (if (mpc-cmd-special-tag-p other-tag)
@@ -795,7 +795,7 @@ The songs are returned as alists."
        (if (mpc--unknown-tag-error-p err)
            (let ((other-songs (mpc-cmd-find other-tag value)))
              (mpc-assq-all tag (apply #'append other-songs)))
-         (signal (car err) (cdr err)))))))
+         (signal (car err) (cdr err))))))))
 
 (defun mpc-cmd-stop (&optional callback)
   (mpc-proc-cmd "stop" callback))

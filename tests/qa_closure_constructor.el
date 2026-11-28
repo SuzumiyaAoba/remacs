@@ -139,12 +139,19 @@
         (list (funcall function) (documentation function))))
     '(42 "doc"))
 
-;; `function-put' recognizes its built-in closure marker by identity after
-;; the public name has been removed from the obarray.
+;; Function properties belong to symbol objects, even after uninterning.
 (qa (let* ((closure-symbol 'closure)
            (function (list closure-symbol '(t) nil nil)))
       (unintern closure-symbol obarray)
-      (function-put function 'qa-closure-property 'recorded))
-    'recorded)
+      (let ((failure
+             (condition-case err
+                 (function-put function 'qa-closure-property 'recorded)
+               (wrong-type-argument
+                (list (car err) (cadr err) (eq (nth 2 err) function))))))
+        (list failure
+              (function-put closure-symbol 'qa-closure-property 'recorded)
+              (function-get closure-symbol 'qa-closure-property)
+              (function-get (intern "closure") 'qa-closure-property))))
+    '((wrong-type-argument (symbolp symbol-with-pos-p) t) recorded recorded nil))
 
 (princ (qa--done)) (terpri)

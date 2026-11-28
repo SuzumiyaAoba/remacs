@@ -545,7 +545,7 @@ a list.  In python, this can happen with `import' statements."
                        (not (eq prev ?=))
                        (not (or (eq prev ?!)
                                 (and (memq prev '(?< ?>))
-                                     (not (eq prev2 prev)))))))
+                                     (not (eq prev2 prev))))))))
             (when (and operator-p
                        (or (null best-depth) (< depth best-depth)))
               (setq best operator

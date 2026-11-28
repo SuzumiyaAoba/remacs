@@ -1103,4 +1103,34 @@
 '(t t)
 )
 
+(qa
+ (mapcar
+  (lambda (side)
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((old (selected-window))
+             (new (split-window old nil side))
+             (dx (- (window-pixel-left new) (window-pixel-left old)))
+             (dy (- (window-pixel-top new) (window-pixel-top old))))
+        (cond ((> dy 0) 'below) ((< dy 0) 'above)
+              ((> dx 0) 'right) ((< dx 0) 'left)))))
+ (list nil 'below 'down 'above 'up 'left 'right t "below" 0 (make-symbol "above")))
+ '(below below below above above left right right right right right))
+
+(qa
+ (with-temp-buffer
+   (insert "a\nb")
+   (mapcar (lambda (hint)
+             (goto-char (point-min))
+             (list (vertical-motion 1 nil hint) (point)))
+           '(nil t symbol "ignored" 0 1.25 999999999999999999999999)))
+ '((1 3) (1 3) (1 3) (1 3) (1 3) (1 3) (1 3)))
+
+(qa
+ (with-temp-buffer
+   (insert "a\nb")
+   (goto-char (point-min))
+   (list (vertical-motion '(999999999999999999999999 . 1)) (point)))
+ '(1 3))
+
 (princ (qa--done))

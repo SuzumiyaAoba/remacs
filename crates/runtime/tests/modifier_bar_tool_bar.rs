@@ -1,7 +1,6 @@
 use remacs_runtime::{
-    frontend::{
-        InputEvent, KeyIo, NativeMenuCommandId, prepare_native_menus, render_grid, run_editor_with,
-    },
+    editor::CHAR_CTL,
+    frontend::{InputEvent, KeyIo, prepare_native_menus, render_grid, run_editor_with},
     lisp::Interp,
 };
 use std::{collections::VecDeque, io, path::PathBuf, time::Duration};
@@ -76,36 +75,23 @@ fn modifier_bar_items_render_on_a_secondary_toolbar_row() {
                 .unwrap();
             prepare_native_menus(&mut i).unwrap();
             let grid = render_grid(&i, 120, 24);
-            let labels = grid
-                .tool_bar_items
+            let primary = grid.tool_bar_items
                 .iter()
-                .map(|item| {
-                    let (start, end) = item.byte_range.unwrap();
-                    (
-                        grid.rows[item.row][start..end].trim().to_owned(),
-                        item.row,
-                        item.command_id.clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            let primary = labels
-                .iter()
-                .find(|(label, _, _)| label == "Primary")
+                .find(|item| item.command == "qa-modifier-bar-primary")
                 .unwrap();
-            let control = labels
+            let control = grid.tool_bar_items
                 .iter()
-                .find(|(label, _, _)| label == "Control Key")
+                .find(|item| item.command == "tool-bar-event-apply-control-modifier")
                 .unwrap_or_else(|| {
                     panic!(
-                        "Control Key missing; state={}, labels={labels:?}",
-                        i.prin1_to_string(&state)
+                        "Control Key missing; state={}, items={:?}",
+                        i.prin1_to_string(&state), grid.tool_bar_items,
                     )
                 });
-            assert_eq!(primary.1, 0);
-            assert_eq!(control.1, 1);
+            assert_eq!(primary.row, 0);
+            assert_eq!(control.row, 1);
             let control_command = control
-                .2
+                .command_id
                 .clone()
                 .expect("modifier buttons retain a dispatchable command");
 
@@ -139,6 +125,75 @@ fn modifier_bar_items_render_on_a_secondary_toolbar_row() {
                     "clicking Control did not modify the next event: {state:?}"
                 );
             }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn toolbar_click_with_control_uses_the_modified_key_binding() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let mut i = Interp::new();
+            let lisp_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../lisp")
+                .canonicalize()
+                .unwrap();
+            i.eval_str(&format!("(setq load-path (cons {:?} load-path))", lisp_dir))
+                .unwrap();
+            i.eval_str(
+                r#"(progn
+                  (require 'tool-bar)
+                  (set-frame-parameter nil 'window-system 'ns)
+                  (set-frame-parameter nil 'tool-bar-lines 1)
+                  (setq tool-bar-map (make-sparse-keymap))
+                  (defvar qa-tool-bar-call nil)
+                  (defvar qa-tool-bar-read nil)
+                  (defun qa-tool-bar-plain () (interactive) (setq qa-tool-bar-call 'plain))
+                  (defun qa-tool-bar-control ()
+                    (interactive)
+                    (setq qa-tool-bar-call
+                          (list this-command
+                                (car last-command-event)
+                                (event-modifiers last-command-event)
+                                (eq (caadr last-command-event) (selected-frame))
+                                (cadadr last-command-event)
+                                (aref (this-command-keys-vector) 0))))
+                  (global-set-key "x"
+                    (lambda ()
+                      (interactive)
+                      (let* ((prefix (read-event nil nil 2))
+                             (click (read-event nil nil 2)))
+                        (setq qa-tool-bar-read (list prefix (car click) (cadadr click))))))
+                  (define-key tool-bar-map [fixture] '(menu-item "Fixture" qa-tool-bar-plain))
+                  (define-key tool-bar-map [C-fixture] 'qa-tool-bar-control))"#,
+            )
+            .unwrap();
+            prepare_native_menus(&mut i).unwrap();
+            let grid = render_grid(&i, 120, 24);
+            let command = grid.tool_bar_items.iter()
+                .find(|item| item.command == "qa-tool-bar-plain")
+                .and_then(|item| item.command_id.clone())
+                .expect("visible toolbar item has a command");
+            let input_error = run_editor_with(
+                ModifierBarFrontend {
+                    events: VecDeque::from([
+                        InputEvent::NativeToolBarCommand { command: command.clone(), modifiers: CHAR_CTL },
+                        InputEvent::Key('x' as i128),
+                        InputEvent::NativeToolBarCommand { command, modifiers: CHAR_CTL },
+                    ]),
+                },
+                &mut i,
+            )
+            .unwrap_err();
+            assert_eq!(input_error.kind(), io::ErrorKind::UnexpectedEof);
+            let result = i.eval_str("(list qa-tool-bar-call qa-tool-bar-read)").unwrap();
+            assert_eq!(
+                i.prin1_to_string(&result),
+                "((qa-tool-bar-control C-fixture (control) t (tool-bar) tool-bar) (tool-bar C-fixture (tool-bar)))"
+            );
         })
         .unwrap()
         .join()

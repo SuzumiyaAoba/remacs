@@ -71,7 +71,7 @@ fn adjacent_tab_clicks_follow_native_face_glyph_boundaries() {
         .update(&mut app, |view, _, _| {
             (
                 view.tab_hit_regions.borrow().clone(),
-                view.geometry.as_ref().unwrap().char_width as f32,
+                f32::from(view.cell_width),
             )
         })
         .unwrap();
@@ -210,6 +210,10 @@ fn dragging_a_tab_to_another_tab_reorders_it() {
 
     let mut visual = gpui::VisualTestContext::from_window(handle.into(), &app);
     visual.simulate_mouse_down(positions[0], MouseButton::Left, Modifiers::none());
+    assert!(rx.try_iter().any(|event| matches!(
+        event, GuiEvent::CommandArgs { command, args }
+            if command == "tab-bar-select-tab" && args == [1]
+    )));
     visual.simulate_mouse_move(positions[2], Some(MouseButton::Left), Modifiers::none());
     visual.simulate_mouse_up(positions[2], MouseButton::Left, Modifiers::none());
 
@@ -222,10 +226,7 @@ fn dragging_a_tab_to_another_tab_reorders_it() {
         .collect();
     assert_eq!(
         commands,
-        vec![
-            ("tab-bar-select-tab".into(), vec![1]),
-            ("tab-bar-move-tab-to".into(), vec![3, 1]),
-        ]
+        vec![("tab-bar-move-tab-to".into(), vec![3, 1])]
     );
 }
 

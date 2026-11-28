@@ -19,9 +19,9 @@ use block::ConcreteBlock;
 use cocoa::{
     appkit::{
         NSApplication, NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular,
-        NSEventModifierFlags, NSMenu, NSMenuItem, NSModalResponse, NSOpenPanel, NSPasteboard,
-        NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
-        NSPasteboardTypeTIFF, NSSavePanel, NSWindow,
+        NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType, NSMenu, NSMenuItem,
+        NSModalResponse, NSOpenPanel, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+        NSPasteboardTypeRTFD, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSSavePanel, NSWindow,
     },
     base::{BOOL, NO, YES, id, nil, selector},
     foundation::{
@@ -34,7 +34,7 @@ use core_foundation::{
     boolean::CFBoolean,
     data::CFData,
     dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionary},
-    runloop::CFRunLoopRun,
+    runloop::{CFRunLoopGetMain, CFRunLoopRun, CFRunLoopStop},
     string::{CFString, CFStringRef},
 };
 use ctor::ctor;
@@ -64,6 +64,17 @@ use std::{
 };
 use strum::IntoEnumIterator;
 use util::ResultExt;
+
+pub(super) unsafe fn wake_app_event_loop(app: id) {
+    unsafe {
+        let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+            nil, NSEventType::NSApplicationDefined, NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(), 0.0, 0, nil,
+            NSEventSubtype::NSWindowExposedEventType, 0, 0,
+        );
+        app.postEvent_atStart_(wake, YES);
+    }
+}
 
 #[allow(non_upper_case_globals)]
 const NSUTF8StringEncoding: NSUInteger = 4;
@@ -301,6 +312,13 @@ impl Default for MacPlatform {
 }
 
 impl MacPlatform {
+    fn finish_quit(&self) {
+        let callback = self.0.lock().quit.take();
+        if let Some(mut callback) = callback {
+            callback();
+        }
+    }
+
     pub(crate) fn new(headless: bool) -> Self {
         let dispatcher = Arc::new(MacDispatcher);
 
@@ -732,10 +750,11 @@ impl Platform for MacPlatform {
             drop(state);
             on_finish_launching();
             unsafe { CFRunLoopRun() };
-        } else {
-            state.finish_launching = Some(on_finish_launching);
-            drop(state);
+            self.finish_quit();
+            return;
         }
+        state.finish_launching = Some(on_finish_launching);
+        drop(state);
 
         unsafe {
             let app: id = msg_send![APP_CLASS, sharedApplication];
@@ -748,10 +767,14 @@ impl Platform for MacPlatform {
 
             let pool = NSAutoreleasePool::new(nil);
             app.run();
-            pool.drain();
-
+            self.finish_quit();
+            let center: id = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: app_delegate];
+            app.setDelegate_(nil);
             (*app).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
-            (*NSWindow::delegate(app)).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+            (*app_delegate).set_ivar(MAC_PLATFORM_IVAR, null_mut::<c_void>());
+            let _: () = msg_send![app_delegate, release];
+            pool.drain();
         }
     }
 
@@ -765,16 +788,25 @@ impl Platform for MacPlatform {
 
         use super::dispatcher::{dispatch_get_main_queue, dispatch_sys::dispatch_async_f};
 
-        unsafe {
-            dispatch_async_f(dispatch_get_main_queue(), ptr::null_mut(), Some(quit));
+        unsafe extern "C" fn stop_headless(_: *mut c_void) {
+            unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
         }
-
-        unsafe extern "C" fn quit(_: *mut c_void) {
+        unsafe extern "C" fn stop_app(_: *mut c_void) {
             unsafe {
                 let app = NSApplication::sharedApplication(nil);
-                let _: () = msg_send![app, terminate: nil];
+                // Return to the owner of Application::run so it can finish
+                // shutdown, propagate its exit status or restart. Wake the
+                // event loop in case it was waiting when stop: was called.
+                app.stop_(nil);
+                wake_app_event_loop(app);
             }
         }
+        let stop = if self.0.lock().headless {
+            stop_headless
+        } else {
+            stop_app
+        };
+        unsafe { dispatch_async_f(dispatch_get_main_queue(), ptr::null_mut(), Some(stop)) };
     }
 
     fn restart(&self, _binary_path: Option<PathBuf>) {
@@ -1733,12 +1765,7 @@ extern "C" fn should_handle_reopen(
 
 extern "C" fn will_terminate(this: &mut Object, _: Sel, _: id) {
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.quit.take() {
-        drop(lock);
-        callback();
-        platform.0.lock().quit.get_or_insert(callback);
-    }
+    platform.finish_quit();
 }
 
 extern "C" fn on_keyboard_layout_change(this: &mut Object, _: Sel, _: id) {

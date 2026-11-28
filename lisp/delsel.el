@@ -189,7 +189,7 @@ so it does not work when `delete-selection-save-to-register' is nil."
                     (not (delete-selection--read-only-value-inhibited-p read-only))
                     (not (eq rear-nonsticky t))
                     (not (and (consp rear-nonsticky)
-                              (memq 'read-only rear-nonsticky))))))))
+                              (memq 'read-only rear-nonsticky)))))))))
 
 (defun delete-selection-helper (type)
   "Delete selection according to TYPE:

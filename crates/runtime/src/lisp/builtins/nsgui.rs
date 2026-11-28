@@ -26,12 +26,10 @@ type SelName = unsafe extern "C" fn(*const core::ffi::c_char) -> usize;
 type MsgId0 = unsafe extern "C" fn(usize, usize) -> usize;
 type MsgId1 = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type MsgInt0 = unsafe extern "C" fn(usize, usize) -> i64;
-type MsgInt1 = unsafe extern "C" fn(usize, usize, usize) -> i64;
 type MsgU64_2 = unsafe extern "C" fn(usize, usize, u64, usize) -> usize;
 type MsgVoid0 = unsafe extern "C" fn(usize, usize);
 type MsgVoid1 = unsafe extern "C" fn(usize, usize, usize);
 type MsgVoid2 = unsafe extern "C" fn(usize, usize, usize, usize);
-type MsgDbl1 = unsafe extern "C" fn(usize, usize, f64);
 type MsgRange1 = unsafe extern "C" fn(usize, usize, usize) -> NsRange;
 type PoolPush = unsafe extern "C" fn() -> usize;
 type PoolPop = unsafe extern "C" fn(usize);
@@ -43,41 +41,20 @@ struct NsRange {
     length: usize,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NsSize {
-    width: f64,
-    height: f64,
-}
-
-type MsgSize0 = unsafe extern "C" fn(usize, usize) -> NsSize;
-type MsgRect1 = unsafe extern "C" fn(usize, usize, NsRect) -> usize;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NsRect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-
 pub(crate) struct Objc {
     _lib: libloading::Library,
+    _appkit: libloading::Library,
+    appkit_version: f64,
     get_class: GetClass,
     sel_name: SelName,
     id0: MsgId0,
     id1: MsgId1,
     int0: MsgInt0,
-    int1: MsgInt1,
     u64_2: MsgU64_2,
     void0: MsgVoid0,
     void1: MsgVoid1,
     void2: MsgVoid2,
-    dbl1: MsgDbl1,
     range1: MsgRange1,
-    size0: MsgSize0,
-    rect1: MsgRect1,
     pool_push: PoolPush,
     pool_pop: PoolPop,
 }
@@ -138,8 +115,17 @@ pub(crate) fn ns_display_bits_per_pixel() -> Option<usize> {
     (bits > 0).then_some(bits)
 }
 
+pub(crate) fn ns_appkit_version() -> i128 {
+    objc().map_or(0, |appkit| appkit.appkit_version as i128)
+}
+
 fn objc() -> Option<&'static Objc> {
     OBJC.get_or_init(|| {
+        // The standalone runtime and terminal CLI have no GUI linkage.
+        // Loading the framework registers its Objective-C classes with dyld.
+        let appkit = unsafe {
+            libloading::Library::new("/System/Library/Frameworks/AppKit.framework/AppKit").ok()?
+        };
         let lib = crate::lisp::dynlib::open_library(
             "REMACS_OBJC_LIBRARY",
             &[
@@ -152,18 +138,18 @@ fn objc() -> Option<&'static Objc> {
         )?;
         unsafe {
             Some(Objc {
+                appkit_version: *crate::lisp::dynlib::sym::<*const f64>(
+                    &appkit, b"NSAppKitVersionNumber\0",
+                )?,
+                _appkit: appkit,
                 id0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 id1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 int0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
-                int1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 u64_2: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 void0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 void1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 void2: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
-                dbl1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 range1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
-                size0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
-                rect1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 pool_push: crate::lisp::dynlib::sym(&lib, b"objc_autoreleasePoolPush\0")?,
                 pool_pop: crate::lisp::dynlib::sym(&lib, b"objc_autoreleasePoolPop\0")?,
                 get_class: crate::lisp::dynlib::sym(&lib, b"objc_getClass\0")?,
@@ -173,6 +159,18 @@ fn objc() -> Option<&'static Objc> {
         }
     })
     .as_ref()
+}
+
+pub(crate) fn ns_version_string() -> String {
+    let Some(o) = objc() else {
+        // ns-win.el reads the numeric prefix when initializing wheel support.
+        return "appkit-0.00".to_owned();
+    };
+    with_pool(o, |o| unsafe {
+        let info = (o.id0)(cls(o, "NSProcessInfo"), sel(o, "processInfo"));
+        let system = (o.id0)(info, sel(o, "operatingSystemVersionString"));
+        format!("appkit-{:.2} {}", o.appkit_version, utf8(o, system))
+    })
 }
 
 fn cls(o: &Objc, name: &str) -> usize {
@@ -224,6 +222,32 @@ fn with_pool<R>(o: &Objc, f: impl FnOnce(&Objc) -> R) -> R {
         (o.pool_pop)(pool);
         r
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn runtime_loads_appkit_without_a_frontend() {
+    let objc = objc().expect("macOS AppKit");
+    assert_ne!(cls(objc, "NSColorList"), 0);
+    let version = ns_version_string();
+    let (prefix, system) = version.split_once(' ').unwrap();
+    assert!(
+        prefix
+            .strip_prefix("appkit-")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            > 0.0
+    );
+    assert!(!system.is_empty());
+    let colors = f_ns_list_colors(&mut Interp::vacant(), vec![].into()).unwrap();
+    assert!(
+        colors
+            .list_to_vec()
+            .unwrap()
+            .iter()
+            .any(|color| matches!(color, Value::Str(name) if name.borrow().as_str() == "red"))
+    );
 }
 
 /// `[NSApplication sharedApplication]' — creates NSApp on first use,
@@ -538,12 +562,93 @@ fn ns_geometry_entry(i: &mut Interp, name: &str, value: Value) -> Value {
     Value::cons(Value::Sym(i.q(name)), value)
 }
 
+fn ns_native_frame_geometry_value(
+    i: &mut Interp,
+    frame: &crate::editor::FrameRef,
+    metrics: crate::frontend::NativeFrameGeometry,
+) -> Value {
+    let internal_border = crate::editor::frame_internal_border_width(i, frame) as i128;
+    let tool_width = if metrics.tool_bar_height > 0 {
+        metrics.outer_size.0.saturating_sub(internal_border.saturating_mul(2)).max(0)
+    } else {
+        0
+    };
+    let top = Value::Sym(i.q("top"));
+    let tools = Value::from_bool(crate::editor::ns_frame::tool_bar_enabled(i, frame));
+    let pair = |(left, right)| Value::cons(Value::Int(left), Value::Int(right));
+    Value::list(vec![
+        ns_geometry_entry(i, "outer-position", pair(metrics.outer_position)),
+        ns_geometry_entry(i, "outer-size", pair(metrics.outer_size)),
+        ns_geometry_entry(i, "external-border-size", pair((0, 0))),
+        ns_geometry_entry(i, "title-bar-size", pair((0, metrics.title_bar_height))),
+        ns_geometry_entry(i, "menu-bar-external", Value::Nil),
+        ns_geometry_entry(i, "menu-bar-size", pair((0, 0))),
+        ns_geometry_entry(i, "tool-bar-external", tools),
+        ns_geometry_entry(i, "tool-bar-position", top),
+        ns_geometry_entry(i, "tool-bar-size", pair((tool_width, metrics.tool_bar_height))),
+        ns_geometry_entry(i, "internal-border-width", Value::Int(internal_border)),
+    ])
+}
+
 fn ns_frame_geometry_value(i: &mut Interp, frame: &crate::editor::FrameRef) -> Value {
-    let saved_geometry = {
-        let key = i.q("remacs--frame-geometry");
+    let key = i.q("remacs--frame-geometry");
+    let mut saved_geometry = {
         let params = frame.borrow().params.clone();
         crate::lisp::eval::plist_get(&params, key)
     };
+    if crate::editor::ns_frame::has_native_layout(frame) {
+        let toolbar = crate::editor::ns_frame::tool_bar_enabled(i, frame);
+        let toolbar_changed =
+            ns_geometry_attribute(i, &saved_geometry, "tool-bar-external").truthy() != toolbar;
+        let full_screen = matches!(ns_frame_parameter(i, frame, "fullscreen"),
+            Value::Sym(mode) if matches!(i.symbol_name(mode).as_str(), "fullscreen" | "fullboth"));
+        let (_, tools_height) =
+            ns_geometry_pair(&ns_geometry_attribute(i, &saved_geometry, "tool-bar-size"));
+        let toolbar_layout_changed = !full_screen
+            && (tools_height > 0) != crate::editor::ns_frame::native_tool_bar_requested(i, frame);
+        if (saved_geometry.is_nil() || toolbar_changed || toolbar_layout_changed)
+            && let Some(backend) = i.frame_window_backend.clone()
+        {
+            let frame_id = frame.borrow().id;
+            if let Ok(Some(metrics)) = backend.frame_geometry(i, frame_id) {
+                saved_geometry = ns_native_frame_geometry_value(i, frame, metrics);
+                let update_viewport = crate::editor::ns_frame::requested_viewport(frame).is_none();
+                let mut frame = frame.borrow_mut();
+                frame.params = crate::lisp::eval::plist_put_front(
+                    &frame.params, &Value::Sym(key), saved_geometry.clone(),
+                );
+                if update_viewport {
+                    for (name, pixels) in [
+                        ("pixel-width", metrics.viewport_size.0),
+                        ("pixel-height", metrics.viewport_size.1),
+                    ] {
+                        frame.params = crate::lisp::eval::plist_put_front(
+                            &frame.params, &Value::Sym(i.q(name)), Value::Int(pixels),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((width, height)) = crate::editor::ns_frame::requested_viewport(frame)
+            && !saved_geometry.is_nil()
+        {
+            let pair = |name| ns_geometry_pair(&ns_geometry_attribute(i, &saved_geometry, name));
+            let (_, title_bar_height) = pair("title-bar-size");
+            let (_, tool_bar_height) = pair("tool-bar-size");
+            let outer_position = pair("outer-position");
+            let viewport = (width as i128, height as i128);
+            // Lisp sees the requested native size as soon as the request
+            // is made, even while AppKit still has the resize queued.
+            let metrics = crate::frontend::NativeFrameGeometry {
+                outer_position,
+                outer_size: (viewport.0, viewport.1 + title_bar_height + tool_bar_height),
+                viewport_size: viewport,
+                title_bar_height,
+                tool_bar_height,
+            };
+            return ns_native_frame_geometry_value(i, frame, metrics);
+        }
+    }
     if !saved_geometry.is_nil() {
         return saved_geometry;
     }
@@ -1654,14 +1759,24 @@ fn f_gpui_frame_restack(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_ns_display_monitor_attributes_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: nil on a terminal-only session;
-    // the optional TERMINAL arg is terminal-live_p-checked.
-    match a.get(0) {
-        None | Some(Value::Nil) | Some(Value::Frame(_)) => {}
-        Some(w) if crate::editor::is_terminal(i, w) => {}
-        Some(other) => return Err(i.wrong_type_mut("terminal-live-p", other)),
+    let terminal = a.first().cloned().unwrap_or(Value::Nil);
+    let frame = match &terminal {
+        Value::Nil | Value::Frame(_) => Some(crate::editor::frame_live(i, &terminal)?),
+        value if crate::editor::is_ns_terminal(i, value) => crate::editor::ns_frame::live_frame(i),
+        value if crate::editor::is_terminal(i, value) => None,
+        other => return Err(i.wrong_type_mut("terminal-live-p", other)),
+    };
+    if (crate::editor::is_ns_terminal(i, &terminal)
+        || frame.as_ref().is_some_and(|frame| crate::editor::frame_is_nextstep(i, frame)))
+        && let Some(attributes) = crate::lisp::builtins::misc::appkit_monitor_attributes(i)?
+    {
+        return Ok(attributes);
     }
-    Ok(Value::Nil)
+    Ok(frame
+        .filter(|frame| crate::editor::frame_is_nextstep(i, frame))
+        .map_or(Value::Nil, |frame| {
+            crate::lisp::builtins::misc::monitor_attributes_list(i, &frame)
+        }))
 }
 
 fn f_ns_list_services(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

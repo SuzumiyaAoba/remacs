@@ -21,6 +21,8 @@ mod numbers;
 mod quoted;
 pub use numbers::parse_number;
 
+const QUIT_INTERVAL: usize = 4096;
+
 // Emacs modifier bits for char literals (from src/character.h).
 pub const CHAR_ALT: i128 = 0x0040_0000;
 pub const CHAR_SUPER: i128 = 0x0080_0000;
@@ -32,9 +34,16 @@ pub const CHAR_META: i128 = 0x0800_0000;
 /// Direct-file codes outside the stored character range, indexed by character position.
 pub(crate) type OversizedCodes = Rc<HashMap<usize, u32>>;
 
+#[derive(Clone)]
+pub(crate) struct FileReadLayout {
+    pub(crate) bytes: Rc<Vec<u8>>,
+    pub(crate) byte_widths: Rc<[u8]>,
+    pub(crate) oversized_codes: Option<OversizedCodes>,
+}
+
 pub struct Reader<'a> {
     chars: Rc<Vec<EmacsChar>>,
-    pub(crate) oversized_codes: Option<OversizedCodes>,
+    pub(crate) file_layout: Option<FileReadLayout>,
     pos: usize,
     /// Functional input is fetched only when parsing needs another character.
     source: ReadSource,
@@ -54,6 +63,7 @@ pub struct Reader<'a> {
     /// Poll the asynchronous quit source while scanning a large token or
     /// skipping a long layout/comment run.
     until_quit: usize,
+    poll_quit: bool,
 }
 
 fn read_err(interp: &mut Interp, msg: &str) -> Flow {
@@ -107,7 +117,7 @@ impl<'a> Reader<'a> {
     pub fn with_chars(interp: &'a mut Interp, chars: Rc<Vec<EmacsChar>>) -> Reader<'a> {
         Reader {
             chars,
-            oversized_codes: None,
+            file_layout: None,
             pos: 0,
             source: ReadSource::Characters,
             interp,
@@ -115,7 +125,8 @@ impl<'a> Reader<'a> {
             annotate_pos: None,
             from_buffer: false,
             source_multibyte: true,
-            until_quit: 4096,
+            until_quit: QUIT_INTERVAL,
+            poll_quit: true,
         }
     }
 
@@ -134,6 +145,17 @@ impl<'a> Reader<'a> {
             eof: false,
         };
         reader
+    }
+
+    /// Serialized constants in a native function have no Lisp read call.
+    /// Decoding a constant must preserve any quit pending in that function.
+    pub(crate) fn read_native_constant(
+        interp: &mut Interp,
+        text: &crate::lisp::text::EmacsText,
+    ) -> Result<Value, Flow> {
+        let mut reader = Reader::new(interp, text);
+        reader.poll_quit = false;
+        reader.read()?.ok_or_else(|| eof_err(reader.interp))
     }
 
     fn fill_to(&mut self, index: usize) -> Result<(), Flow> {
@@ -169,19 +191,17 @@ impl<'a> Reader<'a> {
     }
 
     fn peek_at(&mut self, n: usize) -> Result<Option<char>, Flow> {
-        self.until_quit -= 1;
-        if self.until_quit == 0 {
-            self.interp.maybe_quit()?;
-            self.until_quit = 4096;
+        if self.poll_quit {
+            self.until_quit -= 1;
+            if self.until_quit == 0 {
+                self.interp.maybe_quit()?;
+                self.until_quit = QUIT_INTERVAL;
+            }
         }
         let index = self.pos + n;
         self.fill_to(index)?;
         Ok(self.chars.get(index).map(|c| {
-            if self
-                .oversized_codes
-                .as_ref()
-                .is_some_and(|codes| codes.contains_key(&index))
-            {
+            if self.oversized_character(index).is_some() {
                 '\u{fffd}'
             } else {
                 c.unicode().unwrap_or('\u{fffd}')
@@ -203,11 +223,18 @@ impl<'a> Reader<'a> {
     }
 
     fn last_character_code(&self) -> i128 {
-        self.oversized_codes
-            .as_ref()
-            .and_then(|codes| codes.get(&(self.pos - 1)))
-            .map(|code| i128::from(*code))
+        self.oversized_character(self.pos - 1)
+            .map(i128::from)
             .unwrap_or_else(|| super::value::lisp_char_code(self.last_character()))
+    }
+
+    fn oversized_character(&self, position: usize) -> Option<u32> {
+        self.file_layout
+            .as_ref()?
+            .oversized_codes
+            .as_ref()?
+            .get(&position)
+            .copied()
     }
 
     fn next(&mut self) -> Result<Option<char>, Flow> {
@@ -283,10 +310,17 @@ impl<'a> Reader<'a> {
     /// `invalid_syntax_lisp' appends (LINE COLUMN) to the error data —
     /// computed at the reader position where the error surfaced.
     pub fn read(&mut self) -> Result<Option<Value>, Flow> {
-        self.interp.maybe_quit()?;
+        if self.poll_quit {
+            self.interp.maybe_quit()?;
+        }
+        let start = self.pos;
         let mut r = self.read_inner();
         if r.is_ok() {
             self.unread_from(self.pos)?;
+            // Name conversion and interning may outlast the final input poll.
+            if self.poll_quit && self.pos.saturating_sub(start) >= QUIT_INTERVAL {
+                self.interp.maybe_quit()?;
+            }
         }
         if let Err(Flow::Signal(signal)) = &mut r {
             let irs = self.interp.q("invalid-read-syntax");
@@ -482,6 +516,9 @@ impl<'a> Reader<'a> {
                 for item in items.into_iter().rev() {
                     result = Value::cons(item, result);
                 }
+                if let Some(documentation) = self.force_documentation(&result)? {
+                    return Ok(documentation);
+                }
                 return Ok(result);
             }
             let obj = self.read_object()?;
@@ -490,6 +527,83 @@ impl<'a> Reader<'a> {
             let _ = dotted;
             items.push(obj);
         }
+    }
+
+    fn force_documentation(&mut self, reference: &Value) -> Result<Option<Value>, Flow> {
+        if self.file_layout.is_none() {
+            return Ok(None);
+        }
+        let force = self.interp.q_soft("load-force-doc-strings");
+        if !force.is_some_and(|force| {
+            self.interp.bound_p(force) && self.interp.symbol_value(force).truthy()
+        }) {
+            return Ok(None);
+        }
+        self.current_file_string(reference)
+    }
+
+    fn current_file_string(&mut self, reference: &Value) -> Result<Option<Value>, Flow> {
+        let Some(layout) = &self.file_layout else {
+            return Ok(None);
+        };
+        let Value::Cons(reference) = reference else {
+            return Ok(None);
+        };
+        let name = self.interp.q("load-file-name");
+        let name = self.interp.symbol_value(name);
+        let pair = reference.borrow();
+        if name.is_nil() || !super::builtins::eq_values(&name, &pair.car) || !pair.cdr.fixnump() {
+            return Ok(None);
+        }
+        let offset = pair.cdr.int().and_then(|offset| usize::try_from(offset.unsigned_abs()).ok());
+        let Some(offset) = offset else {
+            return Ok(Some(Value::Nil));
+        };
+        let Some(bytes) =
+            super::load::compiled_dynamic_string_bytes(self.interp, &layout.bytes, offset)?
+        else {
+            return Ok(Some(Value::Nil));
+        };
+        if bytes.is_empty() {
+            return Ok(Some(self.interp.empty_string(false)));
+        }
+        let text: String = bytes.into_iter().map(char::from).collect();
+        let value = Value::string(text);
+        if let Value::Str(string) = &value {
+            self.interp.mark_unibyte(string);
+        }
+        Ok(Some(value))
+    }
+
+    fn resolve_file_bytecode(&mut self, items: &mut [Value]) -> Result<(), Flow> {
+        if self.file_layout.is_none() {
+            return Ok(());
+        }
+        let [_, code, constants, ..] = items else {
+            return Ok(());
+        };
+        if let Some(payload) = self.current_file_string(code)? {
+            *code = payload;
+        }
+        // Older byte compilers stored the printed (CODE . CONSTANTS) pair
+        // in a lazy string and left the function's constants slot nil.
+        if constants.is_nil()
+            && let Value::Str(payload) = code
+        {
+            let bytes = payload
+                .borrow()
+                .to_internal_bytes(false)
+                .map_err(|_| read_err_sym(self.interp, "Invalid byte-code object"))?;
+            let text = super::builtins::coding_legacy::internal_decode(&bytes);
+            let (decoded, _) = self.interp.read_from_string(&text, 0)?;
+            let Value::Cons(decoded) = decoded else {
+                return Err(read_err_sym(self.interp, "Invalid byte-code object"));
+            };
+            let decoded = decoded.borrow();
+            *code = decoded.car.clone();
+            *constants = decoded.cdr.clone();
+        }
+        Ok(())
     }
 
     /// True if positioned at a `.` dotting token.  GNU reads a `.`
@@ -590,25 +704,22 @@ impl<'a> Reader<'a> {
         }
         // GNU read0: a token that contains a `\` escape is never a
         // number — `3\.5' reads as the symbol `3.5', not the float.
-        if !escaped {
-            if tok.is_ascii() {
-                if let Some(v) = parse_number(&tok.to_unicode_lossy()) {
-                    return Ok(v);
-                }
-            }
+        if !escaped
+            && tok.get(0).is_some_and(|c| {
+                c.is_ascii_digit() || matches!(c.unicode(), Some('+' | '-' | '.'))
+            })
+            && tok.is_ascii()
+            && let Some(number) = parse_number(&tok.to_unicode_lossy())
+        {
+            return Ok(number);
         }
-        match tok.to_unicode_lossy().as_str() {
-            // `.' is only a symbol when `)' or `]' follows directly;
-            // `\.' is always the symbol `.' (GNU reads (a \. b) as a
-            // 3-element list whose middle element is the `.' symbol).
-            "." if escaped
-                || self
-                    .oversized_codes
-                    .as_ref()
-                    .is_some_and(|codes| codes.contains_key(&start)) => {}
-            "." if matches!(self.peek()?, Some(')') | Some(']')) => {}
-            "." => return Err(read_err(self.interp, ".")),
-            _ => {}
+        // An unescaped dot is a symbol directly before a closing delimiter.
+        if tok == "."
+            && !escaped
+            && self.oversized_character(start).is_none()
+            && !matches!(self.peek()?, Some(')') | Some(']'))
+        {
+            return Err(read_err(self.interp, "."));
         }
         let sym = self.symbol_token(&tok, false, true)?;
         Ok(self.located_symbol(sym, start))
@@ -653,6 +764,9 @@ impl<'a> Reader<'a> {
                     });
             if !uninterned && !token.is_empty() && !expanding {
                 let key = super::obarray::InternKey::from_text_kind(token, self.source_multibyte);
+                if self.poll_quit && token.len() >= QUIT_INTERVAL {
+                    self.interp.maybe_quit()?;
+                }
                 if let Some(symbol) =
                     super::builtins::data::lookup_in_obarray(self.interp, &obarray, &key)?
                 {
@@ -715,6 +829,78 @@ enum ReadSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_in_memory_symbols_poll_during_tokenization() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut i = Interp::new();
+                let request = std::sync::Arc::new(crate::frontend::QuitRequest::default());
+                i.set_quit_request(Some(request.clone()));
+                let text = "a".repeat(QUIT_INTERVAL * 3);
+                let mut reader = Reader::new(&mut i, &text);
+                // Enter the scanner directly so an entry poll in read()
+                // cannot satisfy the check.
+                std::thread::scope(|threads| { threads.spawn(|| request.request()); });
+                let result = reader.read_symbol_token();
+                assert!(matches!(result, Err(Flow::Signal(ref s)) if s.is_symbol(sym::QUIT)));
+                assert!(reader.pos > 0 && reader.pos < text.len());
+                assert!(request.discard_queued_key());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn shipped_lisp_sources_read_to_the_end() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(check_shipped_lisp)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn check_shipped_lisp() {
+        let root = std::path::Path::new(env!("REMACS_SOURCE_ROOT"));
+        let mut files = vec![root.join("crates/runtime/src/lisp/prelude.el")];
+        let mut directories = vec![root.join("lisp"), root.join("etc")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                let file = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(file);
+                } else if file.extension().is_some_and(|suffix| suffix == "el") {
+                    files.push(file);
+                }
+            }
+        }
+        files.sort();
+        let mut interp = Interp::new_with_noninteractive(true);
+        let mut failures = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).unwrap();
+            let chars = Rc::new(source.chars().map(EmacsChar::from).collect());
+            let mut position = 0;
+            loop {
+                let mut reader = Reader::with_chars(&mut interp, Rc::clone(&chars));
+                reader.set_position(position);
+                match reader.read() {
+                    Ok(Some(_)) => position = reader.position(),
+                    Ok(None) => break,
+                    Err(error) => {
+                        let line = source.chars().take(position).filter(|c| *c == '\n').count() + 1;
+                        failures.push(format!("{} after line {line}: {error:?}", file.display()));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     #[test]
     fn dotted_tail_can_start_with_hash_dispatch() {

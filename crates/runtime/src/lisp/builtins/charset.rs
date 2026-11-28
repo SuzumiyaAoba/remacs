@@ -734,7 +734,7 @@ fn f_unify_charset(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     });
     match mapval {
         Some(Value::Str(s)) => {
-            if let Some(t) = charset_table(i, &s.borrow(), &plist) {
+            if let Some(t) = read_charset_map(i, &s.borrow(), &plist) {
                 i.charset_maps.borrow_mut().insert(key, t);
             }
         }
@@ -805,7 +805,15 @@ fn map_value_table(
     v: &Value,
 ) -> Option<Rc<CharsetTable>> {
     match v {
-        Value::Str(s) => charset_table(i, &s.borrow(), plist),
+        Value::Str(s) => {
+            let key = format!("filemap:{map_key}");
+            if let Some(t) = i.charset_maps.borrow().get(&key) {
+                return Some(t.clone());
+            }
+            let table = read_charset_map(i, &s.borrow(), plist)?;
+            i.charset_maps.borrow_mut().insert(key, table.clone());
+            Some(table)
+        }
         Value::Vec(_) => {
             let key = format!("vecmap:{map_key}");
             let cached = i.charset_maps.borrow().get(&key).cloned();
@@ -841,124 +849,142 @@ fn vec_map_table(v: &Value) -> CharsetTable {
 }
 
 fn f_charset_after(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fcharset_after: POS is a 1-based buffer position
-    // (integer-or-marker-p, default point); out of range → nil.
-    let pos: Option<i128> = match a.first() {
-        None | Some(Value::Nil) => None,
-        Some(Value::Int(n)) => Some(*n),
-        Some(Value::Marker(m)) => Some(m.borrow().position as i128 + 1),
-        Some(v) => return Err(i.wrong_type_mut("integer-or-marker-p", v)),
+    let character = crate::buffer::primitives::f_char_after(i, a)?;
+    let Value::Int(code) = character else {
+        return Ok(character);
     };
-    let bid = i.current_buffer;
-    let ch = i.buffers.get(bid).and_then(|b| {
-        let bb = b.borrow();
-        let at = match pos {
-            Some(p) if p >= 1 && (p as usize) <= bb.text_len() => (p - 1) as usize,
-            Some(_) => return None,
-            None => bb.point(),
-        };
-        bb.text.text().chars().nth(at)
-    });
-    Ok(match ch {
-        None => Value::Nil,
-        Some(c) => {
-            let code = lisp_char_code(c) as i64;
-            match char_charset(i, code, &[]) {
-                Some(symbol) => Value::Sym(symbol),
-                None => Value::Nil,
-            }
-        }
-    })
+    Ok(char_charset(i, code as i64, &[]).map_or(Value::Nil, Value::Sym))
 }
 
-fn find_charset_of_chars(i: &mut Interp, chars: impl Iterator<Item = EmacsChar>) -> Value {
-    // GNU picks, for each char, the highest-priority charset containing
-    // it (char-charset on the ordered list), then emits the covering
-    // set sorted by charset id — ascii first, then the JIS tables.
-    let mut symbols: Vec<SymId> = Vec::new();
-    for c in chars {
-        if let Some(symbol) = char_charset(i, lisp_char_code(c) as i64, &[]) {
-            if !symbols.contains(&symbol) {
+fn charset_translation_tables(i: &mut Interp, table: &Value) -> Result<Vec<Value>, Flow> {
+    let mut tables = Vec::new();
+    let mut pending = vec![(table.clone(), false)];
+    let mut active = FxHashSet::default();
+    while let Some((value, leaving)) = pending.pop() {
+        if let Value::Cons(cell) = &value {
+            let identity = Rc::as_ptr(cell);
+            if leaving {
+                active.remove(&identity);
+            } else {
+                if !active.insert(identity) {
+                    return Err(i.signal_data(sym::CIRCULAR_LIST, vec![value]));
+                }
+                let (head, tail) = {
+                    let cell = cell.borrow();
+                    (cell.car.clone(), cell.cdr.clone())
+                };
+                pending.push((value, true));
+                if matches!(tail, Value::Cons(_)) {
+                    pending.push((tail, false));
+                }
+                pending.push((head, false));
+            }
+        } else if is_char_table(i, &value) {
+            tables.push(value);
+        }
+    }
+    Ok(tables)
+}
+
+fn charset_scan_code(character: EmacsChar, multibyte: bool) -> u32 {
+    if multibyte {
+        character.code()
+    } else {
+        u32::from(character.byte8().unwrap_or(character.code() as u8))
+    }
+}
+
+fn find_charset_of_parts<'a>(
+    i: &mut Interp,
+    parts: impl IntoIterator<Item = &'a EmacsText>,
+    multibyte: bool,
+    table: &Value,
+) -> EvalResult {
+    let mut symbols = Vec::new();
+    let mut tables = table.is_nil().then(Vec::new);
+    for text in parts {
+        // GNU bypasses the translation table on a multibyte span
+        // whose byte and character counts are equal, including an empty span.
+        if multibyte && text.codes().all(|code| code < 128) {
+            let ascii = i.q("ascii");
+            if !symbols.contains(&ascii) {
+                symbols.push(ascii);
+            }
+            continue;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if tables.is_none() {
+            tables = Some(charset_translation_tables(i, table)?);
+        }
+        for character in text.chars() {
+            let mut code = charset_scan_code(character, multibyte);
+            for table in tables.as_deref().unwrap_or_default() {
+                if let Value::Int(translated) = misc::char_table_ref(i, table, code as usize)
+                    && (0..=i128::from(EmacsChar::MAX)).contains(&translated)
+                {
+                    code = translated as u32;
+                }
+            }
+            let charset = if multibyte {
+                char_charset(i, i64::from(code), &[])
+            } else {
+                Some(i.q(if code < 128 { "ascii" } else { "eight-bit" }))
+            };
+            if let Some(symbol) = charset && !symbols.contains(&symbol) {
                 symbols.push(symbol);
             }
         }
-    }
-    if symbols.is_empty() {
-        // GNU returns nil for an empty range/string.
-        return Value::Nil;
     }
     symbols.sort_by_key(|symbol| {
         let name = charset_name_for_symbol(i, *symbol)
             .unwrap_or_else(|| i.symbol_name(*symbol));
         charset_id_for_symbol(i, *symbol, &name)
     });
-    Value::list(symbols.into_iter().map(Value::Sym).collect())
+    Ok(Value::list(symbols.into_iter().map(Value::Sym).collect()))
 }
 
 fn f_find_charset_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match &a[0] {
-        Value::Str(s) => {
-            let text = s.borrow().clone();
-            Ok(find_charset_of_chars(i, text.chars()))
-        }
-        _ => Err(i.wrong_type_mut("stringp", &a[0])),
-    }
-}
-
-fn region_charset_character(character: EmacsChar, unibyte: bool) -> EmacsChar {
-    if unibyte && (128..=255).contains(&character.code()) {
-        EmacsChar::new(0x3fff00 + character.code()).unwrap()
-    } else {
-        character
-    }
+    let Value::Str(string) = &a[0] else {
+        return Err(i.wrong_type_mut("stringp", &a[0]));
+    };
+    let multibyte = super::strfn::string_multibyte_p(i, &a[0]);
+    find_charset_of_parts(i, [&*string.borrow()], multibyte, &arg(&a, 1))
 }
 
 fn f_find_charset_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let bid = i.current_buffer;
-    let text = i
-        .buffers
-        .get(bid)
-        .map(|b| b.borrow().text.text())
-        .unwrap_or_default();
-    // GNU Ffind_charset_region: BEG/END via integer-or-marker-p; nil
-    // means the whole buffer; out-of-range or detached markers signal
-    // `args-out-of-range (BUFFER BEG END)'.
-    let zv1 = text.chars().count() as i128 + 1;
-    let mut dec = |v: Option<&Value>| -> Result<Option<i128>, Flow> {
-        match v {
-            Some(v) if !v.is_nil() => match v {
-                Value::Int(n) => Ok(Some(*n)),
-                Value::Marker(m) if m.borrow().buffer.is_some() => {
-                    Ok(Some(m.borrow().position as i128 + 1))
-                }
-                Value::Marker(_) => Err(i.error("Marker does not point anywhere")),
-                _ => Err(i.wrong_type_mut("integer-or-marker-p", v)),
-            },
-            _ => Ok(None),
-        }
+    use crate::buffer::primitives::{cur, fix_buffer_position};
+
+    let start = fix_buffer_position(i, &a[0])?;
+    let end = fix_buffer_position(i, &a[1])?;
+    let (lo, hi) = (start.min(end), start.max(end));
+    let buffer = cur(i);
+    let (begv, zv) = {
+        let buffer = buffer.borrow();
+        (buffer.begv as i128 + 1, buffer.zv as i128 + 1)
     };
-    let lo_opt = dec(a.first())?;
-    let hi_opt = dec(a.get(1))?;
-    let (lo1, hi1) = (lo_opt.unwrap_or(1), hi_opt.unwrap_or(zv1));
-    if lo1 < 1 || lo1 > zv1 || hi1 < 1 || hi1 > zv1 || lo1 > hi1 {
-        let buf = Value::Buffer(crate::buffer::primitives::cur(i));
-        let a0 = a.first().cloned().unwrap_or(Value::Nil);
-        let a1 = a.get(1).cloned().unwrap_or(Value::Nil);
+    if lo < begv || hi > zv {
         return Err(crate::editor::err_sym(
             i,
             "args-out-of-range",
-            vec![buf, a0, a1],
+            vec![Value::Buffer(buffer), a[0].clone(), a[1].clone()],
         ));
     }
-    let (lo, hi) = ((lo1 - 1) as usize, (hi1 - 1) as usize);
-    let sub: crate::lisp::text::EmacsText =
-        text.chars().skip(lo).take(hi.saturating_sub(lo)).collect();
-    let multibyte = i.q("enable-multibyte-characters");
-    let unibyte = i.symbol_value(multibyte).is_nil();
-    Ok(find_charset_of_chars(
+    let (lo, hi) = ((lo - 1) as usize, (hi - 1) as usize);
+    let (first, second, multibyte) = {
+        let buffer = buffer.borrow();
+        let text = &buffer.text;
+        let gap = text.gap_position();
+        let split = if lo < gap && gap < hi { gap } else { hi };
+        (text.substring(lo, split), (split < hi).then(|| text.substring(split, hi)), text.is_multibyte())
+    };
+    find_charset_of_parts(
         i,
-        sub.chars().map(|c| region_charset_character(c, unibyte)),
-    ))
+        std::iter::once(&first).chain(second.as_ref()),
+        multibyte,
+        &arg(&a, 2),
+    )
 }
 
 fn f_char_resolve_modifiers(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -2502,12 +2528,8 @@ fn f_set_keyboard_coding_system_internal(i: &mut Interp, a: crate::lisp::Argv) -
     // name is stored verbatim — GNU's `setup_coding_system' resolves
     // the given coding system itself (no `-unix' munging here; the
     // Lisp wrapper's `coding-system-change-eol-conversion' does that).
-    if let Some(t) = a.get(1) {
-        match t {
-            Value::Nil | Value::Frame(_) => {}
-            other => return Err(i.wrong_type_mut("terminal-live-p", other)),
-        }
-    }
+    let terminal = arg(&a, 1);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
     let _ = want_sym(i, &a[0])?;
     if !a[0].is_nil() && super::misc::coding_known(i, &a[0]).is_none() {
         let e = i.q("coding-system-error");
@@ -2518,7 +2540,7 @@ fn f_set_keyboard_coding_system_internal(i: &mut Interp, a: crate::lisp::Argv) -
     } else {
         a[0].clone()
     };
-    i.keyboard_coding = sym.clone();
+    misc::store_terminal_coding(i, &terminal, sym, true);
     Ok(Value::Nil)
 }
 
@@ -2931,6 +2953,12 @@ fn charset_non_preferred_symbol_idx(i: &Interp) -> usize {
         .sum()
 }
 
+pub(crate) fn preferred_charsets(i: &Interp) -> Vec<SymId> {
+    let mut symbols = charsets_ordered_symbols(i);
+    symbols.truncate(charset_non_preferred_symbol_idx(i));
+    symbols
+}
+
 /// Index of `Vcharset_non_preferred_head' within `charsets_ordered'.
 /// At -Q the first 16 entries are preferred (jisx0208..control-1);
 /// `set-charset-priority' resets the boundary to its arg count.
@@ -2941,19 +2969,6 @@ fn charset_non_preferred_idx(i: &Interp) -> usize {
 
 fn invalidate_char_charset_cache(i: &Interp) {
     i.char_charset_cache.borrow_mut().clear();
-}
-
-/// GNU `Fmake_char': pack the given per-dimension position codes into
-/// a packed code-point (MSB-first bytes), then decode it through the
-/// charset.  Missing codes default to the charset's minimum for that
-/// dimension (0 if the charset is ASCII-compatible); every supplied
-/// code must be a fixnum < 256 (`wholenump' otherwise,
-/// args-out-of-range when ≥256).  Charsets with an iso-final-char
-/// mask each byte to 7 bits; an in-range packed code that decodes to
-/// nothing signals "Invalid code(s)".
-pub(crate) fn make_char(i: &mut Interp, name: &str, codes: &[Value]) -> Result<i64, Flow> {
-    let plist = effective_charset_plist(i, name);
-    make_char_from_plist(i, None, name, &plist, codes)
 }
 
 pub(crate) fn make_char_for_symbol(
@@ -3218,6 +3233,9 @@ fn f_set_charset_priority(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     *i.charset_order.borrow_mut() = (names, boundary);
     *i.charset_priority_symbols.borrow_mut() = Some((new_order, boundary));
     invalidate_char_charset_cache(i);
+    if i.font_family_list_backend.is_some() {
+        crate::editor::fontsets::invalidate_metrics(i);
+    }
     Ok(Value::Nil)
 }
 
@@ -4228,59 +4246,43 @@ fn parse_charset_map(text: &str, dims: Option<&[(i64, i64)]>) -> CharsetTable {
     CharsetTable { dec, enc }
 }
 
-/// Candidate dirs for `etc/charsets': next to every `lisp' dir that
-/// `builtin_dirs' would use (repo checkout or install prefix), plus
-/// the compile-time manifest dir so the dev binary finds the maps
-/// regardless of cwd.
-fn charset_map_dirs() -> Vec<std::path::PathBuf> {
-    let mut v: Vec<std::path::PathBuf> = crate::lisp::load::builtin_dirs()
+fn charset_map_dirs(i: &Interp) -> Vec<std::path::PathBuf> {
+    let Some(path) = i.q_soft("charset-map-path") else {
+        return Vec::new();
+    };
+    i.symbol_value(path)
+        .list_to_vec()
+        .unwrap_or_default()
         .iter()
-        .map(|lispdir| {
-            std::path::Path::new(lispdir)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("etc/charsets")
+        .filter_map(|value| {
+            let directory = match value {
+                Value::Nil => EmacsText::from("."),
+                _ => crate::lisp::load::filename_text(i, value).ok()??,
+            };
+            let absolute = crate::editor::expand_file_name_opt(i, &directory)?;
+            crate::editor::native_path(i, &absolute).ok()
         })
-        .collect();
-    v.push(std::path::PathBuf::from(env!("REMACS_SOURCE_ROOT")).join("etc/charsets"));
-    v
+        .collect()
 }
 
-/// Load (and cache) `etc/charsets/NAME.map'.  A missing file caches an
-/// empty table so we don't rescan per character.
-fn charset_table<T: TextSource + ?Sized>(
+/// Resolve a map via the live Lisp search path. Each charset owns its
+/// loaded mapping even if another charset uses the same file name.
+fn read_charset_map<T: TextSource + ?Sized>(
     i: &Interp,
     mapname: &T,
     plist: &Value,
 ) -> Option<Rc<CharsetTable>> {
     mapname.with_text(|mapname| {
         let dims = charset_dims(i, plist);
-        let codes: Vec<_> = mapname.chars().map(EmacsChar::code).collect();
-        let key = format!("filemap:{codes:?}:{dims:?}");
-        if let Some(t) = i.charset_maps.borrow().get(&key) {
-            return if t.dec.is_empty() {
-                None
-            } else {
-                Some(t.clone())
-            };
-        }
-        for d in charset_map_dirs() {
-            let mut filename = mapname.to_string();
-            filename.push_str(".map");
-            let p = d.join(filename.to_os_string().ok()?);
+        let mut filename = mapname.to_string();
+        filename.push_str(".map");
+        let filename = filename.to_os_string().ok()?;
+        for d in charset_map_dirs(i) {
+            let p = d.join(&filename);
             if let Ok(text) = std::fs::read_to_string(&p) {
-                let t = Rc::new(parse_charset_map(&text, dims.as_deref()));
-                i.charset_maps.borrow_mut().insert(key.clone(), t.clone());
-                return Some(t);
+                return Some(Rc::new(parse_charset_map(&text, dims.as_deref())));
             }
         }
-        i.charset_maps.borrow_mut().insert(
-            key,
-            Rc::new(CharsetTable {
-                dec: Vec::new(),
-                enc: Vec::new(),
-            }),
-        );
         None
     })
 }
@@ -4419,7 +4421,7 @@ fn charset_decode_plist(i: &Interp, name: &str, code: i64, depth: u8) -> Option<
 
 fn charset_decode_plist_from(
     i: &Interp,
-    name: &str,
+    _name: &str,
     code: i64,
     depth: u8,
     map_key: &str,
@@ -4508,7 +4510,7 @@ fn charset_encode_plist(i: &Interp, name: &str, ch: i64, depth: u8) -> Option<i6
 
 fn charset_encode_plist_from(
     i: &Interp,
-    name: &str,
+    _name: &str,
     ch: i64,
     depth: u8,
     map_key: &str,
@@ -5253,6 +5255,14 @@ fn define_charset_internal_impl(i: &mut Interp, a: &[Value]) -> EvalResult {
         // Vcharset_list)' — newest definitions prepend; the seed in
         // eval.rs holds the builtins oldest-first at the tail.
         charset_ordered_insert(i, sid, &name, supp);
+    } else {
+        // A new descriptor on the same symbol gets a fresh encoder,
+        // decoder and unification table, just like its first definition.
+        let key = charset_map_key_for_symbol(i, sid, &name);
+        let mut maps = i.charset_maps.borrow_mut();
+        maps.remove(&format!("filemap:{key}"));
+        maps.remove(&format!("vecmap:{key}"));
+        maps.remove(&key);
     }
     invalidate_char_charset_cache(i);
     Ok(Value::Nil)
@@ -5393,22 +5403,18 @@ fn f_define_coding_system_internal(i: &mut Interp, a: crate::lisp::Argv) -> Eval
 mod wide_charset_region_tests {
     use super::*;
     #[test]
-    fn unibyte_octets_are_classified_as_byte8() {
-        let input = [65u32, 127, 128, 255].map(|code| EmacsChar::new(code).unwrap());
+    fn unibyte_scan_uses_byte_values_before_translation() {
+        let input = [65u32, 127, 128, 255, 0x3fff80].map(|code| EmacsChar::new(code).unwrap());
         assert_eq!(
-            input.map(|c| region_charset_character(c, true).code()),
-            [65, 127, 0x3fff80, 0x3fffff]
-        );
-        assert_eq!(
-            input.map(|c| region_charset_character(c, false).code()),
-            [65, 127, 128, 255]
+            input.map(|c| charset_scan_code(c, false)),
+            [65, 127, 128, 255, 128]
         );
     }
     #[test]
     fn multibyte_private_use_and_extended_codes_keep_their_identity() {
         let input = [0xf0080u32, 0xf0100, 0xd800, 0x110000, 0x3fff80];
         assert_eq!(
-            input.map(|code| region_charset_character(EmacsChar::new(code).unwrap(), false).code()),
+            input.map(|code| charset_scan_code(EmacsChar::new(code).unwrap(), true)),
             input
         );
     }
