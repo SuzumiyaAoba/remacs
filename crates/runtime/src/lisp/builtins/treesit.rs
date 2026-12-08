@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use tree_sitter::{InputEdit, Language, Node, Parser, Point, Range, Tree, TreeCursor, ffi};
-use tree_sitter_language::LanguageFn;
 
 use super::{S, arg, want_fixnum, want_int, want_string, want_sym};
 use crate::lisp::error::{EvalResult, Flow};
@@ -34,10 +33,11 @@ const RECURSION_LIMIT: usize = 1000;
 /// A loaded grammar shared library (kept alive so its `Language' stays
 /// valid) plus the constructed `tree_sitter::Language`.
 struct LoadedLang {
-    _lib: libloading::Library,
     language: Language,
     raw: *const ffi::TSLanguage,
     path: EmacsText,
+    // Drop the language before closing the library it points into.
+    _lib: libloading::Library,
 }
 
 pub struct TsParser {
@@ -105,7 +105,7 @@ pub struct TsState {
     /// Node objects keyed by (parser id, `ts_node.id()', generation).
     nodes: HashMap<NodeKey, TsNodeObj>,
     queries: HashMap<u64, TsQueryObj>,
-    languages: HashMap<SymId, LoadedLang>,
+    languages: HashMap<SymId, Rc<LoadedLang>>,
     /// Global line-column tracking flag (`treesit-tracking-line-column-p').
     pub tracking_linecol: bool,
     /// Per-buffer linecol cache: buffer id -> (line, col, bytepos).
@@ -409,21 +409,22 @@ fn dynamic_library_suffixes(i: &mut Interp) -> Vec<EmacsText> {
 /// Build the candidate name list like GNU's
 /// `treesit_load_language_push_for_each_suffix'.
 fn push_suffix_candidates(base: &EmacsStr, suffixes: &[EmacsText], out: &mut Vec<EmacsText>) {
-    for sfx in suffixes {
+    for sfx in suffixes.iter().rev() {
         let mut candidate = base.to_owned();
         candidate.push_str(sfx);
-        for suffix in [".0.0", ".0"] {
-            let mut versioned = candidate.clone();
-            versioned.push_str(suffix);
-            out.push(versioned);
-        }
-        for version in tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION
+        out.push(candidate.clone());
+        for version in
+            (tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION).rev()
         {
             let mut versioned = candidate.clone();
             versioned.push_str(format!(".{version}.0"));
             out.push(versioned);
         }
-        out.push(candidate);
+        for suffix in [".0", ".0.0"] {
+            let mut versioned = candidate.clone();
+            versioned.push_str(suffix);
+            out.push(versioned);
+        }
     }
 }
 
@@ -449,12 +450,10 @@ fn find_override(i: &mut Interp, lang: SymId) -> Option<(EmacsText, EmacsText)> 
 
 /// Load (or reuse) the grammar for LANGUAGE symbol.
 /// On error returns (error-symbol, data) suitable for a signal.
-fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (SymId, Vec<Value>)> {
+fn load_language(i: &mut Interp, lang: SymId) -> Result<Rc<LoadedLang>, (SymId, Vec<Value>)> {
     let mapped = resolve_language(i, lang);
-    if i.treesit.languages.contains_key(&mapped) {
-        let r: &'static LoadedLang =
-            unsafe { std::mem::transmute(i.treesit.languages.get(&mapped).unwrap()) };
-        return Ok(r);
+    if let Some(loaded) = i.treesit.languages.get(&mapped) {
+        return Ok(Rc::clone(loaded));
     }
 
     let name = i.symbol_name_text(mapped);
@@ -469,11 +468,11 @@ fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (Sy
     let c_name = c_name.replace('-', "_");
 
     // `expand-file-name' ("~" etc.) like GNU's treesit_load_language.
-    let expand = |i: &mut Interp, path: &EmacsStr| -> EmacsText {
+    let expand = |i: &mut Interp, path: &EmacsStr, directory: &EmacsStr| -> EmacsText {
         let esym = sname(i, "expand-file-name");
         i.call_function(
             &Value::Sym(esym),
-            &Value::list(vec![Value::string(path), Value::Nil]),
+            &Value::list(vec![Value::string(path), Value::string(directory)]),
             Some(esym),
         )
         .ok()
@@ -496,11 +495,8 @@ fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (Sy
         let v = i.symbol_value(var);
         string_list(i, &v)
     };
-    for dir in extra.iter().rev() {
-        let mut path = dir.trim_end_matches('/').to_owned();
-        path.push_str("/");
-        path.push_str(&lib_base);
-        let full = expand(i, &path);
+    for dir in &extra {
+        let full = expand(i, &lib_base, dir);
         push_suffix_candidates(&full, &suffixes, &mut candidates);
     }
     let ued = {
@@ -512,10 +508,9 @@ fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (Sy
             EmacsText::from("~/.emacs.d/")
         }
     };
-    let mut home_path = ued;
-    home_path.push_str("tree-sitter/");
+    let mut home_path = EmacsText::from("tree-sitter/");
     home_path.push_str(&lib_base);
-    let home_dir = expand(i, &home_path);
+    let home_dir = expand(i, &home_path, &ued);
     push_suffix_candidates(&home_dir, &suffixes, &mut candidates);
     push_suffix_candidates(&lib_base, &suffixes, &mut candidates);
 
@@ -532,50 +527,65 @@ fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (Sy
                     continue;
                 }
             };
-            let lib = match libloading::Library::new(&native) {
+            #[cfg(target_os = "macos")]
+            let opened = libloading::os::unix::Library::open(
+                Some(&native),
+                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+            )
+            .map(libloading::Library::from);
+            #[cfg(not(target_os = "macos"))]
+            let opened = libloading::Library::new(&native);
+            let lib = match opened {
                 Ok(l) => l,
                 Err(e) => {
-                    errors.push(format!("{cand}: {e}"));
+                    errors.push(e.to_string());
                     continue;
                 }
             };
-            let symres: Result<
-                libloading::Symbol<unsafe extern "C" fn() -> *const ()>,
-                libloading::Error,
-            > = lib.get(&c_name.to_external_bytes());
-            let f = match symres {
+            let error_symbol = sname(i, "treesit-load-language-error");
+            let factory = match lib.get::<unsafe extern "C" fn() -> *const ffi::TSLanguage>(
+                &c_name.to_external_bytes(),
+            ) {
                 Ok(f) => *f,
                 Err(e) => {
-                    errors.push(format!("{cand}: {e}"));
-                    continue;
+                    return Err((error_symbol, vec![
+                        Value::Sym(sname(i, "symbol-error")),
+                        Value::string(e.to_string()),
+                    ]));
                 }
             };
-            let lfn = LanguageFn::from_raw(f);
-            let language = Language::new(lfn);
-            let abi = language.abi_version();
-            if abi < tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION
-                || abi > tree_sitter::LANGUAGE_VERSION
-            {
-                errors.push(format!(
-                    "{cand}: ABI version {abi} incompatible (supported {}..={})",
-                    tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
-                    tree_sitter::LANGUAGE_VERSION
-                ));
-                continue;
+            let raw = factory();
+            if raw.is_null() {
+                return Err((error_symbol, vec![
+                    Value::Sym(sname(i, "symbol-error")),
+                    Value::string(format!("{c_name} returned no language")),
+                ]));
             }
-            let raw = lfn.into_raw()() as *const ffi::TSLanguage;
-            let loaded = LoadedLang {
-                _lib: lib,
-                language,
+            let abi = ffi::ts_language_abi_version(raw) as usize;
+            let min = tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION;
+            let max = tree_sitter::LANGUAGE_VERSION;
+            if !(min..=max).contains(&abi) {
+                let error = i.quoted_message_text(
+                    "%s's ABI version is %s, but supported versions are %s-%s",
+                    &[
+                        cand.clone(),
+                        abi.to_string().into(),
+                        min.to_string().into(),
+                        max.to_string().into(),
+                    ],
+                );
+                return Err((error_symbol, vec![
+                    Value::Sym(sname(i, "language-grammar-version-mismatch")),
+                    Value::string(error),
+                ]));
+            }
+            let loaded = Rc::new(LoadedLang {
+                language: Language::from_raw(raw),
                 raw,
                 path: cand.clone(),
-            };
-            i.treesit.languages.insert(mapped, loaded);
-            // The map owns it; hand out a 'static reference for the
-            // interpreter's lifetime.
-            let r: &'static LoadedLang =
-                std::mem::transmute(i.treesit.languages.get(&mapped).unwrap());
-            return Ok(r);
+                _lib: lib,
+            });
+            return Ok(Rc::clone(i.treesit.languages.entry(mapped).or_insert(loaded)));
         }
     }
 
@@ -588,7 +598,7 @@ fn load_language(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, (Sy
     Err((sname(i, "treesit-load-language-error"), data))
 }
 
-fn load_language_signal(i: &mut Interp, lang: SymId) -> Result<&'static LoadedLang, Flow> {
+fn load_language_signal(i: &mut Interp, lang: SymId) -> Result<Rc<LoadedLang>, Flow> {
     match load_language(i, lang) {
         Ok(l) => Ok(l),
         Err((s, data)) => Err(i.signal_data(s, data)),
@@ -1984,7 +1994,7 @@ fn ensure_query_compiled(i: &mut Interp, qid: u64) -> Result<*mut ffi::TSQuery, 
     };
     let lang_ref = load_language_signal(i, lang)?;
     let src = query_source_string(i, &src_v)?;
-    let q = compile_query_raw(i, lang_ref, &src)?;
+    let q = compile_query_raw(i, &lang_ref, &src)?;
     i.treesit.queries.get_mut(&qid).unwrap().query = Some(q);
     Ok(q)
 }
@@ -2368,7 +2378,7 @@ fn f_query_capture(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         _ => {
             let lang_ref = load_language_signal(i, parser_lang)?;
             let src = query_source_string(i, &query)?;
-            (compile_query_raw(i, lang_ref, &src)?, true)
+            (compile_query_raw(i, &lang_ref, &src)?, true)
         }
     };
 
@@ -3281,13 +3291,8 @@ pub(crate) fn treesit_repr(i: &Interp, items: &[Value]) -> Option<String> {
                 _ => return Some("#<treesit-parser>".into()),
             };
             let p = i.treesit.parsers.get(&id)?;
-            let bufname = p.buffer.borrow().name.clone();
             let lang = i.symbol_name(p.language);
-            if p.deleted {
-                Some(format!("#<deleted treesit-parser for {lang}>"))
-            } else {
-                Some(format!("#<treesit-parser in {bufname} for {lang}>"))
-            }
+            Some(format!("#<treesit-parser for {lang}>"))
         }
         "treesit-node" => {
             let key = match (items.get(1), items.get(2), items.get(3)) {

@@ -84,4 +84,12 @@
 ;; == other *-list buffers ==
 (qa (fboundp 'list-processes) t)
 
+(qa (with-temp-buffer
+      (Buffer-menu-mode)
+      (list (key-binding (kbd "q"))
+            (key-binding (kbd "h"))
+            (where-is-internal 'quit-window Buffer-menu-mode-map t)
+            (where-is-internal 'describe-mode Buffer-menu-mode-map t)))
+    '(quit-window describe-mode [113] [104]))
+
 (princ (qa--done))

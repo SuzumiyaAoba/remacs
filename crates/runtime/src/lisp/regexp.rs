@@ -13,6 +13,7 @@ mod codegen;
 mod matching;
 mod parser;
 pub use codegen::{compile, compile_case};
+pub(crate) use codegen::compile_search;
 pub use matching::{
     MatchState, NO_POINT, Regs, looking_at, match_at, match_at_end, match_at_within,
     posix_match_at, search, search_backward, search_backward_full, search_full,
@@ -195,6 +196,10 @@ pub trait Syntax {
 
     fn code_at(&self, c: EmacsChar, _pos: usize) -> u8 {
         self.code(c)
+    }
+
+    fn separates_words(&self, _left: EmacsChar, _right: EmacsChar) -> bool {
+        false
     }
 
     fn case_eq(&self, a: EmacsChar, b: EmacsChar) -> bool {

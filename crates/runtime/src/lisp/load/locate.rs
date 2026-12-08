@@ -108,44 +108,101 @@ fn candidates(
         .collect()
 }
 
-/// Find library file NAME on load-path (or as an absolute/relative path).
-/// Directories don't count as hits here.
-/// GNU `openp' result: a hit is either a file or a directory — the
-/// directory case must reach `Fload' so it can signal "Is a directory".
+/// A located file retains its Lisp spelling and the path used for I/O.
 pub(crate) enum Found {
-    File(crate::lisp::text::EmacsText),
+    File(crate::lisp::text::EmacsText, PathBuf),
     Dir(crate::lisp::text::EmacsText),
+    Denied,
 }
 
-/// Pick the first existing candidate; with `load-prefer-newer' the
-/// newest of the file candidates in this dir wins (GNU `openp').
-fn pick_existing(paths: Vec<PathBuf>, prefer_newer: bool) -> Option<Found> {
-    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
-    for p in paths {
-        if p.is_dir() {
-            // GNU `openp' returns directories too — a dir shadows any
-            // later file candidate at the same position.
-            return Some(Found::Dir(crate::lisp::text::EmacsText::from_os_str(
-                p.as_os_str(),
-            )));
+impl Found {
+    fn native_file(native: PathBuf) -> Self {
+        Self::File(crate::lisp::text::EmacsText::from_os_str(native.as_os_str()), native)
+    }
+}
+
+fn pick_existing(paths: Vec<PathBuf>, prefer_newer: bool, last_problem: &mut Option<Found>) -> Option<Found> {
+    let paths = paths.into_iter().map(|path| {
+        (crate::lisp::text::EmacsText::from_os_str(path.as_os_str()), path)
+    });
+    pick_named_candidate(paths, prefer_newer, last_problem)
+}
+
+fn pick_named_candidate(
+    paths: impl IntoIterator<Item = (crate::lisp::text::EmacsText, PathBuf)>,
+    prefer_newer: bool,
+    last_problem: &mut Option<Found>,
+) -> Option<Found> {
+    use std::io::ErrorKind::PermissionDenied;
+
+    let mut best = None;
+    for (name, path) in paths {
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if error.kind() == PermissionDenied {
+                    *last_problem = Some(Found::Denied);
+                }
+                continue;
+            }
+        };
+        if !metadata.is_file() && !metadata.is_dir() {
+            continue;
         }
-        if !p.is_file() {
+        if let Err(error) = check_load_access(&path) {
+            if error.kind() == PermissionDenied {
+                *last_problem = Some(Found::Denied);
+            }
+            continue;
+        }
+        if metadata.is_dir() {
+            *last_problem = Some(Found::Dir(name));
             continue;
         }
         if !prefer_newer {
-            return Some(Found::File(crate::lisp::text::EmacsText::from_os_str(
-                p.as_os_str(),
-            )));
+            return Some(Found::File(name, path));
         }
-        let m = std::fs::metadata(&p)
-            .and_then(|m| m.modified())
+        let modified = metadata.modified()
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        match &best {
-            Some((_, bm)) if *bm >= m => {}
-            _ => best = Some((p, m)),
+        if best.as_ref().is_none_or(|(_, previous)| modified > *previous) {
+            best = Some((Found::File(name, path), modified));
         }
     }
-    best.map(|(p, _)| Found::File(crate::lisp::text::EmacsText::from_os_str(p.as_os_str())))
+    best.map(|(file, _)| file)
+}
+
+fn check_load_access(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, libc::AT_EACCESS) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    if path.is_dir() { Ok(()) } else { std::fs::File::open(path).map(drop) }
+}
+
+fn lisp_candidates(
+    i: &mut Interp,
+    name: &crate::lisp::text::EmacsText,
+    directory: Option<&Value>,
+    suffixes: &[OsString],
+) -> Result<Vec<(crate::lisp::text::EmacsText, PathBuf)>, crate::lisp::Flow> {
+    let original = Value::string(name);
+    let base = crate::editor::expand_file_name_value(i, &original, name.clone(), directory);
+    suffixes.iter().map(|suffix| {
+        let candidate = if suffix.is_empty() {
+            base.clone()
+        } else {
+            let suffix = Value::string(crate::lisp::text::EmacsText::from_os_str(suffix));
+            crate::lisp::builtins::strfn::f_concat(i, vec![base.clone(), suffix].into())?
+        };
+        let path = crate::editor::coded_native_path(i, &candidate)?;
+        Ok((crate::lisp::builtins::want_string(i, &candidate)?, path))
+    }).collect()
 }
 
 /// Locate a load candidate, also reporting directory hits: GNU's `openp'
@@ -161,7 +218,6 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
     // GNU's `openp' consults `load-prefer-newer' per directory: the
     // newest of the candidates inside a dir wins before the next dir.
     let prefer_newer = !nosuffix
-        && !mustsuffix
         && i.symbol_value(i.q_soft("load-prefer-newer").unwrap_or(0))
             .truthy();
     // GNU's `openp' on "" stats "" and misses (ENOENT) — never a hit.
@@ -205,29 +261,22 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
     } else {
         Vec::new()
     };
-    if p.is_absolute() || name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
-        if let Some(hit) = pick_existing(
-            candidates(Path::new(""), &name, &suffixes),
+    let mut last_problem = None;
+    if p.is_absolute() {
+        let hit = pick_named_candidate(
+            lisp_candidates(i, &name, None, &suffixes)?,
             prefer_newer,
-        ) {
-            return Ok(Some(hit));
-        }
-        if p.is_absolute() {
-            return Ok(None);
-        }
+            &mut last_problem,
+        );
+        return Ok(hit.or(last_problem));
+    }
+    if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
         // Relative name with a directory part ("language/burmese",
         // "quail/arabic").  GNU resolves it against load-path entries
         // (`leim' + "quail/arabic" → leim/quail/arabic.el); try the
         // same against every search dir.
-        for dir in search_dirs(i)? {
-            if let Some(hit) =
-                pick_existing(candidates(&dir, &name, &suffixes), prefer_newer)
-            {
-                return Ok(Some(hit));
-            }
-            if let Ok(Some(path)) = locate_cache_source(i, &dir, &name, &source_suffixes) {
-                return Ok(Some(Found::File(path)));
-            }
+        if let Some(hit) = search_load_path(i, &name, &suffixes, &source_suffixes, prefer_newer, &mut last_problem)? {
+            return Ok(Some(hit));
         }
         // Our bundled tree is flat under lisp/, with colliding
         // basenames renamed to SUBDIR-BASE.el; also try that spelling,
@@ -238,43 +287,62 @@ pub(crate) fn locate_full<N: crate::lisp::text::TextSource + ?Sized>(
             let dir = PathBuf::from(dir_s);
             for n in [&flat, base] {
                 if let Some(hit) =
-                    pick_existing(candidates(&dir, n, &suffixes), prefer_newer)
+                    pick_existing(candidates(&dir, n, &suffixes), prefer_newer, &mut last_problem)
                 {
                     return Ok(Some(hit));
                 }
             }
         }
-        return Ok(None);
+        return Ok(last_problem);
     }
-    // Search load-path (a list of strings).
-    for dir in search_dirs(i)? {
-        if let Some(hit) =
-            pick_existing(candidates(&dir, &name, &suffixes), prefer_newer)
-        {
+    let hit = search_load_path(i, &name, &suffixes, &source_suffixes, prefer_newer, &mut last_problem)?;
+    Ok(hit.or(last_problem))
+}
+
+fn search_load_path(
+    i: &mut Interp,
+    name: &crate::lisp::text::EmacsText,
+    suffixes: &[OsString],
+    source_suffixes: &[String],
+    prefer_newer: bool,
+    last_problem: &mut Option<Found>,
+) -> Result<Option<Found>, crate::lisp::Flow> {
+    let load_path = i.q("load-path");
+    let load_path = i.symbol_value(load_path);
+    let directories = if load_path.is_nil() {
+        vec![Value::Nil]
+    } else {
+        load_path.list_to_vec().unwrap_or_default()
+    };
+    for directory in directories {
+        if !matches!(directory, Value::Str(_) | Value::Nil) {
+            continue;
+        }
+        if let Some(hit) = pick_named_candidate(
+            lisp_candidates(i, name, Some(&directory), suffixes)?, prefer_newer, last_problem,
+        ) {
             return Ok(Some(hit));
         }
-        if let Ok(Some(path)) = locate_cache_source(i, &dir, &name, &source_suffixes) {
-            return Ok(Some(Found::File(path)));
+        if matches!(directory, Value::Str(_)) {
+            let native = crate::editor::coded_native_path(i, &directory)?;
+            if let Ok(Some(path)) = locate_cache_source(i, &native, name, source_suffixes)
+                && let Ok(path) = path.to_os_string()
+            {
+                return Ok(Some(Found::native_file(path.into())));
+            }
+        }
+    }
+    for directory in builtin_dirs() {
+        if let Some(hit) = pick_existing(candidates(&directory, name, suffixes), prefer_newer, last_problem) {
+            return Ok(Some(hit));
+        }
+        if let Ok(Some(path)) = locate_cache_source(i, &directory, name, source_suffixes)
+            && let Ok(path) = path.to_os_string()
+        {
+            return Ok(Some(Found::native_file(path.into())));
         }
     }
     Ok(None)
-}
-
-/// `load-path' dirs followed by the bundled lisp/ dirs.
-pub(super) fn search_dirs(i: &mut Interp) -> Result<Vec<PathBuf>, crate::lisp::error::Flow> {
-    let lp_id = i.q("load-path");
-    let lp = i.symbol_value(lp_id);
-    let mut v = Vec::new();
-    for directory in lp.list_to_vec().unwrap_or_default() {
-        if matches!(directory, Value::Str(_))
-            && let Some(path) = filename_text(i, &directory)?
-            && let Ok(path) = path.to_os_string()
-        {
-            v.push(PathBuf::from(path));
-        }
-    }
-    v.extend(builtin_dirs().into_iter().map(PathBuf::from));
-    Ok(v)
 }
 
 /// Directories searched for bundled libraries after `load-path'

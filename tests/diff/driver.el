@@ -13,6 +13,8 @@
 (defvar dif--targets nil)
 (defvar dif--forms nil)
 (defvar dif--fxbuf nil)
+(defvar dif--sandbox-directory default-directory
+  "The initial working directory containing the differential test fixtures.")
 
 ;;; ---- tunables ---------------------------------------------------------
 
@@ -357,6 +359,9 @@ so subjects can mutate them freely without poisoning later rows."
               ;; interpreted closures): mask both forms entirely —
               ;; error payloads containing them carry no comparable
               ;; information beyond presence.
+              ;; A generated buffer name can end in <2>, inside the
+              ;; outer #<buffer ...> representation.
+              (setq s (replace-regexp-in-string "#<buffer [^>\n]*<[0-9]+>>" "#<X>" s))
               (setq s (replace-regexp-in-string "#<[^>\n]*>" "#<X>" s))
               (setq s (replace-regexp-in-string "#\\[[^]\n]*\\]" "#<X>" s))
               (if (> (length s) 300) (concat (substring s 0 300) "…") s)))))
@@ -381,10 +386,16 @@ so subjects can mutate them freely without poisoning later rows."
 
 (defun dif--run (name seq f args)
   (condition-case e
-      (dif--emit name seq 'ok
-                 (if (member name dif--norm-type)
-                     (list 'type (type-of (apply f args)))
-                   (dif--norm (apply f args))))
+      (let ((value (if (equal name "Snarf-documentation")
+                       ;; Use the same missing DOC directory on both installations.
+                       (let ((doc-directory
+                              (expand-file-name "sandbox/missing-doc/" (getenv "DIFF_DIR"))))
+                         (apply f args))
+                     (apply f args))))
+        (dif--emit name seq 'ok
+                   (if (member name dif--norm-type)
+                       (list 'type (type-of value))
+                     (dif--norm value))))
     (error (dif--emit name seq 'err (dif--norm-error e))))
   ;; `function'/`test.foo' cell tracker — DIFF_WATCH=1.
   (when (getenv "DIFF_WATCH")
@@ -412,6 +423,7 @@ position-dependent later row diverges for the wrong reason."
   (let ((b (get-buffer " dfx-scratch")))
     (when b (kill-buffer b)))
   (with-current-buffer (get-buffer-create " dfx-scratch")
+    (setq-local default-directory dif--sandbox-directory)
     (setq buffer-read-only nil)
     (goto-char 1)
     (dif--run name seq f args)))
@@ -427,6 +439,7 @@ pin `buffer-read-only' on the fixture."
   (let ((b (get-buffer-create " dfx")))
     (setq dif--fxbuf b)
     (with-current-buffer b
+      (setq-local default-directory dif--sandbox-directory)
       (setq buffer-read-only nil)
       (erase-buffer)
       (insert "Alpha beta gamma.\nDelta epsilon zeta.\nEta theta.\n")

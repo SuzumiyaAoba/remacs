@@ -711,4 +711,22 @@
           (constrain-to-field 5 2 nil nil))))
     5)
 
+(qa (let* ((specs '[(raise 2) (height 3) (space :width 4)])
+           (text (propertize "日" 'display specs)))
+      (list (get-display-property 0 'height text)
+            (eq (get-display-property 0 'space text) (cdr (aref specs 2)))
+            (get-display-property 1 'height text)))
+    '(3 t nil))
+(qa (with-temp-buffer
+      (insert (propertize "x" 'display '(height 2)))
+      (let ((overlay (make-overlay 1 2)))
+        (overlay-put overlay 'display '(height 8))
+        (get-display-property 1 'height)))
+    2)
+(qa (list (get-display-property nil 'width t '((height 3) (width 7) . end))
+          (get-display-property nil 'width t '(width))
+          (condition-case e (get-display-property nil 'width t 'invalid)
+            (error e)))
+    '(7 nil (wrong-type-argument listp invalid)))
+
 (princ (qa--done))

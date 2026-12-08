@@ -257,7 +257,7 @@ impl Interp {
     /// Insertions bypass read-only/change-hook machinery (GNU's
     /// `insert_1_both' with PREPARE=false).
     pub fn message<T: text::TextSource + ?Sized>(&mut self, s: &T) {
-        self.message_with_properties(s, Vec::new());
+        s.with_text(|text| self.message_value(Value::string(text.to_owned())));
     }
 
     /// A formatted C message_with_string goes directly to stderr when
@@ -307,32 +307,76 @@ impl Interp {
         if self.message_uses_stderr() {
             text::TextSource::with_text(&empty, |text| self.message_to_stderr(text));
         } else {
-            self.set_echo_message_with_properties(empty, Vec::new());
+            let result = self.call_echo_area_function("clear-message-function", vec![]);
+            let preserve = self.q("dont-clear-message");
+            if !self.sym_is(&result, preserve) {
+                self.set_echo_message_with_properties(empty, Vec::new());
+            }
         }
     }
 
-    pub(crate) fn message_with_properties<T: text::TextSource + ?Sized>(
-        &mut self,
-        s: &T,
-        properties: Vec<(usize, usize, Vec<Value>)>,
-    ) {
-        s.with_text(|s| {
-            // Boot loads construct the dumped image.  Their normal messages
-            // are logged and discarded at the end of startup, like GNU's
-            // dump-time output, instead of entering the user's echo session.
-            if self.boot_loading || self.message_inhibited() {
-                self.message_log(s);
-                return;
+    pub(crate) fn clear_echo_for_input(&mut self) {
+        let has_message = !self.echo_message.is_empty();
+        if has_message {
+            let _ = crate::lisp::builtins::evalfn::safe_call_hook(self, "echo-area-clear-hook");
+        }
+        if has_message
+            || self.q_soft("clear-message-function")
+                .is_some_and(|symbol| self.bound_p(symbol) && self.symbol_value(symbol).truthy())
+        {
+            self.clear_message();
+        }
+    }
+
+    fn call_echo_area_function(&mut self, name: &str, args: Vec<Value>) -> Value {
+        let variable = self.q(name);
+        let function = self.symbol_value(variable);
+        if !crate::lisp::builtins::data::functionp_checked(self, &function).unwrap_or(false) {
+            return Value::Nil;
+        }
+        let mark = self.specbind_depth();
+        let inhibit_quit = self.q("inhibit-quit");
+        if self.specbind(inhibit_quit, Value::t()).is_err() {
+            return Value::Nil;
+        }
+        let result = self.apply(&function, args);
+        let restored = self.unbind_to(mark);
+        restored.and(result).unwrap_or(Value::Nil)
+    }
+
+    pub(crate) fn message_value(&mut self, message: Value) {
+        let Value::Str(original) = &message else {
+            return;
+        };
+        let text = original.borrow().clone();
+        // The display handler does not rewrite or suppress the log.
+        self.message_log(&text);
+        self.display_message_value(message);
+    }
+
+    pub(crate) fn display_message_value(&mut self, message: Value) {
+        if self.boot_loading || self.message_inhibited() {
+            return;
+        }
+        if self.message_uses_stderr() {
+            if let Value::Str(text) = &message {
+                self.message_to_stderr(&text.borrow());
             }
-            if self.message_uses_stderr() {
-                self.message_to_stderr(s);
-            } else {
-                self.set_echo_message_with_properties(s.to_string(), properties);
-            }
-            self.message_log(s);
-            // GNU routes `message' to stderr in batch and the echo area
-            // interactively — never to the `princ'/stdout stream.
-        })
+            return;
+        }
+        let display = self.message_for_display(message);
+        if let Value::Str(display) = display {
+            let text = display.borrow().clone();
+            let properties = self.str_props(&display).to_vec();
+            self.set_echo_message_with_properties(text, properties);
+        } else {
+            self.set_echo_message_with_properties(text::EmacsText::new(), Vec::new());
+        }
+    }
+
+    pub(crate) fn message_for_display(&mut self, message: Value) -> Value {
+        let display = self.call_echo_area_function("set-message-function", vec![message.clone()]);
+        if display.is_nil() { message } else { display }
     }
 
     /// `message_dolog' body: append `s\n' to *Messages*, folding a run

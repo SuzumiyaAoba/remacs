@@ -1,6 +1,6 @@
 use super::{
     Baseline, BoxStyle, CellStyle, DisplayReplacement, DisplaySpace, DisplayText, FaceCtx, FontGlyphKey,
-    FrameFontMetrics, GlyphHeight, LineExtents, LineHeightProperty, MouseObjectSource, Visibility,
+    FrameFontMetrics, GlyphHeight, LineExtents, LineHeightProperty, MouseObject, MouseObjectSource, Visibility,
     buffer_setting, ctl_arrow_replacement, display_char_width, display_replacement_span,
     display_space_height, display_table_replacement, ensure_frame_glyph_metrics, font_at_style,
     display_text_from_string, image_visible_dimensions, line_height_at_pos, line_spacing_at_pos,
@@ -170,10 +170,14 @@ struct TextMetrics {
     cell: usize,
     line: usize,
     point_size: usize,
+    terminal: bool,
 }
 
 impl TextMetrics {
     fn height(&self, style: CellStyle) -> usize {
+        if self.terminal {
+            return 1;
+        }
         let font = style.font_height.map_or(self.point_size, usize::from);
         let line = self
             .line
@@ -199,7 +203,7 @@ impl TextMetrics {
         Glyph {
             advance,
             height: GlyphHeight::Ordinary(self.height(style)),
-            border: style.box_style,
+            border: if self.terminal { None } else { style.box_style },
             continuation_prefix: None,
             line_prefix: false,
             word_width: None,
@@ -209,7 +213,9 @@ impl TextMetrics {
     }
 
     fn text_advance(&self, ctx: &FaceCtx, style: CellStyle, character: char) -> TextAdvance {
-        let font_size = style.font_height.map_or(self.point_size, usize::from);
+        let font_size = if self.terminal { self.point_size } else {
+            style.font_height.map_or(self.point_size, usize::from)
+        };
         TextAdvance {
             glyph: FontGlyphKey {
                 style: font_at_style(ctx, style),
@@ -223,6 +229,9 @@ impl TextMetrics {
     }
 
     fn display_glyph(&self, i: &Interp, ctx: &FaceCtx, mut style: CellStyle, character: char) -> Glyph {
+        if self.terminal {
+            return self.glyph(ctx, style, character);
+        }
         let tab = character == '\t';
         if tab {
             style.box_style = None;
@@ -259,10 +268,10 @@ pub(crate) fn graphical_buffer_pixel_size(
     max_x: &Value,
     max_y: &Value,
 ) -> Result<Option<(i128, usize)>, Flow> {
-    graphical_text_pixel_size(i, window, buffer, None, max_x, max_y, false)
+    window_text_layout_pixel_size(i, window, buffer, None, max_x, max_y, false, false)
 }
 
-pub(crate) fn graphical_window_pixel_size(
+pub(crate) fn window_layout_pixel_size(
     i: &mut Interp,
     window: &WindowRef,
     range: Range<usize>,
@@ -271,7 +280,7 @@ pub(crate) fn graphical_window_pixel_size(
     ignore_last_line: bool,
 ) -> Result<Option<(i128, usize)>, Flow> {
     let Some(buffer) = i.buffers.get(window.borrow().buffer) else { return Ok(None) };
-    graphical_text_pixel_size(
+    window_text_layout_pixel_size(
         i,
         window,
         &buffer,
@@ -279,10 +288,11 @@ pub(crate) fn graphical_window_pixel_size(
         max_x,
         max_y,
         ignore_last_line,
+        true,
     )
 }
 
-fn graphical_text_pixel_size(
+fn window_text_layout_pixel_size(
     i: &mut Interp,
     window: &WindowRef,
     buffer: &BufferRef,
@@ -290,22 +300,31 @@ fn graphical_text_pixel_size(
     max_x: &Value,
     max_y: &Value,
     ignore_last_line: bool,
+    allow_terminal: bool,
 ) -> Result<Option<(i128, usize)>, Flow> {
     let Some(frame) = frame_of_window(i, window) else { return Ok(None) };
-    if !crate::editor::frame_is_graphical(i, &frame) {
+    let terminal = !crate::editor::frame_is_graphical(i, &frame);
+    if terminal && !allow_terminal {
         return Ok(None);
     }
     let native_layout = crate::editor::ns_frame::has_native_layout(&frame);
     let buffer_id = buffer.borrow().id;
-    let truncate = buffer_setting(i, "truncate-lines", buffer_id).truthy();
-    let wrap_layout = native_layout && !truncate && {
+    let horizontal_clip = {
         let window = window.borrow();
         let frame = frame.borrow();
         let root_width = frame.root.as_ref().map_or(frame.width, |root| root.borrow().width);
-        window.hscroll == 0 && !super::truncate_for_partial_width(i, buffer_id, window.width, root_width)
+        window.hscroll != 0 || super::truncate_for_partial_width(i, buffer_id, window.width, root_width)
     };
+    let truncate_lines = if terminal {
+        let symbol = i.q("truncate-lines");
+        i.symbol_value_in_buffer(symbol, buffer_id)
+    } else {
+        buffer_setting(i, "truncate-lines", buffer_id)
+    };
+    let truncate = truncate_lines.truthy() || (terminal && horizontal_clip);
+    let wrap_layout = (native_layout || terminal) && !truncate && !horizontal_clip;
     let word_wrap = wrap_layout && buffer_setting(i, "word-wrap", buffer_id).truthy();
-    let native_tabs = wrap_layout;
+    let native_tabs = native_layout && wrap_layout;
     let (layout_start, layout_end, range, text, following_char, starts_at_newline, has_source_newline, preceding_tab_line) = {
         let buffer = buffer.borrow();
         let range = range.unwrap_or(buffer.begv..buffer.text_len());
@@ -363,6 +382,7 @@ fn graphical_text_pixel_size(
         cell: frame_char_width(i, &frame).max(1),
         line: frame_char_height(i, &frame).max(1),
         point_size: usize::from(default.font_height.unwrap_or(140)).max(1),
+        terminal,
     };
     let pixels = |limit: &Value| {
         limit
@@ -378,11 +398,17 @@ fn graphical_text_pixel_size(
         None
     }
     .unwrap_or_else(|| win_body_width(i, window).saturating_mul(metrics.cell));
-    let width = if max_x.is_nil() {
+    let body_width = if terminal {
+        body_width.saturating_sub(1).saturating_add(window.borrow().hscroll)
+    } else {
+        body_width
+    };
+    let requested_width = if max_x.is_nil() {
         body_width
     } else {
         pixels(max_x).unwrap_or(i32::MAX as usize)
     };
+    let width = if terminal { requested_width.max(1) } else { requested_width };
     let height = HeightLimit {
         pixels: if max_y.is_nil() {
             usize::MAX
@@ -404,12 +430,14 @@ fn graphical_text_pixel_size(
     {
         spacing_value = crate::lisp::eval::plist_get(&frame.borrow().params, parameter);
     }
-    let spacing = line_spacing_pixels(&spacing_value, metrics.line).unwrap_or(0);
+    let spacing = if terminal { 0 } else {
+        line_spacing_pixels(&spacing_value, metrics.line).unwrap_or(0)
+    };
     let mut glyphs = Vec::<Glyph>::new();
     let mut prefix_len = 0;
     let mut drawing_ellipsis = false;
     let mut at_line_start = true;
-    let native_overlay_strings = native_layout && !faces.overlay_strings.is_empty();
+    let native_overlay_strings = (native_layout || terminal) && !faces.overlay_strings.is_empty();
     let before = i.q_soft("before-string");
     let mut starting_string = None;
     let mut first_source_newline = None;
@@ -484,7 +512,9 @@ fn graphical_text_pixel_size(
                 let start = glyphs.len();
                 metrics.append_display_text(i, &ctx, style, &display, &mut glyphs);
                 if position == range.start && starting_string.is_none()
-                    && matches!(display.mouse_sources.first(), Some(Some(MouseObjectSource::OverlayProperty { property, .. })) if Some(*property) == before)
+                    && matches!(display.mouse_objects.first(), Some(Some(MouseObject::String {
+                        source: MouseObjectSource::OverlayProperty { property, .. }, ..
+                    })) if Some(*property) == before)
                 {
                     starting_string = Some(StartingDisplayString {
                         glyphs: start..glyphs.len(), replacement: None, has_newline: display.contains_newline(),
@@ -569,14 +599,12 @@ fn graphical_text_pixel_size(
                     if position >= range.start && first_source_newline.is_none() {
                         first_source_newline = Some(glyphs.len());
                     }
-                    *height = line_height_at_pos(i, &faces, &mut ctx, position, metrics.line);
-                    *line_spacing = Some(line_spacing_at_pos(
-                        i,
-                        &faces,
-                        position,
-                        spacing,
-                        metrics.line,
-                    ));
+                    if !terminal {
+                        *height = line_height_at_pos(i, &faces, &mut ctx, position, metrics.line);
+                        *line_spacing = Some(line_spacing_at_pos(
+                            i, &faces, position, spacing, metrics.line,
+                        ));
+                    }
                 }
                 glyphs.push(glyph);
             }
@@ -687,7 +715,9 @@ fn graphical_text_pixel_size(
     if native_overlay_strings {
         let after = i.q_soft("after-string");
         for display in overlay_strings_at(&faces, range.end) {
-            if matches!(display.mouse_sources.first(), Some(Some(MouseObjectSource::OverlayProperty { property, .. })) if Some(*property) == after) {
+            if matches!(display.mouse_objects.first(), Some(Some(MouseObject::String {
+                source: MouseObjectSource::OverlayProperty { property, .. }, ..
+            })) if Some(*property) == after) {
                 let style = style_at_pos(i, &mut ctx, &faces, range.end);
                 metrics.append_display_text(i, &ctx, style, &display, &mut glyphs);
             }
@@ -808,6 +838,7 @@ fn graphical_text_pixel_size(
         spacing,
         baseline,
         truncate,
+        terminal,
         ignore_last_line,
         stop_at_word_edge: word_wrap && !max_x.is_nil() && right_fringe,
         continuation_prefixes: &[],
@@ -1092,6 +1123,7 @@ fn graphical_text_pixel_size(
     } else {
         extent.width as i128
     };
+    let width = if terminal { width.min(requested_width as i128) } else { width };
     Ok(Some((width, extent.height)))
 }
 
@@ -1265,6 +1297,7 @@ struct LayoutOptions<'a> {
     spacing: usize,
     baseline: Baseline,
     truncate: bool,
+    terminal: bool,
     ignore_last_line: bool,
     stop_at_word_edge: bool,
     continuation_prefixes: &'a [Row],
@@ -1554,6 +1587,35 @@ fn measure(
             if row.width < wrap {
                 row.width = row.width.saturating_add(advance).min(wrap);
                 row.vertical.include(vertical);
+            }
+            continue;
+        }
+        if options.terminal && matches!(glyph.advance, Advance::Tab(_))
+            && row.width.saturating_add(advance) > wrap
+        {
+            // The terminal iterator clips a tab to a single screen row.
+            // The following glyph still starts at the logical tab stop.
+            if row.width != 0 {
+                if !total.add_rows(
+                    wrap, row.vertical.height().saturating_add(spacing), 1, max_height,
+                ) {
+                    height_limited = true;
+                    break;
+                }
+                continued = true;
+                wrapped_rows += 1;
+                row = glyph.continuation_row(options).unwrap_or_default();
+            }
+            row.width = match logical_x % wrap {
+                0 => wrap,
+                remaining => remaining,
+            };
+            row.vertical.include(vertical);
+            if max_height.include_partial_row_width
+                || max_height.pixels.saturating_sub(total.height)
+                    >= row.vertical.height().saturating_add(spacing)
+            {
+                total.width = total.width.max(wrap);
             }
             continue;
         }

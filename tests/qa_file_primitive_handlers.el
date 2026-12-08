@@ -199,4 +199,267 @@
               '(t (face bold)))))
     (let ((file-name-handler-alist nil)) (delete-directory qa224-root t))))
 
+(require 'cl-lib)
+
+(qa
+ (let* ((root (make-temp-file "qa-trash-route-" t))
+        (default-directory (file-name-as-directory root))
+        (file (expand-file-name "file"))
+        (dir (expand-file-name "dir"))
+        (nested (expand-file-name "inside" dir))
+        (empty (expand-file-name "empty"))
+        (permanent (expand-file-name "permanent"))
+        calls)
+   (unwind-protect
+       (progn
+         (make-directory dir)
+         (make-directory empty)
+         (write-region "file" nil file nil 'quiet)
+         (write-region "contents" nil nested nil 'quiet)
+         (write-region "temporary" nil permanent nil 'quiet)
+         (let ((delete-by-moving-to-trash t))
+           (cl-letf (((symbol-function 'move-file-to-trash)
+                      (lambda (path) (push path calls) 'trashed)))
+             (let ((results (list (delete-file "file" t)
+                                  (condition-case err (delete-directory dir nil t)
+                                    (error err))
+                                  (delete-directory "dir/" t t)
+                                  (delete-directory empty nil t)
+                                  (delete-file permanent nil))))
+               (list results
+                     (equal (nreverse calls) (list file dir empty))
+                     (file-exists-p file)
+                     (file-exists-p nested)
+                     (file-exists-p permanent))))))
+     (delete-directory root t)))
+ '((trashed (error "Directory is not empty, not moving to trash") trashed trashed nil)
+   t t t nil))
+
+(qa
+ (let ((file (make-temp-file "qa-trash-failure-")))
+   (unwind-protect
+       (let ((delete-by-moving-to-trash t))
+         (cl-letf (((symbol-function 'move-file-to-trash)
+                    (lambda (_) (signal 'file-error '("Trash unavailable")))))
+           (list (condition-case err (delete-file file t)
+                   (file-error err))
+                 (file-exists-p file))))
+     (delete-file file)))
+ '((file-error "Trash unavailable") t))
+
+(qa
+ (let ((missing (make-temp-name
+                 (expand-file-name "qa-missing-trash-" temporary-file-directory))))
+   (condition-case err (system-move-file-to-trash missing)
+     (file-missing (list (car err) (equal (car (last err)) missing)))))
+ '(file-missing t))
+
+(qa-err-data (system-move-file-to-trash "qa-trash\0invalid")
+             'wrong-type-argument '(filenamep "qa-trash\0invalid"))
+
+(defvar qa224-trash-kind nil)
+(defun qa224-trash-handler (operation &rest args)
+  (pcase operation
+    ('file-directory-p (memq qa224-trash-kind '(directory symlink)))
+    ('file-symlink-p (and (eq qa224-trash-kind 'symlink) "target"))
+    (_ (cons operation args))))
+(put 'qa224-trash-handler 'operations
+     '(file-directory-p file-symlink-p delete-directory delete-file))
+
+(when (eq system-type 'darwin)
+  (let ((file-name-handler-alist '(("qa224-trash:" . qa224-trash-handler))))
+    (dolist (qa224-trash-kind '(file directory symlink))
+      (qa (system-move-file-to-trash "qa224-trash:item/")
+          (if (eq qa224-trash-kind 'directory)
+              (list 'delete-directory (expand-file-name "qa224-trash:item"))
+            (list 'delete-file (expand-file-name "qa224-trash:item/")))))))
+
+(qa
+ (let* ((root (make-temp-file "qa-confirm-overwrite-" t))
+        (default-directory (file-name-as-directory root))
+        (destination (expand-file-name "destination")))
+   (unwind-protect
+       (mapcar
+        (lambda (operation)
+          (mapcar
+           (lambda (answer)
+             (write-region "source" nil "source" nil 'quiet)
+             (write-region "old" nil destination nil 'quiet)
+             (let (prompt)
+               (let ((result
+                      (cl-letf (((symbol-function 'yes-or-no-p)
+                                 (lambda (text) (setq prompt text) answer)))
+                        (condition-case err
+                            (funcall (car operation) "source" destination 1)
+                          (file-already-exists (car err))))))
+                 (prog1
+                     (list result
+                           (equal prompt (format "File %s already exists; %s anyway? "
+                                                 destination (cdr operation)))
+                           (with-temp-buffer
+                             (insert-file-contents destination)
+                             (buffer-string)))
+                   (delete-file destination)))))
+           '(nil t)))
+        '((copy-file . "copy to it")
+          (rename-file . "rename to it")
+          (add-name-to-file . "make it a new name")
+          (make-symbolic-link . "make it a link")))
+     (delete-directory root t)))
+ '(((file-already-exists t "old") (nil t "source"))
+   ((file-already-exists t "old") (nil t "source"))
+   ((file-already-exists t "old") (nil t "source"))
+   ((file-already-exists t "old") (nil t "source"))))
+
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa-file-acl-" t))
+          (default-directory (file-name-as-directory root)))
+     (unwind-protect
+         (progn
+           (write-region "source" nil "source" nil 'quiet)
+           (write-region "destination" nil "destination" nil 'quiet)
+           (unless (zerop (call-process "/bin/chmod" nil nil nil "+a"
+                                        (format "user:%s allow readattr" (user-login-name))
+                                        (expand-file-name "source")))
+             (error "Could not assign the test ACL"))
+           (let* ((acl (file-acl "source"))
+                  (copied (set-file-acl "destination" acl)))
+             (list (and (stringp acl) (string-match-p "readattr" acl) t)
+                   copied
+                   (equal (file-acl "destination") acl)
+                   (set-file-acl "destination" "invalid ACL")
+                   (equal (file-acl "destination") acl)
+                   (file-acl "missing")
+                   (set-file-acl "missing" acl))))
+       (delete-directory root t)))
+   '(t t t nil t nil nil)))
+
+(defun qa-acl-handler (operation &rest args) (cons operation args))
+(put 'qa-acl-handler 'operations '(file-acl set-file-acl))
+(qa
+ (let* ((name (expand-file-name "qa-acl:remote"))
+        (file-name-handler-alist '(("qa-acl:" . qa-acl-handler))))
+   (list (file-acl name) (set-file-acl name "ACL text")))
+ (let ((name (expand-file-name "qa-acl:remote")))
+   (list (list 'file-acl name) (list 'set-file-acl name "ACL text"))))
+
+(defun qa-directory-handler (operation &rest args) (cons operation args))
+(put 'qa-directory-handler 'operations
+     '(directory-files directory-files-and-attributes
+       file-name-completion file-name-all-completions))
+
+(qa-lex
+ (let ((file-name-handler-alist '(("/qa-virtual-directory" . qa-directory-handler)))
+       (default-directory "/qa-virtual-directory/"))
+   (list (directory-files ".")
+         (directory-files "/qa-virtual-directory/" nil "[" nil -1)
+         (directory-files-and-attributes ".")
+         (directory-files-and-attributes "." t 9 nil 'integer -1)
+         (file-name-completion 9 ".")
+         (file-name-all-completions 9 ".")))
+ '((directory-files "/qa-virtual-directory" nil nil nil nil)
+   (directory-files "/qa-virtual-directory/" nil "[" nil -1)
+   (directory-files-and-attributes "/qa-virtual-directory" nil nil nil nil nil)
+   (directory-files-and-attributes "/qa-virtual-directory" t 9 nil integer -1)
+   (file-name-completion 9 "/qa-virtual-directory" nil)
+   (file-name-all-completions 9 "/qa-virtual-directory")))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-directory-errors-" t))
+        (missing (expand-file-name "missing" root)))
+   (unwind-protect
+       (list (condition-case err (directory-files (concat missing "/") nil "[" nil 0)
+               (file-missing (list (car err) (equal (nth 3 err) missing))))
+             (condition-case err (directory-files root nil 9 nil -1)
+               (wrong-type-argument err))
+             (condition-case err (directory-files root nil "[" nil 0)
+               (invalid-regexp (car err))))
+     (delete-directory root t)))
+ '((file-missing t) (wrong-type-argument wholenump -1) invalid-regexp))
+
+(defun qa-completion-prefix-handler (operation &rest args)
+  (cons 'prefix (cons operation args)))
+(put 'qa-completion-prefix-handler 'operations
+     '(file-name-completion file-name-all-completions))
+
+(qa-lex
+ (let ((file-name-handler-alist '(("qa-prefix:" . qa-completion-prefix-handler)
+                                ("/qa-virtual-directory" . qa-directory-handler)))
+       (default-directory "/"))
+   (list (file-name-completion "qa-prefix:file" "local")
+         (file-name-all-completions "qa-prefix:file" "local")
+         (file-name-completion "qa-prefix:file" "/qa-virtual-directory" 'file-exists-p)
+         (file-name-all-completions "qa-prefix:file" "/qa-virtual-directory")))
+ '((prefix file-name-completion "qa-prefix:file" "/local" nil)
+   (prefix file-name-all-completions "qa-prefix:file" "/local")
+   (file-name-completion "qa-prefix:file" "/qa-virtual-directory" file-exists-p)
+   (file-name-all-completions "qa-prefix:file" "/qa-virtual-directory")))
+
+(defun qa-directory-expand-handler (_operation path _default-directory)
+  (concat "/qa-virtual-directory/" path))
+(put 'qa-directory-expand-handler 'operations '(expand-file-name))
+(put 'qa-directory-handler 'operations
+     (cons 'file-attributes (get 'qa-directory-handler 'operations)))
+
+(qa-lex
+ (let ((file-name-handler-alist '(("^qa-expand:" . qa-directory-expand-handler)
+                                ("^/qa-virtual-directory/" . qa-directory-handler)))
+       (default-directory "/"))
+   (list (directory-files "qa-expand:dir")
+         (directory-files-and-attributes "qa-expand:dir")
+         (file-name-completion "prefix" "qa-expand:dir")
+         (file-name-all-completions "prefix" "qa-expand:dir")
+         (file-attributes "qa-expand:file" 'integer)))
+ '((directory-files "/qa-virtual-directory/qa-expand:dir" nil nil nil nil)
+   (directory-files-and-attributes "/qa-virtual-directory/qa-expand:dir" nil nil nil nil nil)
+   (file-name-completion "prefix" "/qa-virtual-directory/qa-expand:dir" nil)
+   (file-name-all-completions "prefix" "/qa-virtual-directory/qa-expand:dir")
+   (file-attributes "/qa-virtual-directory/qa-expand:file" integer)))
+
+(defun qa-mutation-expand-handler (_operation path directory)
+  (cond ((equal directory "qa-mutation:dir/") "/qa-mutation-target/dir/source")
+        ((equal path "qa-mutation:dir") "/qa-mutation-target/dir/")
+        (t "/qa-mutation-target/source")))
+(put 'qa-mutation-expand-handler 'operations '(expand-file-name))
+(defun qa-mutation-handler (operation &rest args) (cons operation args))
+(put 'qa-mutation-handler 'operations
+     '(copy-file rename-file add-name-to-file make-symbolic-link))
+
+(qa-lex
+ (let ((file-name-handler-alist
+        '(("^qa-mutation:" . qa-mutation-expand-handler)
+          ("^/qa-mutation-target/" . qa-mutation-handler))))
+   (list (copy-file "qa-mutation:source" "qa-mutation:dir" t t nil t)
+         (rename-file "qa-mutation:source" "qa-mutation:dir")
+         (add-name-to-file "qa-mutation:source" "qa-mutation:dir")
+         (make-symbolic-link "qa-mutation:source" "qa-mutation:dir")
+         (copy-file "qa-mutation:source" "qa-mutation:dir/")))
+ '((copy-file "/qa-mutation-target/source" "/qa-mutation-target/dir/" t t nil t)
+   (rename-file "/qa-mutation-target/source" "/qa-mutation-target/dir/" nil)
+   (add-name-to-file "/qa-mutation-target/source" "/qa-mutation-target/dir/" nil)
+   (make-symbolic-link "qa-mutation:source" "/qa-mutation-target/dir/" nil)
+   (copy-file "/qa-mutation-target/source" "/qa-mutation-target/dir/source" nil nil nil nil)))
+
+(defun qa-dir-mutation-expand (_operation path _directory)
+  (concat "/qa-dir-mutation/" path "/"))
+(defun qa-dir-mutation-trim (_operation _path)
+  "/qa-dir-mutation/redirected")
+(defun qa-dir-mutation-operation (operation &rest args) (cons operation args))
+(put 'qa-dir-mutation-expand 'operations '(expand-file-name))
+(put 'qa-dir-mutation-trim 'operations '(directory-file-name))
+(put 'qa-dir-mutation-operation 'operations '(make-directory delete-directory delete-file))
+
+(qa-lex
+ (let ((file-name-handler-alist
+        '(("^qa-dir-virtual:" . qa-dir-mutation-expand)
+          ("^/qa-dir-mutation/" . qa-dir-mutation-trim)
+          ("^/qa-dir-mutation/" . qa-dir-mutation-operation))))
+   (list (make-directory "qa-dir-virtual:dir" t)
+         (delete-directory "qa-dir-virtual:dir" t t)
+         (delete-file "qa-dir-virtual:file" t)))
+ '((make-directory "/qa-dir-mutation/qa-dir-virtual:dir/" t)
+   (delete-directory "/qa-dir-mutation/redirected" t t)
+   (delete-file "/qa-dir-mutation/qa-dir-virtual:file/" t)))
+
 (princ (qa--done)) (terpri)

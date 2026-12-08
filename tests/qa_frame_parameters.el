@@ -135,4 +135,8 @@
          (frame-parameter nil fake-minibuffer)))
  '(t nil t fake-minibuffer-value))
 
+(qa (let ((parameters (cons '(display . "qa") "tail")))
+      (condition-case problem (make-frame parameters)
+        (wrong-type-argument (list (cadr problem) (eq parameters (caddr problem))))))
+    '(listp t))
 (princ (qa--done)) (terpri)

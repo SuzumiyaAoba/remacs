@@ -6207,7 +6207,7 @@ DIRECTORY is non-nil if FROM describes a directory."
 		        (+ uright (/ uright #o10) (/ uright #o100))))
 	((eq char ?g) (let ((gright (logand #o0070 from)))
 		        (+ gright (/ gright #o10) (* gright #o10))))
-	((eq char ?o) (let ((oright (logand #o1007 from)))
+	((eq char ?o) (let ((oright (logand #o0007 from)))
 		        (+ oright (* oright #o10) (* oright #o100))))
         (t (error "%c: Bad right character" char))))
 
@@ -9119,6 +9119,21 @@ Runs `prefix-command-preserve-state-hook'."
   "Update state of prefix commands.
 Call it whenever you change the \"prefix command state\"."
   (setq prefix-command--needs-update t))
+(defun file-modes--prompt-default (modes)
+  "Return a chmod input string preserving the permission bits of MODES."
+  (if (/= (logand modes #o7000) 0)
+      ;; Octal preserves both the special bits and the execute bits.
+      (format "%o" modes)
+    (save-match-data
+      (let ((symbolic (file-modes-number-to-symbolic modes)))
+        (when (string-match "^.\\(...\\)\\(...\\)\\(...\\)$" symbolic)
+          (string-replace
+           "-" ""
+           (format "u=%s,g=%s,o=%s"
+                   (match-string 1 symbolic)
+                   (match-string 2 symbolic)
+                   (match-string 3 symbolic))))))))
+
 (defun read-file-modes (&optional prompt orig-file)
   "Read file modes in octal or symbolic notation and return its numeric value.
 PROMPT is used as the prompt, default to \"File modes (octal or symbolic): \".
@@ -9127,17 +9142,7 @@ permissions if what user types requests to add, remove, or set permissions
 based on existing mode bits, as in \"og+rX-w\"."
   (let* ((modes (or (if orig-file (file-modes orig-file) 0)
 		    (error "File not found")))
-	 (modestr (and (stringp orig-file)
-		       (file-attribute-modes (file-attributes orig-file))))
-	 (default
-	   (and (stringp modestr)
-		(string-match "^.\\(...\\)\\(...\\)\\(...\\)$" modestr)
-		(string-replace
-		 "-" ""
-		 (format "u=%s,g=%s,o=%s"
-			 (match-string 1 modestr)
-			 (match-string 2 modestr)
-			 (match-string 3 modestr)))))
+	 (default (when (stringp orig-file) (file-modes--prompt-default modes)))
 	 (value (read-string (or prompt "File modes (octal or symbolic): ")
 			     nil nil default)))
     (save-match-data
@@ -13623,8 +13628,8 @@ The following sources are applied in this order:
       ;; Set the `scroll-bar-foreground' and `scroll-bar-background'
       ;; frame parameters, because the face is handled by setting
       ;; those two parameters.  (bug#13476)
-      (set-frame-parameter frame 'scroll-bar-foreground (face-foreground face))
-      (set-frame-parameter frame 'scroll-bar-background (face-background face)))))
+      (set-frame-parameter frame 'scroll-bar-foreground (face-foreground face frame))
+      (set-frame-parameter frame 'scroll-bar-background (face-background face frame)))))
 (defun make-empty-face (face)
   "Define a new, empty face with name FACE.
 Do not call this directly from Lisp code; use `defface' instead."
@@ -31516,10 +31521,10 @@ The enable predicate for a menu binding should check this variable.")
       (setq text-height
 	    (if height (+ height text-minus-body-height)
 	      (frame-text-height frame)))
-      (modify-frame-parameters frame
-			       `((left \, left) (top \, top)
-				 (width text-pixels \, text-width)
-				 (height text-pixels \, text-height))))))
+      (modify-frame-parameters
+       frame (append (list (cons 'left left) (cons 'top top))
+                     (when width (list (cons 'width (cons 'text-pixels text-width))))
+                     (when height (list (cons 'height (cons 'text-pixels text-height)))))))))
 
 (defun window-largest-empty-rectangle--maximums-1 (quad maximums)
   "Support function for `window-largest-empty-rectangle'."
@@ -33468,7 +33473,8 @@ The enable predicate for a menu binding should check this variable.")
   "Preserve read-only state for `revert-buffer'."
   (when-let*
       ((state
-	(and (boundp 'read-only-mode--state)
+	(and (local-variable-p 'read-only-mode--state)
+	     (boundp 'read-only-mode--state)
 	     (list read-only-mode--state))))
     (lambda nil (setq buffer-read-only (car state))
       (setq-local read-only-mode--state (car state)))))
@@ -33523,6 +33529,8 @@ The enable predicate for a menu binding should check this variable.")
       (user-error "This buffer is not visiting a file"))
   (recover-file buffer-file-name))
 
+(defvar remacs--recovery-auto-save-file nil)
+
 (defun recover-file (file)
   "Visit file FILE, but get contents from its last auto-save file."
   (interactive "FRecover file: ") (setq file (expand-file-name file))
@@ -33531,7 +33539,8 @@ The enable predicate for a menu binding should check this variable.")
 		  (abbreviate-file-name file)))
   (let
       ((file-name
-	(let ((buffer-file-name file)) (make-auto-save-file-name))))
+	(or remacs--recovery-auto-save-file
+	    (let ((buffer-file-name file)) (make-auto-save-file-name)))))
     (cond
      ((and (file-exists-p file) (not (file-exists-p file-name)))
       (error "Auto save file %s does not exist"
@@ -33659,19 +33668,19 @@ The enable predicate for a menu binding should check this variable.")
 							  (end-of-line)
 							  (point))))
 		  (forward-line 1)))
-	      (if (and autofile (file-exists-p autofile))
-		  (setq files (cons thisfile files)))))
+	      (when (and autofile (file-exists-p autofile))
+		  (push (cons thisfile autofile) files))))
 	  (setq files (nreverse files))
 	  (if files
-	      (map-y-or-n-p "Recover %s? "
-			    (lambda (file)
-			      (condition-case nil
-				  (save-excursion (recover-file file))
-				(error
-				 (message "Failed to recover `%s'"
-					  file))))
-			    files '("file" "files" "recover"))
-	    (message "No files can be recovered from this session now")))
+	      (map-y-or-n-p
+               (lambda (entry) (format "Recover %s? " (car entry)))
+               (lambda (entry)
+                 (condition-case nil
+                     (let ((remacs--recovery-auto-save-file (cdr entry)))
+                       (save-excursion (recover-file (car entry))))
+                   (error (message "Failed to recover `%s'" (car entry)))))
+               files '("file" "files" "recover"))
+            (message "No files can be recovered from this session now")))
       (kill-buffer buffer))))
 
 (defun list-directory (dirname &optional verbose)
@@ -38954,8 +38963,10 @@ The enable predicate for a menu binding should check this variable.")
 	       (not (or regexp-function isearch-regexp))))
 	  "")
 	 (regexp-function
-	  (and (symbolp regexp-function)
-	       (or (get regexp-function 'isearch-message-prefix) "")))
+	  ;; Remacs: Anonymous functions have no symbol properties.
+	  (if (symbolp regexp-function)
+	      (or (get regexp-function 'isearch-message-prefix) "")
+	    (when (functionp regexp-function) "")))
 	 (isearch-regexp "regexp ")
 	 ((functionp search-default-mode) "literal ") (t ""))))
     (if space-before
@@ -40797,8 +40808,8 @@ they had none before." :type 'boolean :version "31.1" :set (lambda (symbol value
 (defvar-local point-before-scroll nil)
 (defvar post-select-region-hook nil)
 (defvar pre-redisplay-function 'redisplay--pre-redisplay-functions)
-(defvar prefix-command--last-echo nil)
-(defvar prefix-command--needs-update nil)
+(setq prefix-command--last-echo nil
+      prefix-command--needs-update nil)
 (defvar prefix-help-command 'describe-prefix-bindings)
 (defvar preloaded-file-list '("leim/leim-list.el" "emacs-lisp/rmc" "international/iso-transl" "tooltip" "cus-start" "emacs-lisp/cconv" "emacs-lisp/eldoc" "emacs-lisp/shorthands" "paren" "electric" "uniquify" "vc/ediff-hook" "vc/vc-hooks" "emacs-lisp/float-sup" "progmodes/elisp-mode" "mwheel" "term/ns-win" "international/ucs-normalize" "international/mule-util" "term/common-win" "tool-bar" "dnd" "international/fontset" "image" "emacs-lisp/regexp-opt" "international/uni-special-titlecase.el" "international/uni-special-uppercase.el" "international/uni-titlecase.el" "fringe" "buff-menu" "emacs-lisp/tabulated-list" "replace" "newcomment" "textmodes/fill" "textmodes/text-mode" "emacs-lisp/lisp-mode" "progmodes/prog-mode" "textmodes/paragraphs" "register" "textmodes/page" "emacs-lisp/lisp" "tab-bar" "menu-bar" "rfn-eshadow" "isearch" "emacs-lisp/easymenu" "emacs-lisp/timer" "select" "scroll-bar" "mouse" "jit-lock" "font-lock" "emacs-lisp/syntax" "font-core" "term/tty-colors" "startup" "frame" "minibuffer" "emacs-lisp/nadvice" "emacs-lisp/seq" "simple" "emacs-lisp/cl-generic" "indent" "language/indonesian" "language/philippine" "language/cham" "language/burmese" "language/khmer" "language/georgian" "language/utf-8-lang" "language/misc-lang" "language/vietnamese" "language/tibetan" "language/thai" "language/tai-viet" "language/lao" "language/korean" "language/japanese" "international/eucjp-ms" "international/cp51932" "language/hebrew" "language/greek" "language/romanian" "language/slovak" "language/czech" "language/european" "language/ethiopic" "language/english" "language/sinhala" "language/indian" "language/cyrillic" "international/uni-special-lowercase.el" "language/chinese" "composite" "international/emoji-zwj" "international/charscript" "international/uni-lowercase.el" "international/uni-uppercase.el" "international/uni-category.el" "international/uni-brackets.el" "international/uni-mirrored.el" "international/uni-bidi.el" "international/characters" "international/charprop.el" "case-table" "international/mule-cmds" "epa-hook" "jka-cmpr-hook" "help" "abbrev" "obarray" "emacs-lisp/oclosure" "emacs-lisp/cl-preloaded" "button" "theme-loaddefs.el" "loaddefs" "faces" "cus-face" "emacs-lisp/macroexp" "files" "window" "bindings" "format" "env" "international/mule-conf" "international/mule" "emacs-lisp/map-ynp" "custom" "widget" "version" "keymap" "subr" "emacs-lisp/backquote" "emacs-lisp/byte-run" "emacs-lisp/debug-early" "loadup.el"))
 (defvar print-symbols-bare nil)

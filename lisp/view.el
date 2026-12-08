@@ -925,7 +925,6 @@ If TIMES is negative, search backwards."
 (defvar-local view-half-page-size nil)
 (defvar-local view-old-buffer-read-only nil)
 (defvar-local view-last-regexp nil)
-(defvar-local read-only-mode--state nil)
 
 (provide 'view)
 

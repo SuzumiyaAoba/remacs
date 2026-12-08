@@ -142,7 +142,7 @@ fn measure_window(
         if window.dead {
             return Ok(None);
         }
-        (window.id, window.buffer, window.start, window.height)
+        (window.id, window.buffer, window.start(), window.height)
     };
     let Some(source) = i.buffers.get(buffer) else {
         return Ok(None);

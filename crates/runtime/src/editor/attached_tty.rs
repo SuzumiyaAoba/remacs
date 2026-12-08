@@ -8,10 +8,15 @@ pub(crate) struct Terminal {
     pub(crate) kind: String,
     pub(crate) token: Value,
     pub(crate) parameters: Vec<(Value, Value)>,
+    pub(crate) hover_help_visible: bool,
+    pub(crate) output_flow_control: bool,
+    pub(crate) meta_mode: crate::frontend::TerminalMetaMode,
     pub(crate) keyboard_coding: Value,
     pub(crate) terminal_coding: Value,
     pub(crate) terminal_encoder: Option<std::rc::Rc<crate::frontend::TerminalEncoder>>,
     pub(crate) color_cells: usize,
+    pub(crate) face_capabilities: crate::frontend::TerminalFaceCapabilities,
+    pub(crate) output_buffer_size: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) keymaps: [Value; 3],
     pub(crate) geometry: std::rc::Rc<tty_layout::DeviceGeometry>,
     frames: Vec<usize>,
@@ -186,11 +191,7 @@ pub(crate) fn open(i: &mut Interp, request: Request) -> Result<(usize, (usize, u
     }
     let id = i.next_attached_terminal_id;
     i.next_attached_terminal_id += 1;
-    let token = Value::record(vec![
-        Value::Sym(i.q("terminal")),
-        Value::Int(id as i128),
-        Value::string(&request.name),
-    ]);
+    let token = super::terminal_object(i, id as i128, Value::string(&request.name));
     use crate::{frontend::TerminalCoding, lisp::builtins::coding_legacy::terminal_coding};
     let keyboard_coding = i.keyboard_coding.clone();
     let display_coding = i.terminal_coding.clone();
@@ -202,15 +203,20 @@ pub(crate) fn open(i: &mut Interp, request: Request) -> Result<(usize, (usize, u
     };
     host.set_coding(&request.name, coding);
     let tty = Terminal {
+        output_buffer_size: info.output_buffer_size,
         id,
         name: request.name,
         kind: request.kind,
         token,
         parameters: Vec::new(),
+        hover_help_visible: false,
+        output_flow_control: false,
+        meta_mode: Default::default(),
         keyboard_coding,
         terminal_coding: display_coding,
         terminal_encoder,
         color_cells: info.color_cells,
+        face_capabilities: info.face_capabilities,
         keymaps,
         geometry: tty_layout::DeviceGeometry::new(info.size),
         frames: Vec::new(),
@@ -340,18 +346,23 @@ pub(crate) fn delete(i: &mut Interp, terminal: &Value) -> EvalResult {
 }
 
 pub(crate) fn set_suspended(i: &mut Interp, terminal: &Value, suspend: bool) -> EvalResult {
-    let Some(index) = index(i, terminal) else {
+    let (was_suspended, token) = if let Some(index) = index(i, terminal) {
+        let tty = &i.attached_terminals[index];
+        (tty.suspended, tty.token.clone())
+    } else if let Some(state) =
+        super::winxtra::local_terminal(i, terminal).and_then(|tty| tty.device_output.as_ref())
+    {
+        (state.suspended, super::terminal_token(i))
+    } else {
         return Err(i.error(if suspend {
             "Attempt to suspend a non-text terminal device"
         } else {
             "Attempt to resume a non-text terminal device"
         }));
     };
-    let tty = &i.attached_terminals[index];
-    if tty.suspended == suspend {
+    if was_suspended == suspend {
         return Ok(Value::Nil);
     }
-    let token = tty.token.clone();
     let run = Value::Sym(i.q("run-hook-with-args"));
     let hook = Value::Sym(i.q(if suspend {
         "suspend-tty-functions"
@@ -361,19 +372,53 @@ pub(crate) fn set_suspended(i: &mut Interp, terminal: &Value, suspend: bool) -> 
     if suspend {
         i.apply(&run, vec![hook.clone(), token.clone()])?;
     }
-    let Some(index) = self::index(i, &token) else {
+    let frame = if let Some(index) = self::index(i, &token) {
+        i.attached_terminal_backend
+            .as_ref()
+            .unwrap()
+            .set_suspended(&i.attached_terminals[index].name, suspend)
+            .map_err(|error| i.error(error.to_string()))?;
+        i.attached_terminals[index].suspended = suspend;
+        if !suspend {
+            sync_sizes(i);
+        }
+        foreground_frame(i, &i.attached_terminals[index]).cloned()
+    } else if super::winxtra::local_terminal(i, &token).is_some() {
+        let Some(output) = i
+            .local_terminal
+            .as_mut()
+            .and_then(|tty| tty.device_output.as_mut())
+        else {
+            return Ok(Value::Nil);
+        };
+        if let Err(error) = (output.set_suspended)(suspend) {
+            return Err(i.error(error.to_string()));
+        }
+        output.suspended = suspend;
+        if !suspend && let Some(terminal) = &i.local_terminal {
+            let size = (terminal.size)();
+            // Match the attached-terminal path: Lisp resume hooks see the
+            // new geometry even before the command loop redraws the frame.
+            for frame in &i.frames {
+                if frame.borrow().tty_layout.is_some()
+                    && super::winxtra::local_terminal(i, &Value::Frame(frame.clone())).is_some()
+                {
+                    tty_layout::sync_physical_size(frame, size);
+                }
+            }
+        }
+        i.selected_frame
+            .iter()
+            .chain(&i.frames)
+            .find(|frame| {
+                !frame.borrow().dead
+                    && super::winxtra::local_terminal(i, &Value::Frame((*frame).clone())).is_some()
+            })
+            .cloned()
+    } else {
         return Ok(Value::Nil);
     };
-    i.attached_terminal_backend
-        .as_ref()
-        .unwrap()
-        .set_suspended(&i.attached_terminals[index].name, suspend)
-        .map_err(|error| i.error(error.to_string()))?;
-    i.attached_terminals[index].suspended = suspend;
-    if !suspend {
-        sync_sizes(i);
-    }
-    if let Some(frame) = foreground_frame(i, &i.attached_terminals[index]).cloned() {
+    if let Some(frame) = frame {
         if suspend {
             super::set_frame_invisible(i, &frame)?;
         } else {
@@ -437,6 +482,23 @@ pub(crate) fn write(i: &mut Interp, terminal: &Value, bytes: &[u8]) -> Option<Ev
     )
 }
 
+pub(crate) fn ring_bell(i: &Interp, visible: bool) -> bool {
+    let terminal = &Value::Nil;
+    if let Some(index) = index(i, terminal)
+        && let Some(host) = &i.attached_terminal_backend
+    {
+        let _ = host.ring_bell(&i.attached_terminals[index].name, visible);
+        return true;
+    }
+    if let Some(output) = super::winxtra::local_terminal(i, terminal)
+        .and_then(|terminal| terminal.device_output.as_ref())
+    {
+        let _ = (output.ring_bell)(visible);
+        return true;
+    }
+    false
+}
+
 /// The foreground frame on each attached terminal, independent of the
 /// interpreter's transient selection during Lisp server callbacks.
 pub fn foreground_frames(i: &Interp) -> impl Iterator<Item = (&str, &FrameRef)> {
@@ -495,5 +557,5 @@ pub(crate) fn take_quit(i: &Interp) -> bool {
     i.attached_terminals
         .iter()
         .find(|tty| tty.frames.contains(&id))
-        .is_some_and(|tty| host.take_quit(&tty.name))
+        .is_some_and(|tty| host.take_quit(&tty.name, i.minibuf_level > 0))
 }

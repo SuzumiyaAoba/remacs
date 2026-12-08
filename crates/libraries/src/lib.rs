@@ -1816,6 +1816,14 @@ pub static EMBEDDED_LISP: &[(&str, &str)] = &[
     ("ps-mule", include_str!("../../../lisp/ps-mule.el")),
     ("refer", include_str!("../../../lisp/refer.el")),
     ("remacs-compat", include_str!("../../../lisp/remacs-compat.el")), // not in GNU tree (adapted/remacs-specific)
+    (
+        "remacs-file-truename",
+        include_str!("../../../lisp/remacs-file-truename.el"),
+    ),
+    (
+        "remacs-process-menu",
+        include_str!("../../../lisp/remacs-process-menu.el"),
+    ),
     ("score-mode", include_str!("../../../lisp/score-mode.el")),
     (
         "semantic/analyze/complete",

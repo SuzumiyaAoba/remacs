@@ -894,6 +894,14 @@ file-attributes
 file-exists-p
 file-expand-wildcards
 file-modes
+# Directory awareness for chmod's X adds an optional argument to each
+# helper. GNU 31.1 rejects the generated higher-arity call before parsing.
+file-modes-char-to-right|err|(wrong-number-of-arguments 3)
+file-modes-char-to-right|err|(error "Format specifier doesn't match argument type")
+file-modes-rights-to-number|err|(wrong-number-of-arguments 4)
+file-modes-rights-to-number|err|(wrong-type-argument sequencep function)
+file-modes-symbolic-to-number|err|(wrong-number-of-arguments 3)
+file-modes-symbolic-to-number|err|(error "Parse error in modes near `~'")
 file-name-all-completions
 file-name-completion
 file-newer-than-file-p

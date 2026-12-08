@@ -74,7 +74,7 @@ extern "C" fn toolbar_item(toolbar: &Object, _: Sel, _: id, identifier: id, _: B
             let _: () = msg_send![item, setToolTip:ns_string(help)];
         }
         if let Some(image) = &button.image
-            && let Ok((image, _, _)) = super::view::image_from_grid_source(&image.source)
+            && let Ok((image, _, _)) = super::view::image_from_grid_source(&image.source, None)
         {
             let data: id = msg_send![class!(NSData),
                 dataWithBytes:image.bytes.as_ptr().cast::<std::ffi::c_void>() length:image.bytes.len()];

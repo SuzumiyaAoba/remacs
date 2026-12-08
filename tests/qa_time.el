@@ -81,6 +81,17 @@
 ;; == time-since → a time list ==
 (qa (listp (time-since (current-time))) t)
 
+(qa
+ (progn
+   (sleep-for 0.2)
+   (let* ((before (current-cpu-time))
+          (runtime (let ((current-time-list nil)) (get-internal-run-time)))
+          (after (current-cpu-time)))
+     (and (listp runtime)
+          (not (time-less-p runtime before))
+          (not (time-less-p after runtime)))))
+ t)
+
 ;; == date-to-time → a time ==
 (qa (listp (date-to-time "Mon Sep 29 12:00:00 2025")) t)
 

@@ -47,6 +47,7 @@ impl Interp {
             catch_tags: Vec::new(),
             module_catch_depth: 0,
             lexenv: None,
+            eval_lexical_root: Value::cons(Value::t(), Value::Nil),
             file_declared: RefCell::new(HashSet::default()),
             dbg_flags: {
                 let mut f = 0u32;
@@ -91,6 +92,7 @@ impl Interp {
             overlay_cleanup_at: 256,
             special_records: Vec::new(),
             current_buffer: 0,
+            last_column: None,
             current_global_map: Value::Nil,
             features: feature_syms,
             output: None,
@@ -104,6 +106,7 @@ impl Interp {
             native_menus: Vec::new(),
             native_menu_commands: Default::default(),
             preparing_native_menus: false,
+            menu_shortcut_index: None,
             popup_menu_reader: None,
             gui_mouse_position: None,
             gui_mouse_absolute_position: None,
@@ -148,7 +151,6 @@ impl Interp {
             // (GNU does the same in its C main), so startup-time Lisp
             // already sees the batch state.
             noninteractive,
-            runtime_started: std::time::Instant::now(),
             default_obarray: None,
             loads_in_progress: Vec::new(),
             deferred_native_sources: Vec::new(),
@@ -172,11 +174,15 @@ impl Interp {
             stderr_need_newline: false,
             out_last_char: None,
             tz_rule: None,
+            encode_time_offset: 0,
+            time_locale: None,
             frames: Vec::new(),
             next_frame_name: 2,
             next_lisp_frame_id: 1,
             provisional_primary_frame_id: None,
             selected_frame: None,
+            batch_initial_window: None,
+            terminal_scroll_goal: std::cell::Cell::new(None),
             old_selected_frame: None,
             last_nonminibuffer_frame: None,
             frame_focus_redirects: Default::default(),
@@ -203,6 +209,8 @@ impl Interp {
             frame_window_backend: None,
             attached_terminal_backend: None,
             local_terminal: None,
+            tty_suppress_bold_inverse_default_colors: false,
+            input_interrupt_mode: true,
             terminal_encoder: None,
             poll_local_terminal_quit: true,
             color_panel_backend: None,
@@ -252,19 +260,26 @@ impl Interp {
             safe_terminal_coding: None,
             keyboard_coding: Value::Nil,
             macro_replay: std::collections::VecDeque::new(),
+            macro_replay_floor: 0,
+            macro_replay_position: 0,
+            macro_replay_source: None,
+            macro_replay_generation: 0,
+            macro_array_mutation_generation: 0,
             macro_replaying: false,
             macro_pending_flow: None,
             macro_strict: false,
             kbd_macro_events: Vec::new(),
+            macro_reading_input_method: false,
             kbd_macro_mark: 0,
             command_key_events: Vec::new(),
             command_key_start: 0,
             command_raw_key_events: Vec::new(),
-            recent_key_events: Vec::new(),
+            recent_key_events: std::collections::VecDeque::new(),
+            input_event_count: 0,
+            recent_key_limit: 300,
             command_key_capture_active: false,
             char_code_props: Vec::new(),
             char_code_prop_tables: Vec::new(),
-            mtwlb_phase: 0,
             dribble_file: None,
             handler_bindings: Vec::new(),
             case_handlers: Vec::new(),
@@ -288,6 +303,10 @@ impl Interp {
             char_table_defalts: Vec::new(),
             frame_state_seen: None,
             lisp_stack: Vec::new(),
+            subr_doc_offsets: None,
+            startup_doc_directory: crate::lisp::text::EmacsText::new(),
+            auto_save_generation: 0,
+            auto_save_session_list: None,
             definition_history_enabled: false,
             native_trampolines: HashSet::default(),
             modules: Default::default(),
@@ -516,6 +535,7 @@ impl Interp {
         crate::buffer::install_primitives(interp);
         interp.define_error_conditions();
         interp.define_special_variables();
+        crate::lisp::dump::install_fingerprint_variable(interp);
         // Undo recording writes into the `buffer-undo-list' buffer-local
         // variable; buffers need the symbol's id before creation.
         let us = interp.q("buffer-undo-list");
@@ -849,13 +869,14 @@ impl Interp {
                      (native--compile-async files recursively (and load t) selector)) \
                    (defun emacs-lisp-native-compile () \
                      \"Native-compile the file visited in the current buffer.\" \
-                     (interactive) \
+                     (interactive nil emacs-lisp-mode) \
+                     (emacs-lisp--before-compile-buffer) \
                      (native-compile (buffer-file-name))) \
                    (defun emacs-lisp-native-compile-and-load () \
                      \"Native-compile the current buffer's file and load it.\" \
-                     (interactive) \
-                     (native-elisp-load \
-                      (native-compile (buffer-file-name)))))",
+                     (interactive nil emacs-lisp-mode) \
+                     (let ((eln (emacs-lisp-native-compile))) \
+                       (when eln (native-elisp-load eln)))))",
             );
         }
         if std::env::var("REMACS_NO_PRELUDE").is_err() {
@@ -872,6 +893,12 @@ impl Interp {
             ) {
                 eprintln!("[prelude] load-history recording failed: {flow:?}");
             }
+        }
+        // The initial tty's Backspace default follows locale setup, which
+        // can add the saved keyboard Meta mode to the terminal alist.
+        let erase = interp.q("normal-erase-is-backspace");
+        if !interp.terminal_params.iter().any(|(key, _)| interp.sym_is(key, erase)) {
+            interp.terminal_params.insert(0, (Value::Sym(erase), Value::Int(0)));
         }
         // GNU startup.el runs `lisp-interaction-mode' on *scratch*
         // AFTER loadup: characters.el's bare `modify-syntax-entry'
@@ -1360,16 +1387,21 @@ impl Interp {
             let shorthands_hook = interp.q("hack-read-symbol-shorthands-function");
             let _ = interp.set_symbol(shorthands_hook, Value::Sym(shorthands_loader));
         }
-        // GNU's subr.el defvar (mostly populated by loaddefs.el
-        // autoload cookies); compat.el's cookie pushes
-        // `(compat MAJOR MINOR 9999)'.
+        // The bundled Finder index records the versions for libraries whose
+        // entries from GNU's generated package catalog are missing here.
+        // Keep the versions already provided by the prelude and compat.el.
+        boot_lib(interp, "finder-inf");
         let _ = interp.eval_str(
             "(unless (boundp 'package--builtin-versions) \
                    (defvar package--builtin-versions \
                      (list (list 'emacs emacs-major-version emacs-minor-version)) \
                      \"Alist giving the version of each versioned builtin package.\")) \
                  (push (list 'compat emacs-major-version emacs-minor-version 9999) \
-                       package--builtin-versions)",
+                       package--builtin-versions) \
+                 (dolist (entry package--builtins) \
+                   (let ((version (aref (cdr entry) 0))) \
+                     (when (and version (not (assq (car entry) package--builtin-versions))) \
+                       (push (cons (car entry) version) package--builtin-versions))))",
         );
         // widget.el is dumped too (loadup.el loads "widget" for
         // `define-widget' & co. used by cus-edit and friends).
@@ -1461,6 +1493,8 @@ impl Interp {
         // library's entry points and provides the `loaddefs'
         // feature, both visible at -Q.
         let _ = boot_lib(interp, "loaddefs");
+        // Make built-in theme families available before any theme is loaded.
+        boot_lib(interp, "theme-loaddefs");
         // image.el is in GNU's dump too (loadup.el): image-mode,
         // `image-load-path', `insert-image' & co. are bound at -Q.
         let _ = boot_lib(interp, "image");
@@ -2104,7 +2138,7 @@ impl Interp {
                 }
             }
         }
-        crate::lisp::builtins::misc::install_variable_docs(interp);
+        crate::lisp::builtins::misc::install_builtin_docs(interp);
         if std::env::var_os("REMACS_NO_PRELUDE").is_none()
             && std::env::var_os("PRELUDE_MAX").is_none()
         {
@@ -2806,6 +2840,28 @@ impl Interp {
         }
         // Reader/hash-table dispatch also compares these fixed option keys.
         for symbol in ["rehash-size", "rehash-threshold", "weakness"] {
+            interp.q(symbol);
+        }
+        // Native services can first be called after Lisp uninterns their
+        // public symbols. Keep the original identities for those calls.
+        for symbol in [
+            "after-setting-font-hooks",
+            "comp-native-compiling",
+            "get-file-char",
+            "losing-value",
+            "native-compile-target-directory",
+            "native-compiler",
+            "pipe-process-p",
+            "remacs--frame-font-keep-size",
+            "remacs--frame-font-size-request",
+            "unicode-string-p",
+            "utf-8-string-p",
+            "webkit",
+            "xwidget-event",
+            "xwidget-list",
+            "xwidget-view",
+            "xwidget-view-list",
+        ] {
             interp.q(symbol);
         }
         for symbol in interp.obarray.all_ids() {

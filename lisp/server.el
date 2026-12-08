@@ -512,15 +512,21 @@ If CLIENT is non-nil, add a description of it to the logged message."
       (server-log (format "server-handle-delete-frame, frame %s" frame) proc)
       (server-delete-client proc 'noframe)))) ; Let delete-frame delete the frame later.
 
+(defvar tty--changing-output-buffer-size nil
+  "Terminal temporarily suspended while changing its output buffer size.")
+
 (defun server-handle-suspend-tty (terminal)
   "Notify the client process that its tty device is suspended."
-  (dolist (proc (server-clients-with 'terminal terminal))
-    (server-log (format "server-handle-suspend-tty, terminal %s" terminal)
-                proc)
-    (condition-case nil
-	(server-send-string proc "-suspend \n")
-      (file-error                       ;The pipe/socket was closed.
-       (ignore-errors (server-delete-client proc))))))
+  ;; The resize resumes this device synchronously. A job-control stop
+  ;; sent here could arrive after the device is already active again.
+  (unless (eq terminal tty--changing-output-buffer-size)
+    (dolist (proc (server-clients-with 'terminal terminal))
+      (server-log (format "server-handle-suspend-tty, terminal %s" terminal)
+                  proc)
+      (condition-case nil
+          (server-send-string proc "-suspend \n")
+        (file-error                       ;The pipe/socket was closed.
+         (ignore-errors (server-delete-client proc)))))))
 
 (defun server-unquote-arg (arg)
   "Remove &-quotation from ARG.

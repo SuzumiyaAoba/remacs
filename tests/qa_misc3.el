@@ -75,6 +75,29 @@
   (qa enable-multibyte-characters nil)
   (set-buffer-multibyte t)
   (qa enable-multibyte-characters t))
+(qa
+ (with-temp-buffer
+   (insert "é長")
+   (list (condition-case err
+             (let ((enable-multibyte-characters nil)) enable-multibyte-characters)
+           (setting-constant (cdr err)))
+         (condition-case err
+             (setq enable-multibyte-characters nil)
+           (setting-constant (cdr err)))
+         (position-bytes 3) (byte-to-position 6)))
+ '((enable-multibyte-characters) (enable-multibyte-characters) 6 3))
+(qa
+ (with-temp-buffer
+   (set-buffer-multibyte nil)
+   (list (make-variable-buffer-local 'enable-multibyte-characters)
+         (local-variable-p 'enable-multibyte-characters)
+         (kill-local-variable 'enable-multibyte-characters)
+         enable-multibyte-characters
+         (condition-case err
+             (make-local-variable 'enable-multibyte-characters)
+           (setting-constant (cdr err)))))
+ '(enable-multibyte-characters t enable-multibyte-characters nil
+   (enable-multibyte-characters)))
 ;; buffer-multibyte-p is NOT a fn
 (qa (fboundp 'buffer-multibyte-p) nil)
 
@@ -92,6 +115,100 @@
 ;; outside the frame → nil? batch frame is 80x24; coords beyond → probe:
 ;; keep the type check only (reliable across frames)
 (qa (listp (posn-at-x-y 1 0)) t)
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert "abcdef\nABCDEF\n")
+        (goto-char 1)
+        (let* ((right (split-window-right))
+               (edges (window-edges right)))
+          (set-window-margins right 2 0)
+          (mapcar (lambda (position)
+                    (list (eq (posn-window position) right)
+                          (posn-point position)
+                          (posn-area position)
+                          (posn-x-y position)))
+                  (list (posn-at-x-y 1 1 right)
+                        (posn-at-x-y (+ (nth 0 edges) 3) (+ (nth 1 edges) 1)
+                                     (selected-frame))
+                        (posn-at-x-y 0 1 right t)
+                        (with-selected-window right (posn-at-x-y 1 1)))))))
+    '((t 9 nil (1 . 1)) (t 9 nil (1 . 1))
+      (t 8 left-margin (0 . 1)) (t 9 nil (1 . 1))))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert "abcdef")
+        (let* ((window (split-window-right))
+               (x (- (window-total-width window) 2)))
+          (set-window-margins window 3 2)
+          (let ((position (posn-at-x-y x 0 window t)))
+            (list (posn-area position) (posn-point position)
+                  (equal (posn-x-y position) (cons x 0)))))))
+    '(right-margin 7 t))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert "abcdef\nABCDEF\n")
+        (goto-char 1)
+        (let* ((left (selected-window))
+               (right (split-window-right))
+               (border (1- (window-total-width left)))
+               (position (posn-at-x-y -1 1 right t))
+               (above (posn-at-x-y 1 -1 left t))
+               (last (1- (window-total-height left)))
+               (mode-line (posn-at-x-y border last left t)))
+          (list (eq (posn-window position) left)
+                (posn-area position)
+                (posn-point position)
+                (equal (posn-x-y position) (cons border 1))
+                (eq (posn-window above) (selected-frame))
+                (posn-area mode-line)
+                (equal (posn-x-y mode-line) (cons border last))))))
+    '(t vertical-line 8 t t mode-line t))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (dotimes (_ 50) (insert "abcdef\n"))
+        (goto-char 1)
+        (setq-local mode-line-format nil
+                    header-line-format "header")
+        (let* ((last (1- (window-total-height)))
+               (header (posn-at-x-y 1 0))
+               (first (posn-at-x-y 1 1))
+               (bottom (posn-at-x-y 1 last)))
+          (list (posn-area header)
+                (posn-point header)
+                (posn-point first)
+                (posn-x-y first)
+                (posn-area bottom)
+                (= (posn-point bottom) (+ 2 (* 7 (1- last))))))))
+    '(header-line nil 2 (1 . 0) nil t))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert "a界b\nq")
+        (goto-char 1)
+        (setq-local tab-line-format "tabs" header-line-format "header")
+        (set-window-margins nil 3 2)
+        (mapcar (lambda (coordinates)
+                  (let ((pos (apply #'posn-at-x-y
+                                    (append coordinates (list (selected-window) t)))))
+                    (list (posn-area pos) (posn-point pos) (posn-x-y pos)
+                          (posn-object-x-y pos) (posn-object-width-height pos))))
+                (list '(1 0) '(1 1) '(1 2) '(5 2) '(8 2)
+                      (list (1- (window-total-width)) 2)))))
+    '((tab-line nil (1 . 0) (0 . 0) (1 . 0))
+      (header-line nil (1 . 1) (0 . 0) (1 . 0))
+      (left-margin 1 (1 . 0) (1 . 0) (0 . 1))
+      (nil 2 (2 . 0) (0 . 0) (1 . 0))
+      (nil 4 (5 . 0) (1 . 0) (1 . 0))
+      (right-margin 4 (79 . 0) (1 . 0) (0 . 1))))
 
 ;; == line-pixel-height ==
 ;; batch → 1 (single-char line height)

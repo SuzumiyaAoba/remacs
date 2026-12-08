@@ -242,6 +242,43 @@
 (qa (seconds-to-time -1) '(-1 65535 0 0))
 (qa (seconds-to-time 1.5) '(0 1 500000 0))
 
+(qa
+ (let ((large (expt 2 60)))
+   (and
+    (cl-every
+     (lambda (time)
+       (cl-every
+        (lambda (zone)
+          (cl-every
+           (lambda (form)
+             (condition-case err
+                 (progn (eval form) nil)
+               (error (equal (cadr err) "Specified time is not representable"))))
+           (list (list 'decode-time time (list 'quote zone))
+                 (list 'current-time-string time (list 'quote zone))
+                 (list 'current-time-zone time (list 'quote zone))
+                 (list 'format-time-string "%Y-%m-%d" time (list 'quote zone)))))
+        '(t nil "UTC0" 3600)))
+     (list large (- large)))
+    t))
+ t)
+
+(qa
+ (let ((latest (+ 1900 (1- (expt 2 31))))
+       (earliest (- 1900 (expt 2 31))))
+   (and
+    (cl-every
+     (lambda (zone)
+       (cl-every
+        (lambda (date)
+          (condition-case err
+              (progn (apply #'encode-time (append date (list zone))) nil)
+            (error (equal (cadr err) "Specified time is not representable"))))
+        (list (list 0 0 0 32 12 latest) (list 0 0 0 0 1 earliest))))
+     '(t nil "UTC0" 3600))
+    (time-equal-p (encode-time 59 59 23 31 12 1969 "UTC0") -1)))
+ t)
+
 (qa (time-to-days 0) 719163)
 (qa (time-to-days '(14445 17280)) 730120)
 (qa (time-to-days -86400) 719162)
@@ -388,6 +425,29 @@
 (qa-err (format "%" 1) 'error)
 ;; format-message exists and matches format on plain specs.
 (qa (format-message "%s %s" "a" "b") "a b")
+
+(qa (locale-info (make-symbol "days")) nil)
+(qa (let ((item (position-symbol 'months 4)))
+      (list (let ((symbols-with-pos-enabled t)) (vectorp (locale-info item)))
+            (let ((symbols-with-pos-enabled nil)) (locale-info item))))
+    '(t nil))
+(when (eq system-type 'darwin)
+  (let ((system-time-locale "ja_JP.UTF-8")
+        (locale-coding-system 'utf-8-unix)
+        (last-coding-system-used 'untouched))
+    (qa (aref (locale-info 'days) 4) "木曜日")
+    (qa (aref (locale-info 'months) 0) "1月")
+    (let ((system-time-locale "qa-no-such-locale"))
+      (qa (format-time-string "%A" 0 t) "木曜日"))
+    (qa last-coding-system-used 'untouched)
+    (let ((locale-coding-system nil))
+      (qa (multibyte-string-p (aref (locale-info 'days) 4)) nil)
+      (qa (string-to-list (aref (locale-info 'days) 4))
+          '(230 156 168 230 155 156 230 151 165))))
+  (let ((system-time-locale "ja_JP.SJIS")
+        (locale-coding-system 'japanese-shift-jis))
+    (qa (format-time-string "曜日 %8A" 0 t) "曜日   木曜日")
+    (qa (aref (locale-info 'days) 4) "木曜日")))
 
 ;; LC_TIME reads the original system-time-locale binding after unintern.
 (qa (let ((system-time-locale "fr_FR.UTF-8")

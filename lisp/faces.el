@@ -1775,8 +1775,8 @@ The following sources are applied in this order:
       ;; Set the `scroll-bar-foreground' and `scroll-bar-background'
       ;; frame parameters, because the face is handled by setting
       ;; those two parameters.  (bug#13476)
-      (set-frame-parameter frame 'scroll-bar-foreground (face-foreground face))
-      (set-frame-parameter frame 'scroll-bar-background (face-background face)))))
+      (set-frame-parameter frame 'scroll-bar-foreground (face-foreground face frame))
+      (set-frame-parameter frame 'scroll-bar-background (face-background face frame)))))
 
 (defun face-spec-set-2 (face frame face-attrs)
   "Set the face attributes of FACE on FRAME according to FACE-ATTRS.

@@ -5,7 +5,7 @@ use super::err_sym;
 use super::display::geometry_offsets;
 
 use crate::lisp::builtins::{arg, want_list, want_string};
-use crate::lisp::{Interp, error::EvalResult, obarray::sym, value::Value};
+use crate::lisp::{Interp, error::EvalResult, value::Value};
 
 pub(super) fn f_send_string_to_terminal(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let Value::Str(text) = &args[0] else {
@@ -32,16 +32,82 @@ pub(super) fn f_command_line(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResul
     Err(i.error("command-line is for interactive use"))
 }
 
+pub(super) fn f_set_input_interrupt_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    set_input_interrupt_mode(i, a[0].truthy())?;
+    Ok(Value::Nil)
+}
+
+fn set_input_interrupt_mode(i: &mut Interp, enabled: bool) -> Result<(), crate::lisp::Flow> {
+    let local = i.local_terminal.as_ref()
+        .and_then(|terminal| terminal.set_input_interrupt_mode.as_ref());
+    if let Some(set_mode) = local {
+        set_mode(enabled)
+            .map_err(|error| i.error(format!("Cannot set terminal input interrupts: {error}")))?;
+    }
+    if let Some(backend) = &i.attached_terminal_backend
+        && let Err(error) = backend.set_input_interrupt_mode(enabled)
+    {
+        if let Some(set_mode) = local {
+            let _ = set_mode(i.input_interrupt_mode);
+        }
+        return Err(i.error(format!("Cannot set attached terminal input interrupts: {error}")));
+    }
+    i.input_interrupt_mode = enabled;
+    Ok(())
+}
+
+pub(super) fn f_set_input_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let terminal = Value::Nil;
+    set_input_interrupt_mode(i, a[0].truthy())?;
+    set_output_flow_control(i, &terminal, a[1].truthy())?;
+    super::coding::set_input_meta_mode(i, &terminal, &a[2]);
+    let quit = arg(&a, 3);
+    if !quit.is_nil() {
+        set_quit_char(i, &quit)?;
+    }
+    Ok(Value::Nil)
+}
+
+pub(super) fn f_set_quit_char(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    set_quit_char(i, &a[0])?;
+    Ok(Value::Nil)
+}
+
+fn set_quit_char(i: &mut Interp, value: &Value) -> Result<(), crate::lisp::Flow> {
+    if !crate::editor::winxtra::local_terminal(i, &Value::Nil).is_some_and(|tty| tty.controlling) {
+        return Ok(());
+    }
+    // GNU validates through 256 inclusive and stores the low eight bits.
+    let Some(code) = value.int().filter(|code| (0..=256).contains(code)) else {
+        return Err(i.error("QUIT must be an ASCII character"));
+    };
+    let tty = i.local_terminal.as_mut().unwrap();
+    (tty.set_quit_char)(code as u8);
+    tty.quit_char = code as u8;
+    Ok(())
+}
+
 pub(super) fn f_set_output_flow_control(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // (FLOW &optional TERMINAL). No terminal objects in this port;
-    // GNU signals terminal-live-p when TERMINAL is given and not a
-    // live terminal.
-    if let Some(term) = a.get(1) {
-        let pred = i.q("terminal-live-p");
-        return Err(i.signal_data(
-            sym::WRONG_TYPE_ARGUMENT,
-            vec![Value::Sym(pred), term.clone()],
-        ));
+    let terminal = arg(&a, 1);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
+    set_output_flow_control(i, &terminal, a[0].truthy())
+}
+
+fn set_output_flow_control(i: &mut Interp, terminal: &Value, enabled: bool) -> EvalResult {
+    if let Some(index) = crate::editor::attached_tty::index(i, terminal) {
+        let tty = &i.attached_terminals[index];
+        if let Some(backend) = &i.attached_terminal_backend {
+            backend.set_output_flow_control(&tty.name, enabled)
+                .map_err(|error| i.error(format!("Cannot set terminal flow control: {error}")))?;
+        }
+        i.attached_terminals[index].output_flow_control = enabled;
+    } else if crate::editor::winxtra::local_terminal(i, terminal).is_some() {
+        let tty = i.local_terminal.as_ref().unwrap();
+        if let Some(set_flow) = &tty.set_output_flow_control {
+            set_flow(enabled)
+                .map_err(|error| i.error(format!("Cannot set terminal flow control: {error}")))?;
+        }
+        i.local_terminal.as_mut().unwrap().output_flow_control = enabled;
     }
     Ok(Value::Nil)
 }
@@ -235,43 +301,6 @@ pub(super) fn f_x_hide_tip(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult 
     clear_gui_tip(i)
 }
 
-/// `gnutls-available-p' — GNU returns the GnuTLS capability list.
-pub(super) fn f_gnutls_available_p(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    const CAPS: &[&str] = &[
-        "Key Share",
-        "Post Handshake Auth",
-        "PSK Key Exchange Modes",
-        "Cookie",
-        "Supported Versions",
-        "Early Data",
-        "Pre Shared Key",
-        "Session Ticket",
-        "Record Size Limit",
-        "Compress Certificate",
-        "Extended Master Secret",
-        "Encrypt-then-MAC",
-        "Server Certificate Type",
-        "Client Certificate Type",
-        "ALPN",
-        "SRTP",
-        "Signature Algorithms",
-        "Supported EC Point Formats",
-        "Supported Groups",
-        "OCSP Status Request",
-        "Maximum Record Size",
-        "Server Name Indication",
-        "macs",
-        "AEAD-ciphers",
-        "ciphers",
-        "digests",
-        "gnutls3",
-        "ClientHello Padding",
-        "gnutls",
-    ];
-    let vals: Vec<Value> = CAPS.iter().map(|c| Value::Sym(i.intern(c))).collect();
-    Ok(Value::list(vals))
-}
-
 /// `x-get-resource' — query the selected GUI terminal's resource database.
 pub(super) fn f_x_get_resource(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let Some(frame) = i
@@ -407,49 +436,19 @@ fn parse_geometry_size(text: &crate::lisp::text::EmacsStr) -> Option<u32> {
     Some(size)
 }
 
-#[cfg(target_os = "macos")]
-fn parse_nextstep_geometry(i: &mut Interp, text: &crate::lisp::text::EmacsStr) -> Value {
-    let chars: Vec<_> = text.chars().collect();
-    let Some(mut at) = chars.iter().position(|c| c.is_ascii_digit()) else {
-        return Value::Nil;
-    };
-    let mut values = Vec::new();
-    while values.len() < 4 {
-        let start = at;
-        while at < chars.len() && chars[at].is_ascii_digit() {
-            at += 1;
-        }
-        let digits: Vec<u8> = chars[start..at].iter().map(|c| c.code() as u8).collect();
-        let Some(number) = num_bigint::BigInt::parse_bytes(&digits, 10) else {
-            break;
-        };
-        values.push(Value::from_bigint(number));
-        if at + 1 >= chars.len()
-            || chars[at].code() != b' ' as u32
-            || !chars[at + 1].is_ascii_digit()
-        {
-            break;
-        }
-        at += 1;
-    }
-    Value::list(
-        ["top", "left", "height", "width"]
-            .into_iter()
-            .zip(values)
-            .map(|(name, value)| Value::cons(Value::Sym(i.q(name)), value))
-            .collect(),
-    )
-}
-
 pub(super) fn f_x_parse_geometry(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU returns an alist ((height . H) (width . W) (top . Y) (left . X)).
     let s = match &a[0] {
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
+    // The native parser reads a C string. On NS a space before its
+    // terminator selects the Lisp parser, which receives the original string.
+    let s = s.split('\0').next().unwrap_or_default();
     #[cfg(target_os = "macos")]
-    if s.chars().any(|c| c == ' ') {
-        return Ok(parse_nextstep_geometry(i, s.as_str()));
+    if s.contains(' ') {
+        let parser = Value::Sym(i.q("ns-parse-geometry"));
+        return i.apply(&parser, vec![a[0].clone()]);
     }
     let mut w = None;
     let mut h = None;
@@ -713,11 +712,6 @@ pub(super) fn f_make_glyph_code(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
             }
         }
     }
-}
-
-pub(super) fn f_process_arg_err(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let v = a.first().cloned().unwrap_or(Value::Nil);
-    Err(i.wrong_type_mut("processp", &v))
 }
 
 pub(super) fn f_internal_handle_focus_in(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

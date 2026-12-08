@@ -79,6 +79,25 @@
   (qa (match-beginning 1) nil)
   (qa (match-string 1) nil))
 
+;; == restoring mixed match coordinates and extracting text ==
+(with-temp-buffer
+  (insert "abcde")
+  (put-text-property 2 4 'qa-match-property t)
+  (let ((buffer (current-buffer)))
+    (dolist (data (list (list 2 4 buffer)
+                        (list (copy-marker 2) 4)
+                        (list 2 (copy-marker 4) buffer)))
+      (set-match-data data)
+      (qa (match-data t) (list 2 4 buffer))
+      (qa (match-string-no-properties 0) "bc")
+      (qa (get-text-property 0 'qa-match-property (match-string 0)) t)
+      (qa (get-text-property 0 'qa-match-property (match-string-no-properties 0)) nil)))
+  (set-match-data '(2 4))
+  (qa (match-string-no-properties 0) "bc")
+  (let ((text (propertize "abcde" 'qa-match-property t)))
+    (qa (match-string-no-properties 0 text) "cd")
+    (qa (get-text-property 0 'qa-match-property (match-string 0 text)) t)))
+
 ;; == save-match-data preserves across nested searches ==
 (with-temp-buffer
   (insert "foo")
@@ -95,6 +114,23 @@
 (qa (progn (string-match "b" "abc") (set-match-data '(ignored)) (match-data)) nil)
 (qa (progn (string-match "b" "abc") (set-match-data '(1 2 ignored)) (match-data)) '(1 2))
 (qa (progn (set-match-data '(1 2 3 4 5)) (match-data)) '(1 2 3 4))
+(qa (progn (set-match-data '(-1 9 2 3)) (match-data)) '(nil nil 2 3))
+(qa (with-temp-buffer
+      (set-match-data (list 0 -1 (current-buffer)))
+      (list (match-beginning 0) (match-end 0)
+            (butlast (match-data t))
+            (marker-position (car (match-data)))))
+    '(0 -1 (0 -1) 1))
+(qa (progn
+      (set-match-data '(2 -1))
+      (list (match-string 0 "abcde") (replace-match "X" t t "abcde")))
+    '("cd" "abXe"))
+(qa (progn
+      (set-match-data '(1 2))
+      (list (condition-case err (set-match-data '(2 nil))
+              (wrong-type-argument err))
+            (match-data)))
+    '((wrong-type-argument integer-or-marker-p nil) (1 2)))
 (qa (let ((data (list 1 2 3)))
       (set-match-data data) data) '(1 2 3))
 (qa (with-temp-buffer

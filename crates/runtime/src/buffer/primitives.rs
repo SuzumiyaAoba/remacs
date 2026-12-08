@@ -5,9 +5,9 @@
 //! Position convention: Emacs positions are 1-based; internally the
 //! `Buffer` uses 0-based char indices. `pt` = `bb.point + 1`.
 
-use crate::buffer::{Buffer, TextProp, file_truename, lock_file_name, lock_owner_string};
+use crate::buffer::{Buffer, TextProp, VisitedFileModtime, file_truename, lock_file_name, lock_owner_string};
 use crate::lisp::Interp;
-use crate::lisp::builtins::{want_int_or_mark, want_string};
+use crate::lisp::builtins::{misc::f_file_acl, want_int_or_mark, want_string};
 use crate::lisp::error::{EvalResult, Flow};
 use crate::lisp::eval::MatchData;
 use crate::lisp::obarray::sym;
@@ -170,20 +170,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         4,
         f_make_indirect_buffer,
         "Create an indirect buffer sharing BASE-BUFFER's text."
-    ),
-    S!(
-        "clone-indirect-buffer",
-        2,
-        3,
-        f_clone_indirect_buffer,
-        "Create an indirect buffer cloning the current buffer."
-    ),
-    S!(
-        "clone-buffer",
-        0,
-        2,
-        f_clone_buffer,
-        "Create a clone of the current buffer."
     ),
     S!(
         "buffer-local-variables",
@@ -565,14 +551,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         2,
         f_self_insert_command,
         "Insert the last typed char N times."
-    ),
-    S!("newline", 0, 2, f_newline, "Insert a newline."),
-    S!(
-        "open-line",
-        1,
-        1,
-        f_open_line,
-        "Insert newline without moving point."
     ),
     S!(
         "delete-char",
@@ -991,21 +969,21 @@ pub(crate) static SUBRS: &[Subr] = &[
         "recent-auto-save-p",
         0,
         0,
-        f_nil,
+        f_recent_auto_save_p,
         "t if recently auto-saved."
     ),
     S!(
         "set-buffer-auto-saved",
         0,
         0,
-        f_nil,
+        f_set_buffer_auto_saved,
         "Mark buffer auto-saved."
     ),
     S!(
         "clear-buffer-auto-save-failure",
         0,
         0,
-        f_nil,
+        f_clear_buffer_auto_save_failure,
         "Clear auto-save failure."
     ),
     // --- markers ---
@@ -1131,20 +1109,13 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_match_string,
         "Matched text of group N."
     ),
-    S!("match-string-no-properties", 1, 2, f_match_string, ""),
+    S!("match-string-no-properties", 1, 2, f_match_string_no_properties, ""),
     S!(
         "replace-match",
         1,
         5,
         f_replace_match,
         "Replace match with NEWTEXT."
-    ),
-    S!(
-        "match-substitute-replacement",
-        1,
-        5,
-        f_match_substitute_replacement,
-        "Return NEWTEXT with \\&/\\N escapes substituted from match data."
     ),
     S!(
         "regexp-opt",
@@ -1391,13 +1362,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("unlock-file", 1, 1, f_unlock_file, "Unlock FILE."),
     S!("file-acl", 1, 1, f_file_acl, "Return ACL entries of FILE."),
     S!(
-        "ask-user-about-lock",
-        2,
-        3,
-        f_ask_user_about_lock,
-        "Ask user what to do when one wants to edit a file that is locked."
-    ),
-    S!(
         "compare-buffer-substrings",
         6,
         6,
@@ -1406,21 +1370,23 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
 ];
 
-fn f_nil(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    Ok(Value::Nil)
+
+fn visited_file_name(i: &Interp, buffer: &crate::buffer::Buffer) -> Option<Value> {
+    let name = buffer.file_name.as_ref()?;
+    let symbol = i.q_soft("buffer-file-name")?;
+    Some(match buffer.locals.get(&symbol) {
+        Some(value @ Value::Str(_)) => value.clone(),
+        _ => Value::string(name),
+    })
 }
 
-/// Stat mtime of PATH as nanoseconds since the epoch.
-fn file_mtime_ns<T: TextSource + ?Sized>(path: &T) -> Option<(i128, i128)> {
-    path.with_text(|path| {
-        let m = std::fs::metadata(path.to_os_string().ok()?).ok()?;
-        let t = m.modified().ok()?;
-        let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some((
-            d.as_secs() as i128 * 1_000_000_000 + d.subsec_nanos() as i128,
-            m.len() as i128,
-        ))
-    })
+/// Stat the visited file, using the same filename encoding as file I/O.
+fn file_mtime(i: &mut Interp, name: &Value) -> Result<Option<(VisitedFileModtime, i128)>, Flow> {
+    let path = crate::editor::coded_native_path(i, name)?;
+    Ok((|| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.modified().ok()?.into(), metadata.len() as i128))
+    })())
 }
 
 pub(crate) fn f_verify_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -1428,50 +1394,40 @@ pub(crate) fn f_verify_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv
         None => cur(i),
         Some(v) => buf_of(i, v)?,
     };
-    let bb = b.borrow();
-    // GNU: no visited file or never recorded (-2) → t.
-    let path = match &bb.file_name {
-        None => return Ok(Value::t()),
-        Some(p) => p.clone(),
+    let (name, recorded, recorded_size) = {
+        let buffer = b.borrow();
+        (visited_file_name(i, &buffer), buffer.file_modtime, buffer.file_modtime_size)
     };
-    let rec = bb.file_modtime_ns;
-    if rec == -2 {
+    // No visited file, or its modification time has never been recorded.
+    let Some(name) = name.filter(|_| recorded != VisitedFileModtime::Unknown) else {
         return Ok(Value::t());
+    };
+    let path = want_string(i, &name)?;
+    if let Some((handler, operation)) =
+        crate::editor::file_handler(i, "verify-visited-file-modtime", &[&path])
+    {
+        return i.apply(&handler, vec![operation, arg(&a, 0)]);
     }
-    match file_mtime_ns(&path) {
-        // File missing: verified iff the recorded flag said missing (-1).
-        None => Ok(Value::from_bool(rec < 0)),
-        Some((ns, size)) => {
-            if rec < 0 {
-                return Ok(Value::Nil);
-            }
-            Ok(Value::from_bool(
-                ns == rec && (bb.file_modtime_size < 0 || size == bb.file_modtime_size),
-            ))
-        }
+    match file_mtime(i, &name)? {
+        None => Ok(Value::from_bool(recorded == VisitedFileModtime::Missing)),
+        Some((time, size)) => Ok(Value::from_bool(
+            time == recorded && (recorded_size < 0 || size == recorded_size),
+        )),
     }
 }
 
 pub(crate) fn f_clear_visited_file_modtime(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let b = cur(i);
     let mut bb = b.borrow_mut();
-    bb.file_modtime_ns = -2;
+    bb.file_modtime = VisitedFileModtime::Unknown;
     bb.file_modtime_size = -1;
     Ok(Value::Nil)
 }
 
 fn f_visited_file_modtime(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let b = cur(i);
-    let bb = b.borrow();
-    // GNU: negative ns is a flag — visited-file-modtime returns
-    // UNKNOWN_MODTIME_NSECS - ns (0 when unknown, -1 when file missing).
-    if bb.file_modtime_ns < 0 {
-        return Ok(Value::Int(-2 - bb.file_modtime_ns));
-    }
-    Ok(crate::lisp::builtins::misc::ns_to_lisp_time_i(
-        i,
-        bb.file_modtime_ns,
-    ))
+    let modtime = b.borrow().file_modtime;
+    Ok(modtime.lisp_value(i))
 }
 
 fn f_set_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -1484,22 +1440,30 @@ fn f_set_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
                 if bb.base_buffer.is_some() {
                     return Err(i.error("An indirect buffer does not have a visited file"));
                 }
-                match &bb.file_name {
-                    Some(p) => p.clone(),
+                match visited_file_name(i, &bb) {
+                    Some(name) => name,
                     // GNU stats the nil filename → wrong-type-argument.
                     None => return Err(i.wrong_type_mut("stringp", &Value::Nil)),
                 }
             };
+            let path = crate::editor::f_expand_file_name(i, vec![path].into())?;
+            let filename = want_string(i, &path)?;
+            if let Some((handler, operation)) =
+                crate::editor::file_handler(i, "set-visited-file-modtime", &[&filename])
+            {
+                return i.apply(&handler, vec![operation, Value::Nil]);
+            }
+            let metadata = file_mtime(i, &path)?;
             let mut bb = b.borrow_mut();
-            match file_mtime_ns(&path) {
-                Some((ns, size)) => {
-                    bb.file_modtime_ns = ns;
+            match metadata {
+                Some((modtime, size)) => {
+                    bb.file_modtime = modtime;
                     bb.file_modtime_size = size;
                 }
                 // GNU: a file name that doesn’t stat records the
                 // "file nonexistent" flag rather than signaling.
                 None => {
-                    bb.file_modtime_ns = -1;
+                    bb.file_modtime = VisitedFileModtime::Missing;
                     bb.file_modtime_size = -1;
                 }
             }
@@ -1507,7 +1471,7 @@ fn f_set_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
         }
         Some(v) => {
             // Explicit value: fixnum flag (-1/0) or a Lisp timestamp.
-            let ns = match v {
+            let modtime = match v {
                 Value::Int(n) => {
                     if *n != -1 && *n != 0 {
                         return Err(i.signal_data(
@@ -1515,16 +1479,15 @@ fn f_set_visited_file_modtime(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
                             vec![v.clone(), Value::Int(-1), Value::Int(0)],
                         ));
                     }
-                    -2 - *n
+                    if *n == -1 { VisitedFileModtime::Missing } else { VisitedFileModtime::Unknown }
                 }
                 _ => {
-                    let us = crate::lisp::builtins::misc::lisp_time_to_us(i, v)?;
-                    us * 1000
+                    VisitedFileModtime::Recorded(crate::lisp::builtins::misc::lisp_time_to_ns(i, v)?)
                 }
             };
             let b = cur(i);
             let mut bb = b.borrow_mut();
-            bb.file_modtime_ns = ns;
+            bb.file_modtime = modtime;
             bb.file_modtime_size = -1;
             Ok(Value::Nil)
         }
@@ -1630,140 +1593,212 @@ fn lock_owner(target: &str) -> Result<LockOwner, LockOwnerError> {
     })
 }
 
-/// Signal GNU's `file-locked' error, as `ask-user-about-lock' does in
-/// batch mode: (FILE OWNER-INFO "Cannot resolve lock conflict in
-/// batch mode").
-fn signal_file_locked(i: &mut Interp, file: Value, owner_info: Value) -> Flow {
-    let fl = i.q("file-locked");
-    i.signal_data(
-        fl,
-        vec![
-            file,
-            owner_info,
-            Value::string("Cannot resolve lock conflict in batch mode"),
-        ],
-    )
+pub(super) fn release_owned_lock(path: &std::path::Path) {
+    if let Ok(target) = std::fs::read_link(path)
+        && matches!(lock_owner(&target.to_string_lossy()), Ok(LockOwner::Ours))
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
-/// GNU `prepare_to_modify_buffer' runs `lock_file' before the first
-/// modification of a file-visiting buffer; a foreign lock makes the
-/// modification itself signal `file-locked'.
-pub(crate) fn barf_if_file_locked(i: &mut Interp) -> EvalResult {
-    let b = cur(i);
-    // Refresh the create-lockfiles snapshot so dynamic `let' bindings
-    // established after visiting still take effect.
-    if let Some(cl) = i.q_soft("create-lockfiles") {
-        let v = i.symbol_value(cl).truthy();
-        b.borrow_mut().create_lockfiles = v;
+fn check_file_supersession(
+    i: &mut Interp,
+    file: &Value,
+    buffer: Value,
+    lock: Option<&std::path::Path>,
+) -> Result<(), Flow> {
+    if buffer.is_nil()
+        || f_verify_visited_file_modtime(i, vec![buffer].into())?.truthy()
+        || lock.is_some_and(|path| {
+            std::fs::read_link(path).is_ok_and(|target| {
+                matches!(lock_owner(&target.to_string_lossy()), Ok(LockOwner::Ours))
+            })
+        })
+        || file_mtime(i, file)?.is_none()
+    {
+        return Ok(());
     }
-    let (modified, file) = {
-        let bb = b.borrow();
-        (bb.is_modified(), bb.file_name.clone())
+    let ask = Value::Sym(i.q("userlock--ask-user-about-supersession-threat"));
+    i.apply(&ask, vec![file.clone()])?;
+    Ok(())
+}
+
+fn acquire_file_lock(
+    i: &mut Interp,
+    file: &Value,
+    subject: Option<Value>,
+) -> Result<Option<EmacsText>, Flow> {
+    let create = i.q("create-lockfiles");
+    let check_locks = i.symbol_value(create).truthy();
+    let expanded = crate::editor::f_expand_file_name(i, vec![file.clone()].into())?;
+    let filename = want_string(i, &expanded)?;
+    let truename = file_truename(&filename);
+    let native = if check_locks {
+        let Some(path) = resolve_lock_path(i, &expanded)? else {
+            return Ok(None);
+        };
+        Some(path)
+    } else {
+        None
     };
-    if modified {
-        return Ok(Value::Nil);
-    }
-    let f = match file {
-        Some(f) => f,
-        None => return Ok(Value::Nil),
-    };
-    let f = file_truename(&f);
-    if let Ok(target) = std::fs::read_link(crate::editor::native_path(i, &lock_file_name(&f))?) {
-        if let Ok(LockOwner::Foreign { info, .. }) = lock_owner(&target.to_string_lossy()) {
-            return Err(signal_file_locked(i, Value::string(f), Value::string(info)));
+    let subject = match subject {
+        Some(buffer) => buffer,
+        None => {
+            let find = Value::Sym(i.q("get-truename-buffer"));
+            let found = i.apply(&find, vec![Value::string(&truename)])?;
+            if found.is_nil() {
+                let abbreviated = crate::editor::abbreviate_visited_name(i, &truename)?;
+                if abbreviated == truename {
+                    found
+                } else {
+                    i.apply(&find, vec![Value::string(abbreviated)])?
+                }
+            } else {
+                found
+            }
         }
+    };
+    check_file_supersession(i, &Value::string(truename), subject, native.as_deref())?;
+    let Some(native) = native else {
+        return Ok(None);
+    };
+    claim_file_lock(i, &expanded, native)
+}
+
+fn claim_file_lock(
+    i: &mut Interp,
+    file: &Value,
+    native: std::path::PathBuf,
+) -> Result<Option<EmacsText>, Flow> {
+    let lock = EmacsText::from_os_str(native.as_os_str());
+    let owner = lock_owner_string();
+
+    loop {
+        match std::os::unix::fs::symlink(&owner, &native) {
+            Ok(()) => return Ok(Some(lock)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // Lock creation is best effort, for example on a read-only
+            // directory. The write reports its own error if needed.
+            Err(_) => return Ok(None),
+        }
+        let Ok(target) = std::fs::read_link(&native) else {
+            return Ok(None);
+        };
+        match lock_owner(&target.to_string_lossy()) {
+            Ok(LockOwner::Ours) => return Ok(Some(lock)),
+            Ok(LockOwner::Foreign { info, .. }) => {
+                let ask = Value::Sym(i.q("ask-user-about-lock"));
+                if i.apply(&ask, vec![file.clone(), Value::string(info)])?.is_nil() {
+                    return Ok(None);
+                }
+            }
+            Err(LockOwnerError::Stale) => {}
+            Err(LockOwnerError::Malformed) => return Ok(None),
+        }
+
+        // The conflict handler can wait for user input. Recheck the owner
+        // before replacing the lock so that a new owner gets its own prompt.
+        if std::fs::read_link(&native).ok().as_ref() != Some(&target) {
+            continue;
+        }
+        return Ok(crate::editor::replace_link(&native, |path| {
+            std::os::unix::fs::symlink(&owner, path)
+        })
+        .ok()
+        .map(|()| lock));
+    }
+}
+
+fn resolve_lock_path(i: &mut Interp, expanded: &Value) -> Result<Option<std::path::PathBuf>, Flow> {
+    let make_name = i.q("make-lock-file-name");
+    let name = if i.fbound_p(make_name) {
+        i.apply(&Value::Sym(make_name), vec![expanded.clone()])?
+    } else {
+        // A bare interpreter can modify a buffer before loading files.el.
+        Value::string(lock_file_name(&want_string(i, expanded)?))
+    };
+    if name.is_nil() {
+        Ok(None)
+    } else {
+        crate::editor::coded_native_path(i, &name).map(Some)
+    }
+}
+
+/// Check supersession and conflicts before editing. The mutation creates
+/// an uncontested lock only once the edit has passed validation.
+pub(crate) fn barf_if_file_locked(i: &mut Interp) -> EvalResult {
+    let current = cur(i);
+    let base = current.borrow().base_buffer.clone().unwrap_or(current.clone());
+    let file = {
+        let buffer = base.borrow();
+        if buffer.is_modified() {
+            return Ok(Value::Nil);
+        }
+        buffer.file_name.clone()
+    };
+    let Some(file) = file else {
+        return Ok(Value::Nil);
+    };
+    let truename = Value::string(file_truename(&file));
+    let handled = file_lock_handler(i, "lock-file", &truename)?.is_some();
+    let create = i.q("create-lockfiles");
+    let create = !handled && i.symbol_value(create).truthy();
+    let native = if create {
+        resolve_lock_path(i, &truename)?
+    } else {
+        None
+    };
+    if !handled && (!create || native.is_some()) {
+        check_file_supersession(
+            i,
+            &truename,
+            Value::Buffer(base.clone()),
+            native.as_deref(),
+        )?;
+    }
+    let foreign = native.as_deref().is_some_and(|path| {
+        std::fs::read_link(path).is_ok_and(|target| {
+            matches!(lock_owner(&target.to_string_lossy()), Ok(LockOwner::Foreign { .. }))
+        })
+    });
+    let (acquired, prepared) = match native {
+        Some(path) if foreign => (claim_file_lock(i, &truename, path)?, None),
+        Some(path) => (None, Some((file, EmacsText::from_os_str(path.as_os_str())))),
+        None => (None, None),
+    };
+    let mut buffer = base.borrow_mut();
+    buffer.create_lockfiles = prepared.is_some();
+    buffer.prepared_file_lock = prepared;
+    if let Some(lock) = acquired {
+        buffer.file_lock_name = Some(lock);
     }
     Ok(Value::Nil)
 }
 
+fn file_lock_handler(i: &mut Interp, operation: &str, file: &Value) -> Result<Option<Value>, Flow> {
+    let name = want_string(i, file)?;
+    if let Some((handler, operation)) = crate::editor::file_handler(i, operation, &[&name]) {
+        i.apply(&handler, vec![operation, file.clone()]).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn f_lock_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU lock-buffer: "Lock FILE, if current buffer is modified."
-    // The modified check precedes the FILE argument handling.
-    {
-        let b = cur(i);
-        let bb = b.borrow();
-        if !bb.is_modified() {
-            return Ok(Value::Nil);
-        }
+    let buffer = cur(i);
+    if !buffer.borrow().is_modified() {
+        return Ok(Value::Nil);
     }
     let file = match a.first() {
-        Some(Value::Nil) | None => {
-            let b = cur(i);
-            match b.borrow().file_name.clone() {
-                Some(f) => f,
-                None => return Ok(Value::Nil),
-            }
-        }
-        Some(v) => want_string(i, v)?,
+        Some(Value::Nil) | None => buffer.borrow().file_name.clone().map(Value::string),
+        Some(file) => Some(file.clone()),
     };
-    let cl = i.q_soft("create-lockfiles");
-    if let Some(id) = cl {
-        if !i.symbol_value(id).truthy() {
-            return Ok(Value::Nil);
-        }
+    if let Some(file) = file
+        && file_lock_handler(i, "lock-file", &file)?.is_none()
+        && let Some(lock) = acquire_file_lock(i, &file, None)?
+    {
+        buffer.borrow_mut().file_lock_name = Some(lock);
     }
-    // GNU locks the truename of the visited file.
-    let file = file_truename(&file);
-    let lname = lock_file_name(&file);
-    let owner = lock_owner_string();
-    #[cfg(unix)]
-    match std::os::unix::fs::symlink(&owner, crate::editor::native_path(i, &lname)?) {
-        Ok(()) => {
-            cur(i).borrow_mut().file_lock_name = Some(lname);
-            Ok(Value::Nil)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Lock exists: a lock we own is a no-op; a foreign lock
-            // goes through ask-user-about-lock, which signals
-            // `file-locked' in batch.
-            match std::fs::read_link(crate::editor::native_path(i, &lname)?) {
-                Ok(target) => match lock_owner(&target.to_string_lossy()) {
-                    Ok(LockOwner::Ours) => {
-                        cur(i).borrow_mut().file_lock_name = Some(lname);
-                        Ok(Value::Nil)
-                    }
-                    Ok(LockOwner::Foreign { info, .. }) => Err(signal_file_locked(
-                        i,
-                        Value::string(file),
-                        Value::string(info),
-                    )),
-                    // Only recognized stale locks can be replaced.
-                    Err(LockOwnerError::Stale) => {
-                        let _ = std::fs::remove_file(crate::editor::native_path(i, &lname)?);
-                        match std::os::unix::fs::symlink(
-                            &owner,
-                            crate::editor::native_path(i, &lname)?,
-                        ) {
-                            Ok(()) => {
-                                cur(i).borrow_mut().file_lock_name = Some(lname);
-                                Ok(Value::Nil)
-                            }
-                            Err(e) => Err(i.signal_data(
-                                sym::FILE_ERROR,
-                                vec![
-                                    Value::string(format!("Locking file: {}", e)),
-                                    Value::string(file),
-                                ],
-                            )),
-                        }
-                    }
-                    Err(LockOwnerError::Malformed) => Ok(Value::Nil),
-                },
-                Err(_) => Err(i.signal_data(
-                    sym::FILE_ERROR,
-                    vec![Value::string("Locking file"), Value::string(file)],
-                )),
-            }
-        }
-        Err(e) => Err(i.signal_data(
-            sym::FILE_ERROR,
-            vec![
-                Value::string(format!("Locking file: {}", e)),
-                Value::string(file),
-            ],
-        )),
-    }
-    #[cfg(not(unix))]
     Ok(Value::Nil)
 }
 
@@ -1771,18 +1806,12 @@ fn f_unlock_buffer(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let b = cur(i);
     let recorded = b.borrow_mut().file_lock_name.take();
     if let Some(l) = recorded {
-        let _ = std::fs::remove_file(crate::editor::native_path(i, &l)?);
+        release_owned_lock(&crate::editor::native_path(i, &l)?);
         return Ok(Value::Nil);
     }
-    // No lock recorded: GNU removes `.#FILE' only if we own it.
     let file = b.borrow().file_name.clone();
-    if let Some(f) = file {
-        let l = lock_file_name(&file_truename(&f));
-        if let Ok(target) = std::fs::read_link(crate::editor::native_path(i, &l)?) {
-            if matches!(lock_owner(&target.to_string_lossy()), Ok(LockOwner::Ours)) {
-                let _ = std::fs::remove_file(crate::editor::native_path(i, &l)?);
-            }
-        }
+    if let Some(file) = file {
+        f_unlock_file(i, vec![Value::string(file)].into())?;
     }
     Ok(Value::Nil)
 }
@@ -1807,9 +1836,14 @@ fn file_lock_error(i: &mut Interp, operation: &str, file: &Value, error: std::io
 }
 
 fn f_file_locked_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_string(i, &a[0])?;
-    let lname = lock_file_name(&file_truename(&file));
-    match std::fs::read_link(crate::editor::native_path(i, &lname)?) {
+    if let Some(value) = file_lock_handler(i, "file-locked-p", &a[0])? {
+        return Ok(value);
+    }
+    let file = crate::editor::f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let Some(lock) = resolve_lock_path(i, &file)? else {
+        return Ok(Value::Nil);
+    };
+    match std::fs::read_link(&lock) {
         Err(_) => Ok(Value::Nil),
         Ok(target) => match lock_owner(&target.to_string_lossy()) {
             // GNU returns t for our own lock, else the owner's
@@ -1817,7 +1851,7 @@ fn f_file_locked_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             Ok(LockOwner::Ours) => Ok(Value::t()),
             Ok(LockOwner::Foreign { user, .. }) => Ok(Value::string(user)),
             Err(LockOwnerError::Stale) => {
-                match std::fs::remove_file(crate::editor::native_path(i, &lname)?) {
+                match std::fs::remove_file(&lock) {
                     Ok(()) => Ok(Value::Nil),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Nil),
                     Err(error) => Err(file_lock_error(i, "Testing file lock", &a[0], error)),
@@ -1833,54 +1867,27 @@ fn f_file_locked_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 
-/// GNU `lock-file': create FILE's `.#FILE' lock, best effort.
-/// A foreign live lock goes through ask-user-about-lock (signals
-/// `file-locked' in batch); ours or stale is replaced quietly.
-fn f_lock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_string(i, &a[0])?;
-    if let Some(id) = i.q_soft("create-lockfiles") {
-        if !i.symbol_value(id).truthy() {
-            return Ok(Value::Nil);
-        }
+pub(crate) fn f_lock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    if let Some(value) = file_lock_handler(i, "lock-file", &a[0])? {
+        return Ok(value);
     }
-    let file = file_truename(&file);
-    let lname = lock_file_name(&file);
-    let owner = lock_owner_string();
-    #[cfg(unix)]
-    match std::os::unix::fs::symlink(&owner, crate::editor::native_path(i, &lname)?) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            match std::fs::read_link(crate::editor::native_path(i, &lname)?) {
-                Ok(target) => match lock_owner(&target.to_string_lossy()) {
-                    Ok(LockOwner::Ours) => {}
-                    Ok(LockOwner::Foreign { info, .. }) => {
-                        return Err(signal_file_locked(i, a[0].clone(), Value::string(info)));
-                    }
-                    Err(LockOwnerError::Stale) => {
-                        let _ = std::fs::remove_file(crate::editor::native_path(i, &lname)?);
-                        let _ = std::os::unix::fs::symlink(
-                            &owner,
-                            crate::editor::native_path(i, &lname)?,
-                        );
-                    }
-                    Err(LockOwnerError::Malformed) => {}
-                },
-                Err(_) => {}
-            }
-        }
-        Err(_) => {}
-    }
+    acquire_file_lock(i, &a[0], None)?;
     Ok(Value::Nil)
 }
 
 /// GNU `unlock-file': remove FILE's lock if it is ours or stale.
-fn f_unlock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_string(i, &a[0])?;
-    let lname = lock_file_name(&file_truename(&file));
-    if let Ok(target) = std::fs::read_link(crate::editor::native_path(i, &lname)?) {
+pub(crate) fn f_unlock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    if file_lock_handler(i, "unlock-file", &a[0])?.is_some() {
+        return Ok(Value::Nil);
+    }
+    let file = crate::editor::f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let Some(lock) = resolve_lock_path(i, &file)? else {
+        return Ok(Value::Nil);
+    };
+    if let Ok(target) = std::fs::read_link(&lock) {
         match lock_owner(&target.to_string_lossy()) {
             Ok(LockOwner::Ours) | Err(LockOwnerError::Stale) => {
-                let _ = std::fs::remove_file(crate::editor::native_path(i, &lname)?);
+                let _ = std::fs::remove_file(&lock);
             }
             Ok(LockOwner::Foreign { .. }) => {}
             Err(LockOwnerError::Malformed) => {
@@ -1913,74 +1920,6 @@ fn f_unlock_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
     }
     Ok(Value::Nil)
-}
-
-/// GNU `file-acl': returns the ACL text, or nil when none / unsupported.
-/// macOS: acl_get_file + acl_to_text (Darwin ACL), same output as GNU's
-/// HAVE_ACL path (`!#acl 1\nentry...`).
-fn f_file_acl(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_string(i, &a[0])?;
-    let path = crate::editor::expand_file_name_str(i, &file);
-    Ok(match acl_text(&path) {
-        Some(s) => Value::string(s),
-        None => Value::Nil,
-    })
-}
-
-/// ACL text for PATH in GNU's `acl_to_text' format; None when the
-/// file carries no extended ACL or ACLs are unsupported.
-#[cfg(target_os = "macos")]
-fn acl_text<T: TextSource + ?Sized>(path: &T) -> Option<String> {
-    path.with_text(|path| {
-        use std::ffi::{CStr, CString};
-        unsafe extern "C" {
-            fn acl_get_file(
-                path: *const std::os::raw::c_char,
-                kind: u32,
-            ) -> *mut std::os::raw::c_void;
-            fn acl_to_text(
-                acl: *const std::os::raw::c_void,
-                len_p: *mut isize,
-            ) -> *mut std::os::raw::c_char;
-            fn acl_free(ptr: *mut std::os::raw::c_void) -> i32;
-        }
-        // macOS <sys/acl.h>: ACL_TYPE_EXTENDED.
-        const ACL_TYPE_EXTENDED: u32 = 0x00000100;
-        let cpath = CString::new(path.to_external_bytes()).ok()?;
-        unsafe {
-            let acl = acl_get_file(cpath.as_ptr(), ACL_TYPE_EXTENDED);
-            if acl.is_null() {
-                return None;
-            }
-            // Empty ACLs (no entries) still allocate; acl_to_text gives
-            // NULL / "" for them — GNU returns nil then.
-            let txt = acl_to_text(acl, std::ptr::null_mut());
-            let out = if txt.is_null() {
-                None
-            } else {
-                let s = CStr::from_ptr(txt).to_string_lossy().into_owned();
-                if s.is_empty() { None } else { Some(s) }
-            };
-            if !txt.is_null() {
-                acl_free(txt as *mut _);
-            }
-            acl_free(acl);
-            out
-        }
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn acl_text<T: TextSource + ?Sized>(_path: &T) -> Option<String> {
-    None
-}
-
-fn f_ask_user_about_lock(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU prompts interactively; in batch or when the file isn't
-    // locked by another Emacs, this signals `file-locked'.
-    let file = a[0].clone();
-    let other = a.get(1).cloned().unwrap_or(Value::Nil);
-    Err(signal_file_locked(i, file, other))
 }
 
 /// Decode GNU editfns.c transfer/comparison bounds against the source
@@ -2704,14 +2643,16 @@ pub(crate) fn chg_replace_contents<T: TextSource + ?Sized>(
         drop(buffer);
         if adjust_match_data {
             if let Some(matches) = &mut i.match_data {
-                let bias = matches.base + usize::from(matches.in_buffer);
+                let bias = matches.position(0);
                 for (index, position) in matches.regs.iter_mut().enumerate() {
                     if let Some(position) = position {
-                        let old = *position + bias;
-                        if old >= end + 1 && (index % 2 != 0 || old > start + 1) {
-                            *position = (old + inserted - (end - start)).saturating_sub(bias);
-                        } else if old > start + 1 {
-                            *position = (start + 1).saturating_sub(bias);
+                        let old = i128::from(*position) + bias;
+                        let begin = start as i128 + 1;
+                        if old > end as i128 && (index % 2 != 0 || old > begin) {
+                            *position = (old + inserted as i128 - (end - start) as i128 - bias)
+                                .clamp(0, i64::MAX as i128) as i64;
+                        } else if old > begin {
+                            *position = (begin - bias).max(0) as i64;
                         }
                     }
                 }
@@ -3326,7 +3267,7 @@ pub(crate) fn text_ro_error(i: &mut Interp, propval: &Value) -> Flow {
 
 /// 0-based clamped index from an Emacs position arg.
 pub(crate) fn pos_idx(len_or_zv: usize, p: i128) -> usize {
-    (p.max(1) as usize - 1).min(len_or_zv)
+    (p.max(1) - 1).min(len_or_zv as i128) as usize
 }
 
 /// GNU `validate_interval_range' on a START END pair: signal
@@ -3410,11 +3351,7 @@ fn f_buffer_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         other => return Err(i.wrong_type_mut("bufferp", other)),
     };
     // GNU Fbuffer_name: a killed buffer's name is nil.
-    Ok(if b.borrow().live {
-        Value::string(b.borrow().name.clone())
-    } else {
-        Value::Nil
-    })
+    Ok(i.buffers.name_value(&b))
 }
 
 fn f_get_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -3440,24 +3377,17 @@ fn f_get_buffer_create(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 return Err(i.error("Empty string for buffer name is not allowed"));
             }
             let inhibit = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-            let id = match i.buffers.by_name(&name) {
-                Some(id) => id,
+            match i.buffers.by_name(&name) {
+                Some(id) => Ok(i.buffer_value(id).unwrap_or(Value::Nil)),
                 None => {
                     // GNU `init_buffer': buffer creation re-derives the
                     // standard case table's extras if they aren't all
                     // char-tables (characters.el clears them at loadup).
                     crate::lisp::builtins::misc::heal_standard_case_table(i);
                     let id = i.create_buffer(&name);
-                    if inhibit {
-                        if let Some(b) = i.buffers.get(id) {
-                            b.borrow_mut().inhibit_buffer_hooks = true;
-                        }
-                    }
-                    run_buffer_list_update(i, id);
-                    id
+                    finish_new_buffer(i, id, inhibit)
                 }
-            };
-            Ok(i.buffer_value(id).unwrap_or(Value::Nil))
+            }
         }
         Value::Buffer(b) => Ok(Value::Buffer(b.clone())),
         other => Err(i.wrong_type_mut("stringp", other)),
@@ -3479,13 +3409,18 @@ fn f_generate_new_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let name = gen_unique_buffer_name(i, &name, None)?;
     crate::lisp::builtins::misc::heal_standard_case_table(i);
     let id = i.create_buffer_exact(&name);
-    if a.get(1).map(|v| v.truthy()).unwrap_or(false) {
-        if let Some(b) = i.buffers.get(id) {
-            b.borrow_mut().inhibit_buffer_hooks = true;
-        }
+    finish_new_buffer(i, id, a.get(1).is_some_and(Value::truthy))
+}
+
+fn finish_new_buffer(i: &mut Interp, id: usize, inhibit: bool) -> EvalResult {
+    // The hook can kill the new buffer. Return the original object even
+    // if the hook removed it from the buffer registry.
+    let value = i.buffer_value(id).unwrap_or(Value::Nil);
+    if let Value::Buffer(buffer) = &value {
+        buffer.borrow_mut().inhibit_buffer_hooks = inhibit;
     }
-    run_buffer_list_update(i, id);
-    Ok(i.buffer_value(id).unwrap_or(Value::Nil))
+    run_buffer_list_update_checked(i, id)?;
+    Ok(value)
 }
 
 /// GNU Fgenerate_new_buffer_name (buffer.c): if a buffer named NAME is
@@ -3543,7 +3478,14 @@ fn f_generate_new_buffer_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
-    Ok(Value::string(gen_unique_buffer_name(i, &name, a.get(1))?))
+    let generated = gen_unique_buffer_name(i, &name, a.get(1))?;
+    if generated == name {
+        return Ok(a[0].clone());
+    }
+    crate::lisp::builtins::strfn::f_concat(
+        i,
+        vec![a[0].clone(), Value::string(&generated[name.len()..])].into(),
+    )
 }
 
 fn f_buffer_live_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -3553,21 +3495,16 @@ fn f_buffer_live_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }))
 }
 
-/// GNU `run_buffer_list_update_hook': run `buffer-list-update-hook'
-/// unless the buffer was created with INHIBIT-BUFFER-HOOKS.
-pub(crate) fn run_buffer_list_update(i: &mut Interp, id: usize) {
-    let _ = run_buffer_list_update_checked(i, id);
-}
-
 pub(crate) fn run_buffer_list_update_checked(i: &mut Interp, id: usize) -> Result<(), Flow> {
     let inhibited = i
         .buffers
         .get(id)
         .map(|b| b.borrow().inhibit_buffer_hooks)
         .unwrap_or(true);
-    if inhibited {
-        return Ok(());
-    }
+    if inhibited { Ok(()) } else { run_buffer_list_update_hook(i) }
+}
+
+fn run_buffer_list_update_hook(i: &mut Interp) -> Result<(), Flow> {
     let h = i.q("buffer-list-update-hook");
     let rh = i.q("run-hooks");
     i.apply(&Value::Sym(rh), vec![Value::Sym(h)])?;
@@ -3578,17 +3515,22 @@ pub(crate) fn run_buffer_list_update_checked(i: &mut Interp, id: usize) -> Resul
 /// lock, drop the buffer from the registry, repair `current_buffer'
 /// (GNU always has a live buffer — killing the last one yields a fresh
 /// *scratch*), then run `buffer-list-update-hook'.
-fn kill_buffer_teardown(i: &mut Interp, id: usize) -> bool {
+fn kill_buffer_teardown(i: &mut Interp, id: usize) -> Result<bool, Flow> {
+    let Some(buffer) = i.buffers.get(id) else {
+        return Ok(false);
+    };
     // GNU kill-buffer unlocks the killed buffer's file lock.
-    if let Some(b) = i.buffers.get(id) {
-        b.borrow_mut().release_lock_file();
-    }
+    let inhibit_hooks = {
+        let mut buffer = buffer.borrow_mut();
+        buffer.release_lock_file();
+        buffer.inhibit_buffer_hooks
+    };
     let killed = {
         let obarray = &i.obarray;
         i.buffers.kill(id, |s| obarray.symbol(s).always_local)
     };
     if !killed {
-        return false;
+        return Ok(false);
     }
     crate::lisp::builtins::xwidget::drop_buffer(i, id);
     crate::editor::forget_buffer_history(i, id);
@@ -3662,8 +3604,10 @@ fn kill_buffer_teardown(i: &mut Interp, id: usize) -> bool {
         // window's replacement buffer becomes current.
         i.set_current_buffer(fallback);
     }
-    run_buffer_list_update(i, id);
-    true
+    if !inhibit_hooks {
+        run_buffer_list_update_hook(i)?;
+    }
+    Ok(true)
 }
 
 /// GNU `kill_buffer' minus the interactive/autosave questions:
@@ -3817,7 +3761,7 @@ fn kill_buffer_impl(i: &mut Interp, id: usize) -> Result<bool, Flow> {
         }
         return Ok(false);
     }
-    Ok(kill_buffer_teardown(i, id))
+    kill_buffer_teardown(i, id)
 }
 
 /// Kill `id` and repair `current_buffer`: GNU always has a live
@@ -3848,30 +3792,6 @@ fn f_buffer_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             .filter_map(|id| i.buffer_value(id))
             .collect(),
     ))
-}
-
-/// First live buffer in WINDOW's `prev_buffers' history (GNU
-/// `switch_to_prev_or_next_buffer' prefers it over other_buffer).
-/// Entries are (BUFFER [POS...]); dead/killed buffers are skipped.
-pub(crate) fn window_prev_live(
-    i: &Interp,
-    w: &crate::editor::WindowRef,
-    exclude: usize,
-) -> Option<usize> {
-    let prev = w.borrow().prev_buffers.clone();
-    let items = prev.list_to_vec().ok()?;
-    for e in items {
-        let bv = match &e {
-            Value::Cons(c) => c.borrow().car.clone(),
-            other => other.clone(),
-        };
-        if let Some(id) = i.buffer_id_of(&bv) {
-            if id != exclude && i.buffers.get(id).map(|b| b.borrow().live).unwrap_or(false) {
-                return Some(id);
-            }
-        }
-    }
-    None
 }
 
 /// GNU `other_buffer' with VISIBLE-OK nil: first live non-space
@@ -3980,43 +3900,52 @@ fn f_rename_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if name.is_empty() {
         return Err(i.error("Empty string is invalid as a buffer name"));
     }
+    let buffer = cur(i);
     let unique = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let actual = if unique {
-        i.buffers.rename(i.current_buffer, &name)
-    } else {
-        // GNU: renaming to the buffer's OWN name is fine — the clash
-        // check excludes the buffer itself.
-        match i.buffers.by_name(&name) {
-            Some(other) if other != i.current_buffer => {
+    if !unique && buffer.borrow().name == name {
+        return Ok(i.buffers.name_value(&buffer));
+    }
+    let id = i.current_buffer;
+    let target = match i.buffers.by_name(&name) {
+        Some(_) => {
+            if !unique {
                 return Err(i.error_q_text("Buffer name `%s' is in use", &[name.clone()]));
             }
-            _ => {}
+            let previous_name = i.buffers.name_value(&buffer);
+            gen_unique_buffer_name(i, &name, Some(&previous_name))?
         }
-        i.buffers.rename(i.current_buffer, &name)
+        _ => name.clone(),
     };
-    // GNU buffer.c: when `uniquify-buffer-name-style' is non-nil, the
-    // subr hands the rename to `uniquify--rename-buffer-advice' (which
-    // may rename the buffer again, adding directory components).  The
-    // variable is preset non-nil here, so guard on fboundp too.
-    let ustyle = i.q_soft("uniquify-buffer-name-style");
-    if ustyle.map(|s| i.symbol_value(s).truthy()).unwrap_or(false) {
-        let adv = i.q("uniquify--rename-buffer-advice");
-        if i.fbound_p(adv) {
-            i.apply(
-                &Value::Sym(adv),
-                vec![
-                    Value::string(name.clone()),
-                    if unique { Value::t() } else { Value::Nil },
-                ],
-            )?;
-            // The advice may have renamed the buffer again.
-            if let Some(cur) = i.buffers.get(i.current_buffer) {
-                return Ok(Value::string(cur.borrow().name.clone()));
+    let value = if target == name {
+        a[0].clone()
+    } else {
+        crate::lisp::builtins::strfn::f_concat(
+            i,
+            vec![a[0].clone(), Value::string(&target[name.len()..])].into(),
+        )?
+    };
+    i.buffers.rename(id, &target);
+    i.buffers.set_name_value(id, value.clone());
+    let auto_save = i.q("buffer-auto-save-file-name");
+    let previous_auto_save = i.symbol_value(auto_save);
+    if buffer.borrow().file_name.is_none() && matches!(previous_auto_save, Value::Str(_)) {
+        let rename_auto_save = i.q("rename-auto-save-file");
+        if i.fbound_p(rename_auto_save) {
+            i.apply(&Value::Sym(rename_auto_save), Vec::new())?;
+            if i.auto_save_session_list.is_some() {
+                let current_auto_save = i.symbol_value_in_buffer(auto_save, id);
+                if !crate::lisp::builtins::eq_values(&previous_auto_save, &current_auto_save) {
+                    crate::editor::update_auto_save_session_list(i)?;
+                }
             }
-            return Ok(Value::string(actual));
         }
     }
-    Ok(Value::string(actual))
+    run_buffer_list_update_checked(i, id)?;
+    let advice = i.q("uniquify--rename-buffer-advice");
+    if i.fbound_p(advice) {
+        i.apply(&Value::Sym(advice), vec![a[0].clone(), arg(&a, 1)])?;
+    }
+    Ok(i.buffers.get(id).map_or(value, |buffer| i.buffers.name_value(&buffer)))
 }
 
 fn f_bury_buffer_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -4031,6 +3960,28 @@ fn f_bury_buffer_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         crate::editor::bury_buffer_history(i, id);
         run_buffer_list_update_checked(i, id)?;
     }
+    Ok(Value::Nil)
+}
+
+fn f_recent_auto_save_p(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    let buffer = cur(i);
+    let buffer = buffer.borrow();
+    Ok(Value::from_bool(
+        (buffer.auto_save_tick as i64) > buffer.text.save_tick.get() as i64,
+    ))
+}
+
+fn f_set_buffer_auto_saved(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    let buffer = cur(i);
+    let mut buffer = buffer.borrow_mut();
+    buffer.auto_save_tick = buffer.text.mod_tick.get();
+    buffer.auto_save_length = buffer.text.len() as i64;
+    buffer.auto_save_failure = None;
+    Ok(Value::Nil)
+}
+
+fn f_clear_buffer_auto_save_failure(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    cur(i).borrow_mut().auto_save_failure = None;
     Ok(Value::Nil)
 }
 
@@ -4153,9 +4104,9 @@ fn f_make_indirect_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     };
     crate::lisp::builtins::misc::heal_standard_case_table(i);
     let id = i.create_buffer_exact(&name);
+    let nb = i.buffers.get(id).unwrap();
     {
         let bb = base.borrow();
-        let nb = i.buffers.get(id).unwrap();
         let mut n = nb.borrow_mut();
         n.text = bb.text.clone();
         n.text.add_viewer(&nb);
@@ -4189,7 +4140,6 @@ fn f_make_indirect_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         // GNU: cloned buffers run `clone-indirect-buffer-hook' so
         // e.g. faces can make indirect-safe copies.
         let h = i.q("clone-indirect-buffer-hook");
-        let nb = i.buffers.get(id).unwrap();
         if !nb.borrow().inhibit_buffer_hooks {
             let prev = i.current_buffer;
             i.set_current_buffer(id);
@@ -4201,15 +4151,11 @@ fn f_make_indirect_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             r?;
         }
     }
-    run_buffer_list_update(i, id);
-    Ok(i.buffer_value(id).unwrap_or(Value::Nil))
+    run_buffer_list_update_checked(i, id)?;
+    Ok(Value::Buffer(nb))
 }
 
-/// GNU `clone-indirect-buffer'/`clone-buffer': a buffer on the current
-/// buffer with state cloned (locals, point, narrowing); the name is
-/// uniquified like `generate-new-buffer-name'.  `share' selects text
-/// aliasing (`clone-indirect-buffer') vs an independent copy
-/// (`clone-buffer').
+/// An indirect buffer copies local bindings but does not visit the base file.
 fn reset_cloned_indirect_slots(i: &mut Interp, buffer: &mut crate::buffer::Buffer) {
     for name in [
         "buffer-file-name",
@@ -4232,100 +4178,6 @@ fn reset_cloned_indirect_slots(i: &mut Interp, buffer: &mut crate::buffer::Buffe
         .insert(i.q("buffer-display-count"), Value::Int(0));
 }
 
-fn clone_buffer<T: TextSource + ?Sized>(
-    i: &mut Interp,
-    name: &T,
-    share: bool,
-) -> Result<Value, Flow> {
-    name.with_text(|name| {
-        // GNU clone_indirect_buffer → Fmake_indirect_buffer(BASE of the
-        // current buffer, NAME, CLONE=t): when the current buffer is
-        // itself indirect, per-buffer values are cloned from its BASE,
-        // not from the indirect buffer.
-        let base = {
-            let cb = cur(i);
-            let bb = cb.borrow();
-            bb.base_buffer.clone().unwrap_or_else(|| cb.clone())
-        };
-        crate::lisp::builtins::misc::heal_standard_case_table(i);
-        // Both GNU entry points (clone-buffer → generate-new-buffer,
-        // clone-indirect-buffer → make-indirect-buffer) uniquify NAME
-        // through generate-new-buffer-name — `-<rand>' for space names.
-        let name = gen_unique_buffer_name(i, name, None)?;
-        // `gen_unique_buffer_name' already resolved collisions —
-        // `buffers.create' would uniquify a second time.
-        let id = i.create_buffer_exact(&name);
-        {
-            let bb = base.borrow();
-            let nb = i.buffers.get(id).unwrap();
-            let mut n = nb.borrow_mut();
-            n.text = if share {
-                bb.text.clone()
-            } else {
-                bb.text.deep_clone()
-            };
-            n.text.add_viewer(&nb);
-            // GNU: `buffer-base-buffer' is set only when text is shared —
-            // `clone-buffer' (independent copy) reports nil.
-            n.base_buffer = if share { Some(base.clone()) } else { None };
-            n.point = bb.point;
-            if let Some(mp) = bb.mark_position() {
-                n.set_mark(mp);
-            }
-            n.begv = bb.begv;
-            n.zv = bb.zv;
-            n.locals = bb.locals.clone();
-            n.set_undo_list(bb.undo_list());
-            // An indirect buffer cannot visit a file.
-            if share {
-                n.file_name = None;
-                reset_cloned_indirect_slots(i, &mut n);
-            } else {
-                n.file_name = bb.file_name.clone();
-            }
-        }
-        if share {
-            let nb = i.buffers.get(id).unwrap();
-            if !nb.borrow().inhibit_buffer_hooks {
-                // GNU runs `clone-indirect-buffer-hook' in the new buffer.
-                let h = i.q("clone-indirect-buffer-hook");
-                let prev = i.current_buffer;
-                i.set_current_buffer(id);
-                let rh = i.q("run-hooks");
-                let r = i.apply(&Value::Sym(rh), vec![Value::Sym(h)]);
-                if i.current_buffer == id && i.buffers.get(prev).is_some() {
-                    i.set_current_buffer(prev);
-                }
-                r?;
-            }
-        }
-        run_buffer_list_update(i, id);
-        Ok(i.buffer_value(id).unwrap_or(Value::Nil))
-    })
-}
-
-fn f_clone_indirect_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: NAME nil →
-    // the base buffer's own name (same default as clone-buffer);
-    // uniquified by generate-new-buffer-name either way.
-    let name = match a.first() {
-        Some(Value::Str(s)) => s.borrow().clone(),
-        Some(other) if !other.is_nil() => return Err(i.wrong_type_mut("stringp", other)),
-        _ => cur(i).borrow().name.clone(),
-    };
-    clone_buffer(i, &name, true)
-}
-
-fn f_clone_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: NEWNAME defaults to the current buffer's name; the result
-    // is uniquified in either case.
-    let name = match a.first() {
-        Some(Value::Str(s)) => s.borrow().clone(),
-        Some(other) if !other.is_nil() => return Err(i.wrong_type_mut("stringp", other)),
-        _ => cur(i).borrow().name.clone(),
-    };
-    clone_buffer(i, &name, false)
-}
 /// GNU `Fset_buffer_major_mode' (buffer.c): the mode function is chosen
 /// from `initial-major-mode' for `*scratch*', else the global default
 /// of `major-mode' — falling back to the current buffer's own value
@@ -4584,6 +4436,9 @@ fn f_make_variable_buffer_local(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
     let sid = want_sym(i, &a[0])?;
     let sid = i.var_alias_target(sid);
     if i.obarray.symbol(sid).constant {
+        if i.obarray.symbol(sid).always_local {
+            return Ok(a[0].clone());
+        }
         return Err(i.signal_data(sym::SETTING_CONSTANT, vec![a[0].clone()]));
     }
     if crate::editor::attached_tty::is_keymap_variable(i, sid) {
@@ -5275,41 +5130,20 @@ fn f_forward_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_beginning_of_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Emacs: (beginning-of-line N) = forward-line(N-1) then BOL.
-    // N <= 0 moves to the BOL of an earlier line (N=0 → previous line).
     let n = opt_fixnum(i, &arg(&a, 0))?;
     let b = cur(i);
-    let p = {
-        let bb = b.borrow();
-        let cur_line = bb.text.line_of_pos(bb.point());
-        let target = (cur_line as i128 + n - 1).max(0) as usize;
-        bb.text.line_start(target).max(bb.begv)
-    };
-    goto_char_set_point(i, &b, p)?;
+    let position = f_line_beginning_position(i, vec![Value::Int(n)].into())?;
+    let target = position.int().expect("line beginning is a buffer position") - 1;
+    goto_char_set_point(i, &b, target as usize)?;
     Ok(Value::Nil)
 }
 
 fn f_end_of_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: end-of-line N = forward-line(N-1) then end of line; for
-    // N <= 0, if the backward move cannot complete, point stays at the
-    // first line's BOL (no end-of-line).
     let n = opt_fixnum(i, &arg(&a, 0))?;
     let b = cur(i);
-    let p = {
-        let bb = b.borrow();
-        let len = bb.zv.max(bb.begv).min(bb.text_len());
-        let cur_line = bb.text.line_of_pos(bb.point());
-        let target = cur_line as i128 + n - 1;
-        let p = if target < 0 {
-            bb.text.line_start(0).max(bb.begv)
-        } else {
-            bb.text
-                .line_end(bb.text.line_start(target as usize))
-                .min(len)
-        };
-        p.max(bb.begv).min(len)
-    };
-    goto_char_set_point_with_forward_limit(i, &b, p, Some(p))?;
+    let position = f_line_end_position(i, vec![Value::Int(n)].into())?;
+    let target = (position.int().expect("line end is a buffer position") - 1) as usize;
+    goto_char_set_point_with_forward_limit(i, &b, target, Some(target))?;
     Ok(Value::Nil)
 }
 
@@ -5678,27 +5512,69 @@ fn f_count_lines(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Int(n - invisible_lines))
 }
 
-fn f_current_column(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+pub(crate) struct ColumnCache {
+    buffer: usize,
+    point: usize,
+    modified: u64,
+    column: i128,
+}
+
+fn remember_column(i: &mut Interp, column: i128) {
+    let buffer = cur(i);
+    let buffer = buffer.borrow();
+    i.last_column = Some(ColumnCache {
+        buffer: buffer.id,
+        point: buffer.point(),
+        modified: buffer.text.mod_tick.get(),
+        column,
+    });
+}
+
+fn current_column(i: &mut Interp) -> Result<i128, Flow> {
     let b = cur(i);
-    let display = i.q("display");
-    let ctl_arrow = i.symbol_value(i.q_soft("ctl-arrow").unwrap_or(0)).truthy();
     let bb = b.borrow();
     let p = bb.point();
-    let ls = bb.text.line_start(bb.text.line_of_pos(p));
-    let mut col = 0i128;
-    let tab_width = sane_tab_width(i);
-    let mut k = ls;
-    while k < p {
-        match bb.text.char_at(k) {
-            c if c == '\t' => col = (col / tab_width + 1) * tab_width,
-            c => {
-                col += text_display_width(&bb, k, display, ctl_arrow)
-                    .unwrap_or_else(|| column_char_width(i, c, ctl_arrow));
-            }
-        }
-        k += 1;
+    if let Some(cache) = &i.last_column
+        && cache.buffer == bb.id
+        && cache.point == p
+        && cache.modified == bb.text.mod_tick.get()
+    {
+        return Ok(cache.column);
     }
-    Ok(Value::Int(col))
+    let col = scan_columns(i, &bb, p, None)?.column;
+    remember_column(i, col);
+    Ok(col)
+}
+
+fn f_current_column(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(Value::Int(current_column(i)?))
+}
+
+pub(crate) fn f_indent_to(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let column = crate::lisp::builtins::want_fixnum(i, &a[0])?;
+    let minimum = match a.get(1) {
+        Some(v) if v.truthy() => crate::lisp::builtins::want_fixnum(i, v)?,
+        _ => 0,
+    };
+    let mut from = current_column(i)?;
+    let target = column.max(from + minimum);
+    if from != target {
+        let width = sane_tab_width(i);
+        let tabs = target / width - from / width;
+        if tabs != 0
+            && i.symbol_value(i.q_soft("indent-tabs-mode").unwrap_or(0))
+                .truthy()
+        {
+            f_insert_char(i, vec![Value::Int(9), Value::Int(tabs), Value::t()].into())?;
+            from = target / width * width;
+        }
+        f_insert_char(
+            i,
+            vec![Value::Int(32), Value::Int(target - from), Value::t()].into(),
+        )?;
+        remember_column(i, target);
+    }
+    Ok(Value::Int(target))
 }
 
 fn f_move_to_column(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -5706,7 +5582,7 @@ fn f_move_to_column(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // natnump — for negatives, floats, markers and other non-natnump
     // values alike.
     let goal = match &a[0] {
-        Value::Int(n) if *n >= 0 => *n,
+        Value::Int(n) if *n >= 0 && a[0].fixnump() => *n,
         other => {
             let wholenump = i.q("wholenump");
             return Err(i.signal_data(
@@ -5716,89 +5592,192 @@ fn f_move_to_column(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
     };
     let force = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    // Read buffer-local vars before borrow_mut: `symbol_value' can only
-    // see buffer-locals while the buffer is not mutably borrowed.
-    let tab_width = sane_tab_width(i);
-    let tabs_on = i
-        .symbol_value(i.q_soft("indent-tabs-mode").unwrap_or(0))
-        .truthy();
-    let ctl_arrow = i.symbol_value(i.q_soft("ctl-arrow").unwrap_or(0)).truthy();
-    let display = i.q("display");
     let b = cur(i);
     let bb = b.borrow();
-    let ls = bb.text.line_start(bb.text.line_of_pos(bb.point()));
-    let le = bb.text.line_end(bb.point());
-    let mut col = 0i128;
-    let mut k = ls;
-    let mut split_tab = None;
-    while k < le && col < goal {
-        match bb.text.char_at(k) {
-            c if c == '\t' => {
-                let next = (col / tab_width + 1) * tab_width;
-                if force && goal < next {
-                    split_tab = Some((k, (next - col) as usize, (goal - col) as usize));
-                    break;
-                }
-                col = next;
-            }
-            c => {
-                col += text_display_width(&bb, k, display, ctl_arrow)
-                    .unwrap_or_else(|| column_char_width(i, c, ctl_arrow));
-            }
-        }
-        k += 1;
-    }
-    if let Some((at, width, offset)) = split_tab {
+    let le = bb.text.line_end(bb.point()).min(bb.zv);
+    let scan = scan_columns(i, &bb, le, Some(goal))?;
+    let col = scan.column;
+    let k = scan.position;
+    if force && let Some((at, previous)) = scan.overshot_tab {
+        let offset = (goal - previous) as usize;
         drop(bb);
-        chg_delete(i, at, at + 1)?;
-        chg_insert(i, at, &" ".repeat(width))?;
+        b.borrow_mut().set_point(at);
+        f_insert_char(
+            i,
+            vec![Value::Int(32), Value::Int(offset as i128), Value::t()].into(),
+        )?;
+        let target = cur(i).borrow().point();
+        chg_delete(i, target, target + 1)?;
+        f_indent_to(i, vec![Value::Int(col)].into())?;
         let buffer = cur(i);
-        let target = at + offset;
         let line_end = {
             let bb = buffer.borrow();
             bb.text.line_end(target).min(bb.text_len())
         };
         goto_char_set_point_with_forward_limit(i, &buffer, target, Some(line_end))?;
+        remember_column(i, goal);
         return Ok(Value::Int(goal));
     }
     // GNU lands on the first char boundary where col >= goal (a char is
     // never split), then returns the column actually reached.
-    if col < goal && force {
-        // GNU calls `indent-to' (indent.c): pad with tabs to tab stops
-        // then spaces when `indent-tabs-mode' is on, else spaces only.
-        let mut s = String::new();
-        let mut c = col;
-        if tabs_on {
-            loop {
-                let next = (c / tab_width + 1) * tab_width;
-                if next > goal {
-                    break;
-                }
-                s.push('\t');
-                c = next;
-            }
-        }
-        while c < goal {
-            s.push(' ');
-            c += 1;
-        }
-        let at = bb.text.line_end(bb.point());
-        let pad = s.chars().count();
-        drop(bb);
-        chg_insert(i, at, &s)?;
-        let buffer = cur(i);
-        let target = at + pad;
-        let line_end = {
-            let bb = buffer.borrow();
-            bb.text.line_end(target).min(bb.text_len())
-        };
-        goto_char_set_point_with_forward_limit(i, &buffer, target, Some(line_end))?;
-        Ok(Value::Int(goal))
+    drop(bb);
+    goto_char_set_point_with_forward_limit(i, &b, k, Some(le))?;
+    remember_column(i, col);
+    if col < goal && a.get(1).is_some_and(|value| i.sym_is(value, sym::T)) {
+        f_indent_to(i, vec![Value::Int(goal)].into())
     } else {
-        drop(bb);
-        goto_char_set_point_with_forward_limit(i, &b, k, Some(le))?;
         Ok(Value::Int(col))
     }
+}
+
+struct ColumnScan {
+    position: usize,
+    column: i128,
+    overshot_tab: Option<(usize, i128)>,
+}
+
+fn column_property_end(
+    i: &mut Interp,
+    buffer: &Buffer,
+    mut position: usize,
+    limit: usize,
+    key: u32,
+    value: &Value,
+    window: Option<&Value>,
+) -> usize {
+    while position < limit {
+        let next = next_char_prop_edge(i, buffer, position as i128 + 1, limit as i128 + 1);
+        position = (next - 1) as usize;
+        if position == limit
+            || !crate::lisp::eq_values(
+                &char_prop_at_overlay_for_window(i, buffer, position, key, window).0,
+                value,
+            )
+        {
+            break;
+        }
+    }
+    position
+}
+
+fn scan_columns(
+    i: &mut Interp,
+    buffer: &Buffer,
+    limit: usize,
+    goal: Option<i128>,
+) -> Result<ColumnScan, Flow> {
+    let props = !buffer.overlays.is_empty() || !buffer.text.props.borrow().intervals().is_empty();
+    let table = crate::frontend::window_display_table(i, buffer.id, &Value::Nil);
+    let invisible = i.q("invisible");
+    let display = i.q("display");
+    let spec = i.q("buffer-invisibility-spec");
+    let spec = i.symbol_value(spec);
+    let window = crate::editor::sel_window(i)
+        .filter(|w| w.borrow().buffer == buffer.id)
+        .map(Value::Window);
+    let ctl = i.q("ctl-arrow");
+    let ctl = i.symbol_value(ctl).truthy();
+    let selective = i.q("selective-display");
+    let selective = i.sym_is(&i.symbol_value(selective), sym::T);
+    let tab = sane_tab_width(i);
+    let mut position = buffer
+        .text
+        .line_start(buffer.text.line_of_pos(buffer.point()))
+        .max(buffer.begv);
+    let mut column = 0;
+    let mut overshot_tab = None;
+    while position < limit {
+        if props {
+            let hidden =
+                char_prop_at_overlay_for_window(i, buffer, position, invisible, window.as_ref()).0;
+            if !hidden.is_nil()
+                && crate::frontend::invisibility_for_property(&hidden, &spec)
+                    == crate::frontend::Visibility::Hidden
+            {
+                position = column_property_end(
+                    i,
+                    buffer,
+                    position,
+                    limit,
+                    invisible,
+                    &hidden,
+                    window.as_ref(),
+                );
+                continue;
+            }
+        }
+        if goal.is_some_and(|target| column >= target) {
+            break;
+        }
+        if props {
+            let value =
+                char_prop_at_overlay_for_window(i, buffer, position, display, window.as_ref()).0;
+            if matches!(value, Value::Str(_)) {
+                position = column_property_end(
+                    i,
+                    buffer,
+                    position,
+                    limit,
+                    display,
+                    &value,
+                    window.as_ref(),
+                );
+                column += crate::lisp::builtins::strfn::f_string_width(i, vec![value].into())?
+                    .int()
+                    .unwrap_or(0);
+                continue;
+            }
+        }
+        let character = buffer.text.char_at(position);
+        let before = column;
+        let replacement = if table.is_nil() {
+            Value::Nil
+        } else {
+            crate::lisp::builtins::misc::char_table_ref(i, &table, character.code() as usize)
+        };
+        if let Value::Vec(glyphs) = replacement {
+            let glyphs = glyphs.borrow();
+            if buffer.text.is_multibyte() && character.code() >= 128 {
+                column += glyphs.len() as i128;
+            } else {
+                for glyph in glyphs.iter() {
+                    let glyph = crate::frontend::display_glyph_character(glyph);
+                    if glyph == '\n' || (selective && glyph == '\r') {
+                        if goal.is_some() {
+                            return Ok(ColumnScan {
+                                position,
+                                column,
+                                overshot_tab,
+                            });
+                        }
+                        column = 0;
+                    } else if glyph == '\t' {
+                        column = (column / tab + 1) * tab;
+                    } else {
+                        column += 1;
+                    }
+                }
+            }
+        } else if character == '\t' {
+            column = (column / tab + 1) * tab;
+        } else if selective && character == '\r' {
+            if goal.is_some() {
+                break;
+            }
+            column = 0;
+        } else {
+            column += column_char_width(i, character, ctl);
+        }
+        if character == '\t' && goal.is_some_and(|target| column > target) {
+            overshot_tab = Some((position, before));
+        }
+        position += 1;
+    }
+    Ok(ColumnScan {
+        position,
+        column,
+        overshot_tab,
+    })
 }
 
 fn column_char_width(i: &Interp, character: EmacsChar, ctl_arrow: bool) -> i128 {
@@ -5820,33 +5799,6 @@ fn column_char_width(i: &Interp, character: EmacsChar, ctl_arrow: bool) -> i128 
     char_width_with_ctl(character, ctl_arrow)
 }
 
-fn text_display_width(
-    buffer: &Buffer,
-    position: usize,
-    display_prop: u32,
-    ctl_arrow: bool,
-) -> Option<i128> {
-    let props = buffer.text.props.borrow();
-    let plist = props
-        .intervals()
-        .iter()
-        .find(|(start, end, _)| *start <= position && position < *end)?
-        .2
-        .as_slice();
-    let value = plist
-        .chunks_exact(2)
-        .find(|pair| matches!(pair.first(), Some(Value::Sym(id)) if *id == display_prop))?
-        .get(1)?;
-    match value {
-        Value::Str(text) => Some(
-            text.borrow()
-                .chars()
-                .map(|c| char_width_with_ctl(c, ctl_arrow))
-                .sum(),
-        ),
-        _ => None,
-    }
-}
 
 // ---------- GNU scan engine (port of syntax.c) ----------
 
@@ -7812,8 +7764,8 @@ fn f_looking_back(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             &crate::editor::re_category(i),
             pos,
         ) {
-            i.match_data = Some(MatchData {
-                regs,
+            i.record_match_data(MatchData {
+                regs: MatchData::from_search_offsets(regs),
                 in_buffer: true,
                 base,
                 buffer: i.buffers.get(i.current_buffer),
@@ -7826,7 +7778,7 @@ fn f_looking_back(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 // ---------- insertion & deletion ----------
 
-fn insert_str_at_point<T: TextSource + ?Sized>(
+pub(crate) fn insert_str_at_point<T: TextSource + ?Sized>(
     i: &mut Interp,
     s: &T,
     before_markers: bool,
@@ -8221,6 +8173,9 @@ fn f_self_insert_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         if n > 0 && self_insert_expand_abbrev(i, c)? {
             return Ok(Value::Nil);
         }
+        if n > 0x7FFF_FFFF {
+            return Err(i.error("Maximum buffer size exceeded"));
+        }
         let (chars_to_delete, spaces_to_insert) = overwrite_self_insert_extent(i, c, n)?;
         let mut s: crate::lisp::text::EmacsText = std::iter::repeat(c).take(n as usize).collect();
         if spaces_to_insert > 0 {
@@ -8395,42 +8350,6 @@ fn self_insert_expand_abbrev(i: &mut Interp, c: EmacsChar) -> Result<bool, Flow>
         }
     }
     Ok(false)
-}
-
-fn f_newline(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU simple.el `newline': ARG goes through `prefix-numeric-value'
-    // ((4) -> 4, `- -> -1, non-number -> 1); negative is an error,
-    // 0 inserts nothing (no modification hooks run).
-    let n = crate::editor::prefix_numeric_value(i, &a.get(0).cloned().unwrap_or(Value::Nil));
-    if n < 0 {
-        return Err(i.error("Repetition argument has to be non-negative"));
-    }
-    if n == 0 {
-        return Ok(Value::Nil);
-    }
-    // GNU make_gap_larger: growth past BUF_BYTES_MAX reports
-    // "Maximum buffer size exceeded".
-    if n > 0x7FFF_FFFF {
-        return Err(i.error("Maximum buffer size exceeded"));
-    }
-    chg_insert_and_inherit_pt(i, &"\n".repeat(n as usize))?;
-    Ok(Value::Nil)
-}
-fn f_open_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let n = want_num_mark_nil_err(i, &arg(&a, 0))?.max(0);
-    if n == 0 {
-        // GNU Fopen_line: nonpositive arg is a no-op (no newline,
-        // no modification hooks).
-        return Ok(Value::Nil);
-    }
-    check_writable(i)?;
-    if n > 0x7FFF_FFFF {
-        return Err(i.error("Maximum buffer size exceeded"));
-    }
-    let p = cur(i).borrow().point();
-    chg_insert(i, p, &"\n".repeat(n as usize))?;
-    cur(i).borrow_mut().set_point(p);
-    Ok(Value::Nil)
 }
 
 fn f_delete_char(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -8622,15 +8541,15 @@ fn f_delete_and_extract_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     Ok(v)
 }
 
-fn f_delete_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_delete_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     f_delete_and_extract_region(i, a).map(|_| Value::Nil)
 }
 
 fn f_erase_buffer(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     // GNU widens before deletion preparation, even if write protection or
     // a hook subsequently aborts. The deletion range must cover all text.
+    let buffer = cur(i);
     let tlen = {
-        let buffer = cur(i);
         let mut buffer = buffer.borrow_mut();
         let len = buffer.text.len();
         buffer.narrow_labels.clear();
@@ -8643,6 +8562,7 @@ fn f_erase_buffer(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
         barf_if_file_locked(i)?;
     }
     chg_delete(i, 0, tlen)?;
+    buffer.borrow_mut().auto_save_length = 0;
     // After-change hooks may insert, narrow, or select another buffer.
     // GNU leaves those effects intact instead of resetting point/ranges.
     Ok(Value::Nil)
@@ -10731,6 +10651,7 @@ fn f_narrow_to_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     let (sl, el) = (sl.min(el), sl.max(el));
     let (s, e) = ((sl - 1) as usize, (el - 1) as usize);
+    i.last_column = None;
     bb.begv = s;
     bb.zv = e;
     // GNU pulls an outlying point toward the nearer boundary:
@@ -10739,9 +10660,10 @@ fn f_narrow_to_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-fn f_widen(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_widen(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let b = cur(i);
     let mut bb = b.borrow_mut();
+    i.last_column = None;
     bb.begv = 0;
     bb.zv = bb.text.len();
     Ok(Value::Nil)
@@ -10767,6 +10689,7 @@ fn f_labeled_narrow_to_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
     let (sl, el) = (sl.min(el), sl.max(el));
     let (s, e) = ((sl - 1) as usize, (el - 1) as usize);
     let (pb, pz) = (bb.begv, bb.zv);
+    i.last_column = None;
     bb.begv = s;
     bb.zv = e;
     // Same inward pull as `narrow-to-region'.
@@ -10780,6 +10703,7 @@ fn f_labeled_widen(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // non-matching label still widens (like `widen').
     let b = cur(i);
     let mut bb = b.borrow_mut();
+    i.last_column = None;
     if let Some(pos) = bb
         .narrow_labels
         .iter()
@@ -10906,10 +10830,7 @@ fn f_set_marker(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
             v => return Err(i.wrong_type_mut("bufferp", v)),
         },
-        _ => match &a[1] {
-            Value::Marker(mm) => mm.borrow().buffer.unwrap_or(i.current_buffer),
-            _ => i.current_buffer,
-        },
+        _ => i.current_buffer,
     };
     let m = match &a[0] {
         Value::Marker(m) => m.clone(),
@@ -10927,27 +10848,23 @@ fn f_set_marker(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Ok(a[0].clone());
         }
     }
+    let buffer = i.buffers.get(buf_id);
+    let len = buffer.as_ref().map_or(0, |buffer| buffer.borrow().text.len());
     let pos = match &a[1] {
-        Value::Marker(mm) => mm.borrow().position,
+        Value::Marker(mm) => mm.borrow().position.min(len),
         Value::Nil => {
             m.borrow_mut().buffer = None;
             return Ok(a[0].clone());
         }
-        v => {
-            let len = i
-                .buffers
-                .get(buf_id)
-                .map(|b| b.borrow().text.len())
-                .unwrap_or(0);
-            pos_idx(len, want_int(i, v)?)
-        }
+        v if v.fixnump() => pos_idx(len, v.int().unwrap()),
+        v => return Err(i.wrong_type_mut("integer-or-marker-p", v)),
     };
     {
         let mut mm = m.borrow_mut();
         mm.buffer = Some(buf_id);
         mm.position = pos;
     }
-    if let Some(b) = i.buffers.get(buf_id) {
+    if let Some(b) = buffer {
         b.borrow_mut().register_marker(&m);
     }
     Ok(a[0].clone())
@@ -11004,10 +10921,32 @@ pub(crate) fn regexp_compile(
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
+    compile_search_pattern(i, &pat, crate::lisp::builtins::strfn::string_multibyte_p(i, pattern))
+}
+
+fn compile_search_pattern(
+    i: &mut Interp,
+    pattern: &EmacsText,
+    multibyte: bool,
+) -> Result<crate::lisp::regexp::Regex, Flow> {
     let case_fold = i
         .symbol_value(i.q_soft("case-fold-search").unwrap_or(0))
         .truthy();
-    crate::lisp::regexp::compile_case(&pat, case_fold)
+    let spaces = match i.q_soft("search-spaces-regexp").map(|id| i.symbol_value(id)) {
+        Some(Value::Str(spaces)) => {
+            let spaces_multibyte =
+                crate::lisp::builtins::strfn::string_multibyte_p(i, &Value::Str(spaces.clone()));
+            let text = spaces.borrow();
+            if !multibyte && spaces_multibyte {
+                text.to_internal_bytes(true).ok()
+                    .and_then(|bytes| EmacsText::from_internal_bytes(&bytes, false).ok())
+            } else {
+                Some(text.clone())
+            }
+        }
+        _ => None,
+    };
+    crate::lisp::regexp::compile_search(pattern, case_fold, spaces.as_ref())
         .map_err(|e| err_sym(i, "invalid-regexp", vec![Value::string(e.0)]))
 }
 /// GNU regexp/search compares raw bytes through BYTE8_TO_CHAR, even
@@ -11061,8 +11000,8 @@ fn f_looking_at_impl(i: &mut Interp, a: crate::lisp::Argv, posix: bool) -> EvalR
             // (subr.el's `looking-at-p' passes t).
             let inhibit = a.get(1).map(|v| v.truthy()).unwrap_or(false);
             if !inhibit {
-                i.match_data = Some(MatchData {
-                    regs,
+                i.record_match_data(MatchData {
+                    regs: MatchData::from_search_offsets(regs),
                     in_buffer: true,
                     base: cur(i).borrow().begv,
                     buffer: i.buffers.get(i.current_buffer),
@@ -11124,11 +11063,7 @@ fn f_string_match_impl(i: &mut Interp, a: crate::lisp::Argv, posix: bool) -> Eva
             vec![Value::string(text.clone()), Value::Int(raw_start)],
         ));
     }
-    let case_fold = i
-        .symbol_value(i.q_soft("case-fold-search").unwrap_or(0))
-        .truthy();
-    let re = crate::lisp::regexp::compile_case(&pat, case_fold)
-        .map_err(|e| err_sym(i, "invalid-regexp", vec![Value::string(e.0)]))?;
+    let re = compile_search_pattern(i, &pat, crate::lisp::builtins::strfn::string_multibyte_p(i, &a[0]))?;
     let syn = crate::editor::re_syntax_for_string(i, &a[1]);
     match crate::lisp::regexp::search_full(
         &re,
@@ -11146,8 +11081,8 @@ fn f_string_match_impl(i: &mut Interp, a: crate::lisp::Argv, posix: bool) -> Eva
             let inhibit = a.get(3).map(|v| v.truthy()).unwrap_or(false);
             let start0 = regs[0].unwrap_or(0);
             if !inhibit {
-                i.match_data = Some(MatchData {
-                    regs,
+                i.record_match_data(MatchData {
+                    regs: MatchData::from_search_offsets(regs),
                     in_buffer: false,
                     base: 0,
                     buffer: None,
@@ -11232,8 +11167,8 @@ pub(crate) fn search_common(
             .map(|s| i.symbol_value(s).truthy())
             .unwrap_or(false);
         if !inhibit {
-            i.match_data = Some(MatchData {
-                regs: vec![Some(pos), Some(pos)],
+            i.record_match_data(MatchData {
+                regs: vec![Some(pos as i64), Some(pos as i64)],
                 in_buffer: true,
                 base: begv,
                 buffer: i.buffers.get(i.current_buffer),
@@ -11338,8 +11273,8 @@ pub(crate) fn search_common(
                 .map(|s| i.symbol_value(s).truthy())
                 .unwrap_or(false);
             if !inhibit {
-                i.match_data = Some(MatchData {
-                    regs,
+                i.record_match_data(MatchData {
+                    regs: MatchData::from_search_offsets(regs),
                     in_buffer: true,
                     base: begv,
                     buffer: i.buffers.get(i.current_buffer),
@@ -11615,7 +11550,7 @@ fn f_match_beginning(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     match &i.match_data {
         Some(md) => match md.regs.get(2 * n).copied().flatten() {
             Some(p) => Ok(Value::Int(
-                (p + md.base + if md.in_buffer { 1 } else { 0 }) as i128,
+                md.position(p),
             )),
             None => Ok(Value::Nil),
         },
@@ -11628,7 +11563,7 @@ fn f_match_end(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     match &i.match_data {
         Some(md) => match md.regs.get(2 * n + 1).copied().flatten() {
             Some(p) => Ok(Value::Int(
-                (p + md.base + if md.in_buffer { 1 } else { 0 }) as i128,
+                md.position(p),
             )),
             None => Ok(Value::Nil),
         },
@@ -11698,7 +11633,6 @@ pub(crate) fn f_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             for k in 0..npairs {
                 let s = md.regs.get(2 * k).copied().flatten();
                 let e = md.regs.get(2 * k + 1).copied().flatten();
-                let off = md.base + if md.in_buffer { 1 } else { 0 };
                 for p in [s, e] {
                     let v = match p {
                         Some(p) if use_markers => {
@@ -11708,7 +11642,8 @@ pub(crate) fn f_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                                 Marker {
                                     buffer: live.then(|| buffer.borrow().id),
                                     // Fset_marker clamps against full buffer bounds, not narrowing.
-                                    position: (p + off - 1).min(buffer.borrow().text.len()),
+                                    position: (md.position(p) - 1)
+                                        .clamp(0, buffer.borrow().text.len() as i128) as usize,
                                     insertion_type: false,
                                 },
                                 crate::lisp::Value::Marker,
@@ -11718,7 +11653,7 @@ pub(crate) fn f_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                             }
                             marker_value(m)
                         }
-                        Some(p) => Value::Int((p + off) as i128),
+                        Some(p) => Value::Int(md.position(p)),
                         None => Value::Nil,
                     };
                     items.push(v);
@@ -11751,7 +11686,7 @@ pub(crate) fn f_set_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
     };
     let reseat = a.get(1).map(|v| v.truthy()).unwrap_or(false);
     let mut last_thing: Option<crate::lisp::value::BufferRef> = None;
-    let mut regs: Vec<Option<usize>> = Vec::new();
+    let mut regs: Vec<Option<i64>> = Vec::new();
     // GNU reads complete pairs, but a trailing buffer still identifies
     // the searched object.  Other unpaired elements are ignored.
     let mut k = 0;
@@ -11769,13 +11704,13 @@ pub(crate) fn f_set_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
                       i: &mut Interp,
                       last: &mut Option<crate::lisp::value::BufferRef>,
                       is_start: bool|
-         -> Result<Option<usize>, Flow> {
+         -> Result<Option<i128>, Flow> {
             match v {
-                Value::Nil => Ok(None),
+                Value::Nil if is_start => Ok(None),
                 Value::Int(n) if (-(1i128 << 61)..=((1i128 << 61) - 1)).contains(n) => {
-                    // Stored raw (0-based internal) — buffer matches keep
-                    // the 1-based→0-based shift applied at emit time.
-                    Ok(Some((*n).max(0) as usize))
+                    // The buffer may only be named after the last pair.
+                    // Collect Lisp coordinates before converting them.
+                    Ok(Some(*n))
                 }
                 Value::Marker(m) => {
                     let mm = m.borrow();
@@ -11785,7 +11720,7 @@ pub(crate) fn f_set_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
                             if is_start {
                                 *last = i.buffers.get(bid);
                             }
-                            Ok(Some(mm.position))
+                            Ok(Some(mm.position as i128 + 1))
                         }
                     }
                 }
@@ -11814,12 +11749,21 @@ pub(crate) fn f_set_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
                 m.borrow_mut().buffer = None;
             }
         }
-        regs.push(s);
-        regs.push(e);
+        if s.is_some_and(|start| start < 0) {
+            regs.extend([None, None]);
+        } else {
+            regs.push(s.map(|pos| pos as i64));
+            regs.push(e.map(|pos| pos as i64));
+        }
         k += 2;
     }
     let in_buffer = last_thing.is_some();
-    i.match_data = Some(MatchData {
+    if in_buffer {
+        for position in regs.iter_mut().flatten() {
+            *position -= 1;
+        }
+    }
+    i.record_match_data(MatchData {
         regs,
         in_buffer,
         base: 0,
@@ -11829,51 +11773,34 @@ pub(crate) fn f_set_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
 }
 
 fn f_match_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    match_string(i, &a, true)
+}
+
+fn f_match_string_no_properties(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    match_string(i, &a, false)
+}
+
+fn match_string(i: &mut Interp, a: &[Value], with_props: bool) -> EvalResult {
     let n = match_reg_index(i, &a[0])?;
     let md = match &i.match_data {
         Some(m) => m,
         None => return Ok(Value::Nil),
     };
-    let (s, e) = match (
-        md.regs.get(2 * n).copied().flatten(),
-        md.regs.get(2 * n + 1).copied().flatten(),
-    ) {
-        (Some(s), Some(e)) => (s, e),
-        _ => return Ok(Value::Nil),
+    let Some(start) = md.regs.get(2 * n).copied().flatten() else {
+        return Ok(Value::Nil);
     };
-    if md.in_buffer {
-        let b = cur(i);
-        let bb = b.borrow();
-        let start = md.base + s;
-        let end = (md.base + e).min(bb.text.len());
-        Ok(Value::string(bb.text.substring(start, end)))
-    } else {
-        match a.get(1) {
-            Some(Value::Str(text)) => {
-                let chars: Vec<crate::lisp::value::EmacsChar> = text.borrow().chars().collect();
-                Ok(Value::string(
-                    chars[s.min(chars.len())..e.min(chars.len())]
-                        .iter()
-                        .collect::<crate::lisp::text::EmacsText>(),
-                ))
-            }
-            // GNU requires STRING when the match data came from a
-            // string match; otherwise it indexes the current buffer
-            // and signals args-out-of-range (buffer S E) — S/E are
-            // the raw register positions.
-            _ => {
-                let b = cur(i);
-                return Err(err_sym(
-                    i,
-                    "args-out-of-range",
-                    vec![
-                        Value::Buffer(b),
-                        Value::Int(s as i128),
-                        Value::Int(e as i128),
-                    ],
-                ));
-            }
+    let start = Value::Int(md.position(start));
+    let end = md.regs.get(2 * n + 1).copied().flatten()
+        .map_or(Value::Nil, |end| Value::Int(md.position(end)));
+    if let Some(string) = a.get(1).filter(|value| !value.is_nil()) {
+        let args = vec![string.clone(), start, end].into();
+        if with_props {
+            crate::lisp::builtins::strfn::f_substring(i, args)
+        } else {
+            crate::lisp::builtins::strfn::f_substring_no_properties(i, args)
         }
+    } else {
+        buffer_substring_impl(i, &[start, end], with_props)
     }
 }
 
@@ -11936,7 +11863,9 @@ fn group_text(
         md.regs.get(2 * n).copied().flatten(),
         md.regs.get(2 * n + 1).copied().flatten(),
     ) {
-        (Some(s), Some(e)) => Ok(src[s.min(src.len())..e.min(src.len())].iter().collect()),
+        (Some(s), Some(e)) if s >= 0 && s <= e => {
+            Ok(src[(s as usize).min(src.len())..(e as usize).min(src.len())].iter().collect())
+        }
         _ => Err(err_sym(i, "args-out-of-range", vec![Value::Int(n as i128)])),
     }
 }
@@ -11999,10 +11928,13 @@ fn expand_replacement_string(
                 parts.push(replacement_slice(i, replacement, last, slash)?);
             }
             let range = match (md.regs.get(group * 2), md.regs.get(group * 2 + 1)) {
-                (Some(Some(start)), Some(Some(end))) => (*start, *end),
+                (Some(Some(start)), Some(Some(end))) => (md.position(*start), md.position(*end)),
                 _ => (0, 0),
             };
-            parts.push(replacement_slice(i, source, range.0, range.1)?);
+            parts.push(crate::lisp::builtins::strfn::f_substring(
+                i,
+                vec![source.clone(), Value::Int(range.0), Value::Int(range.1)].into(),
+            )?);
             last = pos;
         }
     }
@@ -12040,10 +11972,7 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             ));
         }
     };
-    // GNU search_regs.num_regs is the fixed 30-entry register array,
-    // not the group's pair count — subexp < 30 is always in-range and
-    // hits the `does not exist' path when its group didn't match.
-    let num_regs = 30i128;
+    let num_regs = (md.regs.len() / 2).max(7) as i128;
     let subexp = match a.get(4) {
         None | Some(Value::Nil) => 0usize,
         Some(Value::Int(n)) if *n >= 0 && *n < num_regs => *n as usize,
@@ -12069,7 +11998,7 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             md.regs.get(2 * subexp).copied().flatten(),
             md.regs.get(2 * subexp + 1).copied().flatten(),
         ) {
-            (Some(s), Some(e)) => (s, e),
+            (Some(s), Some(e)) => (md.position(s), md.position(e)),
             _ => {
                 return Err(err_sym(
                     i,
@@ -12082,23 +12011,26 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
         };
         // GNU: registers outside the string's bounds → args-out-of-range.
-        if e > src.len() {
+        let len = src.len() as i128;
+        if s < 0 || s > len || e < -len || e > len {
             return Err(err_sym(
                 i,
                 "args-out-of-range",
-                vec![Value::Int(s as i128), Value::Int(e as i128)],
+                vec![Value::Int(s), Value::Int(e)],
             ));
         }
+        let start = s as usize;
+        let end = if e < 0 { (len + e) as usize } else { e as usize };
         let mut rep = expand_replacement_string(i, &a[0], literal, &md, &text, subexp)?;
         if !fixedcase {
             let old: crate::lisp::text::EmacsText =
-                src[s.min(src.len())..e.min(src.len())].iter().collect();
+                src.get(start..end).unwrap_or_default().iter().collect();
             if let Some(op) = replacement_case_action(i, &old) {
                 rep = crate::lisp::builtins::strfn::casify(i, &rep, op)?;
             }
         }
-        let before = replacement_slice(i, &text, 0, s.min(src.len()))?;
-        let after = replacement_slice(i, &text, e.min(src.len()), src.len())?;
+        let before = replacement_slice(i, &text, 0, start)?;
+        let after = replacement_slice(i, &text, end, src.len())?;
         return crate::lisp::builtins::strfn::f_concat(i, vec![before, rep, after].into());
     }
     // GNU Freplace_match (search.c): with nil STRING the registers are
@@ -12119,8 +12051,8 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         md.regs.get(2 * subexp + 1).copied().flatten(),
     ) {
         (Some(s), Some(e)) => (
-            s as i128 + md.base as i128 + if md.in_buffer { 1 } else { 0 },
-            e as i128 + md.base as i128 + if md.in_buffer { 1 } else { 0 },
+            md.position(s),
+            md.position(e),
         ),
         _ => (-1, -1),
     };
@@ -12134,7 +12066,7 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             ],
         ));
     }
-    if s_raw < begv || e_raw > zv {
+    if s_raw < begv || e_raw < s_raw || e_raw > zv {
         return Err(err_sym(
             i,
             "args-out-of-range",
@@ -12193,64 +12125,6 @@ fn f_replace_match(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     cur(i).borrow_mut().set_point(start + rep_len);
     Ok(Value::Nil)
-}
-
-fn f_match_substitute_replacement(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let newtext = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        other => return Err(i.wrong_type_mut("stringp", other)),
-    };
-    let fixedcase = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let literal = a.get(2).map(|v| v.truthy()).unwrap_or(false);
-    let src: Vec<EmacsChar> = match a.get(3) {
-        Some(Value::Str(s)) => s.borrow().chars().collect(),
-        _ => {
-            let b = cur(i);
-            let bb = b.borrow();
-            bb.text.substring(bb.begv, bb.text.len()).chars().collect()
-        }
-    };
-    let md = match &i.match_data {
-        // Without a STRING arg the match must have been against a
-        // buffer; a string-match's data is args-out-of-range here.
-        Some(m) if m.in_buffer || a.get(3).is_some() => m.clone(),
-        _ => {
-            // GNU reports the current match-0 bounds against the
-            // buffer — string-match data counts too; no match data
-            // at all gives (0 0).
-            let (s0, e0) = i
-                .match_data
-                .as_ref()
-                .and_then(|m| match (m.regs.first(), m.regs.get(1)) {
-                    (Some(Some(s)), Some(Some(e))) => Some((*s, *e)),
-                    _ => None,
-                })
-                .unwrap_or((0, 0));
-            let b = cur(i);
-            return Err(err_sym(
-                i,
-                "args-out-of-range",
-                vec![
-                    Value::Buffer(b),
-                    Value::Int(s0 as i128),
-                    Value::Int(e0 as i128),
-                ],
-            ));
-        }
-    };
-    let mut rep = expand_replacement(i, &newtext, literal, &md, &src)?;
-    // GNU `match_substitute_replacement' applies `case_action' too:
-    // FIXEDCASE suppresses transfer from the matched text's case.
-    if !fixedcase {
-        if let (Some(s), Some(e)) = (
-            md.regs.first().copied().flatten(),
-            md.regs.get(1).copied().flatten(),
-        ) {
-            let old: EmacsText = src[s.min(src.len())..e.min(src.len())].iter().collect();
-            rep = match_case(i, &old, &rep)?;
-        }
-    }
-    Ok(Value::string(rep))
 }
 
 /// GNU Freplace_match case_action: inspect word initials using the current
@@ -12329,19 +12203,32 @@ pub(crate) fn match_case<O: TextSource + ?Sized, N: TextSource + ?Sized>(
 }
 
 fn f_regexp_quote(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let s = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        other => return Err(i.wrong_type_mut("stringp", other)),
+    let Value::Str(s) = &a[0] else {
+        return Err(i.wrong_type_mut("stringp", &a[0]));
     };
+    // An unmatched closing bracket is already literal.
+    let needs_escape = |c: crate::lisp::text::EmacsChar| {
+        c.unicode().is_some_and(|c| ".*+?[^$\\".contains(c))
+    };
+    let s = s.borrow();
+    if !s.chars().any(needs_escape) {
+        return Ok(a[0].clone());
+    }
     let mut out = EmacsText::with_capacity(s.len() * 2);
     for c in s.chars() {
-        // Emacs does not escape ']' (an unmatched ] is already literal).
-        if c.unicode().is_some_and(|c| ".*+?[^$\\".contains(c)) {
+        if needs_escape(c) {
             out.push('\\');
         }
         out.push(c);
     }
-    Ok(Value::string(out))
+    let multibyte = crate::lisp::builtins::strfn::string_multibyte_p(i, &a[0]);
+    let result = Value::string_ref_with_kind(out, multibyte);
+    if multibyte {
+        i.mark_multibyte(&result);
+    } else {
+        i.mark_unibyte(&result);
+    }
+    Ok(Value::Str(result))
 }
 
 // ---------- regexp-opt ----------
@@ -15106,7 +14993,7 @@ fn f_text_property_not_all(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     text_prop_any(i, &a, false)
 }
 
-fn f_propertize(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_propertize(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU checks the property-pair arity BEFORE the string arg:
     // (propertize 1.0 :k) → wrong-number-of-arguments, not stringp.
     if a.len() % 2 == 0 {
@@ -15187,12 +15074,24 @@ fn undo_pos_oob(b: &Rc<RefCell<crate::buffer::Buffer>>, beg: i128, end: i128) ->
     beg < bb.begv as i128 + 1 || end > bb.text_len() as i128 + 1
 }
 
-/// GNU marker-adjustment: marker position minus OFFSET (1-based).
-fn undo_marker_adjust(m: &crate::lisp::value::MarkerRef, off: i128) {
-    if m.borrow().buffer.is_some() {
-        let np = m.borrow().position as i128 + 1 - off;
-        m.borrow_mut().position = np.max(0) as usize;
+/// GNU marker-adjustment uses the marker's full buffer, including hidden text.
+fn undo_marker_adjust(i: &mut Interp, m: &crate::lisp::value::MarkerRef, off: &Value) -> Result<(), Flow> {
+    let mut marker = m.borrow_mut();
+    if let Some(buffer) = marker.buffer.and_then(|id| i.buffers.get(id)) {
+        let position = marker.position as i128 + 1;
+        let adjusted = match off.int().and_then(|offset| position.checked_sub(offset)) {
+            Some(value) => Value::integer(value),
+            None => {
+                let offset = off.as_bigint().ok_or_else(|| i.wrong_type_mut("integerp", off))?;
+                Value::from_bigint(num_bigint::BigInt::from(position) - offset)
+            }
+        };
+        if !adjusted.fixnump() {
+            return Err(i.wrong_type_mut("integer-or-marker-p", &adjusted));
+        }
+        marker.position = pos_idx(buffer.borrow().text.len(), adjusted.int().unwrap());
     }
+    Ok(())
 }
 
 /// The error GNU's `primitive-undo' signals when an entry's positions
@@ -15236,14 +15135,8 @@ fn undo_apply_one(
             if matches!(car, Value::Sym(s) if s == crate::lisp::sym::T) {
                 // (t . TIME): previous modtime record; if it matches the
                 // visited file's time, mark the buffer unmodified.
-                let vft = {
-                    let bb = b.borrow();
-                    if bb.file_modtime_ns < 0 {
-                        Value::Int(-2 - bb.file_modtime_ns)
-                    } else {
-                        crate::lisp::builtins::misc::ns_to_lisp_time_i(i, bb.file_modtime_ns)
-                    }
-                };
+                let modtime = b.borrow().file_modtime;
+                let vft = modtime.lisp_value(i);
                 if undo_time_equal(i, &cdr, &vft)? {
                     f_unlock_buffer(i, vec![].into())?;
                     f_set_buffer_modified_p(i, vec![Value::Nil].into())?;
@@ -15318,30 +15211,42 @@ fn undo_apply_one(
                     ));
                 }
                 return Ok(true);
-            } else if let (Some(beg), Some(end)) = (car.int(), cdr.int()) {
+            } else if car.integerp() && cdr.integerp() {
                 // (BEG . END): range was inserted — delete it.
-                if undo_pos_oob(b, beg, end) {
+                let (min, max) = {
+                    let buffer = b.borrow();
+                    (Value::Int(buffer.begv as i128 + 1), Value::Int(buffer.zv as i128 + 1))
+                };
+                let gt = crate::lisp::builtins::arith::f_gt;
+                if gt(i, vec![min, car.clone()].into())?.truthy()
+                    || gt(i, vec![cdr.clone(), max].into())?.truthy()
+                {
                     return Err(undo_oob_err(i));
                 }
-                let s = (beg - 1).max(0) as usize;
-                b.borrow_mut().set_point(s);
-                chg_delete(i, s, (end - 1).max(0) as usize)?;
+                f_goto_char(i, vec![car.clone()].into())?;
+                if cdr.int().is_none() {
+                    let buffer = Value::Buffer(cur(i));
+                    return Err(err_sym(i, "args-out-of-range", vec![buffer, car, cdr]));
+                }
+                f_delete_region(i, vec![car, cdr].into())?;
             } else if let Value::Str(text) = &car {
                 // (STRING . POS): STRING was deleted — reinsert it.
-                let Some(pos) = cdr.int() else {
+                if !cdr.integerp() {
                     return Err(undo_unrecognized(i, next));
-                };
-                let apos = pos.unsigned_abs() as usize;
-                if undo_pos_oob(b, apos as i128, apos as i128) {
+                }
+                let pos = cdr.int().ok_or_else(|| undo_oob_err(i))?;
+                let apos = pos.checked_abs().ok_or_else(|| undo_oob_err(i))?;
+                if undo_pos_oob(b, apos, apos) {
                     return Err(undo_oob_err(i));
                 }
+                let start = (apos - 1) as usize;
                 // Consume following (MARKER . ADJUSTMENT) entries whose
                 // marker still sits at APOS in this buffer.
                 let mut valid_adjs = Vec::new();
                 loop {
                     let madj = match cons_parts(list) {
                         Some((e, rest)) => match cons_parts(&e) {
-                            Some((Value::Marker(_), cdr)) if cdr.int().is_some() => (e, rest),
+                            Some((Value::Marker(_), cdr)) if cdr.integerp() => (e, rest),
                             _ => break,
                         },
                         _ => break,
@@ -15350,32 +15255,27 @@ fn undo_apply_one(
                     if let Some((Value::Marker(m), _)) = cons_parts(&madj.0) {
                         let mm = m.borrow();
                         if mm.buffer == Some(b.borrow().id)
-                            && apos as i128 == mm.position as i128 + 1
+                            && apos == mm.position as i128 + 1
                         {
                             valid_adjs.push(madj.0.clone());
                         }
                     }
                 }
-                {
-                    let s = text.borrow().clone();
-                    if pos < 0 {
-                        b.borrow_mut().set_point((-pos - 1).max(0) as usize);
-                        chg_insert_pt_props(i, &s, false, Some(text), false, false)?;
-                    } else {
-                        b.borrow_mut().set_point((pos - 1).max(0) as usize);
-                        chg_insert_pt_props(i, &s, false, Some(text), false, false)?;
-                        b.borrow_mut().set_point((pos - 1).max(0) as usize);
-                    }
+                let s = text.borrow().clone();
+                b.borrow_mut().set_point(start);
+                chg_insert_pt_props(i, &s, false, Some(text), false, false)?;
+                if pos >= 0 {
+                    b.borrow_mut().set_point(start);
                 }
                 // Apply validated marker adjustments.
                 for adj in valid_adjs {
                     if let Some((Value::Marker(m), cdr)) = cons_parts(&adj) {
-                        if let Some(off) = cdr.int() {
-                            undo_marker_adjust(&m, off);
-                        }
+                        undo_marker_adjust(i, &m, &cdr)?;
                     }
                 }
-            } else if let Value::Marker(m) = &car {
+            } else if let Value::Marker(m) = &car
+                && cdr.integerp()
+            {
                 // (MARKER . OFFSET) with no matching (TEXT . POS).
                 // GNU routes this through `warn' (warnings.el), so it
                 // lands in *Warnings* as well as the echo area.
@@ -15389,9 +15289,7 @@ fn undo_apply_one(
                         next.clone(),
                     ],
                 )?;
-                if let Some(off) = cdr.int() {
-                    undo_marker_adjust(m, off);
-                }
+                undo_marker_adjust(i, m, &cdr)?;
             } else {
                 return Err(undo_unrecognized(i, next));
             }
@@ -15493,16 +15391,6 @@ fn f_gap_size(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Int(b2.text.gap_size() as i128))
 }
 /// Emacs storage width, using original codes rather than Rust proxy widths.
-fn buf_char_byte_len(c: EmacsChar) -> usize {
-    match crate::lisp::value::lisp_char_code(c) {
-        0..=0x7f => 1,
-        0x80..=0x7ff | 0x3fff80..=0x3fffff => 2,
-        0x800..=0xffff => 3,
-        0x10000..=0x1fffff => 4,
-        _ => 5,
-    }
-}
-
 fn f_position_bytes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU: byte position corresponding to char position POSITION —
     // 1 + byte length of the text before it; nil when POSITION is not
@@ -15514,19 +15402,12 @@ fn f_position_bytes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         Value::Marker(_) => return Err(i.error("Marker does not point anywhere")),
         other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
     };
-    let sym = i.q("enable-multibyte-characters");
-    let unibyte = !i.symbol_value(sym).truthy();
-    let text = cur(i).borrow().text.text();
-    let chars: Vec<crate::lisp::value::EmacsChar> = text.chars().collect();
-    if !(1..=chars.len() as i128 + 1).contains(&pos) {
+    let buffer = cur(i);
+    let buffer = buffer.borrow();
+    if !(1..=buffer.size() as i128 + 1).contains(&pos) {
         return Ok(Value::Nil);
     }
-    let n = pos as usize - 1;
-    if unibyte {
-        return Ok(Value::Int(pos));
-    }
-    let bytes: usize = chars[..n].iter().map(|c| buf_char_byte_len(*c)).sum();
-    Ok(Value::Int(1 + bytes as i128))
+    Ok(Value::Int(buffer.text.byte_offset((pos - 1) as usize) as i128 + 1))
 }
 fn f_byte_to_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU: char position holding byte position BYTEPOS; a byte inside
@@ -15535,33 +15416,17 @@ fn f_byte_to_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         Value::Int(n) if a[0].fixnump() => *n,
         other => return Err(i.wrong_type_mut("fixnump", other)),
     };
-    let sym = i.q("enable-multibyte-characters");
-    let unibyte = !i.symbol_value(sym).truthy();
-    let text = cur(i).borrow().text.text();
-    if unibyte {
-        let len = text.chars().count() as i128;
-        return Ok(if n >= 1 && n <= len + 1 {
-            a[0].clone()
-        } else {
-            Value::Nil
-        });
-    }
-    if n < 1 {
+    let buffer = cur(i);
+    let buffer = buffer.borrow();
+    let byte_len = buffer.text.byte_len() as i128;
+    if !(1..=byte_len + 1).contains(&n) {
         return Ok(Value::Nil);
     }
-    let mut bytepos = 1usize;
-    for (idx, c) in text.chars().enumerate() {
-        let w = buf_char_byte_len(c);
-        if n as usize <= bytepos + w - 1 {
-            return Ok(Value::Int(idx as i128 + 1));
-        }
-        bytepos += w;
+    if n == byte_len + 1 {
+        return Ok(Value::Int(buffer.size() as i128 + 1));
     }
-    if n as usize == bytepos {
-        // One past the last byte == position after the last char.
-        return Ok(Value::Int(text.chars().count() as i128 + 1));
-    }
-    Ok(Value::Nil)
+    Ok(buffer.text.char_at_byte((n - 1) as usize)
+        .map_or(Value::Nil, |(index, _, _)| Value::Int(index as i128 + 1)))
 }
 fn f_max_char(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU: optional UNICODE arg — nil/omitted →

@@ -77,16 +77,16 @@ struct.")
 DESCRIPTOR should be an object returned by `file-notify-add-watch'.
 If it is registered in `file-notify-descriptors', a `stopped' event is sent."
   (when-let* ((watch (gethash descriptor file-notify-descriptors)))
-    (unwind-protect
-        ;; Insert `stopped' event.
-        (insert-special-event
-         (make-file-notify
-          :-event `(,descriptor stopped
-                    ,(file-notify--watch-absolute-filename watch))
-          :-callback (file-notify--watch-callback watch)))
-      ;; Make sure this is the last time the callback was invoked.
+    (let ((callback (file-notify--watch-callback watch)))
+      ;; Remacs can dispatch the event immediately.  Detach the watch before
+      ;; calling Lisp so a callback can safely remove its own descriptor.
       (setf (file-notify--watch-callback watch) nil)
-      (remhash descriptor file-notify-descriptors))))
+      (remhash descriptor file-notify-descriptors)
+      (insert-special-event
+       (make-file-notify
+        :-event `(,descriptor stopped
+                  ,(file-notify--watch-absolute-filename watch))
+        :-callback callback)))))
 
 (cl-defstruct (file-notify (:type list) :named)
   "A file system monitoring event, coming from the backends."
@@ -284,7 +284,7 @@ DESC is the back-end descriptor.  ACTIONS is a list of:
   (let* ((watch (gethash desc file-notify-descriptors))
          (file (and watch (file-notify--expand-file-name watch file))))
     (when watch
-      (while actions
+      (while (and actions (file-notify--watch-callback watch))
         (let* ((action (pop actions))
                (pending-rename
                 (and (eq action 'renamed-to)
@@ -357,6 +357,9 @@ DESC is the back-end descriptor.  ACTIONS is a list of:
 
             ;; Send `stopped' event.
             (when (and (memq action '(deleted renamed))
+                       ;; The callback can remove this watch and install a
+                       ;; replacement that reuses the same descriptor.
+                       (eq watch (gethash desc file-notify-descriptors))
                        ;; Not when a file is backed up.
                        (not (and (stringp file1) (backup-file-name-p file1)))
                        ;; Watched file or directory is concerned.
@@ -513,9 +516,9 @@ DESCRIPTOR should be an object returned by `file-notify-add-watch'."
                 ((eq file-notify--library 'w32notify) 'w32notify-rm-watch))
                descriptor))
           (file-notify-error nil)))
+      (file-notify--pending-rename-remove-desc descriptor)
       ;; Modify `file-notify-descriptors' and send a `stopped' event.
-      (file-notify--rm-descriptor descriptor)
-      (file-notify--pending-rename-remove-desc descriptor))))
+      (file-notify--rm-descriptor descriptor))))
 
 (defun file-notify-rm-all-watches ()
   "Remove all existing file notification watches from Emacs."

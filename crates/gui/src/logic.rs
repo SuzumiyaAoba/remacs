@@ -85,6 +85,7 @@ pub(super) enum GuiEvent {
         metrics: FrameFontMetrics,
     },
     FrameOuterWindowId {
+        frame_id: usize,
         outer_window_id: u32,
     },
     ColorDrop {
@@ -96,6 +97,10 @@ pub(super) enum GuiEvent {
     NativeService {
         name: String,
         argument: String,
+    },
+    FrameAppearance {
+        frame_id: usize,
+        appearance: &'static str,
     },
     FrameFocus {
         frame_id: usize,
@@ -265,6 +270,7 @@ fn discardable_gui_input(event: &GuiEvent) -> bool {
         GuiEvent::FrameVisibility { .. }
         | GuiEvent::Xwidget(_)
         | GuiEvent::FrameFocus { .. }
+        | GuiEvent::FrameAppearance { .. }
         | GuiEvent::FrameOuterWindowId { .. }
         | GuiEvent::SystemSleep { .. }
         | GuiEvent::FrameDeleteRequest { .. }
@@ -323,18 +329,6 @@ impl FrameEventSender {
         self.frame_id.get()
     }
 
-    pub(super) fn send_visibility_update(
-        &self,
-        frame_id: usize,
-        visibility: FrameVisibility,
-    ) -> Result<(), mpsc::SendError<GuiEvent>> {
-        self.close_mouse_move_batch();
-        self.sender.send(GuiEvent::FrameVisibility {
-            frame_id,
-            visibility,
-        })
-    }
-
     pub(super) fn send_delete_request(
         &self,
         frame_id: usize,
@@ -352,6 +346,12 @@ impl FrameEventSender {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn send_frame_appearance(&self, frame_id: usize, appearance: &'static str) {
+        self.close_mouse_move_batch();
+        let _ = self.sender.send(GuiEvent::FrameAppearance { frame_id, appearance });
+    }
+
     pub(super) fn send_focus_update(
         &self,
         frame_id: usize,
@@ -359,6 +359,15 @@ impl FrameEventSender {
     ) -> Result<(), mpsc::SendError<GuiEvent>> {
         self.close_mouse_move_batch();
         self.sender.send(GuiEvent::FrameFocus { frame_id, focused })
+    }
+
+    pub(super) fn send_outer_window_id(
+        &self,
+        frame_id: usize,
+        outer_window_id: u32,
+    ) -> Result<(), mpsc::SendError<GuiEvent>> {
+        self.close_mouse_move_batch();
+        self.sender.send(GuiEvent::FrameOuterWindowId { frame_id, outer_window_id })
     }
 
     pub(super) fn send(&self, event: GuiEvent) -> Result<(), mpsc::SendError<GuiEvent>> {
@@ -878,8 +887,9 @@ pub(super) enum GuiRequest {
         frame_id: usize,
         reply: SyncSender<Option<remacs_runtime::frontend::NativeFrameGeometry>>,
     },
-    CurrentMouseAbsolutePosition {
+    CurrentMousePosition {
         frame_id: usize,
+        relative_to_frame: bool,
         reply: SyncSender<Option<(i128, i128)>>,
     },
     FrameVisibility {
@@ -909,7 +919,7 @@ pub(super) enum GuiRequest {
         x: i128,
         y: i128,
         absolute: bool,
-        reply: SyncSender<Result<(), String>>,
+        reply: SyncSender<Result<Option<(i128, i128)>, String>>,
     },
     Bell {
         frame_id: Option<usize>,
@@ -984,6 +994,7 @@ pub(super) enum GuiRequest {
         reply: SyncSender<Result<Option<remacs_runtime::frontend::OpenedFont>, String>>,
     },
     ImageInfo {
+        max_image_size: Option<remacs_runtime::frontend::GridImageSizeLimit>,
         frame_id: usize,
         source: remacs_runtime::frontend::GridImageSource,
         index: Option<usize>,
@@ -1505,7 +1516,7 @@ impl GuiFrameVisibilityBackend {
         x: i128,
         y: i128,
         absolute: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(i128, i128)>, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .send_blocking(GuiRequest::WarpPointer {
@@ -1521,13 +1532,18 @@ impl GuiFrameVisibilityBackend {
             .map_err(|_| "GUI window service stopped".to_owned())?
     }
 
-    fn current_mouse_absolute_position(
+    fn current_mouse_position(
         &self,
         frame_id: usize,
+        relative_to_frame: bool,
     ) -> Result<Option<(i128, i128)>, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
-            .send_blocking(GuiRequest::CurrentMouseAbsolutePosition { frame_id, reply })
+            .send_blocking(GuiRequest::CurrentMousePosition {
+                frame_id,
+                relative_to_frame,
+                reply,
+            })
             .map_err(|_| "GUI window service is unavailable".to_owned())?;
         response
             .recv()
@@ -1665,11 +1681,21 @@ impl remacs_runtime::frontend::FrameWindowBackend for GuiFrameVisibilityBackend 
             .map_err(|_| "GUI window service stopped".to_owned())?
     }
 
-    fn warp_pointer_in_frame(&self, frame_id: usize, x: i128, y: i128) -> Result<(), String> {
+    fn warp_pointer_in_frame(
+        &self,
+        frame_id: usize,
+        x: i128,
+        y: i128,
+    ) -> Result<Option<(i128, i128)>, String> {
         self.warp_pointer(frame_id, x, y, false)
     }
 
-    fn warp_pointer_absolute(&self, frame_id: usize, x: i128, y: i128) -> Result<(), String> {
+    fn warp_pointer_absolute(
+        &self,
+        frame_id: usize,
+        x: i128,
+        y: i128,
+    ) -> Result<Option<(i128, i128)>, String> {
         self.warp_pointer(frame_id, x, y, true)
     }
 
@@ -1677,7 +1703,14 @@ impl remacs_runtime::frontend::FrameWindowBackend for GuiFrameVisibilityBackend 
         &self,
         frame_id: usize,
     ) -> Result<Option<(i128, i128)>, String> {
-        self.current_mouse_absolute_position(frame_id)
+        self.current_mouse_position(frame_id, false)
+    }
+
+    fn current_mouse_frame_pixel_position(
+        &self,
+        frame_id: usize,
+    ) -> Result<Option<(i128, i128)>, String> {
+        self.current_mouse_position(frame_id, true)
     }
 }
 
@@ -1928,10 +1961,12 @@ impl remacs_runtime::frontend::ImageBackend for GuiImageBackend {
         frame_id: usize,
         source: remacs_runtime::frontend::GridImageSource,
         index: Option<usize>,
+        max_image_size: Option<remacs_runtime::frontend::GridImageSizeLimit>,
     ) -> Result<Option<remacs_runtime::frontend::ImageInfo>, String> {
         let (reply, response) = mpsc::sync_channel(1);
         self.requests
             .send_blocking(GuiRequest::ImageInfo {
+                max_image_size,
                 frame_id,
                 source,
                 index,
@@ -2416,13 +2451,15 @@ pub(super) struct ChanIo {
     active_frame_id: Option<usize>,
     primary_frame_id: Option<usize>,
     pending_frame_selection: Option<usize>,
-    pending_frame_visibility: Option<(usize, FrameVisibility)>,
-    pending_frame_fullscreen: Option<(usize, Option<&'static str>)>,
-    pending_frame_focus: Option<(usize, bool)>,
-    pending_frame_moved: Option<(usize, i128, i128)>,
-    pending_frame_outer_window_id: Option<(usize, u32)>,
-    pending_frame_delete: Option<usize>,
+    pending_frame_visibility: VecDeque<(usize, FrameVisibility)>,
+    pending_frame_fullscreen: VecDeque<(usize, Option<&'static str>)>,
+    pending_frame_focus: VecDeque<(usize, bool)>,
+    pending_frame_appearance: VecDeque<(usize, &'static str)>,
+    pending_frame_moved: VecDeque<(usize, i128, i128)>,
+    pending_frame_outer_window_id: VecDeque<(usize, u32)>,
+    pending_frame_delete: VecDeque<usize>,
     pending_power_off: bool,
+    pending_system_sleep: VecDeque<bool>,
     last_blink_visible: Cell<Option<bool>>,
     pub(super) geometry_symbols: Option<GeometrySymbols>,
     pub(super) mouse_down: Vec<(MouseButton, usize, i128, MousePosition)>,
@@ -3111,13 +3148,15 @@ impl ChanIo {
             active_frame_id: None,
             primary_frame_id: None,
             pending_frame_selection: None,
-            pending_frame_visibility: None,
-            pending_frame_fullscreen: None,
-            pending_frame_focus: None,
-            pending_frame_moved: None,
-            pending_frame_outer_window_id: None,
-            pending_frame_delete: None,
+            pending_frame_visibility: VecDeque::new(),
+            pending_frame_fullscreen: VecDeque::new(),
+            pending_frame_focus: VecDeque::new(),
+            pending_frame_appearance: VecDeque::new(),
+            pending_frame_moved: VecDeque::new(),
+            pending_frame_outer_window_id: VecDeque::new(),
+            pending_frame_delete: VecDeque::new(),
             pending_power_off: false,
+            pending_system_sleep: VecDeque::new(),
             last_blink_visible: Cell::new(None),
             geometry_symbols: None,
             mouse_down: Vec::new(),
@@ -3326,11 +3365,10 @@ impl ChanIo {
     }
 
     fn record_frame_focus(&mut self, frame_id: usize, focused: bool) {
-        self.pending_frame_focus = Some((frame_id, focused));
+        self.pending_frame_focus.push_back((frame_id, focused));
         self.render_requested = true;
         if focused {
             self.active_frame_id = Some(frame_id);
-            self.pending_frame_selection = Some(frame_id);
         }
     }
 
@@ -3343,7 +3381,7 @@ impl ChanIo {
         if previous.as_ref().is_some_and(|previous| {
             previous.fullscreen_mode != geometry.fullscreen_mode
         }) {
-            self.pending_frame_fullscreen = Some((frame_id, geometry.fullscreen_mode));
+            self.pending_frame_fullscreen.push_back((frame_id, geometry.fullscreen_mode));
         }
         previous
     }
@@ -3536,7 +3574,7 @@ impl ChanIo {
 
 impl KeyIo for ChanIo {
     fn popup_should_cancel(&self) -> bool {
-        self.pending_frame_delete.is_some() || self.pending_power_off
+        !self.pending_frame_delete.is_empty() || self.pending_power_off
     }
     fn mouse_absolute_pixel_position(&self, i: &Interp) -> Option<(i128, i128)> {
         let (x, y) = self.mouse_absolute_position?;
@@ -3616,7 +3654,7 @@ impl KeyIo for ChanIo {
             GuiEvent::FrameDeleteRequest { frame_id } => {
                 self.scroll_remainders
                     .retain(|(id, _, _), _| *id != Some(frame_id));
-                self.pending_frame_delete = Some(frame_id);
+                self.pending_frame_delete.push_back(frame_id);
                 self.render_requested = true;
                 Ok(None)
             }
@@ -3632,19 +3670,16 @@ impl KeyIo for ChanIo {
                 frame_id,
                 visibility,
             } => {
-                self.pending_frame_visibility = Some((frame_id, visibility));
+                self.pending_frame_visibility.push_back((frame_id, visibility));
                 self.render_requested = true;
                 Ok(None)
             }
             GuiEvent::FrameFontMetrics { frame_id, metrics } => {
                 Ok(Some(InputEvent::FrameFontMetrics { frame_id, metrics }))
             }
-            GuiEvent::FrameOuterWindowId { outer_window_id } => Ok(self
-                .active_frame_id
-                .map(|frame_id| InputEvent::FrameOuterWindowId {
-                    frame_id,
-                    outer_window_id,
-                })),
+            GuiEvent::FrameOuterWindowId { frame_id, outer_window_id } => {
+                Ok(Some(InputEvent::FrameOuterWindowId { frame_id, outer_window_id }))
+            }
             GuiEvent::ColorDrop {
                 position,
                 color,
@@ -3658,11 +3693,19 @@ impl KeyIo for ChanIo {
             GuiEvent::NativeService { name, argument } => {
                 Ok(Some(InputEvent::NativeService { name, argument }))
             }
+            GuiEvent::FrameAppearance { frame_id, appearance } => {
+                self.pending_frame_appearance.push_back((frame_id, appearance));
+                self.render_requested = true;
+                Ok(None)
+            }
             GuiEvent::FrameFocus { frame_id, focused } => {
                 self.record_frame_focus(frame_id, focused);
                 Ok(None)
             }
-            GuiEvent::SystemSleep { sleeping } => Ok(Some(InputEvent::SystemSleep { sleeping })),
+            GuiEvent::SystemSleep { sleeping } => {
+                self.pending_system_sleep.push_back(sleeping);
+                Ok(None)
+            }
             GuiEvent::Xwidget(notice) => Ok(Some(InputEvent::Xwidget(notice))),
             GuiEvent::Key(k) if self.discard_quit_key(k) => Ok(None),
             GuiEvent::Key(k) => Ok(Some(InputEvent::Key(k))),
@@ -3926,10 +3969,19 @@ impl KeyIo for ChanIo {
     }
 
     fn poll_key(&mut self, dur: Duration) -> io::Result<Option<i128>> {
-        self.poll_key_or_mouse(dur).map(|input| match input {
-            Some(InputEvent::Key(key)) => Some(key),
-            _ => None,
-        })
+        match self.poll_key_or_mouse(dur)? {
+            Some(InputEvent::Key(key)) => Ok(Some(key)),
+            Some(InputEvent::OpenFiles(files)) => {
+                self.pending_open_files.extend(files);
+                Ok(None)
+            }
+            #[cfg(target_os = "macos")]
+            Some(InputEvent::NativeService { name, argument }) => {
+                self.pending_native_services.push_back((name, argument));
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
     }
 
     fn poll_key_or_mouse(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
@@ -3942,7 +3994,7 @@ impl KeyIo for ChanIo {
         match event {
             GuiEvent::ForFrame { .. } => unreachable!("frame events are unwrapped"),
             GuiEvent::FrameDeleteRequest { frame_id } => {
-                self.pending_frame_delete = Some(frame_id);
+                self.pending_frame_delete.push_back(frame_id);
                 self.render_requested = true;
                 Ok(None)
             }
@@ -3958,7 +4010,7 @@ impl KeyIo for ChanIo {
                 frame_id,
                 visibility,
             } => {
-                self.pending_frame_visibility = Some((frame_id, visibility));
+                self.pending_frame_visibility.push_back((frame_id, visibility));
                 self.render_requested = true;
                 Ok(None)
             }
@@ -3966,24 +4018,29 @@ impl KeyIo for ChanIo {
                 self.pending_font_metrics.push_back((frame_id, metrics));
                 Ok(None)
             }
-            GuiEvent::FrameOuterWindowId { outer_window_id } => {
-                if let Some(frame_id) = self.active_frame_id {
-                    self.pending_frame_outer_window_id = Some((frame_id, outer_window_id));
-                }
+            GuiEvent::FrameOuterWindowId { frame_id, outer_window_id } => {
+                self.pending_frame_outer_window_id.push_back((frame_id, outer_window_id));
                 Ok(None)
             }
             GuiEvent::ColorDrop { .. } => Ok(None),
             GuiEvent::MouseDragMove { .. } => Ok(None),
             #[cfg(target_os = "macos")]
             GuiEvent::NativeService { name, argument } => {
-                self.pending_native_services.push_back((name, argument));
+                Ok(Some(InputEvent::NativeService { name, argument }))
+            }
+            GuiEvent::FrameAppearance { frame_id, appearance } => {
+                self.pending_frame_appearance.push_back((frame_id, appearance));
+                self.render_requested = true;
                 Ok(None)
             }
             GuiEvent::FrameFocus { frame_id, focused } => {
                 self.record_frame_focus(frame_id, focused);
                 Ok(None)
             }
-            GuiEvent::SystemSleep { sleeping } => Ok(Some(InputEvent::SystemSleep { sleeping })),
+            GuiEvent::SystemSleep { sleeping } => {
+                self.pending_system_sleep.push_back(sleeping);
+                Ok(None)
+            }
             GuiEvent::Xwidget(notice) => Ok(Some(InputEvent::Xwidget(notice))),
             GuiEvent::Key(k) if self.discard_quit_key(k) => Ok(None),
             GuiEvent::Key(k) => Ok(Some(InputEvent::Key(k))),
@@ -4040,10 +4097,7 @@ impl KeyIo for ChanIo {
                 Ok(first.map(InputEvent::Key))
             }
             GuiEvent::Drop { .. } => Ok(None),
-            GuiEvent::OpenFiles(files) => {
-                self.pending_open_files.extend(files);
-                Ok(None)
-            }
+            GuiEvent::OpenFiles(files) => Ok(Some(InputEvent::OpenFiles(files))),
             GuiEvent::Resize(c, r) => {
                 self.update_size(self.active_frame_id, c, r);
                 Ok(None)
@@ -4068,7 +4122,7 @@ impl KeyIo for ChanIo {
                 self.update_size(self.active_frame_id, geometry.cols, geometry.rows);
                 if let Some(frame_id) = moved_frame {
                     let (left, top) = self.frame_parameter_position(frame_id, &geometry);
-                    self.pending_frame_moved = Some((frame_id, left, top));
+                    self.pending_frame_moved.push_back((frame_id, left, top));
                 }
                 Ok(None)
             }
@@ -4531,27 +4585,35 @@ impl KeyIo for ChanIo {
     }
 
     fn take_frame_moved(&mut self) -> Option<(usize, i128, i128)> {
-        self.pending_frame_moved.take()
+        self.pending_frame_moved.pop_front()
     }
 
     fn take_frame_outer_window_id(&mut self) -> Option<(usize, u32)> {
-        self.pending_frame_outer_window_id.take()
+        self.pending_frame_outer_window_id.pop_front()
+    }
+
+    fn take_system_sleep_update(&mut self) -> Option<bool> {
+        self.pending_system_sleep.pop_front()
     }
 
     fn take_frame_visibility_update(&mut self) -> Option<(usize, FrameVisibility)> {
-        self.pending_frame_visibility.take()
+        self.pending_frame_visibility.pop_front()
     }
 
     fn take_frame_fullscreen_update(&mut self) -> Option<(usize, Option<&'static str>)> {
-        self.pending_frame_fullscreen.take()
+        self.pending_frame_fullscreen.pop_front()
+    }
+
+    fn take_frame_appearance(&mut self) -> Option<(usize, &'static str)> {
+        self.pending_frame_appearance.pop_front()
     }
 
     fn take_frame_focus_update(&mut self) -> Option<(usize, bool)> {
-        self.pending_frame_focus.take()
+        self.pending_frame_focus.pop_front()
     }
 
     fn take_frame_delete_request(&mut self) -> Option<usize> {
-        self.pending_frame_delete.take()
+        self.pending_frame_delete.pop_front()
     }
 
     fn take_power_off_request(&mut self) -> bool {
@@ -4745,11 +4807,131 @@ mod discard_input_tests {
 
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(
-            io.pending_frame_visibility,
+            io.take_frame_visibility_update(),
             Some((7, FrameVisibility::Hidden))
         );
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
     }
+
+    #[test]
+    fn frame_visibility_updates_are_delivered_in_order() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        let updates = [
+            (7, FrameVisibility::Hidden),
+            (12, FrameVisibility::Iconified),
+            (7, FrameVisibility::Visible),
+        ];
+        for (frame_id, visibility) in updates {
+            events.send(GuiEvent::FrameVisibility { frame_id, visibility }).unwrap();
+        }
+        for _ in updates {
+            assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        }
+        for update in updates {
+            assert_eq!(io.take_frame_visibility_update(), Some(update));
+        }
+        assert!(io.take_frame_visibility_update().is_none());
+    }
+
+
+    #[test]
+    fn frame_focus_updates_are_delivered_in_order() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        let updates = [(7, true), (7, false), (12, true), (12, false)];
+        for (frame_id, focused) in updates {
+            events.send(GuiEvent::FrameFocus { frame_id, focused }).unwrap();
+        }
+        for _ in updates {
+            assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        }
+        for update in updates {
+            assert_eq!(io.take_frame_focus_update(), Some(update));
+        }
+        assert!(io.take_frame_focus_update().is_none());
+    }
+
+
+    #[test]
+    fn frame_delete_requests_are_delivered_in_order() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        for frame_id in [7, 12] {
+            events.send(GuiEvent::FrameDeleteRequest { frame_id }).unwrap();
+        }
+        assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        assert!(io.popup_should_cancel());
+        assert_eq!(io.take_frame_delete_request(), Some(7));
+        assert!(io.popup_should_cancel());
+        assert_eq!(io.take_frame_delete_request(), Some(12));
+        assert!(!io.popup_should_cancel());
+    }
+
+
+    #[test]
+    fn outer_window_ids_retain_their_frames_without_changing_input_focus() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        io.active_frame_id = Some(3);
+        for (frame_id, outer_window_id) in [(7, 107), (12, 112)] {
+            events.send(GuiEvent::FrameOuterWindowId { frame_id, outer_window_id }).unwrap();
+            assert!(io.poll_key(Duration::ZERO).unwrap().is_none());
+        }
+        assert_eq!(io.take_frame_outer_window_id(), Some((7, 107)));
+        assert_eq!(io.take_frame_outer_window_id(), Some((12, 112)));
+        assert_eq!(io.take_frame_outer_window_id(), None);
+        events.send(GuiEvent::FrameOuterWindowId { frame_id: 7, outer_window_id: 207 }).unwrap();
+        assert!(matches!(io.poll_input(Duration::ZERO).unwrap(),
+            Some(InputEvent::FrameOuterWindowId { frame_id: 7, outer_window_id: 207 })));
+        assert_eq!(io.active_frame_id, Some(3));
+        assert!(io.take_frame_selection().is_none());
+    }
+
+
+    #[test]
+    fn system_sleep_updates_survive_key_only_polling() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        events.send(GuiEvent::SystemSleep { sleeping: true }).unwrap();
+        events.send(GuiEvent::SystemSleep { sleeping: false }).unwrap();
+
+        assert!(io.poll_key(Duration::ZERO).unwrap().is_none());
+        assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        assert_eq!(io.take_system_sleep_update(), Some(true));
+        assert_eq!(io.take_system_sleep_update(), Some(false));
+        assert_eq!(io.take_system_sleep_update(), None);
+    }
+
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn modal_service_requests_reach_event_polls_and_survive_key_only_polling() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        let request = || GuiEvent::NativeService {
+            name: "open-selection".to_owned(),
+            argument: "example".to_owned(),
+        };
+
+        events.send(request()).unwrap();
+        assert!(matches!(io.poll_key_or_mouse(Duration::ZERO).unwrap(),
+            Some(InputEvent::NativeService { name, argument })
+                if name == "open-selection" && argument == "example"));
+        events.send(request()).unwrap();
+        assert!(io.poll_key(Duration::ZERO).unwrap().is_none());
+        assert!(matches!(io.poll_input(Duration::ZERO).unwrap(),
+            Some(InputEvent::NativeService { name, argument })
+                if name == "open-selection" && argument == "example"));
+    }
+
 }
 
 #[cfg(test)]
@@ -4962,6 +5144,50 @@ mod native_fullscreen_state_tests {
             .unwrap();
         assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
         assert_eq!(io.take_frame_fullscreen_update(), Some((42, None)));
+    }
+
+    #[test]
+    fn frame_moves_keep_positions_for_multiple_frames_during_key_polling() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        for (frame_id, left, top) in [(42, 10, 20), (43, 10, 20), (42, 30, 40), (43, 50, 60)] {
+            let mut event = geometry(None);
+            event.frame_left = left;
+            event.frame_top = top;
+            events.send(GuiEvent::ForFrame {
+                frame_id,
+                event: Box::new(GuiEvent::Geometry(event)),
+            }).unwrap();
+            assert!(io.poll_key(Duration::ZERO).unwrap().is_none());
+        }
+        assert_eq!(io.take_frame_moved(), Some((42, 30, 40)));
+        assert_eq!(io.take_frame_moved(), Some((43, 50, 60)));
+        assert_eq!(io.take_frame_moved(), None);
+    }
+
+    #[test]
+    fn native_fullscreen_updates_keep_transitions_for_multiple_frames() {
+        let (events, receiver) = mpsc::channel();
+        let (grids, _grid_receiver) = smol::channel::unbounded();
+        let mut io = ChanIo::new_for_test(receiver, grids);
+        for (frame_id, mode) in [
+            (42, None),
+            (43, None),
+            (42, Some("fullboth")),
+            (43, Some("maximized")),
+            (42, None),
+        ] {
+            events.send(GuiEvent::ForFrame {
+                frame_id,
+                event: Box::new(GuiEvent::Geometry(geometry(mode))),
+            }).unwrap();
+            assert!(io.poll_input(Duration::ZERO).unwrap().is_none());
+        }
+        assert_eq!(io.take_frame_fullscreen_update(), Some((42, Some("fullboth"))));
+        assert_eq!(io.take_frame_fullscreen_update(), Some((43, Some("maximized"))));
+        assert_eq!(io.take_frame_fullscreen_update(), Some((42, None)));
+        assert_eq!(io.take_frame_fullscreen_update(), None);
     }
 
     #[test]
@@ -5280,7 +5506,9 @@ fn start_logic_inner(
             }
             #[cfg(target_os = "macos")]
             let attached_terminals = daemon.then(|| {
-                let devices = Rc::<remacs_cli::terminal::attached::Devices>::default();
+                let devices = Rc::new(remacs_cli::terminal::attached::Devices::new(
+                    i.input_interrupt_mode(),
+                ));
                 i.set_attached_terminal_backend(devices.clone());
                 devices
             });
@@ -5312,13 +5540,15 @@ fn start_logic_inner(
                 active_frame_id: selected_frame_id,
                 primary_frame_id: selected_frame_id,
                 pending_frame_selection: None,
-                pending_frame_visibility: None,
-                pending_frame_fullscreen: None,
-                pending_frame_focus: None,
-                pending_frame_moved: None,
-                pending_frame_outer_window_id: None,
-                pending_frame_delete: None,
+                pending_frame_visibility: VecDeque::new(),
+                pending_frame_fullscreen: VecDeque::new(),
+                pending_frame_focus: VecDeque::new(),
+                pending_frame_appearance: VecDeque::new(),
+                pending_frame_moved: VecDeque::new(),
+                pending_frame_outer_window_id: VecDeque::new(),
+                pending_frame_delete: VecDeque::new(),
                 pending_power_off: false,
+                pending_system_sleep: VecDeque::new(),
                 last_blink_visible: Cell::new(None),
                 geometry_symbols: if enable_gui_selections {
                     Some(GeometrySymbols::intern(&mut i))

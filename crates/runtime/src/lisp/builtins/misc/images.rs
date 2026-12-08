@@ -190,7 +190,7 @@ fn image_info(
     };
     let frame_id = frame.borrow().id;
     backend
-        .image_info(frame_id, spec.source.clone(), spec.index)
+        .image_info(frame_id, spec.source.clone(), spec.index, spec.max_image_size)
         .map_err(|error| i.error(error))
 }
 
@@ -230,12 +230,18 @@ pub(super) fn f_image_size(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return Err(i.error("Window system frame should be used"));
     }
     let spec = image_spec_info(i, &a[0], &frame)?;
-    let Some(info) = image_info(i, &frame, &spec)? else {
-        return Ok(Value::Nil);
+    let (width, height) = match image_info(i, &frame, &spec)? {
+        Some(info) => {
+            let (width, height) = image_display_size(&spec, &info);
+            (
+                width.saturating_add(spec.margins.0.saturating_mul(2)),
+                height.saturating_add(spec.margins.1.saturating_mul(2)),
+            )
+        }
+        // GNU retains the explicit dimensions of a failed image, with
+        // 30 pixels for either dimension that was not specified.
+        None => (spec.width.unwrap_or(30), spec.height.unwrap_or(30)),
     };
-    let (width, height) = image_display_size(&spec, &info);
-    let width = width.saturating_add(spec.margins.0.saturating_mul(2));
-    let height = height.saturating_add(spec.margins.1.saturating_mul(2));
     if arg(&a, 1).truthy() {
         Ok(Value::cons(
             Value::Int(width as i128),
@@ -261,8 +267,8 @@ pub(super) fn f_image_mask_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         return Err(i.error("Window system frame should be used"));
     }
     let spec = image_spec_info(i, &a[0], &frame)?;
-    let masked =
-        spec.mask_requested || image_info(i, &frame, &spec)?.is_some_and(|info| info.has_mask);
+    let masked = image_info(i, &frame, &spec)?
+        .is_some_and(|info| spec.mask_requested || info.has_mask);
     Ok(Value::from_bool(masked))
 }
 
@@ -331,30 +337,6 @@ pub(super) fn f_image_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 
-/// Image descriptor types registered by Remacs.  Actual availability is
-/// filtered by the frontend's decoder support below.
-pub(super) fn known_image_type(i: &Interp, v: &Value) -> bool {
-    let Value::Sym(s) = v else {
-        return false;
-    };
-    [
-        "png",
-        "gif",
-        "jpeg",
-        "webp",
-        "bmp",
-        "xpm",
-        "pbm",
-        "xbm",
-        "postscript",
-        "tiff",
-        "svg",
-        "heic",
-    ]
-    .iter()
-    .any(|name| i.q_soft(name) == Some(*s))
-}
-
 /// `image-type-available-p' — the image formats the GUI renderer can decode.
 pub(super) fn f_image_type_available_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::from_bool(renderer_supports_image_type(i, &a[0])))
@@ -368,44 +350,7 @@ pub(super) fn f_init_image_library(i: &mut Interp, a: crate::lisp::Argv) -> Eval
 /// `imagep' — GNU's valid_image_p: a list headed `image' whose plist
 /// has a known :type plus a :file or :data source.
 pub(super) fn valid_image_spec(i: &Interp, v: &Value) -> bool {
-    let Value::Cons(c) = v else {
-        return false;
-    };
-    if !matches!(&c.borrow().car, Value::Sym(s) if i.q_soft("image") == Some(*s)) {
-        return false;
-    }
-    let type_key = i.q_soft(":type");
-    let mut ty = false;
-    let mut src = false;
-    let mut cur = c.borrow().cdr.clone();
-    while let Value::Cons(p) = cur {
-        let (k, rest) = (p.borrow().car.clone(), p.borrow().cdr.clone());
-        if let Value::Sym(id) = &k {
-            let n = i.symbol_name(*id).to_string();
-            let val = match &rest {
-                Value::Cons(vc) => vc.borrow().car.clone(),
-                _ => Value::Nil,
-            };
-            match n.as_str() {
-                ":type" if type_key == Some(*id) => {
-                    if known_image_type(i, &val) {
-                        ty = true;
-                    }
-                }
-                ":file" | ":data" => {
-                    if matches!(val, Value::Str(_)) {
-                        src = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match rest {
-            Value::Cons(r) => cur = r.borrow().cdr.clone(),
-            _ => break,
-        }
-    }
-    ty && src
+    crate::frontend::parse_image_spec(i, v).is_some()
 }
 
 pub(super) fn f_imagep(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

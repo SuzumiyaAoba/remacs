@@ -135,8 +135,10 @@ impl Interp {
             .is_some()
     }
 
-    pub(crate) fn note_string_data_change(&mut self) {
+    pub(crate) fn note_string_data_change(&mut self, string: &crate::lisp::value::StrRef) {
         self.string_data_tick = self.string_data_tick.wrapping_add(1);
+        self.buffers.sync_name_object(string);
+        self.note_macro_array_mutation();
     }
 
     /// Text-prop interval list for a string object (empty when none).

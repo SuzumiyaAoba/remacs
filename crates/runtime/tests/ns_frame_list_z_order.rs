@@ -29,8 +29,8 @@ impl FrameWindowBackend for MockFrameWindowBackend {
         _frame_id: usize,
         _x: i128,
         _y: i128,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Option<(i128, i128)>, String> {
+        Ok(None)
     }
 
     fn warp_pointer_absolute(
@@ -38,8 +38,8 @@ impl FrameWindowBackend for MockFrameWindowBackend {
         _frame_id: usize,
         _x: i128,
         _y: i128,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Option<(i128, i128)>, String> {
+        Ok(None)
     }
 }
 

@@ -14,12 +14,19 @@ struct TestFrontend {
     height: usize,
     out: Rc<RefCell<Vec<u8>>>,
     pending: Vec<i128>,
+    pending_input_error: Option<io::ErrorKind>,
     input_on_render: Option<i128>,
     frame_pixel_geometry: Vec<(usize, i128, i128)>,
 }
 impl KeyIo for TestFrontend {
     fn poll_key(&mut self, _: Duration) -> io::Result<Option<i128>> {
-        Ok(self.pending.pop())
+        if let Some(key) = self.pending.pop() {
+            Ok(Some(key))
+        } else if let Some(error) = self.pending_input_error.take() {
+            Err(io::Error::new(error, "test frontend stopped"))
+        } else {
+            Ok(None)
+        }
     }
     fn unread(&mut self, key: i128) {
         self.pending.push(key);
@@ -53,11 +60,123 @@ fn test_term(width: usize, height: usize) -> (TestFrontend, Rc<RefCell<Vec<u8>>>
             height,
             out: out.clone(),
             pending: Vec::new(),
+            pending_input_error: None,
             input_on_render: None,
             frame_pixel_geometry: Vec::new(),
         },
         out,
     )
+}
+
+#[test]
+fn autosave_retries_after_the_failure_delay() {
+    let mut i = interp_with_frame("");
+    i.eval_str(
+        r#"(setq auto-save-list-file-name nil)
+           (setq-local buffer-auto-save-file-name (make-temp-file "qa-autosave-retry-"))
+           (insert "previous copy")
+           (do-auto-save t t)
+           (erase-buffer)
+           (insert "latest copy")
+           (let ((write-region-post-annotation-function
+                  (lambda () (error "Injected auto-save failure"))))
+             (do-auto-save t t))"#,
+    ).unwrap();
+    let buffer = i.current_buffer_ref().unwrap();
+    let failure = buffer.borrow().auto_save_failure.expect("failure timestamp");
+    buffer.borrow_mut().auto_save_failure = Some(failure - Duration::from_secs(1190));
+    i.eval_str("(do-auto-save t t)").unwrap();
+    assert_eq!(i.eval_str(
+        r#"(let ((file buffer-auto-save-file-name))
+             (with-temp-buffer (insert-file-contents file) (buffer-string)))"#,
+    ).map(|text| i.princ_to_string(&text)).unwrap(), "previous copy");
+
+    buffer.borrow_mut().auto_save_failure = Some(failure - Duration::from_secs(1200));
+    i.eval_str("(do-auto-save t t)").unwrap();
+    assert!(buffer.borrow().auto_save_failure.is_none());
+    assert!(buffer.borrow().is_auto_saved());
+    let text = i.eval_str(
+        r#"(let ((file buffer-auto-save-file-name))
+             (unwind-protect
+                 (with-temp-buffer (insert-file-contents file) (buffer-string))
+               (delete-file file)))"#,
+    ).unwrap();
+    assert_eq!(i.princ_to_string(&text), "latest copy");
+}
+
+#[test]
+fn autosave_schedule_writes_after_input_and_idleness() {
+    let mut i = interp_with_frame("");
+    i.noninteractive = false;
+    i.eval_str(
+        r#"(setq auto-save-interval 1 auto-save-timeout 0
+                 auto-save-list-file-name nil)
+           (setq-local buffer-auto-save-file-name (make-temp-file "qa-scheduled-save-"))
+           (insert "event save")"#,
+    ).unwrap();
+    let start = std::time::Instant::now();
+    let mut schedule = AutoSaveSchedule { generation: i.auto_save_generation, events: 0, last_input: start };
+    for _ in 0..20 {
+        schedule.record_input(&i, start);
+    }
+    assert!(!schedule.maybe_save(&mut i, start));
+    schedule.record_input(&i, start);
+    assert!(schedule.maybe_save(&mut i, start));
+    let condition = i.eval_str(
+        r#"(let ((file buffer-auto-save-file-name))
+             (with-temp-buffer (insert-file-contents file) (equal (buffer-string) "event save")))"#,
+    ).unwrap();
+    assert!(condition.truthy());
+    i.eval_str(r#"(insert " idle save") (setq auto-save-interval 0 auto-save-timeout 1)"#).unwrap();
+    schedule.record_input(&i, start);
+    assert!(!schedule.maybe_save(&mut i, start + Duration::from_millis(999)));
+    assert!(schedule.maybe_save(&mut i, start + Duration::from_secs(1)));
+    assert!(!schedule.maybe_save(&mut i, start + Duration::from_secs(2)));
+    let condition = i.eval_str(
+        r#"(let ((file buffer-auto-save-file-name))
+             (unwind-protect
+                 (with-temp-buffer
+                   (insert-file-contents file)
+                   (equal (buffer-string) "event save idle save"))
+               (delete-file file)))"#,
+    ).unwrap();
+    assert!(condition.truthy());
+
+    struct IdleAfterInput {
+        keys: Vec<i128>,
+        polled_idle: bool,
+    }
+    impl KeyIo for IdleAfterInput {
+        fn poll_key(&mut self, _: Duration) -> io::Result<Option<i128>> {
+            if let Some(key) = self.keys.pop() {
+                Ok(Some(key))
+            } else if !std::mem::replace(&mut self.polled_idle, true) {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        fn unread(&mut self, key: i128) { self.keys.push(key); }
+        fn render(&mut self, _: &Interp) -> io::Result<()> { Ok(()) }
+        fn draw_echo(&mut self, _: &str) -> io::Result<()> { Ok(()) }
+        fn size(&self) -> (usize, usize) { (80, 24) }
+    }
+    i.eval_str(
+        r#"(erase-buffer)
+           (setq auto-save-interval 1 auto-save-timeout 0)
+           (setq-local buffer-auto-save-file-name (make-temp-file "qa-command-loop-save-"))"#,
+    ).unwrap();
+    let frontend = IdleAfterInput { keys: vec!['x' as i128; 21], polled_idle: false };
+    assert_eq!(run_editor_with(frontend, &mut i).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    let condition = i.eval_str(
+        r#"(let ((file buffer-auto-save-file-name))
+             (unwind-protect
+                 (with-temp-buffer
+                   (insert-file-contents file)
+                   (equal (buffer-string) (make-string 21 ?x)))
+               (delete-file file)))"#,
+    ).unwrap();
+    assert!(condition.truthy());
 }
 
 #[test]
@@ -497,6 +616,21 @@ fn formatted_mode_header_and_tab_lines_apply_mouse_face_on_hover() {
 }
 
 #[test]
+fn window_display_table_overrides_the_whole_buffer_display_table() {
+    let mut i = interp_with_frame("ab");
+    i.eval_str(
+        "(let ((buffer-table (make-display-table)) (window-table (make-display-table)))
+           (aset buffer-table ?a [?A])
+           (aset window-table ?b [?B])
+           (setq-local buffer-display-table buffer-table)
+           (set-window-display-table nil window-table))",
+    ).unwrap();
+    assert!(render_grid_mut(&mut i, 40, 4).rows[0].starts_with("aB"));
+    i.eval_str("(set-window-display-table nil (make-char-table 'unrelated))").unwrap();
+    assert!(render_grid_mut(&mut i, 40, 4).rows[0].starts_with("Ab"));
+}
+
+#[test]
 fn disable_eval_display_wrapper_applies_inner_spec_without_evaluation() {
     let mut i = interp_with_frame("X");
     i.eval_str(
@@ -835,7 +969,7 @@ fn visual_line_numbers_count_continuation_rows_only_in_visual_mode() {
 
     i.eval_str("(setq-local display-line-numbers t)").unwrap();
     let window = i.selected_frame.as_ref().unwrap().borrow().selected.clone();
-    window.borrow_mut().start = 15;
+    window.borrow_mut().set_start(15);
     i.current_buffer_ref().unwrap().borrow_mut().set_point(15);
     let absolute = render_grid(&i, 20, 6);
     assert_eq!(absolute.rows[0].chars().take(4).collect::<String>(), "    ");
@@ -845,8 +979,8 @@ fn visual_line_numbers_count_continuation_rows_only_in_visual_mode() {
 fn relative_line_numbers_can_show_zero_on_the_current_line() {
     let mut i = interp_with_frame("");
     i.eval_str(
-        "(setq-local display-line-numbers 'relative\
-                     display-line-numbers-width 2\
+        "(setq-local display-line-numbers 'relative
+                     display-line-numbers-width 2
                      display-line-numbers-current-absolute nil)",
     )
     .unwrap();
@@ -857,17 +991,17 @@ fn relative_line_numbers_can_show_zero_on_the_current_line() {
     i.current_buffer_ref().unwrap().borrow_mut().set_point(4);
 
     let grid = render_grid(&i, 20, 6);
-    assert_eq!(grid.rows[0].chars().take(3).collect::<String>(), " 1 ");
-    assert_eq!(grid.rows[1].chars().take(3).collect::<String>(), " 0 ");
-    assert_eq!(grid.rows[2].chars().take(3).collect::<String>(), " 1 ");
+    assert_eq!(grid.rows[0].chars().take(4).collect::<String>(), "  1 ");
+    assert_eq!(grid.rows[1].chars().take(4).collect::<String>(), "  0 ");
+    assert_eq!(grid.rows[2].chars().take(4).collect::<String>(), "  1 ");
 }
 
 #[test]
 fn line_numbers_start_at_narrowing_unless_widen_is_set() {
     let mut i = interp_with_frame("");
     i.eval_str(
-        "(setq-local display-line-numbers t\
-                     display-line-numbers-width 2\
+        "(setq-local display-line-numbers t
+                     display-line-numbers-width 2
                      display-line-numbers-widen nil)",
     )
     .unwrap();
@@ -883,12 +1017,21 @@ fn line_numbers_start_at_narrowing_unless_widen_is_set() {
     .unwrap();
 
     let narrowed = render_grid(&i, 20, 6);
-    assert_eq!(narrowed.rows[0].chars().take(3).collect::<String>(), " 1 ");
+    assert!(
+        narrowed.rows[0].starts_with("  1 four"),
+        "{:?}",
+        narrowed.rows[0]
+    );
+    assert_eq!(narrowed.cursor, Some((4, 0)));
 
     i.eval_str("(setq-local display-line-numbers-widen t)")
         .unwrap();
     let widened = render_grid(&i, 20, 6);
-    assert_eq!(widened.rows[0].chars().take(3).collect::<String>(), " 4 ");
+    assert!(
+        widened.rows[0].starts_with("  4 four"),
+        "{:?}",
+        widened.rows[0]
+    );
 }
 
 #[test]
@@ -1035,7 +1178,7 @@ fn relative_image_file_is_searched_in_image_load_path() {
     ));
     std::fs::create_dir(&directory).unwrap();
     let _cleanup = TempDir(directory.clone());
-    let image_path = directory.join("icon.svg");
+    let image_path = directory.join("icon");
     std::fs::write(&image_path, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
 
     let mut i = interp_with_frame("x");
@@ -1053,14 +1196,15 @@ fn relative_image_file_is_searched_in_image_load_path() {
         "(setq image-load-path (list {search_path}))\
          (setq-local default-directory {unrelated_directory})\
          (put-text-property (point-min) (point-max) 'display\
-                            '(image :type svg :file \"icon.svg\"))"
+                            '(image :type svg :file \"icon\"))"
     ))
     .unwrap();
 
     let grid = render_grid(&i, 40, 4);
     let expected = image_path.to_string_lossy().into_owned();
     assert!(grid.images.iter().any(|image| {
-        matches!(&image.source, GridImageSource::File(path) if path == &expected)
+        matches!(&image.source, GridImageSource::FileWithSvgOptions { path, base_uri: None, css: None }
+            if path == &expected)
     }));
 }
 
@@ -1075,9 +1219,10 @@ fn scroll_up_advances_within_a_wrapped_physical_line() {
         .insert(&"x".repeat(5000));
     let window = i.selected_frame.as_ref().unwrap().borrow().selected.clone();
 
-    i.eval_str("(scroll-up 1)").unwrap();
-    assert_eq!(window.borrow().start, 80);
-    assert_eq!(point(&i), 80);
+    i.eval_str("(goto-char (point-min)) (scroll-up 1)").unwrap();
+    // The terminal's continuation glyph occupies the last of its 80 cells.
+    assert_eq!(window.borrow().start(), 79);
+    assert_eq!(point(&i), 79);
 }
 
 #[test]
@@ -1177,12 +1322,12 @@ fn wrapped_point_moving_to_earlier_visual_row_scrolls_back() {
     let at_end = render_grid(&i, 12, 4);
     assert!(at_end.cursor.is_some());
     let window = i.selected_frame.as_ref().unwrap().borrow().selected.clone();
-    assert!(window.borrow().start > 0);
+    assert!(window.borrow().start() > 0);
 
     i.eval_str("(beginning-of-line)").unwrap();
     let at_beginning = render_grid(&i, 12, 4);
     assert!(at_beginning.cursor.is_some());
-    assert_eq!(window.borrow().start, 0);
+    assert_eq!(window.borrow().start(), 0);
 }
 
 #[test]
@@ -1429,7 +1574,9 @@ fn gui_command_dispatch_applies_input_and_key_translation_maps() {
     for map in ["input-decode-map", "key-translation-map"] {
         let mut i = interp_with_frame("");
         i.eval_str(&format!(
-            "(define-key {map} (kbd \"C-c a\") (kbd \"C-c b\")) \
+            "(setq-local current-input-method \"qa-input-method\") \
+             (setq-local input-method-function (lambda (_) (list ?z))) \
+             (define-key {map} (kbd \"C-c a\") (kbd \"C-c b\")) \
              (define-key global-map (kbd \"C-c b\") \
                (lambda () (interactive) (insert \"translated\")))"
         ))
@@ -1455,7 +1602,7 @@ fn gui_command_dispatch_applies_function_key_map() {
     )
     .unwrap();
 
-    dispatch_test_keys(&mut i, &[9 | crate::editor::CHAR_SHIFT]);
+    dispatch_test_keys(&mut i, &[crate::editor::event_code_for("S-tab")]);
 
     let text = i.eval_str("(buffer-string)").unwrap();
     assert_eq!(i.prin1_to_string(&text), "\"backtab\"");
@@ -1667,6 +1814,16 @@ fn isearch_meta_control_d_deletes_query_char_without_exiting() {
     assert_eq!(st.query, "needl");
     assert!(!st.failing);
     assert_eq!(point(&i), 5);
+    assert!(matches!(st.step(&mut i, 127), IsearchAction::Continue));
+    assert_eq!(st.query, "needle");
+    assert_eq!(point(&i), 6);
+
+    i.eval_str("(setq search-ring '(\"new query\") search-ring-yank-pointer nil)").unwrap();
+    assert!(matches!(st.step(&mut i, CHAR_META | 'p' as i128), IsearchAction::Continue));
+    assert_eq!(st.query, "new query");
+    assert!(matches!(st.step(&mut i, 127), IsearchAction::Continue));
+    assert_eq!(st.query, "needle");
+    assert_eq!(point(&i), 6);
 }
 
 #[test]
@@ -1679,6 +1836,45 @@ fn isearch_cq_quotes_control_s_and_keeps_search_active() {
     assert_eq!(st.query, "\u{13}");
     assert!(!st.failing);
     assert_eq!(point(&i), 1);
+
+    i.eval_str(
+        "(setq kill-ring '(\"text\") kill-ring-yank-pointer kill-ring)
+         (define-key isearch-mode-map (kbd \"C-q\") #'isearch-yank-kill)
+         (define-key isearch-mode-map (kbd \"C-y\") #'isearch-quote-char)",
+    ).unwrap();
+    let mut st = Isearch::new(&mut i, false, false);
+    assert!(matches!(st.step(&mut i, 17), IsearchAction::Continue));
+    assert_eq!(st.query, "text");
+    assert!(matches!(st.step(&mut i, 25), IsearchAction::Continue));
+    assert!(matches!(st.step(&mut i, 19), IsearchAction::Continue));
+    assert_eq!(st.query, "text\u{13}");
+
+    i.eval_str(
+        "(goto-char (point-min))
+         (setq kill-ring '(\"text\" \"ex\") kill-ring-yank-pointer kill-ring)
+         (define-key isearch-mode-map \"v\" #'isearch-yank-kill)
+         (define-key isearch-mode-map \"b\" #'isearch-yank-pop-only)",
+    ).unwrap();
+    let mut st = Isearch::new(&mut i, false, false);
+    assert!(matches!(st.step(&mut i, 'v' as i128), IsearchAction::Continue));
+    assert_eq!(st.query, "text");
+    assert!(matches!(st.step(&mut i, 'b' as i128), IsearchAction::Continue));
+    assert_eq!(st.query, "ex");
+
+    i.eval_str(
+        "(erase-buffer)
+         (insert \"ééééx\\023\\023\")
+         (goto-char (point-min))
+         (setq isearch-allow-prefix t)
+         (define-key isearch-mode-map (kbd \"C-q\") #'isearch-quote-char)",
+    ).unwrap();
+    let mut st = Isearch::new(&mut i, false, false);
+    for key in [21, 'é' as i128, 'x' as i128, CHAR_META | '2' as i128, 17, 19] {
+        assert!(matches!(st.step(&mut i, key), IsearchAction::Continue));
+    }
+    assert_eq!(st.query, "ééééx\u{13}\u{13}");
+    assert_eq!(point(&i), 7);
+    assert!(!st.failing);
 }
 
 #[test]
@@ -1738,36 +1934,91 @@ fn isearch_input_method_keys_keep_search_active_and_transient_is_one_shot() {
             .unwrap()
             .truthy()
     );
+    i.eval_str(
+        r#"(defvar qa-isearch-input-keys nil)
+           (defun qa-isearch-input-binding ()
+             (interactive)
+             (push (this-single-command-keys) qa-isearch-input-keys))
+           (define-key isearch-mode-map (kbd "C-\\") #'qa-isearch-input-binding)
+           (define-key isearch-mode-map (kbd "C-x \\") #'qa-isearch-input-binding)"#,
+    ).unwrap();
+    assert!(matches!(st.step(&mut i, 28), IsearchAction::Continue));
+    assert!(matches!(st.step(&mut i, 24), IsearchAction::Continue));
+    assert!(matches!(st.step(&mut i, '\\' as i128), IsearchAction::Continue));
+    assert!(i.eval_str("(equal qa-isearch-input-keys '([24 92] [28]))").unwrap().truthy());
+    assert_eq!(st.query, "x");
+
+    i.eval_str(
+        r#"(erase-buffer)
+           (insert "日🙂")
+           (goto-char (point-min))
+           (defun read-char-by-name (&rest _) ?日)
+           (provide 'emoji)
+           (defun emoji--init () nil)
+           (defun emoji--read-emoji () '("🙂"))"#,
+    ).unwrap();
+    let mut st = Isearch::new(&mut i, false, false);
+    for key in [24, 56, 13, 24, 56, 101, 13] {
+        assert!(matches!(st.step(&mut i, key), IsearchAction::Continue));
+    }
+    assert_eq!(st.query, "日🙂");
+    assert_eq!(point(&i), 2);
+    i.eval_str(r#"(define-key isearch-mode-map "\C-x8\r" #'qa-isearch-input-binding)"#).unwrap();
+    for key in [24, 56, 13] {
+        assert!(matches!(st.step(&mut i, key), IsearchAction::Continue));
+    }
+    assert!(i.eval_str("(equal (car qa-isearch-input-keys) [24 56 13])").unwrap().truthy());
+    assert_eq!(st.query, "日🙂");
 }
 
 #[test]
 fn isearch_query_replace_receives_active_query_and_regexp_mode() {
-    for (regexp, key) in [
-        (false, CHAR_META | '%' as i128),
-        (true, CHAR_META | CHAR_CTL | '%' as i128),
-    ] {
+    for regexp in [false, true] {
         let mut i = interp_with_frame("foo foo\n");
         i.eval_str(
             r#"
-            (setq qa-isearch-query nil qa-isearch-regexp nil)
-            (defun isearch-query-replace ()
+            (setq isearch-allow-prefix t)
+            (defun isearch-query-replace (&optional arg)
               (setq qa-isearch-query isearch-string
-                    qa-isearch-regexp isearch-regexp))
-            (defun isearch-query-replace-regexp ()
+                    qa-isearch-regexp isearch-regexp
+                    qa-isearch-prefix arg
+                    qa-isearch-replacement 'literal))
+            (defun isearch-query-replace-regexp (&optional arg)
               (setq qa-isearch-query isearch-string
-                    qa-isearch-regexp isearch-regexp))
+                    qa-isearch-regexp isearch-regexp
+                    qa-isearch-prefix arg
+                    qa-isearch-replacement 'regexp))
             "#,
         )
         .unwrap();
-        let (mut term, _) = test_term(80, 24);
-        term.pending = vec![key, 'o' as i128, 'o' as i128, 'f' as i128];
-        let term = Rc::new(RefCell::new(term));
+        if regexp {
+            i.eval_str("(define-key isearch-mode-map (kbd \"M-%\") #'isearch-query-replace-regexp)")
+                .unwrap();
+        }
+        for (prefix, expected) in [
+            (&[][..], "nil"),
+            (&[21][..], "(4)"),
+            (&[21, '-' as i128][..], "-"),
+            (&[21, '3' as i128][..], "3"),
+        ] {
+            i.eval_str("(goto-char (point-min))").unwrap();
+            let (mut term, _) = test_term(80, 24);
+            term.pending = std::iter::once(CHAR_META | '%' as i128)
+                .chain(prefix.iter().rev().copied())
+                .chain(['o' as i128, 'o' as i128, 'f' as i128])
+                .collect();
+            let term = Rc::new(RefCell::new(term));
 
-        super::isearch_loop(&term, &mut i, false, regexp).unwrap();
+            super::isearch_loop(&term, &mut i, false, regexp).unwrap();
 
-        let query = i.eval_str("qa-isearch-query").unwrap();
-        assert_eq!(i.prin1_to_string(&query), "\"foo\"");
-        assert_eq!(i.eval_str("qa-isearch-regexp").unwrap().truthy(), regexp);
+            let query = i.eval_str("qa-isearch-query").unwrap();
+            assert_eq!(i.prin1_to_string(&query), "\"foo\"");
+            assert_eq!(i.eval_str("qa-isearch-regexp").unwrap().truthy(), regexp);
+            let command = i.eval_str("qa-isearch-replacement").unwrap();
+            assert_eq!(i.prin1_to_string(&command), if regexp { "regexp" } else { "literal" });
+            let argument = i.eval_str("qa-isearch-prefix").unwrap();
+            assert_eq!(i.prin1_to_string(&argument), expected);
+        }
     }
 }
 
@@ -1796,6 +2047,27 @@ fn isearch_meta_s_o_passes_current_query_to_occur() {
 
     let pattern = i.eval_str("qa-isearch-occur-pattern").unwrap();
     assert_eq!(i.prin1_to_string(&pattern), "\"foo\"");
+
+    i.eval_str("(goto-char (point-min)) (define-key isearch-mode-map (kbd \"M-s o\") #'isearch-highlight-lines-matching-regexp)")
+        .unwrap();
+    let mut search = Isearch::new(&mut i, false, false);
+    for key in ['f' as i128, 'o' as i128, 'o' as i128, CHAR_META | 's' as i128] {
+        assert!(matches!(search.step(&mut i, key), IsearchAction::Continue));
+    }
+    assert!(matches!(search.step(&mut i, 'o' as i128),
+        IsearchAction::Highlight(pattern, true) if pattern == "foo"));
+    assert!(matches!(search.step(&mut i, CHAR_META | 's' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'h' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'r' as i128),
+        IsearchAction::Highlight(pattern, false) if pattern == "foo"));
+    assert!(matches!(search.step(&mut i, CHAR_META | 's' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'r' as i128), IsearchAction::Continue));
+    assert!(search.regexp);
+    i.eval_str("(define-key isearch-mode-map (kbd \"M-s w\") #'isearch-toggle-regexp)")
+        .unwrap();
+    assert!(matches!(search.step(&mut i, CHAR_META | 's' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'w' as i128), IsearchAction::Continue));
+    assert!(!search.regexp);
 }
 
 #[test]
@@ -2238,7 +2510,8 @@ fn minibuf_loop_icomplete_vertical() {
     // Vertical layout: each prospect on its own line.
     assert!(
         drawn.contains("alpha") || drawn.contains("alpine"),
-        "echo: {drawn:?}"
+        "echo: {drawn:?}, messages: {:?}",
+        i.eval_str("(with-current-buffer \"*Messages*\" (buffer-string))")
     );
 }
 
@@ -2319,6 +2592,150 @@ fn minibuf_loop_single_key_mode() {
 }
 
 #[test]
+fn isearch_obeys_printing_key_bindings() {
+    let mut i = isearch_interp("xx alpha beta\n");
+    i.eval_str(
+        "(defvar qa-isearch-key nil)
+         (defvar qa-isearch-sequence nil)
+         (defvar qa-isearch-custom-prefix nil)
+         (setq isearch-allow-prefix t)
+         (defun qa-isearch-key-command (prefix)
+           (interactive \"P\")
+           (setq qa-isearch-key last-command-event
+                 qa-isearch-sequence (this-single-command-keys)
+                 qa-isearch-custom-prefix prefix
+                 isearch-string \"beta\"))
+         (define-key isearch-mode-map \"a\" #'qa-isearch-key-command)
+         (define-prefix-command 'qa-isearch-prefix)
+         (define-key isearch-mode-map \"p\" 'qa-isearch-prefix)
+         (define-key isearch-mode-map \"pq\" #'qa-isearch-key-command)
+         (define-key isearch-mode-map \"u\" nil)
+         (define-key isearch-mode-map (kbd \"C-r\") #'qa-isearch-key-command)
+         (define-key isearch-mode-map (kbd \"C-s\") #'isearch-exit)
+         (define-key isearch-mode-map \"x\" #'isearch-exit)",
+    ).unwrap();
+    let mut search = Isearch::new(&mut i, false, false);
+    assert!(matches!(search.step(&mut i, 'l' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'a' as i128), IsearchAction::Continue));
+    assert_eq!(search.query, "beta");
+    assert_eq!(point(&i), 13);
+    assert_eq!(i.eval_str("qa-isearch-key").unwrap().int(), Some('a' as i128));
+    assert!(matches!(search.step(&mut i, 127), IsearchAction::Continue));
+    assert_eq!(search.query, "l");
+    assert_eq!(point(&i), 5);
+    assert!(matches!(search.step(&mut i, 21), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'p' as i128), IsearchAction::Continue));
+    assert_eq!(i.eval_str("qa-isearch-key").unwrap().int(), Some('a' as i128));
+    assert!(matches!(search.step(&mut i, 'q' as i128), IsearchAction::Continue));
+    assert!(i.eval_str("(equal qa-isearch-sequence [?p ?q])").unwrap().truthy());
+    assert!(i.eval_str("(equal qa-isearch-custom-prefix '(4))").unwrap().truthy());
+    assert_eq!(i.eval_str("qa-isearch-key").unwrap().int(), Some('q' as i128));
+    i.eval_str("(setq search-exit-option nil)").unwrap();
+    assert!(matches!(search.step(&mut i, 'u' as i128), IsearchAction::RunCommand(117)));
+    assert!(matches!(search.step(&mut i, 'p' as i128), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'z' as i128),
+        IsearchAction::ReDispatch(keys) if keys == [i128::from(b'p'), i128::from(b'z')]));
+    assert!(matches!(search.step(&mut i, 18), IsearchAction::Continue));
+    assert_eq!(i.eval_str("qa-isearch-key").unwrap().int(), Some(18));
+    assert!(i.eval_str("(null qa-isearch-custom-prefix)").unwrap().truthy());
+    i.eval_str(
+        "(defvar qa-isearch-help-called nil)
+         (defun isearch-help-for-help () (setq qa-isearch-help-called t))
+         (define-key isearch-help-map \"b\" #'qa-isearch-key-command)",
+    ).unwrap();
+    assert!(matches!(search.step(&mut i, 8), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, '?' as i128), IsearchAction::Continue));
+    assert!(i.eval_str("qa-isearch-help-called").unwrap().truthy());
+    assert!(matches!(search.step(&mut i, crate::editor::event_code_for("f1")), IsearchAction::Continue));
+    assert!(matches!(search.step(&mut i, 'b' as i128), IsearchAction::Continue));
+    assert!(i.eval_str("(equal qa-isearch-sequence [f1 ?b])").unwrap().truthy());
+    assert_eq!(search.query, "beta");
+    assert!(matches!(search.step(&mut i, 19), IsearchAction::Done));
+}
+
+#[test]
+fn isearch_passes_prefix_to_commands_outside_the_search_map() {
+    let mut i = interp_with_frame("abc\n");
+    i.eval_str(
+        r#"(defvar qa-outside-prefix nil)
+           (defun qa-isearch-outside (prefix) (interactive "P")
+             (setq qa-outside-prefix prefix)
+             (goto-char (point-max)))
+           (define-key (current-global-map) "\C-f" #'qa-isearch-outside)
+           (setq isearch-allow-prefix t search-exit-option nil
+                 search-nonincremental-instead nil)"#,
+    ).unwrap();
+    let (mut terminal, _) = test_term(80, 24);
+    terminal.pending = vec![13, 127, 6, 21, 'b' as i128];
+    let terminal = Rc::new(RefCell::new(terminal));
+    isearch_loop(&terminal, &mut i, false, false).unwrap();
+    assert!(i.eval_str("(equal qa-outside-prefix '(4))").unwrap().truthy());
+    assert_eq!(point(&i), 2);
+    assert!(i.eval_str("(equal (car search-ring) \"b\")").unwrap().truthy());
+
+    i.eval_str("(setq search-exit-option t unread-command-events nil)").unwrap();
+    terminal.borrow_mut().pending = vec![19, 24, 21];
+    isearch_loop(&terminal, &mut i, false, false).unwrap();
+    assert!(i.eval_str("(equal (list prefix-arg unread-command-events) '((4) (24 19)))")
+        .unwrap().truthy());
+}
+
+#[test]
+fn isearch_cleans_up_when_frontend_input_fails() {
+    let mut i = interp_with_frame("abc\n");
+    i.eval_str(
+        r#"(defvar qa-isearch-input-failure nil)
+           (add-hook 'isearch-mode-end-hook
+                     (lambda () (push (list isearch-mode isearch-string
+                                             (overlays-in (point-min) (point-max)))
+                                       qa-isearch-input-failure))
+                     nil t)"#,
+    ).unwrap();
+    let (mut terminal, _) = test_term(80, 24);
+    terminal.pending.push('b' as i128);
+    terminal.pending_input_error = Some(io::ErrorKind::BrokenPipe);
+    let terminal = Rc::new(RefCell::new(terminal));
+    let error = isearch_loop(&terminal, &mut i, false, false).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(error.to_string(), "test frontend stopped");
+    assert!(i.eval_str(r#"(equal qa-isearch-input-failure '((nil "b" nil)))"#)
+        .unwrap().truthy());
+    assert!(i.eval_str("(null isearch-mode)").unwrap().truthy());
+}
+
+#[test]
+fn isearch_ends_in_the_original_buffer_after_a_buffer_switch() {
+    let mut i = interp_with_frame("abc\n");
+    i.eval_str(
+        r#"(defvar qa-isearch-switch-result nil)
+           (defvar qa-isearch-origin (current-buffer))
+           (defvar qa-isearch-destination (get-buffer-create "qa-isearch-destination"))
+           (make-local-variable 'isearch-mode)
+           (with-current-buffer qa-isearch-destination
+             (setq-local isearch-mode 'untouched))
+           (add-hook 'isearch-mode-end-hook
+                     (lambda ()
+                       (setq qa-isearch-switch-result
+                             (list (eq (current-buffer) qa-isearch-origin)
+                                   isearch-mode
+                                   isearch-string
+                                   (overlays-in (point-min) (point-max)))))
+                     nil t)
+           (define-key isearch-mode-map "x"
+             (lambda () (interactive) (switch-to-buffer qa-isearch-destination)))"#,
+    ).unwrap();
+    let (mut terminal, _) = test_term(80, 24);
+    terminal.pending = vec![13, 'x' as i128, 'b' as i128];
+    let terminal = Rc::new(RefCell::new(terminal));
+    isearch_loop(&terminal, &mut i, false, false).unwrap();
+    assert!(i.eval_str(r#"(equal
+        (list (eq (current-buffer) qa-isearch-destination)
+              isearch-mode qa-isearch-switch-result)
+        '(t untouched (t nil "b" nil)))"#).unwrap().truthy());
+    assert_eq!(terminal.borrow().pending, vec![13]);
+}
+
+#[test]
 fn isearch_loop_end_to_end() {
     let (t, _out) = test_term(20, 5);
     let term = Rc::new(RefCell::new(t));
@@ -2378,7 +2795,7 @@ fn isearch_mode_watcher_errors_abort_keyboard_macro_replay() {
     )
     .unwrap();
     i.macro_replaying = true;
-    i.macro_replay.push_back(b'g' as i128);
+    i.macro_replay.push_back((b'g' as i128, None));
 
     isearch_loop(&term, &mut i, false, false).unwrap();
 
@@ -2646,6 +3063,86 @@ fn printable_text_input_uses_key_bindings_prefixes_hooks_and_overwrite() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn committed_text_uses_the_visited_files_transformed_lock_name() {
+    std::thread::Builder::new()
+        .stack_size(128 << 20)
+        .spawn(|| {
+            let (frontend, _out) = test_term(80, 25);
+            let term = Rc::new(RefCell::new(frontend));
+            let mut i = interp_with_frame("");
+            i.eval_str(
+                r#"(progn
+                  (setq qa-input-lock-dir (file-truename (make-temp-file "qa-input-lock-" t))
+                        qa-input-lock-file (expand-file-name "input" qa-input-lock-dir)
+                        qa-input-custom-lock (expand-file-name ".#custom" qa-input-lock-dir)
+                        create-lockfiles t
+                        lock-file-name-transforms
+                        (list (list (regexp-quote qa-input-lock-file)
+                                    (expand-file-name "custom" qa-input-lock-dir) nil)))
+                  (with-temp-file qa-input-lock-file (insert ""))
+                  (find-file qa-input-lock-file))"#,
+            )
+            .unwrap();
+            dispatch_text(&term, &mut i, "日本語", &mut Vec::new(), &mut false).unwrap();
+            let result = i
+                .eval_str(
+                    r#"(unwind-protect
+                          (list (buffer-string)
+                                (and (file-symlink-p qa-input-custom-lock) t)
+                                (file-locked-p qa-input-lock-file))
+                        (set-buffer-modified-p nil)
+                        (kill-buffer (current-buffer))
+                        (delete-directory qa-input-lock-dir t))"#,
+                )
+                .unwrap();
+            assert_eq!(i.prin1_to_string(&result), r#"("日本語" t t)"#);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn tty_visibility_distinguishes_horizontal_scroll_from_vertical_visibility() {
+    let mut interp = interp_with_frame("abcdefghij\n");
+    interp.noninteractive = false;
+    let result = interp
+        .eval_str(
+            "(setq truncate-lines t)
+             (set-window-hscroll nil 3)
+             (let ((coordinates (pos-visible-in-window-p 1 nil t)))
+               (list (pos-visible-in-window-p 1)
+                     (and coordinates (< (car coordinates) 0))
+                     (posn-at-point 1)))",
+        )
+        .unwrap();
+    assert_eq!(interp.prin1_to_string(&result), "(t t nil)");
+}
+
+#[test]
+fn tty_position_at_point_uses_text_coordinates_and_accepts_the_last_visible_line() {
+    let mut interp = interp_with_frame("abcdef\nABCDEF\n");
+    interp.noninteractive = false;
+    let result = interp
+        .eval_str(
+            "(let ((right (split-window-right)))
+                (set-window-margins right 2 0)
+                (set-window-point right 9)
+                (list (pos-visible-in-window-p 9 right t)
+                      (mapcar (lambda (argument)
+                                (let ((posn (posn-at-point argument right)))
+                                  (list (eq (posn-window posn) right)
+                                        (posn-point posn) (posn-x-y posn) (length posn))))
+                              '(nil 9 t))))",
+        )
+        .unwrap();
+    assert_eq!(
+        interp.prin1_to_string(&result),
+        "((1 1) ((t 9 (1 . 1) 10) (t 9 (1 . 1) 10) (t 15 (0 . 2) 10)))"
+    );
 }
 
 #[test]

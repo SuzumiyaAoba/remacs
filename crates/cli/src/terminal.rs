@@ -31,6 +31,10 @@ pub struct Terminal {
     pending: VecDeque<i128>,
     #[cfg(target_os = "macos")]
     last_quit_probe: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    output_flow_control: bool,
+    #[cfg(target_os = "macos")]
+    quit_char: u8,
     active: bool,
 }
 
@@ -48,6 +52,10 @@ impl Terminal {
             pending: VecDeque::new(),
             #[cfg(target_os = "macos")]
             last_quit_probe: None,
+            #[cfg(target_os = "macos")]
+            output_flow_control: false,
+            #[cfg(target_os = "macos")]
+            quit_char: 7,
             active: true,
         };
         queue!(screen.out, terminal::EnterAlternateScreen, cursor::Hide)?;
@@ -80,9 +88,27 @@ impl Terminal {
         };
         let erase_char = tty_erase_char();
         let mut resumed = Self::enter()?;
+        if self.output_flow_control {
+            resumed.set_output_flow_control(true)?;
+        }
         resumed.pending = std::mem::take(&mut self.pending);
+        resumed.quit_char = self.quit_char;
         *self = resumed;
         result.map(|()| erase_char)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_output_flow_control(&mut self, enabled: bool) -> io::Result<()> {
+        use std::io::IsTerminal;
+        let stdin = io::stdin();
+        if stdin.is_terminal() {
+            attached::set_tty_output_flow_control(&stdin, enabled)?;
+        } else {
+            let tty = std::fs::File::open("/dev/tty")?;
+            attached::set_tty_output_flow_control(&tty, enabled)?;
+        }
+        self.output_flow_control = enabled;
+        Ok(())
     }
 
     fn read_key(&mut self, dur: Duration) -> io::Result<Option<i128>> {
@@ -101,7 +127,7 @@ impl Terminal {
     }
 
     #[cfg(target_os = "macos")]
-    fn take_quit(&mut self) -> bool {
+    fn take_quit(&mut self, discard_pending: bool) -> bool {
         let now = Instant::now();
         if !self.active
             || self.last_quit_probe.is_some_and(|last| now - last < Duration::from_millis(4))
@@ -112,7 +138,12 @@ impl Terminal {
         // Bound each poll so a stream of input cannot stall Lisp evaluation.
         for _ in 0..32 {
             match self.read_key(Duration::ZERO) {
-                Ok(Some(7)) => return true,
+                Ok(Some(code)) if code == i128::from(self.quit_char) => {
+                    if discard_pending {
+                        self.pending.clear();
+                    }
+                    return true;
+                }
                 Ok(Some(key)) => self.pending.push_back(key),
                 _ => break,
             }
@@ -140,7 +171,20 @@ impl KeyIo for Terminal {
             || render_grid(i, self.width, self.height),
             |frame| render_terminal_frame(i, frame),
         );
-        render::draw_grid(&mut self.out, &grid, (self.width, self.height))
+        render::draw_grid(
+            &mut self.out,
+            &grid,
+            (self.width, self.height),
+            render::TRUE_COLOR_CELLS,
+            render::DecorationSequences {
+                bold: b"\x1b[1m",
+                italic: b"\x1b[3m",
+                underline: b"\x1b[4m",
+                strike: b"\x1b[9m",
+                overline: b"\x1b[53m",
+                ..Default::default()
+            },
+        )
     }
 
     /// Draw the echo-area line with TEXT, cursor at its end.
@@ -161,7 +205,7 @@ impl Drop for Terminal {
 
 /// Run the editor until `C-x C-c` (or `kill-emacs`).
 pub fn run_editor(i: &mut Interp) -> io::Result<()> {
-    run_session(i, None)
+    run_session(i, None, None)
 }
 
 #[cfg(target_os = "macos")]
@@ -171,9 +215,13 @@ fn tty_erase_char() -> Option<u8> {
         .map(|attributes| attributes.c_cc[libc::VERASE])
 }
 
-pub(crate) fn run_session(i: &mut Interp, arguments: Option<&[String]>) -> io::Result<()> {
+pub(crate) fn run_session(
+    i: &mut Interp,
+    arguments: Option<&[String]>,
+    _selected_terminal: Option<&str>,
+) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    if let Some(result) = attached::local::run_if_available(i, arguments) {
+    if let Some(result) = attached::local::run_if_available(i, arguments, _selected_terminal) {
         return result;
     }
 
@@ -183,13 +231,37 @@ pub(crate) fn run_session(i: &mut Interp, arguments: Option<&[String]>) -> io::R
     #[cfg(target_os = "macos")]
     {
         let kind = std::env::var("TERM").unwrap_or_default();
-        let color_cells = attached::Capabilities::load(&kind)
-            .map_or(0, |capabilities| capabilities.color_cells);
+        let capabilities = attached::Capabilities::load(&kind).ok();
+        let color_cells = capabilities.as_ref().map_or(0, |capabilities| capabilities.color_cells);
+        let face_capabilities = capabilities.as_ref()
+            .map_or_else(Default::default, attached::Capabilities::face_capabilities);
         let suspend = terminal.clone();
         let size = terminal.clone();
         let quit = terminal.clone();
+        let quit_setting = terminal.clone();
+        let flow_control = terminal.clone();
+        let controlling = std::fs::File::open("/dev/tty").is_ok();
+        let name = if controlling {
+            "/dev/tty".to_owned()
+        } else {
+            attached::local::stdin_terminal_name()?.unwrap_or_else(|| "/dev/tty".to_owned())
+        };
         i.set_local_terminal(
             frontend::LocalTerminal {
+                face_capabilities,
+                name,
+                controlling,
+                device_output: None,
+                output_flow_control: false,
+                meta_mode: Default::default(),
+                quit_char: 7,
+                set_quit_char: Box::new(move |code| quit_setting.borrow_mut().quit_char = code),
+                set_meta_mode: None,
+                set_input_interrupt_mode: None,
+                set_output_flow_control: Some(Box::new(move |enabled| {
+                    flow_control.borrow_mut().set_output_flow_control(enabled)
+                })),
+                hover_help_visible: false,
                 kind,
                 color_cells,
                 size: Box::new(move || {
@@ -202,8 +274,8 @@ pub(crate) fn run_session(i: &mut Interp, arguments: Option<&[String]>) -> io::R
                         )
                 }),
                 suspend: Rc::new(move || suspend.borrow_mut().suspend()),
-                take_quit: Box::new(move || {
-                    quit.try_borrow_mut().is_ok_and(|mut tty| tty.take_quit())
+                take_quit: Box::new(move |discard_pending| {
+                    quit.try_borrow_mut().is_ok_and(|mut tty| tty.take_quit(discard_pending))
                 }),
                 write: None,
                 set_mode_sequence: None,

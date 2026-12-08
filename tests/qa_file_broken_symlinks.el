@@ -73,4 +73,38 @@
                               (when (eq dest-kind 'regular) (if written "original" "old")))))))
             (delete-directory qa223-dir t)))))))
 
+(qa
+ (let* ((root (make-temp-file "qa-symlink-replacement-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (write-region "kept contents" nil "original" nil 'quiet)
+         (make-symbolic-link "original" "link")
+         (make-directory "directory")
+         (make-symbolic-link "missing" "link" t)
+         (list (file-symlink-p "link")
+               (with-temp-buffer (insert-file-contents "original") (buffer-string))
+               (condition-case nil (make-symbolic-link "missing" "directory" t)
+                 (file-error t))
+               (file-directory-p "directory")
+               (directory-files root nil "^\\.remacs-link-")))
+     (delete-directory root t)))
+ '("missing" "kept contents" t t nil))
+
+(qa
+ (let* ((root (make-temp-file "qa-symlink-quoted-target-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (write-region "relative target" nil "target" nil 'quiet)
+         (make-symbolic-link "/:target" "interactive" 1)
+         (make-symbolic-link "/:~/literal" "quoted-tilde" 0)
+         (make-symbolic-link "/:target" "literal" t)
+         (list (file-symlink-p "interactive")
+               (with-temp-buffer (insert-file-contents "interactive") (buffer-string))
+               (file-symlink-p "quoted-tilde")
+               (file-symlink-p "literal")))
+     (delete-directory root t)))
+ '("target" "relative target" "~/literal" "/:target"))
+
 (princ (qa--done)) (terpri)

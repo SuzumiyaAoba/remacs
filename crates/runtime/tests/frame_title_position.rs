@@ -40,7 +40,7 @@ fn check(i: &Interp, frame: &FrameRef, expected: &str, start: usize, end: usize)
     let selected = i.selected_frame.as_ref().unwrap().clone();
     let window = frame.borrow().selected.clone();
     let grid = render_frame_grid_with_input_cached(i, frame, 40, 8, None);
-    assert_eq!(window.borrow().start, start);
+    assert_eq!(window.borrow().start(), start);
     assert_eq!(window.borrow().redisplay_end.unwrap().3, end);
     // The first render after a scroll/resize/edit must use this new endpoint.
     assert_eq!(grid.title, expected);

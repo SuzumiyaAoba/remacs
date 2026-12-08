@@ -513,7 +513,7 @@ pub(super) fn f_listify_key_sequence(i: &mut Interp, a: crate::lisp::Argv) -> Ev
     Ok(Value::list(events))
 }
 
-pub(super) fn f_key_valid_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(super) fn f_key_valid_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = match &a[0] {
         Value::Str(s) => s.borrow().clone(),
         _ => return Ok(Value::Nil),
@@ -524,6 +524,7 @@ pub(super) fn f_key_valid_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     if s.is_empty() || s.split(' ').any(|t| t.is_empty()) {
         return Ok(Value::Nil);
     }
+    let multibyte = crate::lisp::builtins::strfn::string_multibyte_p(i, &a[0]);
     for tok in s.split(' ').filter(|t| !t.is_empty()) {
         // GNU `key-valid-p': modifiers may only be given in the fixed
         // order A-C-H-M-S-s — each optional, but no repeats or
@@ -538,8 +539,8 @@ pub(super) fn f_key_valid_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         let ok = if chs.len() == 1 {
             // Single char: printable only (GNU rejects control chars
             // and unibyte 128..255 high bytes).
-            let c = (chs[0]).code() as u32;
-            c >= 32 && !(128..=255).contains(&c)
+            let code = chs[0].byte8().map_or(chs[0].code(), u32::from);
+            code >= 32 && (multibyte || !(127..=255).contains(&code))
         } else if rest.starts_with('<') && rest.ends_with('>') {
             // <NAME>: NAME is [-_A-Za-z0-9]+ with NO inner modifier
             // prefixes (GNU rejects `<M-C-down>').
@@ -658,13 +659,22 @@ pub(crate) fn decode_popup_position(
     {
         return Ok(current_popup_position(i));
     }
-    if let Value::Cons(c2) = &pcdr {
-        if matches!(&c2.borrow().car, Value::Sym(s) if &*i.symbol_name(*s) == "tab-bar") {
-            return Ok(current_popup_position(i));
-        }
+    let tab_bar_position = matches!(&pcdr, Value::Cons(c2)
+        if matches!(&c2.borrow().car, Value::Sym(s) if &*i.symbol_name(*s) == "tab-bar"));
+    if tab_bar_position && !matches!(pcar, Value::Frame(_)) {
+        return Ok(current_popup_position(i));
     }
     let (window, x, y, text_area, from_event, terminal_menu_bar);
-    if let Value::Cons(xyc) = &pcar {
+    if tab_bar_position {
+        window = pcar;
+        let tail = popup_fcdr(i, &pcdr)?;
+        let xy = popup_fcar(i, &tail)?;
+        x = popup_fcar(i, &xy)?;
+        y = popup_fcdr(i, &xy)?;
+        text_area = false;
+        from_event = true;
+        terminal_menu_bar = false;
+    } else if let Value::Cons(xyc) = &pcar {
         // ((X Y) WINDOW): window = Fcar(Fcdr pos) — Fcar on an
         // atomic tail signals listp on the tail.
         window = popup_fcar(i, &pcdr)?;
@@ -1161,13 +1171,40 @@ pub(super) fn f_display_popup_menus_p(i: &mut Interp, a: crate::lisp::Argv) -> E
     )))
 }
 
-pub(super) fn f_current_input_mode(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // GNU batch: (INTERRUPT FLOW META QUIT) = (t nil t 7).
+fn terminal_input_settings(i: &Interp, terminal: &Value) -> (bool, crate::frontend::TerminalMetaMode) {
+    if let Some(index) = crate::editor::attached_tty::index(i, terminal) {
+        let tty = &i.attached_terminals[index];
+        (tty.output_flow_control, tty.meta_mode)
+    } else if let Some(tty) = crate::editor::winxtra::local_terminal(i, terminal) {
+        (tty.output_flow_control, tty.meta_mode)
+    } else {
+        (false, crate::frontend::TerminalMetaMode::Meta)
+    }
+}
+
+fn meta_mode_value(i: &mut Interp, mode: crate::frontend::TerminalMetaMode) -> Value {
+    use crate::frontend::TerminalMetaMode;
+    match mode {
+        TerminalMetaMode::Strip => Value::Nil,
+        TerminalMetaMode::Meta => Value::t(),
+        TerminalMetaMode::Encoded => Value::Sym(i.q("encoded")),
+        TerminalMetaMode::EightBit => Value::Int(0),
+    }
+}
+
+pub(super) fn f_terminal_input_meta_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    crate::editor::winxtra::want_terminal_live(i, &a[0])?;
+    let (_, meta_mode) = terminal_input_settings(i, &a[0]);
+    Ok(meta_mode_value(i, meta_mode))
+}
+
+pub(super) fn f_current_input_mode(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    let (flow_control, meta_mode) = terminal_input_settings(i, &Value::Nil);
     Ok(Value::list(vec![
-        Value::t(),
-        Value::Nil,
-        Value::t(),
-        Value::Int(7),
+        Value::from_bool(i.input_interrupt_mode),
+        Value::from_bool(flow_control),
+        meta_mode_value(i, meta_mode),
+        Value::Int(crate::editor::winxtra::input_quit_char(i)),
     ]))
 }
 
@@ -1192,6 +1229,9 @@ pub(super) fn f_lossage_size(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
                             vec![Value::string("Value must be <= 33554431")],
                         ));
                     }
+                    i.recent_key_limit = *n as usize;
+                    let excess = i.recent_key_events.len().saturating_sub(i.recent_key_limit);
+                    i.recent_key_events.drain(..excess);
                 }
                 _ => {
                     return Err(i.signal_data(
@@ -1202,20 +1242,26 @@ pub(super) fn f_lossage_size(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             }
         }
     }
-    Ok(Value::Int(300))
+    Ok(Value::Int(i.recent_key_limit as i128))
 }
 
-pub(super) fn f_mouse_position_root(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let Some((frame_id, mut x, mut y)) = i.gui_mouse_frame_position else {
+pub(super) fn f_mouse_position_root(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let Value::Cons(position) = f_mouse_position(i, a)? else {
         return Ok(Value::Nil);
     };
-    let Some(mut frame) = i
-        .frames
-        .iter()
-        .find(|frame| frame.borrow().id == frame_id && !frame.borrow().dead)
-        .cloned()
-    else {
+    let position = position.borrow();
+    let Value::Frame(mut frame) = position.car.clone() else {
         return Ok(Value::Nil);
+    };
+    let (mut x, mut y) = match &position.cdr {
+        Value::Cons(coordinates) => {
+            let coordinates = coordinates.borrow();
+            (
+                coordinates.car.int().unwrap_or(0),
+                coordinates.cdr.int().unwrap_or(0),
+            )
+        }
+        _ => (0, 0),
     };
     let parent_frame = i.q_soft("parent-frame");
     let mut visited = std::collections::HashSet::new();

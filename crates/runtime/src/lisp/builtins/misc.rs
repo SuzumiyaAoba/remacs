@@ -18,11 +18,11 @@ mod time;
 // Preserve the pre-existing misc::* compatibility surface, including currently unused helpers.
 #[allow(unused_imports)]
 pub(crate) use time::{
-    MAX_FIXED_ZONE_OFFSET, Tm, checked_time_zone_cons, current_time_list, current_time_value,
-    decode_big_ticks_hz, decode_ticks_hz, gmt_tm, gmtime_r, interp_local_tm, interp_local_tm_named,
-    invalid_time_zone, lisp_time_seconds, lisp_time_to_ns, lisp_time_to_ps, lisp_time_to_us,
-    local_tm, localtime_r, ns_to_lisp_time, ns_to_lisp_time_i, strftime_spec, time_tm, tz_local_tm,
-    tz_lock, uptime_text, us_to_lisp_time, valid_fixed_zone_offset,
+    NativeLocale, TimeZoneRule, Tm, current_time_list, current_time_value, decode_big_ticks_hz,
+    decode_ticks_hz, gmt_tm, gmtime_r, interp_local_tm, lisp_time_seconds, lisp_time_to_ns,
+    lisp_time_to_ps, lisp_time_to_us, localtime_r, ns_to_lisp_time, ns_to_lisp_time_i,
+    process_cpu_time_us, require_time_tm, system_time_locale, time_tm, time_tm_named,
+    time_zone_offset_name, tz_lock, uptime_text, us_to_lisp_time,
 };
 use time::{
     f_build_binding, f_current_cpu_time, f_decode_time, f_emacs_uptime, f_encode_time,
@@ -35,11 +35,11 @@ pub(crate) use crypto::lisp_string_bytes;
 use crypto::{f_b64_decode_string, f_b64_encode_string, f_buffer_hash, f_md5, f_secure_hash};
 mod files;
 #[allow(unused_imports)] // misc::* compatibility re-exports
-pub(crate) use files::f_file_name_case_insensitive_p;
+pub(crate) use files::{f_file_acl, f_file_name_case_insensitive_p};
 use files::{
     f_directory_name_p, f_file_attributes_lessp, f_find_buffer_visiting, f_get_file_buffer,
     f_make_symbolic_link,
-    f_make_temp_file_internal, f_set_file_times,
+    f_make_temp_file_internal, f_make_temp_name, f_set_file_times,
 };
 mod environment;
 pub use environment::{
@@ -82,7 +82,7 @@ use bool_vectors::{
 use crate::editor::err_sym;
 use crate::editor::is_keymap;
 mod keymaps;
-pub(crate) use keymaps::menu_bar_maps;
+pub(crate) use keymaps::{active_maps_at, menu_bar_maps};
 use keymaps::{
     f_accessible_keymaps, f_current_active_maps, f_describe_bindings, f_keymap_canonicalize,
     f_keymap_get_keyelt, f_make_composed_keymap, f_map_keymap, f_map_keymap_internal,
@@ -108,7 +108,10 @@ use diagnostics::f_error_message_string;
 mod documentation;
 use documentation::f_function_documentation;
 #[allow(unused_imports)] // misc::* compatibility re-exports
-pub(crate) use documentation::{doc_offset, doc_text, doc_text_at, install_variable_docs};
+pub(crate) use documentation::{
+    doc_offset, doc_text, doc_text_at, ensure_subr_doc_offsets, install_builtin_docs,
+    relocate_builtin_docs, snarf_doc,
+};
 mod events;
 use events::{
     f_event_basic_type, f_event_modifiers, f_eventp, f_key_valid_p, f_listify_key_sequence,
@@ -175,10 +178,11 @@ use compat::{
     f_bidi_find_overridden, f_bidi_resolved_levels, f_bidi_string_mark_left_to_right,
     f_byte_to_string, f_command_line, f_current_bidi_paragraph_direction,
     f_daemon_initialized, f_daemonp, f_flex_cost_gotoh, f_flush_stdout, f_format_mode_line,
-    f_get_load_suffixes, f_glyph_char, f_gnutls_available_p, f_gui_get_selection,
+    f_get_load_suffixes, f_glyph_char, f_gui_get_selection,
     f_internal_handle_focus_in, f_make_glyph_code, f_message_box, f_module_load,
-    f_network_lookup_address_info, f_process_arg_err, f_profiler_cpu_running_p,
-    f_re_describe_compiled, f_send_string_to_terminal, f_set_output_flow_control, f_signal_names,
+    f_network_lookup_address_info, f_profiler_cpu_running_p,
+    f_re_describe_compiled, f_send_string_to_terminal, f_set_input_interrupt_mode,
+    f_set_input_mode, f_set_output_flow_control, f_set_quit_char, f_signal_names,
     f_version_list_not_zero, f_x_close_connection, f_x_display_list, f_x_get_resource, f_x_hide_tip,
     f_x_open_connection, f_x_parse_geometry, f_x_show_tip,
 };
@@ -186,7 +190,7 @@ mod buffers;
 use buffers::{
     f_abort_minibuffers, f_buffer_text_pixel_size, f_bufferpos_to_filepos, f_filepos_to_bufferpos,
     f_find_buffer, f_get_truename_buffer, f_minibuffer_depth, f_newline_cache_check,
-    f_safely_shrinkable, f_set_buffer_multibyte, f_shrink_if_larger,
+    f_set_buffer_multibyte, f_shrink_if_larger,
 };
 use diagnostics::{
     f_backtrace_debug, f_backtrace_eval, f_backtrace_frame_internal, f_backtrace_locals,
@@ -204,11 +208,11 @@ pub(crate) use display::{
     window_is_size_fixed,
 };
 use display::{
-    f_current_frame_configuration, f_delete_windows_on,
-    f_display_mm_height, f_display_mm_width, f_display_monitor_attributes_list, f_display_pixel_height,
+    f_current_frame_configuration,
+    f_display_mm_height, f_display_mm_width, f_display_pixel_height,
     f_display_pixel_width, f_display_planes, f_display_screens,
-    f_display_selections_p, f_display_visual_class, f_fit_window_to_buffer,
-    f_frame_configuration_p, f_frame_geometry, f_frame_height_val, f_frame_monitor_attributes,
+    f_display_selections_p, f_display_visual_class,
+    f_frame_configuration_p, f_frame_geometry, f_frame_height_val,
     f_frame_or_buffer_changed_p, f_frame_outer_height, f_frame_outer_width, f_frame_width_val,
     f_get_display_property, f_get_window_pred, f_line_number_display_width, f_move_to_window_line,
     f_ns_display_mm_height, f_ns_display_mm_width,
@@ -234,15 +238,17 @@ use faces::{
     f_window_font_height, f_window_font_width, f_xw_color_defined_p,
 };
 #[allow(unused_imports)] // misc::* compatibility re-exports
-pub(crate) use faces::{parse_color_16, parse_color_16_with_name_alist, tty_color_desc};
+pub(crate) use faces::{parse_color_16, parse_color_16_with_name_alist, parse_graphical_color_16, tty_color_desc};
 mod images;
 use chartables::f_optimize_char_table;
 #[allow(unused_imports)] // misc::* compatibility re-exports
 pub(crate) use coding::{
     coding_canonical, coding_fixed_eol, coding_inherit_file_eol, decode_file_bytes,
-    encode_process_text, f_decode_coding_string, f_encode_coding_string,
-    f_find_composition_internal, post_file_conversion, process_decode_bytes, process_decode_result,
-    process_encode_source, raw_file_coding,
+    decode_file_name_bytes, decode_file_name_bytes_using, encode_file_name_bytes, encode_file_text,
+    file_name_coding_system, file_name_completion_prefix, FileNameCompletionPrefix,
+    decode_locale_bytes, encode_locale_bytes, encode_process_text, f_decode_coding_string,
+    f_encode_coding_string, f_find_composition_internal, post_file_conversion,
+    process_decode_bytes, process_decode_result, process_encode_source, raw_file_coding,
 };
 use coding::{
     f_ccl_execute, f_ccl_execute_on_string, f_ccl_program_p, f_check_coding_systems_region,
@@ -260,6 +266,7 @@ use crypto::f_secure_hash_algorithms;
 pub(crate) use events::decode_popup_position;
 use events::{
     f_current_input_mode, f_display_popup_menus_p, f_lossage_size, f_mouse_pixel_position,
+    f_terminal_input_meta_mode,
     f_mouse_position, f_mouse_position_root, f_popup_menu, f_remember_mouse_glyph, f_tooltip_mode,
     popup_car_safe, popup_fcar, popup_fcdr,
 };
@@ -267,7 +274,7 @@ use files::{
     f_file_selinux_context, f_move_file_to_trash, f_set_file_acl, f_set_file_selinux_context,
 };
 use functions::{
-    f_make_closure, f_make_var_non_special, f_primitive_function_p, f_read_expression,
+    f_make_closure, f_make_var_non_special, f_primitive_function_p,
     f_special_variable_p, f_subr_native_elisp_p,
 };
 use images::{
@@ -416,7 +423,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         1,
         1,
         f_open_termscript,
-        "Record terminal output to FILE (stub)."
+        "Record terminal output to FILE, or stop recording when FILE is nil."
     ),
     S!(
         "send-string-to-terminal",
@@ -539,6 +546,13 @@ pub(crate) static SUBRS: &[Subr] = &[
         4,
         f_make_temp_file_internal,
         "Create a temp file."
+    ),
+    S!(
+        "make-temp-name",
+        1,
+        1,
+        f_make_temp_name,
+        "Generate an unused name with PREFIX without creating a file."
     ),
     S!(
         "make-symbolic-link",
@@ -932,7 +946,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_insert_byte,
         "Insert COUNT copies of BYTE."
     ),
-    S!("set-quit-char", 1, 1, f_nil, "Set terminal quit char."),
+    S!("set-quit-char", 1, 1, f_set_quit_char, "Set terminal quit char."),
     S!(
         "set-binary-mode",
         2,
@@ -1216,13 +1230,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         ""
     ),
     S!(
-        "display-monitor-attributes-list",
-        0,
-        1,
-        f_display_monitor_attributes_list,
-        ""
-    ),
-    S!(
         "tool-bar-height",
         0,
         2,
@@ -1230,13 +1237,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         "Return the height of FRAME's tool bar in lines or pixels."
     ),
     S!("tool-bar-pixel-width", 0, 1, f_zero, ""),
-    S!(
-        "frame-monitor-attributes",
-        0,
-        1,
-        f_frame_monitor_attributes,
-        ""
-    ),
     // `display-mm-dimensions-alist' is a variable in GNU (nil in batch).
     S!("x-open-connection", 1, 3, f_x_open_connection, ""),
     S!("x-close-connection", 1, 1, f_x_close_connection, ""),
@@ -1258,7 +1258,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     // GNU 31: `window-min-height'/`window-min-width' are Lisp functions in
     // window.el (not loaded at -Q); the variables exist.
     S!("window-fixed-size-p", 0, 2, f_windowp_nil, ""),
-    S!("fit-window-to-buffer", 0, 6, f_fit_window_to_buffer, ""),
     S!(
         "shrink-window-if-larger-than-buffer",
         0,
@@ -1266,7 +1265,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_shrink_if_larger,
         ""
     ),
-    S!("window-safely-shrinkable-p", 0, 1, f_safely_shrinkable, ""),
+    S!("window-safely-shrinkable-p", 0, 1, crate::editor::f_window_safely_shrinkable, ""),
     S!("window--display-buffer", 3, 4, f_window_display_buffer, ""),
     S!("window-max-chars-per-line", 0, 2, f_window_max_chars, ""),
     S!("window-preserve-size", 0, 3, f_window_preserve_size, ""),
@@ -1276,7 +1275,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("window-normalize-window", 1, 2, f_window_normalize, ""),
     S!("window-normalize-buffer", 1, 1, f_window_norm_buffer, ""),
     S!("window-normalize-frame", 1, 1, f_window_norm_frame, ""),
-    S!("delete-windows-on", 0, 2, f_delete_windows_on, ""),
     // `split-window-sensibly' is Lisp (GNU window.el) — see prelude.
     S!("window-child", 1, 1, f_window_child, ""),
     S!("window-child-count", 1, 1, f_window_child_count, ""),
@@ -1449,13 +1447,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     ),
     S!("primitive-function-p", 1, 1, f_primitive_function_p, ""),
     S!("setenv-internal", 4, 4, f_setenv_internal, ""),
-    S!(
-        "read--expression",
-        1,
-        2,
-        f_read_expression,
-        "Read one form."
-    ),
     S!(
         "read-positioning-symbols",
         0,
@@ -1679,7 +1670,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("x-set-selection", 2, 2, f_arg1, ""),
     S!("x-show-tip", 1, 6, f_x_show_tip, ""),
     // ---------- optional-library availability ----------
-    S!("gnutls-available-p", 0, 0, f_gnutls_available_p, ""),
     S!("sqlite-available-p", 0, 0, f_t, ""),
     S!("libxml-available-p", 0, 0, f_t, ""),
     S!("treesit-available-p", 0, 0, f_t, ""),
@@ -1687,8 +1677,10 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("long-line-optimizations-p", 0, 0, f_nil, ""),
     // ---------- input/display mode internals ----------
     S!("current-input-mode", 0, 0, f_current_input_mode, ""),
-    S!("set-input-mode", 3, 4, f_nil, ""),
-    S!("set-input-interrupt-mode", 1, 1, f_nil, ""),
+    S!("internal-terminal-input-meta-mode", 1, 1, f_terminal_input_meta_mode,
+        "Return the Meta input mode of TERMINAL."),
+    S!("set-input-mode", 3, 4, f_set_input_mode, ""),
+    S!("set-input-interrupt-mode", 1, 1, f_set_input_interrupt_mode, ""),
     S!("set-input-meta-mode", 1, 2, f_set_input_meta_mode, ""),
     S!(
         "current-bidi-paragraph-direction",
@@ -1737,7 +1729,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         0,
         0,
         f_mouse_position_root,
-        ""
+        "Return the mouse position translated through the frame's parents."
     ),
     S!(
         "line-number-display-width",
@@ -1769,7 +1761,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         1,
         1,
         f_move_to_window_line,
-        "Position point relative to window (no window system: 0)."
+        "Position point relative to window.\nARG nil means the center, zero means the top, and negative positions\ncount from the bottom. Return the line reached, counting from the top."
     ),
     S!(
         "network-lookup-address-info",
@@ -1820,7 +1812,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_make_closure,
         "Wrap a byte-code prototype into a closure."
     ),
-    S!("do-auto-save", 0, 2, f_nil, "Auto-save all buffers."),
     S!(
         "sqlitep",
         1,
@@ -2025,7 +2016,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_thread_set_buffer_disposition,
         ""
     ),
-    S!("set-network-process-option", 3, 4, f_process_arg_err, ""),
     // ---------- reader/printer/composition internals ----------
     S!("lread--substitute-object-in-subtree", 3, 3, f_nil, ""),
     S!(
@@ -2045,7 +2035,6 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("clear-image-cache", 0, 2, f_clear_image_cache, ""),
     S!("image-cache-size", 0, 0, f_image_cache_size, ""),
     S!("display--line-is-continued-p", 0, 0, f_nil, ""),
-    S!("display--update-for-mouse-movement", 3, 3, f_nil, ""),
     S!(
         "internal-handle-focus-in",
         1,
@@ -2252,6 +2241,6 @@ pub(crate) fn recordp(i: &Interp, value: &Value) -> bool {
 pub(crate) fn is_opaque_record(_i: &Interp, value: &Value) -> bool {
     matches!(
         value.record_kind(),
-        Some(crate::lisp::value::RecordKind::Obarray | crate::lisp::value::RecordKind::FontSpec)
+        Some(crate::lisp::value::RecordKind::Obarray | crate::lisp::value::RecordKind::FontSpec | crate::lisp::value::RecordKind::Terminal)
     )
 }

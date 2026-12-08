@@ -1876,32 +1876,42 @@ unsafe fn c_string(value: id) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    unsafe { CStr::from_ptr(value.UTF8String()).to_str().ok().map(str::to_owned) }
+    let bytes = unsafe { value.UTF8String() };
+    if bytes.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(bytes).to_str().ok().map(str::to_owned) }
+}
+
+fn decode_url_component(component: &str) -> Option<String> {
+    if !component.contains('%') {
+        return Some(component.to_owned());
+    }
+    unsafe {
+        let decoded: id = msg_send![ns_string(component), stringByRemovingPercentEncoding];
+        c_string(decoded)
+    }
 }
 
 fn line_from_url(url: id) -> Option<usize> {
-    unsafe {
-        [url.query(), url.fragment()]
-            .into_iter()
-            .filter_map(|component| c_string(component))
-            .flat_map(|component| {
-                component
-                    .split(|character| character == '&' || character == ';')
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .find_map(|part| {
-                if let Some((key, value)) = part.split_once('=')
-                    && matches!(key, "line" | "lineNumber" | "line-number")
-                {
-                    return value.parse::<usize>().ok().filter(|line| *line > 0);
+    unsafe { [url.query(), url.fragment()] }
+        .into_iter()
+        .filter_map(|component| unsafe { c_string(component) })
+        .find_map(|component| {
+            // Split before decoding so an escaped separator in an unrelated
+            // parameter cannot introduce a second line-number argument.
+            component.split(['&', ';']).find_map(|part| {
+                let positive_line = |value: &str| value.parse::<usize>().ok().filter(|line| *line > 0);
+                if let Some((key, value)) = part.split_once('=') {
+                    let key = decode_url_component(key)?;
+                    if matches!(key.as_str(), "line" | "lineNumber" | "line-number") {
+                        return positive_line(&decode_url_component(value)?);
+                    }
+                    return None;
                 }
-                part.strip_prefix('L')
-                    .or_else(|| part.strip_prefix('l'))
-                    .and_then(|line| line.parse::<usize>().ok())
-                    .filter(|line| *line > 0)
+                positive_line(decode_url_component(part)?.strip_prefix(['L', 'l'])?)
             })
-    }
+        })
 }
 
 extern "C" fn handle_menu_item(this: &mut Object, _: Sel, item: id) {
@@ -2100,6 +2110,31 @@ mod tests {
     use crate::ClipboardItem;
 
     use super::*;
+
+    #[test]
+    fn file_url_line_requests_decode_components_without_creating_parameters() {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            for (url, expected) in [
+                ("file:///tmp/%E6%97%A5%E6%9C%AC%20%E8%AA%9E.txt?line=%33", Some(3)),
+                ("file:///tmp/a?line%4Eumber=4", Some(4)),
+                ("file:///tmp/a?note=a%26line=99&line=5#L7", Some(5)),
+                ("file:///tmp/a?line=0#%4C7", Some(7)),
+                ("file:///tmp/a?note=a%3Bline=99", None),
+            ] {
+                let url: id = msg_send![class!(NSURL), URLWithString: ns_string(url)];
+                let request = file_open_request_from_url(url).unwrap();
+                assert_eq!(request.line, expected);
+            }
+            let url: id = msg_send![class!(NSURL), URLWithString:
+                ns_string("file:///tmp/%E6%97%A5%E6%9C%AC%20%E8%AA%9E.txt?line=%33")];
+            assert_eq!(
+                file_open_request_from_url(url).unwrap().path,
+                PathBuf::from("/tmp/日本 語.txt"),
+            );
+            pool.drain();
+        }
+    }
 
     #[test]
     fn native_wait_cursor_has_an_image_and_is_not_the_arrow() {

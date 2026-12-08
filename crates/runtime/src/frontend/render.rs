@@ -6,7 +6,7 @@ use super::{
 use crate::lisp::text::{EmacsChar, EmacsStr, EmacsText};
 use crate::{
     buffer::Buffer,
-    lisp::{Interp, Value, value::{BufferRef, SymId}},
+    lisp::{Interp, Value, value::{BufferRef, StrRef, SymId}},
 };
 use num_traits::{Signed, ToPrimitive};
 use std::{
@@ -31,7 +31,7 @@ pub use static_composition::{
 };
 pub(crate) use static_composition::display_line_bounds as composed_display_line_bounds;
 use static_composition::{DisplayStringComposition, NativeComposition, NativeCompositionFonts};
-pub(crate) use pixel_size::{graphical_buffer_pixel_size, graphical_window_pixel_size};
+pub(crate) use pixel_size::{graphical_buffer_pixel_size, window_layout_pixel_size};
 
 /// A terminal color: RGB. Face color specs (names, `#rgb' forms) are
 /// resolved to this at render time; the crossterm front-end emits
@@ -88,10 +88,24 @@ impl BoxStyle {
 /// The merged face attributes for one screen cell.  `Option' fields
 /// are tri-state during merging (None = unspecified, Some(false) =
 /// explicitly cleared) and collapsed to plain bools once merged.
+/// Underline shapes recognized by the face system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UnderlineStyle {
+    #[default]
+    Single = 1,
+    Double = 2,
+    Wave = 3,
+    Dots = 4,
+    Dashes = 5,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CellStyle {
     pub fg: Option<CellColor>,
     pub bg: Option<CellColor>,
+    pub tty_fg: Option<u32>,
+    pub tty_bg: Option<u32>,
     /// Deferred until the final foreground/background pair is known.
     pub distant_foreground: Option<CellColor>,
     /// Index into `Grid::font_families` for an explicit face family.
@@ -109,7 +123,8 @@ pub struct CellStyle {
     pub italic: bool,
     pub underline: bool,
     pub underline_color: Option<CellColor>,
-    pub underline_wave: bool,
+    pub tty_underline_color: Option<u32>,
+    pub underline_style: UnderlineStyle,
     pub overline: bool,
     pub overline_color: Option<CellColor>,
     pub strike: bool,
@@ -133,6 +148,7 @@ pub enum GridCursorShape {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GridCursor {
+    pub window_id: usize,
     pub row: usize,
     pub column: usize,
     /// UTF-8 start offset in the rendered row.
@@ -386,7 +402,10 @@ pub struct GridFringeBitmap {
 pub enum GridImageSource {
     /// A native view using the same inline display geometry as an image.
     Xwidget(u64),
-    File(String),
+    File {
+        path: String,
+        format: Option<String>,
+    },
     FileWithSvgOptions {
         path: String,
         base_uri: Option<String>,
@@ -535,6 +554,8 @@ pub struct GridTooltip {
     /// Font families referenced by the run styles.
     pub font_families: Vec<String>,
     pub runs: Vec<GridTooltipRun>,
+    /// Maximum width and height in canonical columns and lines.
+    pub max_size: (u32, u32),
 }
 
 fn help_echo_sources_mergeable(
@@ -891,12 +912,41 @@ pub struct GridBidiGlyphRow {
     pub positions: Vec<(usize, i128)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FaceColor {
+    rgb: Option<CellColor>,
+    tty_index: Option<u32>,
+}
+
+impl FaceColor {
+    fn from_cell(rgb: Option<CellColor>, tty_index: Option<u32>) -> Option<Self> {
+        (rgb.is_some() || tty_index.is_some()).then_some(Self { rgb, tty_index })
+    }
+}
+
+fn nearest_tty_color(palette: &[FaceColor], CellColor(r, g, b): CellColor) -> Option<FaceColor> {
+    let [r, g, b] = [r, g, b].map(i32::from);
+    let length = f64::from(3 * (r * r + g * g + b * b)).sqrt();
+    // Match tty-color-approximate: prefer chromatic colors away from gray.
+    let prefer_chromatic = length > 0.0 && f64::from(r + g + b) / length <= 0.065_f64.cos();
+    palette
+        .iter()
+        .filter_map(|color| color.rgb.map(|rgb| (color, rgb)))
+        .min_by_key(|(_, CellColor(pr, pg, pb))| {
+            let distance = (r - i32::from(*pr)).pow(2)
+                + (g - i32::from(*pg)).pow(2)
+                + (b - i32::from(*pb)).pow(2);
+            (prefer_chromatic && pr == pg && pg == pb, distance)
+        })
+        .map(|(color, _)| *color)
+}
+
 /// Builder state for CellStyle while face specs merge — each field is
 /// Option so an explicitly-nil attribute clears a lower layer.
 #[derive(Clone, Copy, Default)]
 struct StyleMix {
-    fg: Option<Option<CellColor>>,
-    bg: Option<Option<CellColor>>,
+    fg: Option<Option<FaceColor>>,
+    bg: Option<Option<FaceColor>>,
     distant_foreground: Option<Option<CellColor>>,
     font_family: Option<Option<u16>>,
     font_weight: Option<Option<u16>>,
@@ -909,8 +959,8 @@ struct StyleMix {
     bold: Option<bool>,
     italic: Option<bool>,
     underline: Option<bool>,
-    underline_color: Option<Option<CellColor>>,
-    underline_wave: Option<bool>,
+    underline_color: Option<Option<FaceColor>>,
+    underline_style: Option<UnderlineStyle>,
     overline: Option<bool>,
     overline_color: Option<Option<CellColor>>,
     strike: Option<bool>,
@@ -922,8 +972,8 @@ struct StyleMix {
 impl StyleMix {
     fn from_cell_style(style: CellStyle) -> StyleMix {
         StyleMix {
-            fg: Some(style.fg),
-            bg: Some(style.bg),
+            fg: Some(FaceColor::from_cell(style.fg, style.tty_fg)),
+            bg: Some(FaceColor::from_cell(style.bg, style.tty_bg)),
             distant_foreground: Some(style.distant_foreground),
             font_family: Some(style.font_family),
             font_weight: Some(style.font_weight),
@@ -935,8 +985,8 @@ impl StyleMix {
             bold: Some(style.bold),
             italic: Some(style.italic),
             underline: Some(style.underline),
-            underline_color: Some(style.underline_color),
-            underline_wave: Some(style.underline_wave),
+            underline_color: Some(FaceColor::from_cell(style.underline_color, style.tty_underline_color)),
+            underline_style: Some(style.underline_style),
             overline: Some(style.overline),
             overline_color: Some(style.overline_color),
             strike: Some(style.strike),
@@ -984,7 +1034,7 @@ impl StyleMix {
             italic,
             underline,
             underline_color,
-            underline_wave,
+            underline_style,
             overline,
             overline_color,
             strike,
@@ -996,8 +1046,10 @@ impl StyleMix {
 
     fn finish(&self) -> CellStyle {
         CellStyle {
-            fg: self.fg.flatten(),
-            bg: self.bg.flatten(),
+            fg: self.fg.flatten().and_then(|color| color.rgb),
+            bg: self.bg.flatten().and_then(|color| color.rgb),
+            tty_fg: self.fg.flatten().and_then(|color| color.tty_index),
+            tty_bg: self.bg.flatten().and_then(|color| color.tty_index),
             distant_foreground: self.distant_foreground.flatten(),
             font_family: self.font_family.flatten(),
             font_weight: self.font_weight.flatten(),
@@ -1008,8 +1060,9 @@ impl StyleMix {
             bold: self.bold.unwrap_or(false),
             italic: self.italic.unwrap_or(false),
             underline: self.underline.unwrap_or(false),
-            underline_color: self.underline_color.flatten(),
-            underline_wave: self.underline_wave.unwrap_or(false),
+            underline_color: self.underline_color.flatten().and_then(|color| color.rgb),
+            tty_underline_color: self.underline_color.flatten().and_then(|color| color.tty_index),
+            underline_style: self.underline_style.unwrap_or_default(),
             overline: self.overline.unwrap_or(false),
             overline_color: self.overline_color.flatten(),
             strike: self.strike.unwrap_or(false),
@@ -1044,7 +1097,7 @@ impl PartialEq for StyleMix {
             && self.italic == o.italic
             && self.underline == o.underline
             && self.underline_color == o.underline_color
-            && self.underline_wave == o.underline_wave
+            && self.underline_style == o.underline_style
             && self.overline == o.overline
             && self.overline_color == o.overline_color
             && self.strike == o.strike
@@ -1221,6 +1274,76 @@ struct GridInputObjectHit {
     left: usize,
     right: usize,
     object: MouseObject,
+    buffer_offset: usize,
+    clipped: bool,
+}
+
+pub(crate) struct TtyDisplayRow {
+    row: usize,
+    right: usize,
+    continues: bool,
+    truncation_column: Option<usize>,
+    truncated_positions: Option<std::ops::RangeInclusive<usize>>,
+    right_to_left: bool,
+    indicator_hit: Option<(Range<usize>, usize)>,
+    columns: Vec<TtyDisplayColumn>,
+    objects: Vec<GridInputObjectHit>,
+}
+
+struct TtyDisplayColumn {
+    column: i128,
+    source: usize,
+    cursor_offset: i128,
+}
+
+impl TtyDisplayRow {
+    pub(crate) fn coordinates_of(&self, position: usize) -> Option<(i128, usize)> {
+        if self.truncated_positions.as_ref().is_some_and(|range| range.contains(&position)) {
+            return self.truncation_column.map(|column| (column as i128, self.row));
+        }
+        let last = self.columns.len().saturating_sub(usize::from(self.continues));
+        self.columns[..last].iter()
+            .filter(|cell| cell.source == position)
+            .find_map(|cell| {
+                if cell.column < self.right as i128 || self.right_to_left {
+                    Some((cell.column + cell.cursor_offset, self.row))
+                } else {
+                    self.truncation_column.map(|column| (column as i128, self.row))
+                }
+            })
+    }
+
+    pub(crate) fn position_at(
+        &self, row: usize, column: usize,
+    ) -> Option<(usize, Option<MouseObject>, bool)> {
+        if self.row != row || self.columns.is_empty() {
+            return None;
+        }
+        if let Some((indicator, position)) = &self.indicator_hit
+            && indicator.contains(&column)
+        {
+            return Some((*position, None, self.right_to_left));
+        }
+        if let Some(hit) = self.objects.iter().rev()
+            .find(|hit| (hit.left..hit.right).contains(&column))
+        {
+            return Some((hit.buffer_offset, Some(hit.object), self.right_to_left));
+        }
+        let index = if self.truncation_column == Some(column) {
+            // Clipped characters share the indicator column. The marker
+            // points at the first of them, even if the whole tail was clipped.
+            self.columns.partition_point(|cell| cell.column < column as i128)
+        } else {
+            let after = self.columns.partition_point(|cell| cell.column <= column as i128);
+            if self.right_to_left {
+                after.saturating_sub(1)
+            } else {
+                after.checked_sub(1)?
+            }
+        };
+        let cell = self.columns.get(index)?;
+        Some((cell.source, None, self.right_to_left))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1394,7 +1517,7 @@ impl GridInput {
             hit.left = hit.left.saturating_add(screen_left);
             hit.right = hit.right.saturating_add(screen_left);
         }
-        object_hits.retain(|hit| hit.left < right && hit.right > left);
+        object_hits.retain(|hit| !hit.clipped && hit.left < right && hit.right > left);
         self.hit_test_rows.push(GridInputHitTestRow {
             row,
             buffer_id,
@@ -1533,7 +1656,7 @@ fn input_snapshot(
     let (frame_buffer, frame_point) = frame.map_or((i.current_buffer, None), |frame| {
         let frame = frame.borrow();
         let window = frame.selected.borrow();
-        (window.buffer, Some(window.point))
+        (window.buffer, Some(window.point()))
     });
     // Preserve the current-buffer snapshot for the selected frame (including
     // minibuffer input). Other frames need their own selected window's buffer
@@ -1853,6 +1976,9 @@ struct VisualWrapRow {
     prefix_columns: usize,
     word_break: bool,
     clipped_end: bool,
+    terminal_truncated_sources: Vec<usize>,
+    terminal_truncated_width: usize,
+    terminal_hscrolled_sources: Vec<(usize, usize)>,
 }
 
 fn visual_word_wrap_end(
@@ -2084,7 +2210,9 @@ impl VisualWrapRow {
             motion_start_source: None,
             tab_prefix_pixels: 0, preceding_pixels: 0, paint_tabs: false, continuing_tab: None,
             aliases: Vec::new(), word_wrap_overflow: None,
-            prefix_columns: 0, word_break: false, clipped_end: false }
+            prefix_columns: 0, word_break: false, clipped_end: false,
+            terminal_truncated_sources: Vec::new(), terminal_truncated_width: 0,
+            terminal_hscrolled_sources: Vec::new() }
     }
 
     fn leading_source(&self) -> usize {
@@ -3178,7 +3306,7 @@ fn visual_line_rows_for_window_with_width(
         })
         .unwrap_or(total_width);
     let partial_width = truncate_for_partial_width(i, buffer_id, total_width, root_width);
-    let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy() && !partial_width && hscroll == 0;
+    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy() && !partial_width && hscroll == 0;
     let preceding_reordered_run = matches!(layout, WindowLineLayout::PrecedingReorderedRun);
     if preceding_reordered_run && wrap_lines {
         return None;
@@ -3729,6 +3857,11 @@ pub(crate) fn buffer_setting(i: &Interp, name: &str, buffer: usize) -> Value {
         .unwrap_or(Value::Nil)
 }
 
+fn active_buffer_setting(i: &Interp, name: &str, buffer: usize) -> Value {
+    i.q_soft(name)
+        .map_or(Value::Nil, |symbol| i.symbol_value_in_buffer(symbol, buffer))
+}
+
 fn automatic_bidi_paragraph_directions(
     i: &Interp,
     buffer_id: usize,
@@ -4052,6 +4185,26 @@ fn display_row_index_from_window(
     Some(row.saturating_sub(1))
 }
 
+pub(crate) fn window_text_rows(i: &Interp, window: &crate::editor::Window) -> usize {
+    window_text_rows_using(i, window, super::mode_line::window_line_format)
+}
+
+pub(crate) fn window_text_rows_for_lisp(i: &Interp, window: &crate::editor::Window) -> usize {
+    window_text_rows_using(i, window, super::mode_line::window_line_format_for_lisp)
+}
+
+fn window_text_rows_using(
+    i: &Interp,
+    window: &crate::editor::Window,
+    format: fn(&Interp, &crate::editor::Window, &str) -> Value,
+) -> usize {
+    let decorations = ["mode-line-format", "header-line-format", "tab-line-format"]
+        .into_iter()
+        .filter(|name| format(i, window, name).truthy())
+        .count();
+    window.height.saturating_sub(decorations).max(1)
+}
+
 enum DisplayTextPosition {
     NotApplicable,
     Position(Option<(usize, usize)>),
@@ -4062,9 +4215,9 @@ fn position_display_text_cell(
     window: &crate::editor::WindowRef,
     position: usize,
 ) -> DisplayTextPosition {
-    let (buffer_id, start, height, hscroll) = {
+    let (buffer_id, start, hscroll) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height, window.hscroll)
+        (window.buffer, window.start(), window.hscroll)
     };
     let Some(buffer) = i.buffers.get(buffer_id) else {
         return DisplayTextPosition::NotApplicable;
@@ -4083,24 +4236,8 @@ fn position_display_text_cell(
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
-    let text_rows = height
-        .saturating_sub(if buffer_setting(i, "mode-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "header-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "tab-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .max(1);
+    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let text_rows = window_text_rows(i, &window.borrow());
 
     let frame = crate::editor::frame_of_window(i, window);
     let cell_width = frame
@@ -4340,37 +4477,15 @@ pub(crate) fn position_display_cell(
     {
         return position.map(|(row, column)| (row, column as i128));
     }
-    let (buffer_id, start, height, hscroll) = {
+    let (buffer_id, start, hscroll) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height, window.hscroll)
+        (window.buffer, window.start(), window.hscroll)
     };
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
-    let text_rows = height
-        .saturating_sub(
-            if buffer_setting(i, "mode-line-format", buffer_id).is_nil() {
-                0
-            } else {
-                1
-            },
-        )
-        .saturating_sub(
-            if buffer_setting(i, "header-line-format", buffer_id).is_nil() {
-                0
-            } else {
-                1
-            },
-        )
-        .saturating_sub(
-            if buffer_setting(i, "tab-line-format", buffer_id).is_nil() {
-                0
-            } else {
-                1
-            },
-        )
-        .max(1);
+    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let text_rows = window_text_rows(i, &window.borrow());
     if let Some(buffer) = i.buffers.get(buffer_id) {
         let bb = buffer.borrow();
         if position < bb.begv || position > bb.zv || position < start {
@@ -4465,19 +4580,15 @@ pub(crate) fn position_at_display_cell(
     column: usize,
     clip_to_text_area: bool,
 ) -> Option<usize> {
-    let (buffer_id, start, height, hscroll) = {
+    let (buffer_id, start, hscroll) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height, window.hscroll)
+        (window.buffer, window.start(), window.hscroll)
     };
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
-    let text_rows = height
-        .saturating_sub(usize::from(!buffer_setting(i, "mode-line-format", buffer_id).is_nil()))
-        .saturating_sub(usize::from(!buffer_setting(i, "header-line-format", buffer_id).is_nil()))
-        .saturating_sub(usize::from(!buffer_setting(i, "tab-line-format", buffer_id).is_nil()))
-        .max(1);
+    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let text_rows = window_text_rows(i, &window.borrow());
     if clip_to_text_area && row >= text_rows {
         return None;
     }
@@ -4553,9 +4664,9 @@ pub(crate) fn visible_fontification_range(
     i: &Interp,
     window: &crate::editor::WindowRef,
 ) -> Option<(usize, usize)> {
-    let (buffer_id, start, height) = {
+    let (buffer_id, start) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height)
+        (window.buffer, window.start())
     };
     let buffer = i.buffers.get(buffer_id)?;
     let (begv, zv) = {
@@ -4563,25 +4674,9 @@ pub(crate) fn visible_fontification_range(
         (buffer.begv, buffer.zv)
     };
     let start = start.max(begv).min(zv);
-    let rows = height
-        .saturating_sub(if buffer_setting(i, "mode-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "header-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .saturating_sub(if buffer_setting(i, "tab-line-format", buffer_id).is_nil() {
-            0
-        } else {
-            1
-        })
-        .max(1);
+    let rows = window_text_rows(i, &window.borrow());
     let width = crate::editor::win_body_width(i, window).max(1);
-    let wrapped = !buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let wrapped = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
     let cells = if wrapped {
         rows.saturating_mul(width.saturating_add(1))
     } else {
@@ -4687,20 +4782,18 @@ fn display_row_start_before_point(
     }
 }
 
-fn effective_scroll_margin(i: &Interp, buffer: usize, text_rows: usize) -> usize {
-    let margin = buffer_setting(i, "scroll-margin", buffer)
-        .int()
-        .unwrap_or(0)
-        .max(0) as usize;
-    if margin == 0 || text_rows == 0 {
+pub(crate) fn effective_scroll_margin(i: &Interp, buffer: usize, text_rows: usize) -> usize {
+    let margin = active_buffer_setting(i, "scroll-margin", buffer).int().unwrap_or(0);
+    if margin <= 0 || text_rows == 0 {
         return 0;
     }
-    let ratio = match buffer_setting(i, "maximum-scroll-margin", buffer) {
+    let ratio = match active_buffer_setting(i, "maximum-scroll-margin", buffer) {
         Value::Float(ratio) if ratio.is_finite() => (*ratio).clamp(0.0, 0.5),
         _ => 0.25,
     };
-    margin
-        .min((text_rows.saturating_sub(1)) / 2)
+    usize::try_from(margin)
+        .unwrap_or(usize::MAX)
+        .min((text_rows - 1) / 2)
         .min((text_rows as f64 * ratio) as usize)
 }
 
@@ -4878,7 +4971,7 @@ fn truncate_for_partial_width(i: &Interp, buffer_id: usize, width: usize, root_w
     if width >= root_width {
         return false;
     }
-    let setting = buffer_setting(i, "truncate-partial-width-windows", buffer_id);
+    let setting = active_buffer_setting(i, "truncate-partial-width-windows", buffer_id);
     match setting.as_bigint() {
         Some(threshold) => num_bigint::BigInt::from(width) < threshold,
         None => setting.truthy(),
@@ -5120,10 +5213,10 @@ fn frame_cursor_color(
         i.q_soft("cursor"),
         i.q_soft("remacs--cursor-face-background-override"),
     ) {
-        if i.get_prop(cursor, override_property).truthy() {
-            if let Some(Some(color)) = face_ctx.named(i, &cursor, 0).bg {
-                return Some(color);
-            }
+        if crate::lisp::eval::plist_get_v(&frame.params, &Value::Sym(override_property)).truthy()
+            && let Some(color) = face_ctx.named(i, &cursor, 0).bg.flatten().and_then(|color| color.rgb)
+        {
+            return Some(color);
         }
     }
 
@@ -5146,6 +5239,86 @@ fn frame_mouse_color(
         return None;
     }
     face_ctx.color(&value)
+}
+
+pub(crate) fn tty_face_attributes_supported(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    attributes: &[Value],
+    capabilities: super::TerminalFaceCapabilities,
+) -> bool {
+    let pairs = attributes.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return false;
+    }
+    let mut faces = FaceCtx::new(i, Some(frame));
+    let defaults = faces.builtin(i, "default", 0).finish();
+    const SAME_COLOR_THRESHOLD: i128 = 10_000;
+    let resolve_color = |value: &Value, default: Option<CellColor>| {
+        let requested = faces.color(value)?;
+        let resolved = faces.face_color(value)?.rgb?;
+        let named = matches!(value, Value::Str(name)
+            if faces.tty_colors.contains_key(&name.borrow().to_lowercase().replace(' ', "")));
+        let requested = if named { resolved } else { requested };
+        (color_distance(requested, resolved) <= SAME_COLOR_THRESHOLD
+            && default.is_none_or(|color| color_distance(resolved, color) > SAME_COLOR_THRESHOLD))
+            .then_some((requested, resolved))
+    };
+    let mut foreground = None;
+    let mut background = None;
+    let attributes_supported = pairs.into_iter().all(|pair| {
+        let Value::Sym(attribute) = pair[0] else {
+            return false;
+        };
+        let value = &pair[1];
+        if matches!(value, Value::Sym(symbol) if i.symbol_name(*symbol) == "unspecified") {
+            return true;
+        }
+        match i.symbol_name(attribute).as_str() {
+            ":weight" => {
+                let weight = font_weight_value(i, value);
+                let default_weight = defaults.font_weight.unwrap_or(if defaults.bold { 700 } else { 400 });
+                // The capability predicate accepts medium when the device
+                // can represent heavier weights, even though drawing it
+                // does not use the bold sequence.
+                (weight > 400 && capabilities.bold && default_weight <= 400)
+                    || (weight == 400 && default_weight != 400)
+            }
+            ":slant" => capabilities.italic && !defaults.italic
+                && matches!(value, Value::Sym(symbol)
+                    if matches!(i.symbol_name(*symbol).as_str(), "italic" | "oblique")),
+            ":underline" => {
+                let style = faces.underline_style(i, value);
+                let styled = style != UnderlineStyle::Single;
+                let colored = faces.decoration_color(value).is_some();
+                let supported = if styled {
+                    capabilities.styled_underlines[style as usize - 2]
+                } else {
+                    capabilities.underline
+                        && (!colored || capabilities.styled_underlines.iter().any(|supported| *supported))
+                };
+                supported && (value.truthy() != defaults.underline
+                    || style != defaults.underline_style || colored)
+            }
+            ":strike-through" => capabilities.strike && value.truthy() != defaults.strike,
+            ":overline" => capabilities.overline && value.truthy() != defaults.overline,
+            ":inverse-video" => capabilities.inverse && value.truthy() != defaults.inverse,
+            ":foreground" => {
+                foreground = resolve_color(value, defaults.fg);
+                foreground.is_some()
+            }
+            ":background" => {
+                background = resolve_color(value, defaults.bg);
+                background.is_some()
+            }
+            _ => false,
+        }
+    });
+    attributes_supported
+        && foreground.zip(background).is_none_or(|((fg, tty_fg), (bg, tty_bg))| {
+            (color_distance(fg, bg) - color_distance(tty_fg, tty_bg)).abs()
+                <= SAME_COLOR_THRESHOLD
+        })
 }
 
 pub(crate) fn gui_face_attributes_supported(
@@ -5374,6 +5547,7 @@ struct ModeLineCharacterProperties {
     display: Option<Value>,
     source: Option<(crate::lisp::value::StrRef, usize)>,
     lisp_properties: Vec<Value>,
+    propertized: bool,
 }
 
 #[derive(Default)]
@@ -5386,6 +5560,7 @@ struct ModeLineProperties {
 pub(super) struct ModeLineContext {
     buffer_name: String,
     file_name: String,
+    frame_name: String,
     mode_name: String,
     modified: bool,
     read_only: bool,
@@ -5478,7 +5653,7 @@ pub(super) fn prepare_mode_line_remote(
             // active conditionals, symbols, field widths and escaped percents.
             let probe = ModeLineContext::default();
             for name in ["mode-line-format", "header-line-format", "tab-line-format"] {
-                let format = super::mode_line::format(i, buffer, window.borrow().id, name);
+                let format = super::mode_line::format(i, &window.borrow(), name);
                 let _ = format_mode_line_value(i, buffer, &format, &probe, 0, &mut false);
             }
             if !probe.remote_used.get() || !seen.insert(buffer) {
@@ -5574,6 +5749,10 @@ fn mode_line_context(
     window: &crate::editor::WindowRef,
 ) -> ModeLineContext {
     let frame = crate::editor::frame_of_window(i, window);
+    let frame_name = frame.as_ref().map_or_else(
+        || "Emacs".to_owned(),
+        |frame| frame_title::frame_label(i, frame),
+    );
     let graphical = frame
         .as_ref()
         .is_some_and(|frame| crate::editor::frame_is_graphical(i, frame));
@@ -5587,6 +5766,7 @@ fn mode_line_context(
         return ModeLineContext {
             buffer_name: "???".to_owned(),
             file_name: String::new(),
+            frame_name,
             mode_name: String::new(),
             modified: false,
             read_only: false,
@@ -5622,6 +5802,7 @@ fn mode_line_context(
     };
     ModeLineContext {
         buffer_name: buffer.name.to_unicode_lossy(),
+        frame_name,
         file_name: buffer
             .file_name
             .as_ref()
@@ -5676,10 +5857,10 @@ pub(super) fn format_lisp_mode_line(
         let end = window
             .redisplay_end
             .filter(|(buffer, stamp, start, _)| {
-                *buffer == buffer_id && *stamp == tick && *start == window.start
+                *buffer == buffer_id && *stamp == tick && *start == window.start()
             })
             .map_or(limit, |(_, _, _, end)| end);
-        (window.start, end)
+        (window.start(), end)
     };
     let tab_width = buffer_setting(i, "tab-width", buffer_id)
         .int()
@@ -5899,10 +6080,8 @@ fn terminal_marker(
         TerminalMarkerKind::VerticalBorder => (5, '|'),
     };
     let default = TerminalMarker { character, face: None };
-    let tables = window_display_tables(i, buffer_id, &Value::Window(window.clone()));
-    let Some(glyph) = tables.first().and_then(|table| {
-        crate::lisp::builtins::misc::char_table_extra_slot_value(table, slot)
-    }) else {
+    let table = window_display_table(i, buffer_id, &Value::Window(window.clone()));
+    let Some(glyph) = crate::lisp::builtins::misc::char_table_extra_slot_value(&table, slot) else {
         return default;
     };
     // Lisp represents glyph codes as packed integers or (CHAR . FACE-ID) pairs.
@@ -6135,6 +6314,7 @@ fn format_mode_line_string(
             '-' if context.lisp_output => "--".to_owned(),
             'b' => context.buffer_name.clone(),
             'f' => context.file_name.clone(),
+            'F' => context.frame_name.clone(),
             'm' => context.mode_name.clone(),
             'M' => String::new(),
             'l' => context.line.to_string(),
@@ -6247,9 +6427,9 @@ fn format_mode_line_string(
                 pointer,
                 mouse_face,
                 display,
-                source: (context.graphical && !context.lisp_output)
-                    .then(|| (value.clone(), position)),
+                source: (!context.lisp_output).then(|| (value.clone(), position)),
                 lisp_properties,
+                propertized: false,
             }
         };
         properties
@@ -6459,6 +6639,11 @@ pub(super) fn format_mode_line_value(
                                 .iter_mut()
                                 .chain(properties.fill.iter_mut())
                             {
+                                // The innermost :propertize supplies the whole property list.
+                                if character.propertized {
+                                    continue;
+                                }
+                                character.propertized = true;
                                 if let Some((help, inhibit_substitution)) = &help {
                                     character.help = Some(help.clone());
                                     character.inhibit_substitution = *inhibit_substitution;
@@ -7831,6 +8016,7 @@ struct RenderedRow {
     stretches: Vec<RenderedStretch>,
     images: Vec<RenderedImage>,
     object_hits: Vec<GridInputObjectHit>,
+    display_cursors: Vec<(usize, usize, usize)>,
     compositions: Vec<RenderedComposition>,
     fringes: Vec<RenderedFringe>,
     pixel_width: bool,
@@ -9128,7 +9314,7 @@ struct RenderedNativeComposition {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Visibility {
+pub(crate) enum Visibility {
     Visible,
     Hidden,
     Ellipsis,
@@ -9169,7 +9355,9 @@ struct DisplayText {
     face_styles: Vec<StyleMix>,
     mouse_face_styles: Vec<StyleMix>,
     mouse_face_active: Vec<bool>,
-    mouse_sources: Vec<Option<MouseObjectSource>>,
+    mouse_objects: Vec<Option<MouseObject>>,
+    cursor_chars: Vec<bool>,
+    cursor_at_end: bool,
     compositions: BTreeMap<usize, DisplayStringComposition>,
 }
 
@@ -9205,8 +9393,16 @@ impl DisplayText {
             face_styles: vec![StyleMix::default(); char_count],
             mouse_face_styles: vec![StyleMix::default(); char_count],
             mouse_face_active: vec![false; char_count],
-            mouse_sources: vec![None; char_count],
+            mouse_objects: vec![None; char_count],
+            cursor_chars: vec![false; char_count],
+            cursor_at_end: false,
             compositions: BTreeMap::new(),
+        }
+    }
+
+    fn set_mouse_source(&mut self, source: MouseObjectSource) {
+        for (position, object) in self.mouse_objects.iter_mut().enumerate() {
+            *object = Some(MouseObject::String { source, position });
         }
     }
 
@@ -9244,7 +9440,8 @@ impl DisplayText {
         self.face_styles.extend_from_slice(&source.face_styles[atom.range.clone()]);
         self.mouse_face_styles.extend_from_slice(&source.mouse_face_styles[atom.range.clone()]);
         self.mouse_face_active.extend_from_slice(&source.mouse_face_active[atom.range.clone()]);
-        self.mouse_sources.extend_from_slice(&source.mouse_sources[atom.range]);
+        self.cursor_chars.extend_from_slice(&source.cursor_chars[atom.range.clone()]);
+        self.mouse_objects.extend_from_slice(&source.mouse_objects[atom.range]);
     }
 
     fn split_to_columns(
@@ -9284,6 +9481,7 @@ impl DisplayText {
             column = column.saturating_add(columns);
             first_row = false;
         }
+        part.cursor_at_end = self.cursor_at_end;
         parts.push((part, column));
         (leading_break, parts)
     }
@@ -9292,16 +9490,22 @@ impl DisplayText {
         self.text.contains('\n') && self.atoms().any(|atom| atom.is_line_break())
     }
 
+    fn has_cursor(&self) -> bool {
+        self.cursor_at_end || self.cursor_chars.iter().any(|&marked| marked)
+    }
+
     fn split_newlines(&self) -> Vec<DisplayText> {
         let mut parts = Vec::new();
         let mut part = DisplayText::plain(String::new());
         for atom in self.atoms() {
             if atom.is_line_break() {
+                part.cursor_at_end = self.cursor_chars[atom.range.start];
                 parts.push(std::mem::replace(&mut part, DisplayText::plain(String::new())));
             } else {
                 part.push_atom(self, atom);
             }
         }
+        part.cursor_at_end = self.cursor_at_end;
         parts.push(part);
         parts
     }
@@ -9443,6 +9647,7 @@ struct DisplayRowPlan {
     hard_break: bool,
     newline_in_display: bool,
     continuing_replacement: Option<usize>,
+    continuing_boundary: Option<usize>,
     repeated_start: bool,
     continued: bool,
     visual: Option<VisualWrapRow>,
@@ -9458,6 +9663,7 @@ impl DisplayRowPlan {
             hard_break: false,
             newline_in_display: false,
             continuing_replacement: None,
+            continuing_boundary: None,
             repeated_start: false,
             continued: false,
             visual: None,
@@ -9588,6 +9794,7 @@ fn display_row_plans(
                     let newline = !continues && part_index + 1 < part_count;
                     if continues || newline {
                         finish_before_source!(index, true, newline);
+                        current.continuing_boundary = Some(index);
                     }
                 }
             }
@@ -10066,6 +10273,7 @@ fn place_formatted_window_row(
         .is_some_and(|symbol| i.symbol_value(symbol).truthy());
     let screen_row = screen.get_mut(row)?;
     if let Some(line) = &mut displayed
+        && context.graphical
         && let Value::Str(source) = format
         && i.str_props(source).is_empty()
         && !source.borrow().chars().any(|ch| ch.unicode() == Some('%'))
@@ -10191,17 +10399,18 @@ fn place_formatted_window_row(
         if cells > 0
             && let Some(text) = properties.help
         {
-            push_help_echo(
-                help_echoes,
-                GridHelpEcho {
-                    row,
-                    left: left.saturating_add(column),
-                    width: cells,
-                    text,
-                    inhibit_substitution: properties.inhibit_substitution,
-                    source: None,
-                },
-            );
+            let help = GridHelpEcho {
+                row,
+                left: left.saturating_add(column),
+                width: cells,
+                text,
+                inhibit_substitution: properties.inhibit_substitution,
+                source: None,
+            };
+            if !context.graphical && let Some(line) = &mut displayed {
+                push_help_echo(&mut line.help_echoes, help.clone());
+            }
+            push_help_echo(help_echoes, help);
         }
         column += cells;
         pixel = pixel_end;
@@ -10439,6 +10648,7 @@ fn append_rendered_text(
 #[allow(clippy::too_many_arguments)]
 fn append_rendered_styled_text(
     text: &DisplayText,
+    buffer_offset: usize,
     base_style: CellStyle,
     hscroll: usize,
     width: usize,
@@ -10451,6 +10661,7 @@ fn append_rendered_styled_text(
     char_attrs: &mut Vec<CellStyle>,
     cell_offsets: &mut [usize],
     object_hits: &mut Vec<GridInputObjectHit>,
+    display_cursors: &mut Vec<(usize, usize, usize)>,
     compositions: &mut Vec<RenderedComposition>,
 ) -> bool {
     for atom in text.atoms() {
@@ -10481,7 +10692,11 @@ fn append_rendered_styled_text(
         };
         let column_before = *column;
         let character_index = char_attrs.len();
-        if !append_rendered_character(
+        if text.cursor_chars[atom.range.clone()].iter().any(|&marked| marked) {
+            display_cursors.push((buffer_offset, column_before.saturating_sub(hscroll), rendered.len()));
+        }
+        let object = text.mouse_objects.get(index).copied().flatten();
+        let fits = append_rendered_character(
             display,
             style,
             hscroll,
@@ -10494,7 +10709,20 @@ fn append_rendered_styled_text(
             cell_attrs,
             char_attrs,
             cell_offsets,
-        ) {
+        );
+        if (!fits || *column > end_column)
+            && let Some(object) = object
+            && object_hits.last().is_none_or(|hit| !hit.clipped)
+        {
+            object_hits.push(GridInputObjectHit {
+                left: width,
+                right: width,
+                object,
+                buffer_offset,
+                clipped: true,
+            });
+        }
+        if !fits {
             return false;
         }
         if let Some(composition) = atom.composition
@@ -10513,7 +10741,7 @@ fn append_rendered_styled_text(
                 }),
             });
         }
-        if let Some(source) = text.mouse_sources.get(index).copied().flatten() {
+        if let Some(object) = object {
             let start = column_before.max(hscroll);
             let end = (*column).min(end_column);
             let (left, right) = if start < end {
@@ -10528,13 +10756,15 @@ fn append_rendered_styled_text(
                 object_hits.push(GridInputObjectHit {
                     left,
                     right: right.min(width),
-                    object: MouseObject::String {
-                        source,
-                        position: index,
-                    },
+                    object,
+                    buffer_offset,
+                    clipped: false,
                 });
             }
         }
+    }
+    if text.cursor_at_end {
+        display_cursors.push((buffer_offset, column.saturating_sub(hscroll), rendered.len()));
     }
     true
 }
@@ -10582,6 +10812,7 @@ where
     let mut stretches = Vec::new();
     let mut images = Vec::new();
     let mut object_hits = Vec::new();
+    let mut display_cursors = Vec::new();
     let mut compositions = Vec::new();
     let mut fringes = Vec::new();
     let mut display_text = false;
@@ -10593,6 +10824,7 @@ where
             display_text |= !string.text.is_empty();
             if !append_rendered_styled_text(
                 &string,
+                index,
                 default_style,
                 hscroll,
                 width,
@@ -10605,6 +10837,7 @@ where
                 &mut char_attrs,
                 &mut cell_offsets,
                 &mut object_hits,
+                &mut display_cursors,
                 &mut compositions,
             ) {
                 keep_rendering = false;
@@ -10667,6 +10900,7 @@ where
             Some(DisplayReplacement::StyledText(replacement)) => {
                 append_rendered_styled_text(
                     &replacement,
+                    index,
                     style,
                     hscroll,
                     width,
@@ -10679,6 +10913,7 @@ where
                     &mut char_attrs,
                     &mut cell_offsets,
                     &mut object_hits,
+                    &mut display_cursors,
                     &mut compositions,
                 )
             }
@@ -10951,6 +11186,7 @@ where
             display_text |= !string.text.is_empty();
             if !append_rendered_styled_text(
                 &string,
+                chars.len(),
                 default_style,
                 hscroll,
                 width,
@@ -10963,6 +11199,7 @@ where
                 &mut char_attrs,
                 &mut cell_offsets,
                 &mut object_hits,
+                &mut display_cursors,
                 &mut compositions,
             ) {
                 clipped_right = true;
@@ -11005,6 +11242,7 @@ where
         stretches,
         images,
         object_hits,
+        display_cursors,
         compositions,
         fringes,
         pixel_width,
@@ -11292,6 +11530,10 @@ struct FaceCtx {
     box_style: u32,
     /// `color-name-rgb-alist' folded into (canonical name -> rgb).
     colors: HashMap<EmacsText, (u8, u8, u8)>,
+    tty_colors: HashMap<EmacsText, FaceColor>,
+    tty_palette: Option<Vec<FaceColor>>,
+    native_colors: std::cell::RefCell<HashMap<EmacsText, Option<CellColor>>>,
+    native_color_appearance: Option<&'static str>,
     /// Face family names interned for compact, copyable cell styles.
     font_families: Vec<String>,
     font_family_ids: HashMap<String, u16>,
@@ -11307,11 +11549,11 @@ struct FaceCtx {
     /// Foreground from this frame's `foreground-color' parameter. It is a
     /// fallback for the default face, so an explicit default-face foreground
     /// still takes precedence.
-    frame_default_foreground: Option<CellColor>,
+    frame_default_foreground: Option<FaceColor>,
     /// Background from this frame's `background-color' parameter. It is a
     /// fallback for the default face, so an explicit default-face background
     /// still takes precedence.
-    frame_default_background: Option<CellColor>,
+    frame_default_background: Option<FaceColor>,
     /// Face attribute overrides stored on the rendered frame.
     frame_face_attributes: Vec<(crate::lisp::value::SymId, Value)>,
     native_frame: Option<crate::editor::FrameRef>,
@@ -11396,6 +11638,47 @@ impl FaceCtx {
             crate::editor::winxtra::local_terminal(i, &value)?;
             i.terminal_encoder.clone()
         });
+        let mut tty_colors = HashMap::new();
+        let color_cells = frame.map_or(0, |frame| {
+            crate::editor::winxtra::tty_color_cells(i, &Value::Frame(frame.clone()))
+        });
+        let mut tty_palette = None;
+        if color_cells > 0
+            && let Some(symbol) = i.q_soft("tty-defined-color-alist")
+            && let Ok(entries) = i.symbol_value(symbol).list_to_vec()
+        {
+            if color_cells <= 256 {
+                tty_palette = Some(Vec::with_capacity(entries.len()));
+            }
+            for entry in entries {
+                let Ok(parts) = entry.list_to_vec() else {
+                    continue;
+                };
+                let [Value::Str(name), Value::Int(index), components @ ..] = parts.as_slice() else {
+                    continue;
+                };
+                let Ok(index) = u32::try_from(*index) else {
+                    continue;
+                };
+                if index as usize >= color_cells {
+                    continue;
+                }
+                let rgb = match components {
+                    [Value::Int(r), Value::Int(g), Value::Int(b)] => {
+                        let component = |value: i128| (value.clamp(0, 65535) >> 8) as u8;
+                        Some(CellColor(component(*r), component(*g), component(*b)))
+                    }
+                    _ => None,
+                };
+                let color = FaceColor { rgb, tty_index: Some(index) };
+                tty_colors
+                    .entry(name.borrow().to_lowercase().replace(' ', ""))
+                    .or_insert(color);
+                if rgb.is_some() && let Some(palette) = &mut tty_palette {
+                    palette.push(color);
+                }
+            }
+        }
         let mut ctx = FaceCtx {
             face: sym("face"),
             font_lock_face: sym("font-lock-face"),
@@ -11412,6 +11695,8 @@ impl FaceCtx {
             box_line_width: sym(":line-width"),
             box_style: sym(":style"),
             colors,
+            tty_colors,
+            tty_palette,
             font_families: Vec::new(),
             font_family_ids: HashMap::new(),
             stipples: Vec::new(),
@@ -11422,6 +11707,10 @@ impl FaceCtx {
             frame_default_foreground: None,
             frame_default_background: None,
             frame_face_attributes,
+            native_colors: std::cell::RefCell::new(HashMap::new()),
+            native_color_appearance: frame.and_then(|frame| {
+                crate::lisp::builtins::nsgui::ns_color_appearance_for_frame(i, frame)
+            }),
             native_frame: frame.filter(|frame| crate::editor::ns_frame::has_native_layout(frame)).cloned(),
             native_string_composition_fonts: std::cell::RefCell::default(),
             terminal_encoder,
@@ -11435,7 +11724,7 @@ impl FaceCtx {
                         &frame.borrow().params,
                         &Value::Sym(parameter),
                     );
-                    ctx.color(&value)
+                    ctx.face_color(&value)
                 });
             ctx.frame_default_background = i
                 .q_soft("background-color")
@@ -11444,16 +11733,37 @@ impl FaceCtx {
                         &frame.borrow().params,
                         &Value::Sym(parameter),
                     );
-                    ctx.color(&value)
+                    ctx.face_color(&value)
                 });
         }
         ctx
     }
 
-    /// Parse standard RGB specifications directly, then fall back to the
-    /// canonicalized color-name alist.
+    fn face_color(&self, value: &Value) -> Option<FaceColor> {
+        if let Value::Str(name) = value
+            && !self.tty_colors.is_empty()
+            && let Some(color) = self.tty_colors.get(&name.borrow().to_lowercase().replace(' ', ""))
+        {
+            return Some(*color);
+        }
+        let rgb = self.color(value)?;
+        if let Some(palette) = &self.tty_palette {
+            return nearest_tty_color(palette, rgb);
+        }
+        FaceColor::from_cell(Some(rgb), None)
+    }
+
+    /// Resolve NS palette colors and explicit RGB values before named fallbacks.
     fn color(&self, v: &Value) -> Option<CellColor> {
-        if let Some((red, green, blue)) = crate::lisp::builtins::misc::parse_color_16(v) {
+        let standard = match v {
+            Value::Str(name) if self.native_frame.is_some() => {
+                crate::lisp::builtins::nsgui::ns_standard_color_rgb(&name.borrow())
+            }
+            _ => None,
+        };
+        if let Some((red, green, blue)) = standard
+            .or_else(|| crate::lisp::builtins::misc::parse_color_16(v))
+        {
             return Some(CellColor(
                 (red / 256) as u8,
                 (green / 256) as u8,
@@ -11465,7 +11775,14 @@ impl FaceCtx {
         };
         let t = s.borrow();
         let canon = t.to_lowercase().replace(' ', "");
-        self.colors.get(&canon).map(|&(r, g, b)| CellColor(r, g, b))
+        if let Some(&(r, g, b)) = self.colors.get(&canon) {
+            return Some(CellColor(r, g, b));
+        }
+        self.native_frame.as_ref()?;
+        *self.native_colors.borrow_mut().entry(t.clone()).or_insert_with(|| {
+            crate::lisp::builtins::nsgui::ns_catalog_color_rgb(&t.to_unicode_lossy(), self.native_color_appearance)
+                .map(|(r, g, b)| CellColor((r / 256) as u8, (g / 256) as u8, (b / 256) as u8))
+        })
     }
 
     fn font_family_id(&mut self, value: &Value) -> Option<u16> {
@@ -11591,14 +11908,19 @@ impl FaceCtx {
         }
     }
 
-    fn underline_wave(&self, i: &Interp, value: &Value) -> bool {
-        let Value::Cons(_) = value else {
-            return false;
-        };
-        matches!(
-            crate::lisp::eval::plist_get(value, self.box_style),
-            Value::Sym(style) if i.symbol_name(style) == "wave"
-        )
+    fn underline_style(&self, i: &Interp, value: &Value) -> UnderlineStyle {
+        if matches!(value, Value::Cons(_))
+            && let Value::Sym(style) = crate::lisp::eval::plist_get(value, self.box_style)
+        {
+            return match i.symbol_name(style).as_str() {
+                "double-line" => UnderlineStyle::Double,
+                "wave" => UnderlineStyle::Wave,
+                "dots" => UnderlineStyle::Dots,
+                "dashes" => UnderlineStyle::Dashes,
+                _ => UnderlineStyle::Single,
+            };
+        }
+        UnderlineStyle::Single
     }
 
     /// Merge one named face's attributes (spec layer first, then the
@@ -11641,7 +11963,15 @@ impl FaceCtx {
                 {
                     inherit = value;
                 }
-                attributes.merge(&self.attrs(i, plist));
+                let layer = self.attrs(i, plist);
+                if layer.font_height_scale.is_some() {
+                    // A later definition of the same face replaces its
+                    // height. The factor composes with inherited faces,
+                    // not with the previous definition of this attribute.
+                    attributes.font_height = None;
+                    attributes.font_height_scale = None;
+                }
+                attributes.merge(&layer);
             }
             // Resolve the effective inheritance before applying explicit attributes.
             mix.merge(&self.face_value(i, &inherit, depth + 1));
@@ -11689,8 +12019,10 @@ impl FaceCtx {
     fn attrs(&mut self, i: &Interp, plist: &Value) -> StyleMix {
         let mut mix = StyleMix::default();
         let default_style = self.default_style.unwrap_or_else(|| CellStyle {
-            fg: self.frame_default_foreground,
-            bg: self.frame_default_background,
+            fg: self.frame_default_foreground.and_then(|color| color.rgb),
+            bg: self.frame_default_background.and_then(|color| color.rgb),
+            tty_fg: self.frame_default_foreground.and_then(|color| color.tty_index),
+            tty_bg: self.frame_default_background.and_then(|color| color.tty_index),
             ..CellStyle::default()
         });
         let Ok(items) = plist.list_to_vec() else {
@@ -11705,9 +12037,9 @@ impl FaceCtx {
             match i.symbol_name(k).as_str() {
                 ":foreground" => {
                     if is_reset {
-                        mix.fg = Some(default_style.fg);
+                        mix.fg = Some(FaceColor::from_cell(default_style.fg, default_style.tty_fg));
                     } else if !is_unspecified
-                        && let Some(c) = self.color(v)
+                        && let Some(c) = self.face_color(v)
                     {
                         mix.fg = Some(Some(c));
                     }
@@ -11721,9 +12053,9 @@ impl FaceCtx {
                 }
                 ":background" => {
                     if is_reset {
-                        mix.bg = Some(default_style.bg);
+                        mix.bg = Some(FaceColor::from_cell(default_style.bg, default_style.tty_bg));
                     } else if !is_unspecified
-                        && let Some(c) = self.color(v)
+                        && let Some(c) = self.face_color(v)
                     {
                         mix.bg = Some(Some(c));
                     }
@@ -11811,12 +12143,20 @@ impl FaceCtx {
                 ":underline" => {
                     if is_reset {
                         mix.underline = Some(default_style.underline);
-                        mix.underline_color = Some(default_style.underline_color);
-                        mix.underline_wave = Some(default_style.underline_wave);
+                        mix.underline_color = Some(FaceColor::from_cell(
+                            default_style.underline_color,
+                            default_style.tty_underline_color,
+                        ));
+                        mix.underline_style = Some(default_style.underline_style);
                     } else if !is_unspecified {
                         mix.underline = Some(v.truthy());
-                        mix.underline_color = Some(self.decoration_color(v));
-                        mix.underline_wave = Some(self.underline_wave(i, v));
+                        let color = if matches!(v, Value::Cons(_)) {
+                            crate::lisp::eval::plist_get(v, self.box_color)
+                        } else {
+                            v.clone()
+                        };
+                        mix.underline_color = Some(self.face_color(&color));
+                        mix.underline_style = Some(self.underline_style(i, v));
                     }
                 }
                 ":overline" => {
@@ -11891,7 +12231,7 @@ impl FaceCtx {
                     };
                     let mut mix = StyleMix::default();
                     if let Some(cs) = i.sym_id(&car).map(|s| i.symbol_name(s)) {
-                        if let Some(c) = self.color(&cdr) {
+                        if let Some(c) = self.face_color(&cdr) {
                             match cs.as_str() {
                                 "foreground-color" => mix.fg = Some(Some(c)),
                                 "background-color" => mix.bg = Some(Some(c)),
@@ -12034,7 +12374,7 @@ fn builtin_face_defaults(i: &Interp, name: &str) -> StyleMix {
         | "mode-line-inactive" => mix.inverse = Some(true),
         "region" => {
             // GNU's last-resort `(t :background "gray" :extend t)'.
-            mix.bg = Some(Some(CellColor(190, 190, 190)));
+            mix.bg = Some(FaceColor::from_cell(Some(CellColor(190, 190, 190)), None));
             mix.extend = Some(true);
         }
         "lazy-highlight" => mix.underline = Some(true),
@@ -12083,7 +12423,7 @@ struct WindowFaces {
     display_props: Vec<(usize, usize, Option<DisplayReplacement>, usize)>,
     composition_props: Vec<(usize, usize, Option<DisplayReplacement>, usize)>,
     /// Per-window, per-buffer, and standard display tables in precedence order.
-    display_tables: Vec<Value>,
+    display_table: Value,
     terminal_encoder: Option<Rc<super::TerminalEncoder>>,
     /// Overlay strings positioned at the overlay's start/end boundaries.
     overlay_strings: HashMap<usize, Vec<DisplayText>>,
@@ -12171,7 +12511,7 @@ fn window_faces(
         };
         let point = match win {
             Value::Window(_window) if selected_window => bb.point(),
-            Value::Window(window) => window.borrow().point,
+            Value::Window(window) => window.borrow().point(),
             _ => bb.point(),
         }
         .clamp(bb.begv, bb.zv);
@@ -12283,10 +12623,10 @@ fn window_faces(
                     Value::Str(value) => {
                         let mut text =
                             display_text_from_string(i, ctx, &value, mouse_face_active).0;
-                        text.mouse_sources.fill(Some(MouseObjectSource::OverlayProperty {
+                        text.set_mouse_source(MouseObjectSource::OverlayProperty {
                             index: overlay_index,
                             property,
-                        }));
+                        });
                         Some(text)
                     }
                     _ => None,
@@ -12604,7 +12944,7 @@ fn window_faces(
         .or_else(|| i.default_toplevel_value(ctx.buffer_invisibility_spec))
         .or_else(|| bb.locals.get(&ctx.buffer_invisibility_spec).cloned())
         .unwrap_or(Value::Nil);
-    let display_tables = window_display_tables(i, bb.id, win);
+    let display_table = window_display_table(i, bb.id, win);
     WindowFaces {
         window: win.clone(),
         buffer_id: bb.id,
@@ -12621,7 +12961,7 @@ fn window_faces(
         help_echo_overlays,
         display_props,
         composition_props,
-        display_tables,
+        display_table,
         terminal_encoder: ctx.terminal_encoder.clone(),
         overlay_strings,
         invisible_overlays,
@@ -12633,19 +12973,34 @@ fn window_faces(
     }
 }
 
-pub(crate) fn window_display_tables(i: &Interp, buffer: usize, window: &Value) -> Vec<Value> {
+pub(crate) fn window_display_table(i: &Interp, buffer: usize, window: &Value) -> Value {
     let window_table = match window {
-        Value::Window(window) => i.q_soft("display-table")
-            .map(|property| crate::lisp::eval::plist_get(&window.borrow().params, property))
-            .unwrap_or(Value::Nil),
+        Value::Window(window) => window.borrow().display_table.clone(),
         _ => Value::Nil,
     };
-    let buffer_table = buffer_setting(i, "buffer-display-table", buffer);
-    let standard_table = i.q_soft("standard-display-table")
-        .and_then(|id| i.default_toplevel_value(id)).unwrap_or(Value::Nil);
-    [window_table, buffer_table, standard_table].into_iter()
-        .filter(|table| crate::lisp::builtins::misc::is_char_table(i, table))
-        .collect()
+    let buffer_table = if buffer == i.current_buffer {
+        i.q_soft("buffer-display-table")
+            .map_or(Value::Nil, |id| i.symbol_value(id))
+    } else {
+        buffer_setting(i, "buffer-display-table", buffer)
+    };
+    let standard_table = i
+        .q_soft("standard-display-table")
+        .map_or(Value::Nil, |id| i.symbol_value(id));
+    let purpose = i.q_soft("display-table");
+    [window_table, buffer_table, standard_table]
+        .into_iter()
+        .find(|table| {
+            let Value::Record(data) = table else {
+                return false;
+            };
+            let data = data.borrow();
+            // GNU's DISP_TABLE_P requires all 18 display slots and the display-table purpose.
+            crate::lisp::builtins::misc::is_char_table(i, table)
+                && data.len() == 3 + 18
+                && matches!(data.get(1), Some(Value::Sym(symbol)) if Some(*symbol) == purpose)
+        })
+        .unwrap_or(Value::Nil)
 }
 
 fn overlay_strings_at(faces: &WindowFaces, position: usize) -> Vec<DisplayText> {
@@ -12802,20 +13157,110 @@ pub fn dispatch_hover_help(
     if show_help_function.is_nil() {
         return Ok(());
     }
-    let help = match help {
-        Some(region) => {
-            let text = Value::string(region.text.clone());
-            if region.inhibit_substitution {
-                text
-            } else {
-                let substitute = Value::Sym(i.q("substitute-command-keys"));
-                i.apply(&substitute, vec![text])?
-            }
-        }
-        None => Value::Nil,
-    };
+    let (help, inhibit_substitution) = help.map_or((Value::Nil, false), |region| {
+        (Value::string(region.text.clone()), region.inhibit_substitution)
+    });
+    dispatch_hover_help_value(i, show_help_function, help, inhibit_substitution)
+}
+
+pub(crate) fn dispatch_hover_help_value(
+    i: &mut Interp,
+    show_help_function: &Value,
+    mut help: Value,
+    inhibit_substitution: bool,
+) -> Result<(), crate::lisp::Flow> {
+    if matches!(help, Value::Str(_)) && !inhibit_substitution {
+        let substitute = Value::Sym(i.q("substitute-command-keys"));
+        help = i.apply(&substitute, vec![help])?;
+    }
     i.apply(show_help_function, vec![help])?;
     Ok(())
+}
+
+pub(crate) fn tty_hover_help(i: &mut Interp, posn: &Value, x: usize) -> (Value, bool) {
+    let Ok(fields) = posn.list_to_vec() else {
+        return (Value::Nil, false);
+    };
+    let [window @ Value::Window(window_ref), area, ..] = fields.as_slice() else {
+        return (Value::Nil, false);
+    };
+    if let Some(Value::Cons(source)) = fields.get(4) {
+        let (object, index) = {
+            let source = source.borrow();
+            (source.car.clone(), source.cdr.clone())
+        };
+        if matches!(object, Value::Str(_)) && let Some(index) = index.int() {
+            let property = Value::Sym(i.q("help-echo"));
+            let help = crate::buffer::primitives::f_get_text_property(
+                i, vec![Value::Int(index), property, object.clone()].into(),
+            ).unwrap_or(Value::Nil);
+            if help.truthy() {
+                let help = resolve_help_echo(i, None, window.clone(), object, index, help);
+                let inhibit_substitution = help_echo_inhibit_substitution(i, &help);
+                return (help, inhibit_substitution);
+            }
+        }
+    }
+    if let Value::Sym(area) = area {
+        let window = window_ref.borrow();
+        let lines = &window.formatted_lines;
+        let line = match i.symbol_name(*area).as_str() {
+            "header-line" => &lines.header,
+            "mode-line" => &lines.mode,
+            "tab-line" => &lines.tab,
+            _ => return (Value::Nil, false),
+        };
+        return line.help_echoes.iter()
+            .find(|region| (region.left..region.left.saturating_add(region.width)).contains(&x))
+            .map_or((Value::Nil, false), |region| {
+                (Value::string(region.text.clone()), region.inhibit_substitution)
+            });
+    }
+    let Some(point) = area.int() else {
+        return (Value::Nil, false);
+    };
+    let Some(position) = point.checked_sub(1).and_then(|point| usize::try_from(point).ok()) else {
+        return (Value::Nil, false);
+    };
+    let buffer_id = window_ref.borrow().buffer;
+    let Some(buffer) = i.buffers.get(buffer_id) else {
+        return (Value::Nil, false);
+    };
+    let Some((help, object)) = help_echo_property_in_buffer(i, &buffer, window, position) else {
+        return (Value::Nil, false);
+    };
+    let help = resolve_help_echo(i, None, window.clone(), object, point, help);
+    let inhibit_substitution = help_echo_inhibit_substitution(i, &help);
+    (help, inhibit_substitution)
+}
+
+fn resolve_help_echo(
+    i: &mut Interp,
+    buffer_id: Option<usize>,
+    window: Value,
+    object: Value,
+    index: i128,
+    value: Value,
+) -> Value {
+    if matches!(value, Value::Str(_)) {
+        return value;
+    }
+    let current_buffer = i.current_buffer;
+    if let Some(buffer_id) = buffer_id {
+        i.set_current_buffer(buffer_id);
+    }
+    let result = if crate::lisp::builtins::data::functionp_val(i, &value) {
+        i.apply(&value, vec![window, object, Value::Int(index)])
+    } else {
+        i.eval(&value)
+    };
+    if i.current_buffer != current_buffer {
+        i.set_current_buffer(current_buffer);
+    }
+    match result {
+        Ok(text @ Value::Str(_)) => text,
+        _ => Value::Nil,
+    }
 }
 
 fn resolve_dynamic_help_echo(
@@ -12861,29 +13306,18 @@ fn resolve_dynamic_help_echo(
         return None;
     }
 
-    let current_buffer = i.current_buffer;
-    i.set_current_buffer(mouse_position.buffer_id);
-    let result = if crate::lisp::builtins::data::functionp_val(i, &value) {
-        i.apply(
-            &value,
-            vec![
-                window_value,
-                object,
-                Value::Int(mouse_position.buffer_position.saturating_add(1) as i128),
-            ],
-        )
-    } else {
-        i.eval(&value)
-    };
-    i.set_current_buffer(current_buffer);
-    let text = result.ok().and_then(|value| match value {
+    let result = resolve_help_echo(
+        i, Some(mouse_position.buffer_id), window_value, object,
+        mouse_position.buffer_position as i128 + 1, value,
+    );
+    let text = match result {
         Value::Str(text) => {
             let inhibit_substitution =
                 help_echo_inhibit_substitution(i, &Value::Str(text.clone()));
             Some((text.borrow().to_unicode_lossy(), inhibit_substitution))
         }
         _ => None,
-    });
+    };
     Some(DynamicHelpEcho {
         buffer_id: mouse_position.buffer_id,
         window_id: window.borrow().id,
@@ -13052,6 +13486,99 @@ fn image_property(i: &Interp, plist: &Value, name: &str) -> Value {
     i.q_soft(name)
         .map(|property| crate::lisp::eval::plist_get(plist, property))
         .unwrap_or(Value::Nil)
+}
+
+enum ImageSpecSource {
+    File(StrRef),
+    Data(StrRef),
+}
+
+pub(crate) struct ParsedImageSpec {
+    format: &'static str,
+    source: ImageSpecSource,
+    index: Option<usize>,
+    plist: Value,
+}
+
+pub(crate) fn parse_image_spec(i: &Interp, value: &Value) -> Option<ParsedImageSpec> {
+    let Value::Cons(spec) = value else {
+        return None;
+    };
+    let plist = {
+        let spec = spec.borrow();
+        if !matches!(spec.car, Value::Sym(symbol) if Some(symbol) == i.q_soft("image")) {
+            return None;
+        }
+        spec.cdr.clone()
+    };
+
+    let type_key = i.q_soft(":type");
+    let file_key = i.q_soft(":file");
+    let data_key = i.q_soft(":data");
+    let index_key = i.q_soft(":index");
+    let properties = plist.list_to_vec().ok()?;
+    let pairs = properties.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    let mut format = None;
+    let mut source = None;
+    let mut indices = Vec::new();
+    for pair in pairs {
+        let key = match pair[0] {
+            Value::Sym(symbol) => Some(symbol),
+            Value::Nil => continue,
+            _ => return None,
+        };
+        let value = &pair[1];
+        if key == type_key {
+            let Value::Sym(symbol) = value else {
+                return None;
+            };
+            if format.replace(*symbol).is_some() {
+                return None;
+            }
+        } else if key == file_key || key == data_key {
+            let Value::Str(text) = value else {
+                return None;
+            };
+            if source.is_some() {
+                return None;
+            }
+            source = Some(if key == file_key {
+                ImageSpecSource::File(text.clone())
+            } else {
+                ImageSpecSource::Data(text.clone())
+            });
+        } else if key == index_key {
+            indices.push(value);
+        }
+    }
+    let symbol = format?;
+    // Descriptor recognition is independent of decoder availability.
+    let format = [
+        "png", "gif", "jpeg", "webp", "bmp", "xpm", "pbm", "xbm", "postscript", "tiff", "svg", "heic",
+    ]
+    .into_iter()
+    .find(|name| i.q_soft(name) == Some(symbol))?;
+    let index = if matches!(format, "png" | "jpeg" | "gif" | "webp" | "tiff") {
+        match indices.as_slice() {
+            [] => None,
+            [Value::Int(index)] => Some(usize::try_from(*index).ok()?),
+            _ => return None,
+        }
+    } else {
+        indices
+            .first()
+            .and_then(|value| value.int())
+            .and_then(|index| usize::try_from(index).ok())
+    };
+    Some(ParsedImageSpec {
+        format,
+        source: source?,
+        index,
+        plist,
+    })
 }
 
 fn image_transform_smoothing(i: &Interp, plist: &Value) -> Option<bool> {
@@ -13577,17 +14104,12 @@ fn image_display_replacement(
     object_source: Option<MouseObjectSource>,
     slice: Option<GridImageSlice>,
 ) -> Option<DisplayReplacement> {
-    let Value::Cons(cell) = value else {
-        return None;
-    };
-    let (head, plist) = {
-        let cell = cell.borrow();
-        (cell.car.clone(), cell.cdr.clone())
-    };
-    if !matches!(head, Value::Sym(id) if i.symbol_name(id) == "image") {
-        return None;
-    }
-
+    let ParsedImageSpec {
+        format,
+        source,
+        index,
+        plist,
+    } = parse_image_spec(i, value)?;
     let width = image_dimension(
         i,
         image_property(i, &plist, ":width"),
@@ -13598,21 +14120,15 @@ fn image_display_replacement(
         image_property(i, &plist, ":height"),
         default_font_height,
     );
-    let index = image_property(i, &plist, ":index")
-        .int()
-        .and_then(|index| usize::try_from(index).ok());
     let conversion = image_conversion(i, image_property(i, &plist, ":conversion"));
     let transform_smoothing = image_transform_smoothing(i, &plist);
     let masked = !image_property(i, &plist, ":mask").is_nil();
     let pointer_value = image_property(i, &plist, ":pointer");
     let pointer = (!pointer_value.is_nil()).then(|| grid_pointer_shape(i, Some(&pointer_value)));
     let map = image_map_areas(i, &image_property(i, &plist, ":map"));
-    let file = image_property(i, &plist, ":file");
-    if let Value::Str(file) = file {
+    if let ImageSpecSource::File(file) = source {
         let path = image_file_for_buffer_or_load_path(i, buffer_id, &file.borrow());
-        let declared_svg =
-            matches!(image_property(i, &plist, ":type"), Value::Sym(id) if i.symbol_name(id) == "svg");
-        let is_svg = declared_svg || path.to_ascii_lowercase().ends_with(".svg");
+        let is_svg = format == "svg";
         let (intrinsic_width, intrinsic_height) = if is_svg && (width.is_none() || height.is_none()) {
             svg_file_intrinsic_dimensions(&path)
         } else {
@@ -13635,14 +14151,17 @@ fn image_display_replacement(
         } else {
             None
         };
-        let source = if base_uri.is_some() || css.is_some() {
+        let source = if is_svg {
             GridImageSource::FileWithSvgOptions {
                 path,
                 base_uri,
                 css,
             }
         } else {
-            GridImageSource::File(path)
+            GridImageSource::File {
+                path,
+                format: Some(format.to_owned()),
+            }
         };
         return Some(DisplayReplacement::Image {
             source,
@@ -13662,20 +14181,16 @@ fn image_display_replacement(
         });
     }
 
-    let data = image_property(i, &plist, ":data");
-    let Value::Str(data) = data else {
+    let ImageSpecSource::Data(data) = source else {
         return None;
     };
-    let Value::Sym(format) = image_property(i, &plist, ":type") else {
-        return None;
-    };
-    let format = i.symbol_name(format).to_lowercase();
     if !matches!(
-        format.as_str(),
-        "png" | "jpeg" | "jpg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "tif" | "pbm"
+        format,
+        "png" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tiff" | "pbm"
     ) {
         return None;
     }
+    let format = format.to_owned();
     let bytes = if format == "svg" {
         data.borrow()
             .chars()
@@ -13760,6 +14275,7 @@ fn image_display_replacement(
 }
 
 pub(crate) struct ImageSpecInfo {
+    pub(crate) max_image_size: Option<GridImageSizeLimit>,
     pub(crate) source: GridImageSource,
     pub(crate) index: Option<usize>,
     pub(crate) width: Option<usize>,
@@ -13794,6 +14310,7 @@ pub(crate) fn image_spec_info(
         return None;
     };
     Some(ImageSpecInfo {
+        max_image_size: image_size_limit(i),
         source,
         index,
         width,
@@ -14009,6 +14526,20 @@ impl GlyphHeight {
 struct Baseline {
     ascent: usize,
     line: usize,
+}
+
+pub(crate) fn native_cursor_ascent(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    line_height: i128,
+) -> Option<i128> {
+    let mut faces = FaceCtx::new(i, Some(frame));
+    let default_style = faces.builtin(i, "default", 0).finish();
+    let style = font_at_style(&faces, default_style);
+    let frame_id = frame.borrow().id;
+    let font = i.font_family_list_backend.as_ref()?
+        .native_font_at(frame_id, &style, None, &[]).ok().flatten()?;
+    Some(font.info.ascent.clamp(0, line_height))
 }
 
 impl Baseline {
@@ -14622,7 +15153,7 @@ fn display_value_replacement_with_eval(
             let (mut display_text, has_styles) =
                 display_text_from_string(i, faces, string, mouse_face_active);
             if let Some(source) = object_source {
-                display_text.mouse_sources.fill(Some(source));
+                display_text.set_mouse_source(source);
                 return Some(DisplayReplacement::StyledText(display_text));
             }
             if has_styles {
@@ -14666,9 +15197,12 @@ fn display_text_from_string(
     let mouse_face_active = vec![mouse_face_active; char_count];
     let mut has_face = false;
     let mut has_mouse_face = false;
+    let cursor = i.q_soft("cursor");
+    let mut cursor_chars = vec![false; char_count];
     for (start, end, plist) in properties {
         let mut face_style = StyleMix::default();
         let mut mouse_face_style = StyleMix::default();
+        let mut cursor_here = false;
         for pair in plist.chunks_exact(2) {
             let Some(property) = i.sym_id(&pair[0]) else {
                 continue;
@@ -14676,6 +15210,8 @@ fn display_text_from_string(
             if property == faces.face {
                 has_face = true;
                 face_style.merge(&faces.face_value(i, &pair[1], 0));
+            } else if Some(property) == cursor {
+                cursor_here = pair[1].truthy();
             } else if mouse_face_active.first().copied().unwrap_or(false)
                 && property == faces.mouse_face
             {
@@ -14696,6 +15232,7 @@ fn display_text_from_string(
         if start >= end {
             continue;
         }
+        cursor_chars[start..end].fill(cursor_here);
         for style in &mut face_styles[start..end] {
             style.merge(&face_style);
         }
@@ -14708,16 +15245,19 @@ fn display_text_from_string(
         face_styles[position].overlay_on(base_style)
     });
     let has_compositions = !compositions.is_empty();
+    let has_cursor = cursor_chars.iter().any(|&marked| marked);
     (
         DisplayText {
             text,
             face_styles,
             mouse_face_styles,
             mouse_face_active,
-            mouse_sources: vec![None; char_count],
+            mouse_objects: vec![None; char_count],
+            cursor_chars,
+            cursor_at_end: false,
             compositions,
         },
-        has_face || has_mouse_face || has_compositions,
+        has_face || has_mouse_face || has_compositions || has_cursor,
     )
 }
 
@@ -14800,44 +15340,17 @@ fn emacs_character_display_text(i: &Interp, buffer_id: usize, character: EmacsCh
     }
 }
 
-fn display_table_text(i: &Interp, buffer_id: usize, value: &Value) -> Option<String> {
-    fn append_character(i: &Interp, buffer_id: usize, text: &mut String, value: &Value) {
-        if let Value::Int(code) = value
-            && let Ok(code) = u32::try_from(*code)
-            && let Some(character) = EmacsChar::new(code)
-        {
-            text.push_str(&emacs_character_display_text(i, buffer_id, character));
+pub(crate) fn display_glyph_character(glyph: &Value) -> EmacsChar {
+    let code = match glyph {
+        Value::Int(code) if *code >= 0 => {
+            Some(*code & crate::lisp::builtins::misc::CT_MAX_CHAR as i128)
         }
-    }
-    match value {
-        Value::Int(code) => {
-            let code = u32::try_from(*code).ok()?;
-            Some(emacs_character_display_text(i, buffer_id, EmacsChar::new(code)?))
-        }
-        Value::Str(string) => Some(
-            string
-                .borrow()
-                .chars()
-                .map(|character| emacs_character_display_text(i, buffer_id, character))
-                .collect(),
-        ),
-        Value::Vec(vector) => {
-            let mut text = String::new();
-            for character in vector.borrow().iter() {
-                append_character(i, buffer_id, &mut text, character);
-            }
-            Some(text)
-        }
-        Value::Cons(_) => {
-            let characters = value.list_to_vec().ok()?;
-            let mut text = String::new();
-            for character in &characters {
-                append_character(i, buffer_id, &mut text, character);
-            }
-            Some(text)
-        }
+        Value::Cons(pair) => pair.borrow().car.int(),
         _ => None,
-    }
+    };
+    code.and_then(|value| u32::try_from(value).ok())
+        .and_then(EmacsChar::new)
+        .unwrap_or_else(|| EmacsChar::from(' '))
 }
 
 fn display_table_replacement(
@@ -14846,13 +15359,15 @@ fn display_table_replacement(
     faces: &WindowFaces,
     character: EmacsChar,
 ) -> Option<DisplayReplacement> {
-    for table in &faces.display_tables {
-        let replacement =
-            crate::lisp::builtins::misc::char_table_ref(i, table, character.code() as usize);
-        if replacement.is_nil() {
-            continue;
-        }
-        if let Some(text) = display_table_text(i, buffer_id, &replacement) {
+    if !faces.display_table.is_nil() {
+        let replacement = crate::lisp::builtins::misc::char_table_ref(
+            i, &faces.display_table, character.code() as usize,
+        );
+        if let Value::Vec(glyphs) = replacement {
+            let mut text = String::new();
+            for glyph in glyphs.borrow().iter() {
+                text.push_str(&emacs_character_display_text(i, buffer_id, display_glyph_character(glyph)));
+            }
             return Some(DisplayReplacement::Text(text));
         }
     }
@@ -15060,7 +15575,7 @@ pub(crate) fn invisibly_displayed(property: &Value, spec: &Value) -> bool {
     invisibility_for_property(property, spec) != Visibility::Visible
 }
 
-fn invisibility_for_property(property: &Value, spec: &Value) -> Visibility {
+pub(crate) fn invisibility_for_property(property: &Value, spec: &Value) -> Visibility {
     if matches!(spec, Value::Sym(symbol) if *symbol == crate::lisp::obarray::sym::T) {
         return if property.is_nil() {
             Visibility::Visible
@@ -15358,13 +15873,12 @@ pub(crate) fn font_at_style_for_buffer_position(
     Some(FontAtPosition { style: font_at_style(&ctx, style), character, explicit_height })
 }
 
-/// Resolve the frame's default face with and without this window's face
-/// remapping.  Window body size queries use these styles to convert pixels
-/// into the same character metrics used by redisplay.
-pub(crate) fn default_face_font_styles_for_window(
+/// Resolve a window's face against the same default and remapping as redisplay.
+pub(crate) fn window_face_font_styles(
     i: &Interp,
     frame: &crate::editor::FrameRef,
     window: &crate::lisp::value::WindowRef,
+    name: &str,
 ) -> Option<(FontAtStyle, FontAtStyle)> {
     let buffer_id = window.borrow().buffer;
     let buffer = i.buffers.get(buffer_id)?;
@@ -15378,8 +15892,11 @@ pub(crate) fn default_face_font_styles_for_window(
         &Value::Window(window.clone()),
         None,
     );
-    let remapped = remapped_named_face(i, &mut ctx, &faces, "default", 0).finish();
-    Some((font_at_style(&ctx, default), font_at_style(&ctx, remapped)))
+    let mut remapped = remapped_named_face(i, &mut ctx, &faces, "default", 0);
+    if name != "default" {
+        remapped.merge(&remapped_named_face(i, &mut ctx, &faces, name, 0));
+    }
+    Some((font_at_style(&ctx, default), font_at_style(&ctx, remapped.finish())))
 }
 
 /// Resolve face text properties attached directly to a string character.
@@ -15488,7 +16005,22 @@ pub(crate) fn grid_tooltip_from_string(
         style: tooltip_style,
         font_families: ctx.font_families,
         runs,
+        max_size: tooltip_max_size(i),
     }
+}
+
+fn tooltip_max_size(i: &Interp) -> (u32, u32) {
+    let limit = i.intern_soft("x-max-tooltip-size").map(|symbol| i.symbol_value(symbol));
+    if let Some(Value::Cons(limit)) = limit {
+        let limit = limit.borrow();
+        if let (Some(columns), Some(lines)) = (limit.car.int(), limit.cdr.int())
+            && (1..=i32::MAX as i128).contains(&columns)
+            && (1..=i32::MAX as i128).contains(&lines)
+        {
+            return (columns as u32, lines as u32);
+        }
+    }
+    (80, 40)
 }
 
 fn style_at_pos_with_named_face(
@@ -15882,7 +16414,7 @@ fn buffer_is_explicitly_rtl(i: &Interp, buffer: usize) -> bool {
 fn window_has_bidi_positions(i: &Interp, window: &crate::editor::WindowRef) -> bool {
     let (buffer, start, height) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height)
+        (window.buffer, window.start(), window.height)
     };
     buffer_is_explicitly_rtl(i, buffer) || i.buffers.get(buffer).is_some_and(|buffer| {
         let buffer = buffer.borrow();
@@ -15896,7 +16428,7 @@ fn window_has_visible_display_property(i: &Interp, window: &crate::editor::Windo
     };
     let (buffer_id, start, height) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height)
+        (window.buffer, window.start(), window.height)
     };
     let Some(buffer) = i.buffers.get(buffer_id) else {
         return false;
@@ -15946,7 +16478,7 @@ fn window_has_visible_display_property(i: &Interp, window: &crate::editor::Windo
 fn window_has_variable_line_metrics(i: &Interp, window: &crate::editor::WindowRef) -> bool {
     let (buffer_id, start, height) = {
         let window = window.borrow();
-        (window.buffer, window.start, window.height)
+        (window.buffer, window.start(), window.height)
     };
     let Some(frame) = crate::editor::frame_of_window(i, window) else {
         return false;
@@ -16041,6 +16573,30 @@ struct WindowRowCapture<'a> {
     window_id: usize,
     widths: Option<&'a mut Vec<(usize, usize)>>,
     glyph_positions: Option<&'a mut Vec<WindowTextRowPositions>>,
+    window_end: Option<&'a mut usize>,
+}
+
+pub(crate) fn measure_window_end(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    window: &crate::editor::WindowRef,
+) -> usize {
+    let (width, height) = {
+        let frame = frame.borrow();
+        (frame.width.max(1), frame.height.max(1))
+    };
+    let (window_id, mut end) = {
+        let window = window.borrow();
+        (window.id, window.start())
+    };
+    let capture = WindowRowCapture {
+        window_id,
+        widths: None,
+        glyph_positions: None,
+        window_end: Some(&mut end),
+    };
+    render_grid_internal(i, width, height, false, None, Some(frame), None, None, Some(capture));
+    end
 }
 
 pub(crate) fn window_rendered_row_metrics(
@@ -16054,7 +16610,9 @@ pub(crate) fn window_rendered_row_metrics(
     };
     let window_id = window.borrow().id;
     let mut pixel_widths = Vec::new();
-    let capture = WindowRowCapture { window_id, widths: Some(&mut pixel_widths), glyph_positions: None };
+    let capture = WindowRowCapture {
+        window_id, widths: Some(&mut pixel_widths), glyph_positions: None, window_end: None,
+    };
     let measured = render_grid_internal(i, width, height, false, None, Some(frame), None, None, Some(capture))
         .window_row_heights
         .into_iter()
@@ -16118,6 +16676,7 @@ pub(crate) fn window_text_geometry(
         window_id,
         widths: None,
         glyph_positions: track_positions.then_some(&mut glyph_positions),
+        window_end: None,
     };
     let grid = render_grid_internal(i, width, height, false, None, Some(&frame), None, None, Some(capture));
     let area = grid
@@ -16235,7 +16794,7 @@ pub(crate) fn window_text_display_pixel_size(
     let faces = window_faces(i, &mut ctx, &buffer, &Value::Window(window.clone()), None);
     let wrap_starts = {
         let mut starts = HashSet::new();
-        if !buffer_setting(i, "truncate-lines", buffer_id).truthy() {
+        if !active_buffer_setting(i, "truncate-lines", buffer_id).truthy() {
             let text = buffer.borrow();
             let first_line = text.text.line_of_pos(start);
             let last_position = start.saturating_add(segment.chars().count());
@@ -16577,8 +17136,10 @@ fn resolve_grid_style(
         {
             if style.inverse {
                 style.bg = Some(distant_foreground);
+                style.tty_bg = None;
             } else {
                 style.fg = Some(distant_foreground);
+                style.tty_fg = None;
             }
         }
     }
@@ -16729,20 +17290,108 @@ fn resolve_grid_colors(grid: &mut Grid, exponent: Option<f64>, threshold: i128, 
     }
 }
 
+struct MinibufferDisplayRow {
+    range: Range<usize>,
+    continuation: Option<usize>,
+    tab_advances: Vec<(usize, usize)>,
+    display: Option<(usize, DisplayRowPlan)>,
+}
+
+impl MinibufferDisplayRow {
+    fn marks_cursor_at(&self, point: usize) -> bool {
+        let Some((line_start, plan)) = &self.display else {
+            return false;
+        };
+        let Some(index) = point.checked_sub(*line_start) else {
+            return false;
+        };
+        plan.boundaries.get(&index)
+            .is_some_and(|strings| strings.iter().any(DisplayText::has_cursor))
+            || matches!(plan.replacements.get(&index), Some(DisplayReplacement::StyledText(text)) if text.has_cursor())
+    }
+
+    fn continues(&self) -> bool {
+        self.continuation.is_some()
+            || self.display.as_ref().is_some_and(|(_, plan)| plan.hard_break)
+    }
+}
+
+fn terminal_minibuffer_display_rows(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    window: &crate::editor::WindowRef,
+    characters: &[EmacsChar],
+    width: usize,
+    tab_width: usize,
+    wrap_lines: bool,
+    ctl_arrow: bool,
+) -> Vec<MinibufferDisplayRow> {
+    let id = window.borrow().buffer;
+    let faces = i.buffers.get(id).map(|buffer| {
+        let mut ctx = FaceCtx::new(i, Some(frame));
+        ctx.default_style = Some(ctx.builtin(i, "default", 0).finish());
+        window_faces(i, &mut ctx, &buffer, &Value::Window(window.clone()), None)
+    });
+    minibuffer_display_rows(
+        characters, width, tab_width, wrap_lines, ctl_arrow,
+        faces.as_ref().map(|faces| (i, id, faces)),
+    )
+}
+
 fn minibuffer_display_rows(
     characters: &[EmacsChar],
     width: usize,
     tab_width: usize,
     wrap_lines: bool,
     ctl_arrow: bool,
-) -> Vec<Range<usize>> {
+    terminal: Option<(&Interp, usize, &WindowFaces)>,
+) -> Vec<MinibufferDisplayRow> {
     let mut rows = Vec::new();
     let mut line_start = 0;
     for line_end in 0..=characters.len() {
         if line_end != characters.len() && characters[line_end].unicode() != Some('\n') {
             continue;
         }
-        let line: EmacsText = characters[line_start..line_end].iter().copied().collect();
+        let source = &characters[line_start..line_end];
+        let line: EmacsText = source.iter().copied().collect();
+        if let Some((i, buffer, faces)) = terminal {
+            let plans = display_row_plans(
+                i, Some(faces), &line, buffer, line_start, 0..line.len(), line.len(),
+                usize::MAX, width.max(1), 0, 0, tab_width, 1, ctl_arrow, wrap_lines,
+            );
+            if plans.len() > 1 || plans.iter().any(|plan| !plan.boundaries.is_empty() || !plan.replacements.is_empty()) {
+                rows.extend(plans.into_iter().map(|plan| MinibufferDisplayRow {
+                    continuation: (plan.hard_break && !plan.newline_in_display)
+                        .then(|| line_start + plan.continuing_replacement.unwrap_or(plan.range.end)),
+                    range: line_start + plan.range.start..line_start + plan.range.end,
+                    tab_advances: Vec::new(),
+                    display: Some((line_start, plan)),
+                }));
+                line_start = line_end.saturating_add(1);
+                continue;
+            }
+        }
+        if terminal.is_some() && wrap_lines && width != 0
+            && source.iter().any(|character| character.unicode() == Some('\t'))
+        {
+            for row in terminal_bidi::minibuffer_tab_rows(source, width, tab_width, ctl_arrow) {
+                let start = row.source_indices.first().copied().unwrap_or(source.len());
+                let end = row.source_indices.last().map_or(start, |index| index + 1);
+                let tab_advances = row.glyph_order.iter().zip(row.glyph_advances)
+                    .filter_map(|(&glyph, advance)| {
+                        let index = row.source_indices[glyph];
+                        (source[index].unicode() == Some('\t')).then_some((index - start, advance))
+                    }).collect();
+                rows.push(MinibufferDisplayRow {
+                    range: line_start + start..line_start + end,
+                    continuation: row.next_source.map(|source| line_start + source),
+                    tab_advances,
+                    display: None,
+                });
+            }
+            line_start = line_end.saturating_add(1);
+            continue;
+        }
         let ranges = if wrap_lines {
             wrap_ranges(&line, width, tab_width, ctl_arrow)
         } else {
@@ -16751,7 +17400,12 @@ fn minibuffer_display_rows(
         rows.extend(
             ranges
                 .into_iter()
-                .map(|range| line_start + range.start..line_start + range.end),
+                .map(|range| MinibufferDisplayRow {
+                    continuation: (line_start + range.end < line_end).then_some(line_start + range.end),
+                    range: line_start + range.start..line_start + range.end,
+                    tab_advances: Vec::new(),
+                    display: None,
+                }),
         );
         line_start = line_end.saturating_add(1);
     }
@@ -16814,7 +17468,6 @@ fn echo_area_wraps(i: &Interp) -> bool {
 
 pub(crate) fn update_tty_echo_area(i: &Interp) {
     if i.noninteractive
-        || i.minibuf_level != 0
         || i.q_soft("inhibit-redisplay").is_some_and(|symbol| {
             i.bound_p(symbol) && i.symbol_value(symbol).truthy()
         })
@@ -16838,18 +17491,64 @@ pub(crate) fn update_tty_echo_area(i: &Interp) {
         let minibuffer = minibuffer.borrow();
         (minibuffer.buffer, minibuffer.height)
     };
-    let rows = if i.echo_message.is_empty() {
+    let active = i.active_minibuffer().is_some_and(|window| std::rc::Rc::ptr_eq(window, &minibuffer));
+    let contents = if active {
+        i.buffers.get(buffer).map(|buffer| buffer.borrow().text.text()).unwrap_or_default()
+    } else {
+        i.echo_message.clone()
+    };
+    let wraps = if active {
+        !active_buffer_setting(i, "truncate-lines", buffer).truthy()
+    } else {
+        echo_area_wraps(i)
+    };
+    if active && !wraps
+        && let Some(buffer_ref) = i.buffers.get(buffer)
+    {
+        let buffer_data = buffer_ref.borrow();
+        let mut window = minibuffer.borrow_mut();
+        let point = buffer_data.point();
+        let line = buffer_data.text.line_of_pos(point);
+        let line_start = buffer_data.text.line_start(line).max(buffer_data.begv);
+        let line_end = buffer_data.text.line_end(line_start).min(buffer_data.zv);
+        let tab_width = buffer_tab_width(i, buffer);
+        let mode = buffer_setting(i, "auto-hscroll-mode", buffer);
+        let only_current_line = i.q_soft("current-line").is_some_and(|symbol| i.sym_is(&mode, symbol));
+        let scroll = if only_current_line
+            && buffer_data.text.line_of_pos(window.point()) != line
+        {
+            window.min_hscroll
+        } else {
+            window.hscroll.max(window.min_hscroll)
+        };
+        window.hscroll = if mode.truthy() {
+            let column = display_columns(&buffer_data.text.substring(line_start, point), tab_width);
+            let line_columns = display_columns(&buffer_data.text.substring(line_start, line_end), tab_width);
+            let margin = buffer_setting(i, "hscroll-margin", buffer)
+                .int().unwrap_or(0).clamp(0, 1_000_000) as usize;
+            automatic_hscroll_position(
+                column, line_columns, point == line_end && line_end < buffer_data.zv,
+                scroll, width, margin, hscroll_step_setting(i, buffer), window.min_hscroll,
+            ).unwrap_or(scroll)
+        } else {
+            scroll
+        };
+        window.set_point(point);
+    }
+    let rows = if contents.is_empty() {
         0
     } else {
-        let characters: Vec<_> = i.echo_message.chars().collect();
-        minibuffer_display_rows(
-            &characters,
-            width,
-            buffer_tab_width(i, buffer),
-            echo_area_wraps(i),
-            buffer_setting(i, "ctl-arrow", buffer).truthy(),
-        )
-        .len()
+        let characters: Vec<_> = contents.chars().collect();
+        let tab_width = buffer_tab_width(i, buffer);
+        let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer).truthy();
+        if active {
+            terminal_minibuffer_display_rows(
+                i, frame, &minibuffer, &characters, width.saturating_sub(usize::from(width > 1)),
+                tab_width, wraps, ctl_arrow,
+            ).len()
+        } else {
+            minibuffer_display_rows(&characters, width, tab_width, wraps, ctl_arrow, None).len()
+        }
     };
     let desired = minibuffer_display_height(i, current_height, rows, height, chrome_rows, true);
     if current_height != desired {
@@ -16891,6 +17590,7 @@ fn render_grid_internal(
     mut row_capture: Option<WindowRowCapture<'_>>,
 ) -> Grid {
     let record_formatted_lines = row_capture.is_none();
+    let measuring_window_end = row_capture.as_ref().is_some_and(|capture| capture.window_end.is_some());
     let max_image_size = image_size_limit(i);
     let frame = frame_override.cloned().or_else(|| i.selected_frame.clone());
     let frame_id = frame.as_ref().map(|frame| frame.borrow().id);
@@ -17152,20 +17852,30 @@ fn render_grid_internal(
         echo_area_wraps(i)
     } else {
         mini_buf.as_ref().is_none_or(|buffer| {
-            !buffer_setting(i, "truncate-lines", buffer.borrow().id).truthy()
+            !active_buffer_setting(i, "truncate-lines", buffer.borrow().id).truthy()
         })
     };
     let mini_ctl_arrow = mini_buf
         .as_ref()
         .is_some_and(|buffer| buffer_setting(i, "ctl-arrow", buffer.borrow().id).truthy());
     let mini_characters: Vec<_> = mini_message.chars().collect();
-    let mini_rows = minibuffer_display_rows(
-        &mini_characters,
-        width,
-        mini_tab_width,
-        mini_wrap_lines,
-        mini_ctl_arrow,
-    );
+    let tty_minibuffer = (tty && mini_styled.is_some())
+        .then_some(fb.minibuffer.as_ref())
+        .flatten()
+        .filter(|window| {
+            i.active_minibuffer().is_some_and(|active| std::rc::Rc::ptr_eq(active, window))
+        });
+    let mini_text_width = width.saturating_sub(usize::from(tty_minibuffer.is_some() && width > 1));
+    let mini_rows = if let Some(window) = tty_minibuffer {
+        terminal_minibuffer_display_rows(
+            i, &frame, window, &mini_characters, mini_text_width,
+            mini_tab_width, mini_wrap_lines, mini_ctl_arrow,
+        )
+    } else {
+        minibuffer_display_rows(
+            &mini_characters, width, mini_tab_width, mini_wrap_lines, mini_ctl_arrow, None,
+        )
+    };
     let chrome = frame_chrome_layout(i, &frame, height);
     let (tty_menu_rows, tty_tab_rows) = fb.tty_layout.as_ref()
         .map_or((0, 0), |layout| layout.visible_rows(height));
@@ -17214,8 +17924,8 @@ fn render_grid_internal(
         }
         let max_columns = mini_rows
             .iter()
-            .map(|range| {
-                let line: EmacsText = mini_characters[range.clone()].iter().copied().collect();
+            .map(|row| {
+                let line: EmacsText = mini_characters[row.range.clone()].iter().copied().collect();
                 display_columns(&line, mini_tab_width)
             })
             .max()
@@ -17442,7 +18152,7 @@ fn render_grid_internal(
                 wb.id,
                 wb.minibuffer,
                 wb.buffer,
-                wb.start,
+                wb.start(),
                 wb.hscroll,
                 wb.vscroll,
                 wb.left,
@@ -17680,7 +18390,7 @@ fn render_grid_internal(
         let ctl_arrow = buffer_setting(i, "ctl-arrow", buf_id).truthy();
         let nobreak_char_display = buffer_setting(i, "nobreak-char-display", buf_id);
         let partial_width_truncation = truncate_for_partial_width(i, buf_id, raw_width, root_width);
-        let wrap_lines = !buffer_setting(i, "truncate-lines", buf_id).truthy()
+        let wrap_lines = !active_buffer_setting(i, "truncate-lines", buf_id).truthy()
             && !partial_width_truncation
             && hscroll == 0;
         let body_pixel_width = native_text_edges.map(|(left, right)| (right - left) as usize);
@@ -17692,12 +18402,12 @@ fn render_grid_internal(
             };
             columns.min(available_text_columns)
         });
-        let mode_line_format = super::mode_line::format(i, buf_id, window_id, "mode-line-format");
-        let mode_line_enabled = !buffer_setting(i, "mode-line-format", buf_id).is_nil();
-        let tab_line_format = super::mode_line::format(i, buf_id, window_id, "tab-line-format");
-        let tab_line_enabled = !buffer_setting(i, "tab-line-format", buf_id).is_nil();
-        let header_line_format = super::mode_line::format(i, buf_id, window_id, "header-line-format");
-        let header_line_enabled = !buffer_setting(i, "header-line-format", buf_id).is_nil();
+        let mode_line_format = super::mode_line::format(i, &w.borrow(), "mode-line-format");
+        let mode_line_enabled = super::mode_line::window_line_format(i, &w.borrow(), "mode-line-format").truthy();
+        let tab_line_format = super::mode_line::format(i, &w.borrow(), "tab-line-format");
+        let tab_line_enabled = super::mode_line::window_line_format(i, &w.borrow(), "tab-line-format").truthy();
+        let header_line_format = super::mode_line::format(i, &w.borrow(), "header-line-format");
+        let header_line_enabled = super::mode_line::window_line_format(i, &w.borrow(), "header-line-format").truthy();
         let line_number_mode = buffer_setting(i, "display-line-numbers", buf_id);
         let numbering = line_number_display_settings(i, buf_id, content_width_with_margins);
         let line_number_width = numbering.digits;
@@ -17744,7 +18454,7 @@ fn render_grid_internal(
             let point = if use_buffer_point {
                 buffer.point()
             } else {
-                w.borrow().point
+                w.borrow().point()
             };
             point.clamp(buffer.begv, buffer.zv)
         });
@@ -17885,6 +18595,7 @@ fn render_grid_internal(
         }
         let mut current_window_row_heights = vec![frame_char_height; text_rows];
         let mut current_window_row_text_offsets = vec![0; text_rows];
+        let mut tty_display_rows = Vec::new();
         let mut capture = row_capture.as_mut().filter(|capture| capture.window_id == window_id);
         let window_bidi_positions = capture.as_ref().is_some_and(|capture| capture.glyph_positions.is_some())
             && window_has_bidi_positions(i, w);
@@ -17956,6 +18667,10 @@ fn render_grid_internal(
         let mut point_line_hscroll = None;
         let mut hide_offscreen_cursor = false;
         let (start, hscroll) = match i.buffers.get(buf_id) {
+            Some(buffer) if measuring_window_end => {
+                let buffer = buffer.borrow();
+                (start.clamp(buffer.begv, buffer.zv), hscroll)
+            }
             Some(b) if text_rows > 0 => {
                 let (suspend_hs, suspend_vs, old_pt, min_hs, start_pending) = {
                     let wb = w.borrow();
@@ -17968,10 +18683,12 @@ fn render_grid_internal(
                     )
                 };
                 let bb = b.borrow();
+                let previous_start = start;
+                let start = start.clamp(bb.begv, bb.zv);
                 let pt = (if use_buffer_point {
                     bb.point()
                 } else {
-                    w.borrow().point
+                    w.borrow().point()
                 })
                 .clamp(bb.begv, bb.zv);
                 // GNU xdisp.c: point movement since the last redisplay
@@ -18030,7 +18747,7 @@ fn render_grid_internal(
                 {
                     Some(false)
                 } else if point_row >= text_rows as isize
-                    || (margin > 0 && point_row >= bottom_margin_row as isize)
+                    || (margin > 0 && point_row > bottom_margin_row as isize)
                 {
                     Some(true)
                 } else {
@@ -18224,8 +18941,8 @@ fn render_grid_internal(
                 };
                 {
                     let mut wb = w.borrow_mut();
-                    if new_start != start {
-                        wb.start = new_start;
+                    if new_start != previous_start {
+                        wb.set_start(new_start);
                     }
                     if new_hscroll != hscroll {
                         wb.hscroll = new_hscroll;
@@ -18475,10 +19192,7 @@ fn render_grid_internal(
                     let line_is_complete = physical_end <= bb.zv;
                     let ls = physical_start.max(bb.begv);
                     let le = logical_end;
-                    let row_end = if line_is_complete
-                        && le < bb.text_len()
-                        && bb.text.char_at(le) == '\n'
-                    {
+                    let row_end = if line_is_complete && le < bb.zv && bb.text.char_at(le) == '\n' {
                         le + 1
                     } else {
                         le
@@ -18486,7 +19200,7 @@ fn render_grid_internal(
                     let point = if use_buffer_point {
                         bb.point()
                     } else {
-                        w.borrow().point
+                        w.borrow().point()
                     }
                     .clamp(bb.begv, bb.zv);
                     let line_number_base = if line_numbers_widen {
@@ -18494,11 +19208,10 @@ fn render_grid_internal(
                     } else {
                         first_buffer_line
                     };
-                    let point_line_number = bb
-                        .text
-                        .line_of_pos(point)
-                        .saturating_sub(line_number_base);
-                    let point_index = (point >= ls && (point_line_number == line_index || composed_newline && point <= le))
+                    let point_line = bb.text.line_of_pos(point);
+                    let point_line_number = point_line.saturating_sub(line_number_base);
+                    let point_index = (point >= ls
+                        && (point_line == line_index || composed_newline && point <= le))
                         .then(|| point - ls);
                     (
                         bb.text.substring(ls, le),
@@ -20208,6 +20921,7 @@ fn render_grid_internal(
                         tail.font_width = None;
                         tail.font_height = None;
                         tail.fg = None;
+                        tail.tty_fg = None;
                         tail.bold = false;
                         tail.italic = false;
                         tail.underline = false;
@@ -20298,6 +21012,7 @@ fn render_grid_internal(
                         });
                         positioned_cursors.push((
                             GridCursor {
+                                window_id,
                                 row: y,
                                 column: col,
                                 index: byte_index,
@@ -20310,6 +21025,134 @@ fn render_grid_internal(
                         content_left,
                         ));
                     }
+                }
+                if !graphical && record_formatted_lines
+                    && let Some(painted) = terminal_painted.as_ref()
+                {
+                    let mut columns: Vec<_> = rendered.source_offsets.iter().take(segment_len)
+                        .enumerate()
+                        .map(|(index, byte)| {
+                            let (column, cell_width) = painted.cell_at(*byte);
+                            TtyDisplayColumn {
+                                column: (content_left + column) as i128,
+                                source: buffer_position(index),
+                                cursor_offset: if terminal_rtl { cell_width.saturating_sub(1) as i128 } else { 0 },
+                            }
+                        })
+                        .collect();
+                    let marker = if terminal_rtl {
+                        left_indicator_column
+                    } else {
+                        right_indicator_column
+                    };
+                    let visual = plan.visual.as_ref().expect("painted terminal row");
+                    if terminal_rtl && truncated_on_left {
+                        columns.extend(visual.terminal_hscrolled_sources.iter().map(
+                            |&(source, distance)| {
+                                TtyDisplayColumn {
+                                    column: (right_indicator_column + distance) as i128,
+                                    source: line_pos + source,
+                                    cursor_offset: 0,
+                                }
+                            },
+                        ));
+                    }
+                    let truncated = truncated_on_right.then_some(&visual.terminal_truncated_sources)
+                        .filter(|sources| !sources.is_empty());
+                    let marker_end = if terminal_rtl {
+                        columns.iter().map(|cell| cell.column as usize).min()
+                            .unwrap_or(marker + 1).max(marker + 1)
+                    } else {
+                        marker + 1
+                    };
+                    let first_clipped_column = marker_end as i128 - 1;
+                    let clipped_tail_column = if terminal_rtl && marker_end > marker + 1 {
+                        first_clipped_column - visual.terminal_truncated_width as i128
+                    } else {
+                        marker as i128
+                    };
+                    if let Some(sources) = truncated {
+                        columns.extend(sources.iter().enumerate().map(|(index, source)| {
+                            TtyDisplayColumn {
+                                column: if index == 0 { first_clipped_column } else { clipped_tail_column },
+                                source: line_pos + source,
+                                cursor_offset: 0,
+                            }
+                        }));
+                    }
+                    if ends_line {
+                        let end = truncated.map_or_else(
+                            || (content_left + painted.column_at(usize::MAX)) as i128,
+                            |_| clipped_tail_column,
+                        );
+                        columns.push(TtyDisplayColumn {
+                            column: end,
+                            source: line_pos + line_len,
+                            cursor_offset: 0,
+                        });
+                    }
+                    let indicator_source = truncated.and_then(|sources| sources.first().copied())
+                        .or_else(|| continuation_in_text.then_some(visual.next_source).flatten());
+                    columns.sort_by_key(|cell| cell.column);
+                    tty_display_rows.push(TtyDisplayRow {
+                        row: y,
+                        right: content_left.saturating_add(content_width),
+                        continues: false,
+                        truncation_column: None,
+                        truncated_positions: None,
+                        right_to_left: terminal_rtl,
+                        indicator_hit: indicator_source.map(|source| (marker..marker_end, line_pos + source)),
+                        columns,
+                        objects: Vec::new(),
+                    });
+                } else if !graphical && record_formatted_lines
+                    && (!rendered.object_hits.is_empty() || (truncated_on_right && !terminal_rtl))
+                {
+                    let origin = content_left.saturating_add(prefix_width);
+                    let scroll_origin = prefix_width + if terminal_levels.is_some() { 0 } else { row_hscroll };
+                    let truncation_column = (truncated_on_right && !terminal_rtl)
+                        .then_some(right_indicator_column);
+                    let (columns, truncated_positions) = if rendered.object_hits.is_empty() {
+                        let truncation_offset = scroll_origin.saturating_add(text_width);
+                        let first_clipped = rendered.source_columns.iter()
+                            .position(|column| *column >= truncation_offset)
+                            .map_or(visible_end, buffer_position);
+                        (Vec::new(), Some(first_clipped..=line_pos.saturating_add(line_len)))
+                    } else {
+                        (rendered.source_columns.iter().enumerate()
+                            .map(|(index, column)| {
+                                TtyDisplayColumn {
+                                    column: origin as i128 + *column as i128 - scroll_origin as i128,
+                                    source: buffer_position(index),
+                                    cursor_offset: 0,
+                                }
+                            })
+                            .collect(), None)
+                    };
+                    let objects = rendered.object_hits.iter().copied()
+                        .filter_map(|mut hit| {
+                            if hit.clipped {
+                                hit.left = truncation_column?;
+                                hit.right = hit.left.saturating_add(1);
+                            } else {
+                                hit.left = hit.left.saturating_add(origin);
+                                hit.right = hit.right.saturating_add(origin);
+                            }
+                            hit.buffer_offset = buffer_position(hit.buffer_offset);
+                            Some(hit)
+                        })
+                        .collect();
+                    tty_display_rows.push(TtyDisplayRow {
+                        row: y,
+                        right: origin.saturating_add(text_width),
+                        continues: plan.hard_break,
+                        truncation_column,
+                        truncated_positions,
+                        right_to_left: false,
+                        indicator_hit: None,
+                        columns,
+                        objects,
+                    });
                 }
                 if let Some(snapshot) = input.as_mut() {
                     // HSCROLL makes the source byte offsets of hidden
@@ -20505,19 +21348,33 @@ fn render_grid_internal(
                 }
             }
         }
-        let tick = i
+        let (tick, buffer_len) = i
             .buffers
             .get(buf_id)
-            .map(|b| b.borrow().text.mod_tick.get())
-            .unwrap_or(0);
+            .map(|b| {
+                let b = b.borrow();
+                (b.text.mod_tick.get(), b.text.len())
+            })
+            .unwrap_or((0, 0));
         let redisplay_end = terminal_redisplay_end.map_or(visible_end, |end| end.max(visible_end));
-        w.borrow_mut().redisplay_end = Some((buf_id, tick, start, redisplay_end));
+        if measuring_window_end {
+            if let Some(end) = capture.as_deref_mut().and_then(|capture| capture.window_end.as_deref_mut())
+            {
+                *end = redisplay_end;
+            }
+        } else {
+            let mut window = w.borrow_mut();
+            window.redisplay_end = Some((buf_id, tick, start, redisplay_end));
+            if record_formatted_lines {
+                window.last_display_end = Some((buf_id, buffer_len.saturating_sub(redisplay_end)));
+            }
+        }
         let mode_point = i.buffers.get(buf_id).map_or(0, |buffer| {
             let bb = buffer.borrow();
             (if use_buffer_point {
                 bb.point()
             } else {
-                w.borrow().point
+                w.borrow().point()
             })
             .clamp(bb.begv, bb.zv)
         });
@@ -20548,7 +21405,8 @@ fn render_grid_internal(
             scroll_bar,
         };
         let mut formatted_lines =
-            (native_layout && record_formatted_lines).then(super::FormattedWindowLines::default);
+            ((native_layout || !graphical) && record_formatted_lines)
+                .then(super::FormattedWindowLines::default);
         let mut auxiliary_row = window_top;
         if tab_line_enabled && auxiliary_row < content_top {
             let _ = place_formatted_window_row(
@@ -20677,6 +21535,9 @@ fn render_grid_internal(
         if let Some(formatted_lines) = formatted_lines {
             w.borrow_mut().formatted_lines = formatted_lines;
         }
+        if !graphical && record_formatted_lines {
+            w.borrow_mut().tty_display_rows = (buf_id, tty_display_rows);
+        }
         window_row_heights.push(GridWindowRowHeights {
             window_id,
             top: content_top,
@@ -20700,21 +21561,42 @@ fn render_grid_internal(
     } else {
         mini_characters.len()
     };
-    let point_row = mini_rows
+    let display_cursor_row = tty_minibuffer.and_then(|_| {
+        mini_rows.iter().position(|row| row.marks_cursor_at(mini_point))
+    });
+    let point_row = display_cursor_row.or_else(|| mini_rows
         .iter()
-        .position(|range| {
+        .position(|row| {
+            let range = &row.range;
             (mini_point >= range.start && mini_point < range.end)
-                || (range.start == range.end && mini_point == range.start)
-                || (mini_point == range.end
+                || (range.start == range.end && mini_point == range.start && !row.continues())
+                || (mini_point == range.end && !row.continues()
                     && (range.end == mini_characters.len()
                         || mini_characters
                             .get(range.end)
                             .is_some_and(|character| character.unicode() == Some('\n'))))
-        })
+        }))
         .unwrap_or_else(|| mini_rows.len().saturating_sub(1));
     let mini_first_row = point_row
         .saturating_sub(mini_visible_rows.saturating_sub(1))
         .min(mini_rows.len().saturating_sub(mini_visible_rows));
+    let minibuffer_range = mini_rows.get(mini_first_row)
+        .zip(mini_visible_rows.checked_sub(1)
+            .and_then(|last| mini_rows.get(mini_first_row + last)))
+        .map(|(first, last)| {
+            let end = last.continuation.unwrap_or(last.range.end);
+            let newline = mini_characters.get(end)
+                .is_some_and(|character| character.unicode() == Some('\n'));
+            first.range.start..end + usize::from(newline)
+        });
+    if let (Some(window), Some(range), Some(capture)) =
+        (tty_minibuffer, &minibuffer_range, row_capture.as_mut())
+        && capture.window_id == window.borrow().id
+        && let Some(end) = capture.window_end.as_deref_mut()
+    {
+        *end = range.end;
+    }
+    let mut tty_minibuffer_rows = Vec::new();
     let mini_top = rows.len().saturating_sub(mini_height);
     if let Some((window_id, buffer_id, bar_height, _, thumb_start, thumb_size, max_offset)) =
         minibuffer_scroll_bar
@@ -20772,8 +21654,10 @@ fn render_grid_internal(
         ));
     }
     if mini_visible_rows > 0 {
-        let wf =
-            mini_styled.map(|buffer| window_faces(i, &mut fctx, buffer, &Value::Nil, mouse_position));
+        let mini_window_value = tty_minibuffer.map_or(Value::Nil, |window| Value::Window(window.clone()));
+        let wf = mini_styled.map(|buffer| {
+            window_faces(i, &mut fctx, buffer, &mini_window_value, mouse_position)
+        });
         if let (Some(position), Some(buffer)) = (mouse_position, mini_buf.as_ref())
             && position.buffer_id == buffer.borrow().id
             && position.area.is_none()
@@ -20783,20 +21667,34 @@ fn render_grid_internal(
                 wf.as_ref().and_then(|faces| faces.pointer.as_ref()),
             ));
         }
-        for (row_index, range) in mini_rows
+        for (row_index, mini_row) in mini_rows
             .iter()
             .enumerate()
             .skip(mini_first_row)
             .take(mini_visible_rows)
         {
+            let range = &mini_row.range;
             let Some(y) = mini_top.checked_add(row_index - mini_first_row) else {
                 continue;
             };
             let line: EmacsText = mini_characters[range.clone()].iter().copied().collect();
+            let hscroll = tty_minibuffer.filter(|_| !mini_wrap_lines)
+                .map_or(0, |window| {
+                    let window = window.borrow();
+                    let mode = buffer_setting(i, "auto-hscroll-mode", window.buffer);
+                    let current_line_only = i.q_soft("current-line")
+                        .is_some_and(|symbol| i.sym_is(&mode, symbol));
+                    if current_line_only && row_index != point_row {
+                        window.min_hscroll
+                    } else {
+                        window.hscroll
+                    }
+                });
+            let continues = mini_row.continues();
             let rendered = render_text_row(
                 &line,
-                0,
-                width,
+                hscroll,
+                mini_text_width,
                 frame_char_width,
                 0,
                 mini_tab_width,
@@ -20815,18 +21713,26 @@ fn render_grid_internal(
                 },
                 |_| Visibility::Visible,
                 |index| {
-                    wf.as_ref()
-                        .and_then(|wf| display_replacement_at(wf, range.start + index))
+                    mini_row.display.as_ref().and_then(|(line_start, plan)| {
+                        plan.replacements.get(&(range.start + index - line_start)).cloned()
+                    })
+                        .or_else(|| wf.as_ref().and_then(|wf| display_replacement_at(wf, range.start + index)))
+                        .or_else(|| mini_row.tab_advances.iter().find(|(source, _)| *source == index)
+                            .map(|(_, width)| DisplayReplacement::Text(" ".repeat(*width))))
                 },
                 |index| {
-                    wf.as_ref()
-                        .map(|wf| overlay_strings_at(wf, range.start + index))
-                        .unwrap_or_default()
+                    if let Some((line_start, plan)) = &mini_row.display {
+                        plan.boundaries.get(&(range.start + index - line_start)).cloned().unwrap_or_default()
+                    } else {
+                        wf.as_ref().map(|wf| overlay_strings_at(wf, range.start + index))
+                            .unwrap_or_default()
+                    }
                 },
-                range.end == mini_characters.len()
+                mini_row.display.as_ref().map_or_else(|| !continues && (range.end == mini_characters.len()
                     || mini_characters
                         .get(range.end)
-                        .is_some_and(|character| character.unicode() == Some('\n')),
+                        .is_some_and(|character| character.unicode() == Some('\n'))),
+                    |(_, plan)| plan.include_end_boundary),
                 graphical,
                 false,
             );
@@ -20844,6 +21750,20 @@ fn render_grid_internal(
                     })
                 },
             ));
+            if tty_minibuffer.is_some() && row_index == point_row
+                && let Some(width_limit) = width.checked_sub(1)
+            {
+                let index = mini_point.saturating_sub(range.start);
+                if let Some((_, column, byte)) = rendered.display_cursors.iter()
+                    .find(|(source, _, _)| *source == index)
+                {
+                    selected_cursor = Some((y, 0, (*column).min(width_limit), *byte));
+                } else if let (Some(column), Some(byte)) =
+                    (rendered.source_columns.get(index), rendered.source_offsets.get(index))
+                {
+                    selected_cursor = Some((y, 0, column.saturating_sub(hscroll).min(width_limit), *byte));
+                }
+            }
             images.extend(rendered.images.iter().map(|image| {
                 GridImage {
                     row: y,
@@ -20900,8 +21820,73 @@ fn render_grid_internal(
                     input_screen_lefts.push((snapshot.rows.len() - 1, 0));
                 }
             }
+            if tty_minibuffer.is_some() && record_formatted_lines {
+                let truncation_column = (!mini_wrap_lines && rendered.clipped_right)
+                    .then_some(mini_text_width);
+                let continuing_boundary = mini_row.display.as_ref()
+                    .and_then(|(line_start, plan)| plan.continuing_boundary.map(|index| line_start + index));
+                let columns = rendered.source_columns.iter().enumerate().map(|(index, column)| {
+                    let source = range.start.saturating_add(index);
+                    let column = *column as i128 - hscroll as i128;
+                    TtyDisplayColumn {
+                        column,
+                        source,
+                        // Hit testing still uses the actual buffer column.
+                        // The inverse lookup enters a continued display
+                        // string at the start of its last visible row.
+                        cursor_offset: if continuing_boundary == Some(source) { -column } else { 0 },
+                    }
+                }).collect();
+                let objects = rendered.object_hits.iter().copied()
+                    .filter_map(|mut hit| {
+                        if hit.clipped {
+                            hit.left = truncation_column?;
+                            hit.right = hit.left.saturating_add(1);
+                        }
+                        hit.buffer_offset = hit.buffer_offset.saturating_add(range.start);
+                        Some(hit)
+                    }).collect();
+                tty_minibuffer_rows.push(TtyDisplayRow {
+                    row: y,
+                    right: truncation_column.unwrap_or(width),
+                    continues,
+                    truncation_column,
+                    truncated_positions: None,
+                    right_to_left: false,
+                    indicator_hit: mini_row.continuation.filter(|_| mini_text_width < width)
+                        .map(|source| (mini_text_width..width, source)),
+                    columns,
+                    objects,
+                });
+            }
             place_rendered_row(&mut screen_rows[y], 0, &rendered);
+            if let Some(window) = tty_minibuffer.filter(|_| mini_text_width < width) {
+                let kind = if mini_wrap_lines { TerminalMarkerKind::Continuation }
+                    else { TerminalMarkerKind::Truncation };
+                let marker = terminal_marker(i, window, window.borrow().buffer, kind);
+                let fallback = if mini_wrap_lines { '\\' } else { '$' };
+                let glyph = if marker.columns() == 1 { marker.character } else { fallback }.to_string();
+                let style = marker.face
+                    .map_or(default_style, |face| fctx.face_value(i, &Value::Sym(face), 0).overlay_on(default_style));
+                if hscroll != 0 {
+                    place_fringe_glyph(&mut screen_rows, y, 0, 1, &glyph, style);
+                }
+                if mini_row.continuation.is_some() || (!mini_wrap_lines && rendered.clipped_right) {
+                    place_fringe_glyph(&mut screen_rows, y, mini_text_width, 1, &glyph, style);
+                }
+            }
         }
+    }
+    if record_formatted_lines
+        && let (Some(window), Some(range), Some(buffer)) =
+            (tty_minibuffer, minibuffer_range, mini_styled)
+    {
+        let buffer = buffer.borrow();
+        let mut window = window.borrow_mut();
+        window.set_start(range.start);
+        window.redisplay_end = Some((buffer.id, buffer.text.mod_tick.get(), range.start, range.end));
+        window.last_display_end = Some((buffer.id, buffer.text.len().saturating_sub(range.end)));
+        window.tty_display_rows = (window.buffer, tty_minibuffer_rows);
     }
     if (graphical || tty)
         && let Some(menu) = &i.gui_popup_menu
@@ -21329,6 +22314,20 @@ fn render_grid_internal(
         face_near_same_color_threshold(i),
         graphical,
     );
+    if !graphical && i.tty_suppress_bold_inverse_default_colors {
+        for style in grid.attrs.iter_mut().chain(&mut grid.char_attrs).flatten() {
+            // Inverse video maps the two terminal defaults to one another.
+            // An explicit RGB or palette index is a different color source.
+            if style.inverse
+                && style.fg.is_none()
+                && style.bg.is_none()
+                && style.tty_fg.is_none()
+                && style.tty_bg.is_none()
+            {
+                style.bold = false;
+            }
+        }
+    }
     grid
 }
 
@@ -21446,8 +22445,46 @@ mod box_padding_tests {
 
 #[cfg(test)]
 mod long_rgb_face_color_tests {
-    use super::{CellColor, FaceCtx};
+    use super::{CellColor, FaceCtx, frame_cursor_color};
     use crate::lisp::{Interp, Value};
+
+    #[test]
+    fn native_face_colors_match_the_reported_named_palette() {
+        let mut interp = Interp::new();
+        let reported = interp.eval_str(
+            r#"(x-open-connection "test") (xw-color-values "red")"#,
+        ).unwrap();
+        let mut face_ctx = FaceCtx::new(&interp, None);
+        assert_eq!(face_ctx.color(&Value::string("red")), Some(CellColor(255, 0, 0)));
+
+        face_ctx.native_frame = interp.selected_frame.clone();
+        assert_eq!(face_ctx.color(&Value::string("red")), face_ctx.color(&reported));
+        assert_ne!(face_ctx.color(&Value::string("red")), face_ctx.color(&Value::string("#ff0000")));
+    }
+
+    #[test]
+    fn cursor_face_override_is_local_to_its_frame() {
+        let mut interp = Interp::new();
+        let first = interp.selected_frame.clone().unwrap();
+        let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+        interp.frames.push(second.clone());
+        let first_symbol = interp.q("qa-cursor-first");
+        let second_symbol = interp.q("qa-cursor-second");
+        interp.store_internal_value(first_symbol, Value::Frame(first.clone()));
+        interp.store_internal_value(second_symbol, Value::Frame(second.clone()));
+        interp.eval_str(r##"
+            (set-frame-parameter qa-cursor-first 'cursor-color "#000000")
+            (set-face-attribute 'cursor qa-cursor-first :background "#112233")
+            (set-frame-parameter qa-cursor-second 'cursor-color "#445566")
+        "##).unwrap();
+        let color = |i: &Interp, frame: &crate::editor::FrameRef| {
+            frame_cursor_color(i, &mut FaceCtx::new(i, Some(frame)), &frame.borrow())
+        };
+        assert_eq!(color(&interp, &first), Some(CellColor(0x11, 0x22, 0x33)));
+        assert_eq!(color(&interp, &second), Some(CellColor(0x44, 0x55, 0x66)));
+        interp.eval_str(r##"(set-frame-parameter qa-cursor-first 'cursor-color "#abcdef")"##).unwrap();
+        assert_eq!(color(&interp, &first), Some(CellColor(0xab, 0xcd, 0xef)));
+    }
 
     #[test]
     fn face_colors_accept_nine_and_twelve_digit_rgb_triplets() {

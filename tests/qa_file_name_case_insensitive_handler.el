@@ -1,11 +1,26 @@
 ;;; -*- lexical-binding: nil; -*-
-;; file-name-case-insensitive-p dispatches its operation handler (#461).
+
+(defun qa-case-expand-handler (_operation path _directory)
+  (concat "/qa-case-volume/" path))
+(put 'qa-case-expand-handler 'operations '(expand-file-name))
+
+(defun qa-case-volume-handler (operation filename)
+  (list operation filename))
+(put 'qa-case-volume-handler 'operations '(file-name-case-insensitive-p))
+
+(defun qa-case-unexpanded-handler (&rest _args)
+  'unexpanded)
+
 (qa (let ((file-name-handler-alist
-           (cons (cons "\\`magic:"
-                       (lambda (operation _filename)
-                         (when (eq operation 'file-name-case-insensitive-p)
-                           'from-handler)))
-                 file-name-handler-alist)))
-      (file-name-case-insensitive-p "magic:remote-name"))
-    'from-handler)
+           '(("^qa-case:" . qa-case-expand-handler)
+             ("^qa-case:" . qa-case-unexpanded-handler)
+             ("^/qa-case-volume/" . qa-case-volume-handler))))
+      (file-name-case-insensitive-p "qa-case:item"))
+    '(file-name-case-insensitive-p "/qa-case-volume/qa-case:item"))
+
+(qa (let ((file-name-handler-alist
+           '(("^/qa-case-volume/" . qa-case-volume-handler))))
+      (file-name-case-insensitive-p "/qa-case-volume/item"))
+    '(file-name-case-insensitive-p "/qa-case-volume/item"))
+
 (princ (qa--done))

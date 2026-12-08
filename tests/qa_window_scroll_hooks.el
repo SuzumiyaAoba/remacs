@@ -332,4 +332,33 @@
 )
 
 
+(qa
+ (qa283-with-windows
+  (lambda (caller target selected other)
+    (let* ((events nil)
+           (window-scroll-functions nil)
+           (window-configuration-change-hook
+            (list (lambda ()
+                    (push (list 'global (eq (selected-window) selected)) events)))))
+      (set-window-buffer other caller)
+      (with-current-buffer target
+        (setq-local window-scroll-functions
+                    (list (lambda (window start)
+                            (push (list 'scroll (eq (current-buffer) target)
+                                        (eq window other) start)
+                                  events))))
+        (add-hook 'window-configuration-change-hook
+                  (lambda ()
+                    (push (list 'local (eq (current-buffer) target)
+                                (eq (selected-window) other))
+                          events))
+                  nil t))
+      (set-window-buffer other target)
+      (let ((after-switch (nreverse events)))
+        (setq events nil)
+        (run-window-configuration-change-hook)
+        (list after-switch (nreverse events)
+              (eq (current-buffer) caller) (eq (selected-window) selected))))))
+ '(((scroll t t 5)) ((local t t) (global t)) t t))
+
 (princ (qa--done)) (terpri)

@@ -28,6 +28,10 @@ fn test_term(w: usize, h: usize) -> (Terminal, Rc<RefCell<Vec<u8>>>) {
             pending: Default::default(),
             #[cfg(target_os = "macos")]
             last_quit_probe: None,
+            #[cfg(target_os = "macos")]
+            output_flow_control: false,
+            #[cfg(target_os = "macos")]
+            quit_char: 7,
             active: false,
         },
         buf,
@@ -102,17 +106,14 @@ fn unread_key_is_returned_by_poll() {
 }
 #[test]
 fn render_handles_multi_window_frame() {
-    let (mut t, out) = test_term(80, 10);
+    let (mut t, out) = test_term(80, 25);
     let mut i = interp_with_frame("w1");
-    // Split the frame's window in two.
-    let f = i.selected_frame.as_ref().unwrap().clone();
-    let buf2 = i.create_buffer("buf2");
-    i.buffers.get(buf2).unwrap().borrow_mut().insert("w2");
-    let w2 = editor::Window::new(buf2);
-    {
-        let mut fb = f.borrow_mut();
-        fb.windows.push(w2);
-    }
+    i.eval_str(
+        "(let ((buffer (get-buffer-create \"buf2\")))
+           (with-current-buffer buffer (insert \"w2\"))
+           (set-window-buffer (split-window-below) buffer))",
+    )
+    .unwrap();
     t.render(&i).unwrap();
     let s = String::from_utf8_lossy(&out.borrow()).to_string();
     assert!(s.contains("w1") && s.contains("w2"));
@@ -382,6 +383,10 @@ fn terminal_propagates_text_write_errors() {
         pending: Default::default(),
         #[cfg(target_os = "macos")]
         last_quit_probe: None,
+        #[cfg(target_os = "macos")]
+        output_flow_control: false,
+        #[cfg(target_os = "macos")]
+        quit_char: 7,
         active: false,
     };
     let i = interp_with_frame("hello");

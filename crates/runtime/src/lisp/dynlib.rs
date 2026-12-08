@@ -3,8 +3,8 @@
 //!
 //! Search order, mirroring GNU's delayed-load behavior:
 //!   1. the `env_var` environment variable, when set (absolute path),
-//!   2. each candidate name/path as-is (dyld resolves bare sonames via
-//!      the usual search paths — Homebrew/MacPorts/system),
+//!   2. each candidate name/path as-is, then the customary Homebrew and
+//!      MacPorts library directories on macOS,
 //!   3. a `/nix/store` scan for `*-<pkg>*/lib/<basename>' — nixpkgs
 //!      libraries are not on the default search path.
 
@@ -21,7 +21,6 @@ pub fn open_library(
     nix_pkg_prefix: &str,
     nix_basename: &str,
 ) -> Option<libloading::Library> {
-    let _dbg = std::env::var_os("REMACS_BOOT_PROF").is_some();
     if let Ok(p) = std::env::var(env_var) {
         if !p.is_empty() {
             if let Ok(l) = unsafe { libloading::Library::new(&p) } {
@@ -34,7 +33,20 @@ pub fn open_library(
             return Some(l);
         }
     }
-    let t = _dbg.then(std::time::Instant::now);
+    #[cfg(target_os = "macos")]
+    for directory in ["/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"] {
+        for name in names
+            .iter()
+            .filter(|name| name.ends_with(".dylib") && !name.contains('/'))
+        {
+            if let Ok(lib) =
+                unsafe { libloading::Library::new(std::path::Path::new(directory).join(name)) }
+            {
+                return Some(lib);
+            }
+        }
+    }
+    let t = std::env::var_os("REMACS_BOOT_PROF").map(|_| std::time::Instant::now());
     let found = nix_store_lib(nix_pkg_prefix, nix_basename);
     if let Some(t) = t {
         eprintln!(
@@ -44,17 +56,12 @@ pub fn open_library(
             found.is_some()
         );
     }
-    if let Some(p) = found {
-        if let Ok(l) = unsafe { libloading::Library::new(&p) } {
-            return Some(l);
-        }
-    }
-    None
+    found
 }
 
-/// Scan `/nix/store' for the first `*-<prefix>-*/lib/<basename>' that
-/// exists.  Deterministic: sorted candidate iteration.
-fn nix_store_lib(prefix: &str, basename: &str) -> Option<String> {
+/// A Nix store can hold binaries for multiple architectures. Keep trying
+/// matching paths until dyld accepts one for the current process.
+fn nix_store_lib(prefix: &str, basename: &str) -> Option<libloading::Library> {
     if basename.is_empty() {
         return None;
     }
@@ -91,9 +98,14 @@ fn nix_store_lib(prefix: &str, basename: &str) -> Option<String> {
         }
     };
     for e in cands {
-        let cand = format!("/nix/store/{}/lib/{}", e.to_string_lossy(), basename);
-        if std::path::Path::new(&cand).exists() {
-            return Some(cand);
+        let path = std::path::Path::new("/nix/store")
+            .join(e)
+            .join("lib")
+            .join(basename);
+        if path.is_file()
+            && let Ok(lib) = unsafe { libloading::Library::new(&path) }
+        {
+            return Some(lib);
         }
     }
     None

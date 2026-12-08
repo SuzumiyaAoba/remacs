@@ -791,7 +791,8 @@ fn equal_values_1(
             }
         }
         (Value::Record(_), Value::Record(_))
-            if crate::lisp::builtins::data::is_obarray(interp, a)
+            if matches!(a.record_kind(), Some(crate::lisp::value::RecordKind::Terminal))
+                || crate::lisp::builtins::data::is_obarray(interp, a)
                 || crate::lisp::builtins::data::is_obarray(interp, b) =>
         {
             // GNU obarrays are opaque pseudovectors: after the identity

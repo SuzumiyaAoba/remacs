@@ -1294,4 +1294,204 @@
 )
 
 
+(qa (let* ((plain (propertize "foo]" 'face 'bold))
+           (special (propertize "a.b" 'face 'bold))
+           (quoted (regexp-quote special))
+           (byte-quoted (regexp-quote (unibyte-string 255 46))))
+      (list (eq (regexp-quote plain) plain)
+            (text-properties-at 0 (regexp-quote plain))
+            quoted
+            (text-properties-at 0 quoted)
+            (multibyte-string-p byte-quoted)
+            (string-to-list byte-quoted)
+            (multibyte-string-p (regexp-quote (string-to-multibyte "a.b")))))
+    '(t (face bold) "a\\.b" nil nil (255 92 46) t))
+
+(qa (with-temp-buffer
+      (let* ((entry (propertize "missing" 'isearch-case-fold-search t))
+             (search-ring (list entry))
+             (search-default-mode nil))
+        (condition-case err
+            (nonincremental-search-forward)
+          (search-failed (eq (cadr err) entry)))))
+    t)
+
+(qa (let ((search-default-mode nil)
+          (regexp-function (lambda (query &optional _lax) (regexp-quote query))))
+      (list (isearch--describe-regexp-mode regexp-function)
+            (isearch--describe-regexp-mode regexp-function t)
+            (isearch--describe-regexp-mode 'word-search-regexp t)))
+    '("" "" " word"))
+
+(qa
+ (mapcar (lambda (case) (string-match-p (car case) (cadr case)))
+         '(("^+追記$" "+追記")
+           ("^+追記$" "追記")
+           ("^*a" "*a")
+           ("\\`?a" "?a")
+           ("^\\{2\\}a" "{2}a")
+           ("x^+a" "x^^a")
+           ("$+a" "$$a")
+           ("x\\|^+a" "+a")
+           ("\\(?:^+a$\\)" "+a")))
+ '(0 nil 0 0 0 0 0 0 0))
+
+(qa
+ (mapcar (lambda (pattern)
+           (save-match-data
+             (and (string-match pattern "aaaa") (match-data))))
+         '("a++?a?" "a+?*a?" "a*+?a?" "\\(a\\)++?a?"
+           "\\(a?\\)+?*a?" "a\\{2\\}*"))
+ '((0 2) (0 1) (0 1) (0 2 0 1) (0 1) (0 4)))
+
+(qa
+ (list
+  (mapcar (lambda (text)
+            (list (string-match-p "\\b" text) (string-match-p "\\B" text)))
+          '("" "." "..." ".日本." "日本"))
+  (with-temp-buffer
+    (insert "a...a")
+    (narrow-to-region 2 5)
+    (goto-char (point-min))
+    (list (looking-at "\\b") (looking-at "\\B")
+          (re-search-forward "\\B" nil t)
+          (progn (goto-char 3) (re-search-forward "\\b" 4 t))
+          (progn (goto-char (point-max)) (looking-at "\\b")))))
+ '(((0 nil) (0 nil) (0 1) (0 2) (0 1)) (t nil 3 nil t)))
+
+(qa
+ (mapcar (lambda (text)
+           (mapcar (lambda (start) (string-match-p "\\b" text start))
+                   (number-sequence 0 (length text))))
+         '("a日本b" "漢ひらカナ字" "aéж"))
+ '((0 1 3 3 4) (0 3 3 3 5 5 6) (0 2 2 3)))
+
+(qa (with-temp-buffer
+      (insert "a日本b")
+      (goto-char 2)
+      (list (looking-at "\\b") (looking-at "\\B")
+            (progn (goto-char 3) (looking-at "\\B"))))
+    '(t nil t))
+
+(qa
+ (list (string-match-p "\\<日本\\>" "a日本b")
+       (string-match-p "\\_<日本\\_>" "a日本b")
+       (string-match-p "\\<カナ\\>" "漢ひらカナ字")
+       (string-match-p "\\<ж\\>" "aéж")
+       (with-temp-buffer
+         (insert "a日本b")
+         (goto-char (point-min))
+         (re-search-forward "\\<日本\\>" nil t)))
+ '(1 nil 3 2 4))
+
+(qa-lex
+ (mapcar
+  (lambda (case)
+    (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert (cadr case))
+        (goto-char (point-min))
+        (let ((search-whitespace-regexp "[ \t]+")
+              (isearch-regexp-lax-whitespace t)
+              (isearch-mode-end-hook nil)
+              hit)
+          (add-hook 'isearch-mode-end-hook
+                    (lambda () (setq hit (and isearch-success (point)))))
+          (execute-kbd-macro (vconcat [27 19] (car case) [13]))
+          hit))))
+  '(("a  b" "a\tb") ("a +b" "a\tb") ("a  +b" "a  b")
+    ("[] x]b" "]b") ("[[:alpha:] ]b" " b")))
+ '(4 nil 5 3 3))
+
+(qa (let ((search-spaces-regexp "[ \t]+"))
+      (list (string-match-p "a  b" "a\tb")
+            (posix-string-match "a  b" "a\tb")
+            (string-match-p "a +b" "a\tb")
+            (string-match-p "a[ ]b" "a\tb")
+            (with-temp-buffer
+              (insert "a\tb")
+              (goto-char (point-min))
+              (list (looking-at "a  b") (re-search-forward "a  b" nil t)
+                    (progn (goto-char (point-min)) (search-forward "a  b" nil t))))))
+    '(0 0 nil nil (t 4 nil)))
+(qa (let ((search-spaces-regexp "")) (string-match-p "a b" "ab")) 0)
+(qa (let ((search-spaces-regexp (string #x200000)))
+      (string-match-p "日 本" (concat "日" search-spaces-regexp "本")))
+    0)
+
+(qa (mapcar (lambda (spaces)
+              (let ((search-spaces-regexp spaces))
+                (mapcar (lambda (text) (string-match-p "a b" text))
+                        '("a^b" "a$b" "ax" "yb"))))
+            '("^" "$" "x\\|y"))
+    '((nil nil nil nil) (nil nil nil nil) (nil nil 0 0)))
+(qa (let* ((search-spaces-regexp (string #x200000))
+           (text (concat "a" search-spaces-regexp "b")))
+      (list (string-match-p "a b" text)
+            (string-match-p "a b" (string-as-unibyte text))))
+    '(nil 0))
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (insert "x^y\nx y\n")
+     (goto-char (point-min))
+     (let ((search-whitespace-regexp "^")
+           (isearch-regexp-lax-whitespace t)
+           result)
+       (cl-letf (((symbol-function 'occur)
+                  (lambda (pattern &rest _)
+                    (setq result (list pattern search-spaces-regexp
+                                       (string-match-p pattern "x^y"))))))
+         (execute-kbd-macro
+          (vconcat [27 19] "x y" (vector (event-convert-list '(meta ?s)) ?o))))
+       result)))
+ '("x y" "^" nil))
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (use-local-map (make-sparse-keymap))
+     (let (answer)
+       (local-set-key [f8] (lambda () (interactive) (setq answer (read-string "Text: "))))
+       (execute-kbd-macro (vconcat [f8] "日本" [13]))
+       (let ((first answer))
+         (execute-kbd-macro (vconcat [f8] "試験"))
+         (list first answer)))))
+ '("日本" "試験"))
+
+(qa-lex
+ (mapcar
+  (lambda (regexp)
+    (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert "a\tb\na  b\na+b\n")
+        (goto-char (point-min))
+        (let ((search-whitespace-regexp "[ \t]+")
+              (isearch-lax-whitespace t)
+              (isearch-regexp-lax-whitespace t))
+          (execute-kbd-macro
+           (vconcat (if regexp [27 19] [19]) "a  b"
+                    (vector (event-convert-list '(meta ?%))) "Z" [13] "!")))
+        (buffer-substring-no-properties (point-min) (point-max)))))
+  '(nil t))
+ '("Z\nZ\na+b\n" "Z\nZ\na+b\n"))
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (insert "日本語\n")
+     (goto-char (point-min))
+     (let (seen)
+       (cl-letf (((symbol-function 'occur)
+                  (lambda (pattern &rest _) (setq seen pattern))))
+         (execute-kbd-macro (vconcat [19] "日本" [27 ?s ?o])))
+       seen)))
+ "日本")
+
 (princ (qa--done))

@@ -10,6 +10,7 @@ use std::rc::Rc;
 struct Axis {
     horizontal: bool,
     native: bool,
+    preserve_pixels: bool,
     cell_size: i128,
     increment: i128,
 }
@@ -30,6 +31,7 @@ impl Axis {
         Self {
             horizontal,
             native,
+            preserve_pixels: native,
             cell_size,
             increment: if pixelwise { 1 } else { cell_size },
         }
@@ -45,7 +47,7 @@ impl Axis {
     }
 
     fn pixels(self, i: &mut Interp, window: &WindowRef) -> Result<i128, Flow> {
-        if self.native {
+        if self.preserve_pixels {
             winxtra::window_pixel_extent(i, window, self.horizontal)
         } else {
             Ok(self.cells(window).1 as i128)
@@ -144,6 +146,74 @@ pub(super) fn apply_pending_pixels(
     }
     apply_axis(i, axis, &plan)?;
     Ok(Value::t())
+}
+
+pub(super) fn reflow_batch_frame(
+    i: &mut Interp,
+    frame: &FrameRef,
+    root: &WindowRef,
+    top: usize,
+    width: usize,
+    height: usize,
+) -> Result<(), Flow> {
+    let resize = Value::Sym(i.q("window--resize-root-window"));
+    let minibuffer = frame.borrow().separate_minibuffer().cloned();
+    for (horizontal, start, size) in [(true, 0, width), (false, top, height)] {
+        let axis = Axis::for_frame(i, frame, horizontal);
+        let (old_start, old_size) = axis.cells(root);
+        if old_start == start && old_size == size {
+            continue;
+        }
+        let mut plan = Vec::new();
+        let planned = if i.function_p(&resize) {
+            i.apply(&resize, vec![
+                Value::Window(root.clone()),
+                Value::Int(size as i128 - old_size as i128),
+                Value::from_bool(horizontal),
+                Value::Nil,
+                Value::Nil,
+            ])?;
+            root.borrow().new_pixel == size as i128
+                && plan_pending_pixels(axis, root, start as i128, &mut plan)
+        } else {
+            false
+        };
+        if planned {
+            apply_axis(i, axis, &plan)?;
+        } else {
+            {
+                let mut root = root.borrow_mut();
+                if horizontal {
+                    root.left = start;
+                    root.width = size;
+                } else {
+                    root.top = start;
+                    root.height = size;
+                }
+            }
+            super::relay_children(root);
+        }
+        // Complete this axis before asking Lisp to plan the next one.
+        // The vertical planner can signal after the width has changed.
+        if let Some(minibuffer) = &minibuffer {
+            let mut minibuffer = minibuffer.borrow_mut();
+            if horizontal {
+                minibuffer.width = size;
+            } else {
+                minibuffer.top = start + size;
+            }
+            minibuffer.redisplay_end = None;
+        }
+        let mut frame = frame.borrow_mut();
+        if !frame.batch_resized {
+            frame.batch_native_height = Some(frame.height);
+        }
+        frame.batch_resized = true;
+        if !horizontal {
+            frame.menu_shift = start != 0;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn apply_pending_minibuffer(
@@ -259,9 +329,13 @@ pub(super) fn apply_pending_totals(
     let Some(root) = root.or_else(|| minibuffer.clone()) else {
         return Ok(Value::t());
     };
-    let axis = Axis::for_frame(i, frame, horizontal);
+    let batch_rows = super::batch_frame_bar_rows(i, frame);
+    let mut axis = Axis::for_frame(i, frame, horizontal);
+    axis.preserve_pixels |= batch_rows.is_some();
     let mut plan = Vec::new();
-    let start = if horizontal { 0 } else { text_margin };
+    let start = if horizontal { 0 } else { batch_rows.unwrap_or(text_margin) };
+    let old_root_top = root.borrow().top;
+    let old_mini_top = minibuffer.as_ref().map(|mini| mini.borrow().top);
     let total = plan_pending_totals(i, axis, &root, start, &mut plan)?;
     if let Some(minibuffer) = minibuffer.filter(|window| !Rc::ptr_eq(window, &root)) {
         let start = if horizontal {
@@ -276,7 +350,20 @@ pub(super) fn apply_pending_totals(
             ns_frame::set_minibuffer_pixel_height(i, frame, cells, pixels as usize);
         }
     }
-    if horizontal {
+    if let Some(rows) = batch_rows {
+        let mut frame = frame.borrow_mut();
+        if horizontal && root.borrow().horiz.is_some() {
+            frame.batch_root_top = Some(rows);
+        } else {
+            root.borrow_mut().top = rows;
+            frame.batch_root_top = None;
+            frame.menu_shift = rows != 0;
+            frame.batch_pixel_row_offsets.0 += rows as i128 - old_root_top as i128;
+        }
+        if !horizontal && let Some(old_top) = old_mini_top {
+            frame.batch_pixel_row_offsets.1 += start.saturating_add(total) as i128 - old_top as i128;
+        }
+    } else if horizontal {
         root.borrow_mut().top = text_margin;
     } else {
         root.borrow_mut().left = 0;
@@ -471,7 +558,7 @@ fn apply_axis(i: &mut Interp, axis: Axis, plan: &[WindowSize]) -> Result<(), Flo
         }
         window.redisplay_end = None;
     }
-    if axis.native {
+    if axis.preserve_pixels {
         // Parent geometry contributes to each child's effective pixel adjustment.
         for size in plan {
             let delta = size.pixels - axis.pixels(i, &size.window)?;

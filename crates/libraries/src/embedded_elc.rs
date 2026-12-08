@@ -112,6 +112,7 @@ pub(crate) static EMBEDDED_ELC: &[(&str, &str)] = &[
     ("emoji-zwj", include_str!("../../../lisp-elc/emoji-zwj.elc")),
     ("epg", include_str!("../../../lisp-elc/epg.elc")),
     ("eww", include_str!("../../../lisp-elc/eww.elc")),
+    ("facemenu", include_str!("../../../lisp-elc/facemenu.elc")),
     ("filenotify", include_str!("../../../lisp-elc/filenotify.elc")),
     ("frameset", include_str!("../../../lisp-elc/frameset.elc")),
     ("gnus", include_str!("../../../lisp-elc/gnus.elc")),

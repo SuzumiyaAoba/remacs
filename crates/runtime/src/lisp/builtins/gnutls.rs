@@ -135,6 +135,7 @@ type SafeRenegotiationStatus = unsafe extern "C" fn(Hd) -> u32;
 type Free = unsafe extern "C" fn(*mut core::ffi::c_void);
 pub(crate) struct GnutlsFns {
     _lib: libloading::Library,
+    version: u32,
     cipher_list: CipherList,
     cipher_get_name: CipherGetName,
     cipher_get_tag_size: CipherGetSize,
@@ -253,7 +254,15 @@ pub(crate) fn gnutls() -> Option<&'static GnutlsFns> {
             )?;
             use crate::lisp::dynlib::sym;
             let f = unsafe {
+                let check_version: unsafe extern "C" fn(*const c_char) -> *const c_char =
+                    sym(&lib, b"gnutls_check_version\0")?;
+                let version = cstr(check_version(std::ptr::null()));
+                let mut parts = version.split(|ch: char| !ch.is_ascii_digit());
+                let major = parts.next()?.parse::<u32>().ok()?;
+                let minor = parts.next()?.parse::<u32>().ok()?;
+                let patch = parts.next()?.parse::<u32>().ok()?;
                 GnutlsFns {
+                    version: major * 10_000 + minor * 100 + patch,
                     cipher_list: sym(&lib, b"gnutls_cipher_list\0")?,
                     cipher_get_name: sym(&lib, b"gnutls_cipher_get_name\0")?,
                     cipher_get_tag_size: sym(&lib, b"gnutls_cipher_get_tag_size\0")?,
@@ -1313,6 +1322,9 @@ fn f_available_p(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
         *caps = Value::cons(Value::Sym(i.q(name)), caps.clone());
     };
     push(&mut caps, i, "gnutls");
+    if g.version >= 30205 {
+        push(&mut caps, i, "ClientHello Padding");
+    }
     push(&mut caps, i, "gnutls3");
     push(&mut caps, i, "digests");
     push(&mut caps, i, "ciphers");
@@ -1326,7 +1338,7 @@ fn f_available_p(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
             if name.is_empty() {
                 continue;
             }
-            let sym = i.q(&name);
+            let sym = i.intern(&name);
             // Fmemq check — GNU dedups.
             let mut dup = false;
             let mut cur = caps.clone();
@@ -2799,6 +2811,8 @@ fn f_peer_status_warn_describe(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
 /// `(provide 'gnutls)'-adjacent setup: GNU registers the four
 /// error symbols' `gnutls-code' properties at startup.
 pub(crate) fn install(i: &mut Interp) {
+    let version = i.q("libgnutls-version");
+    i.obarray.symbol_mut(version).value = Value::Int(gnutls().map_or(-1, |g| g.version.into()));
     let code = intern(i, "gnutls-code");
     for (name, n) in [
         ("gnutls-e-interrupted", GNUTLS_E_INTERRUPTED),

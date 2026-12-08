@@ -1232,7 +1232,7 @@ fn f_internal_subr_documentation(i: &mut Interp, args: crate::lisp::Argv) -> Eva
         return Ok(function.documentation.clone());
     }
     if let Value::Subr(s) = &args[0] {
-        if let Some(off) = crate::lisp::builtins::misc::doc_offset(i, &format!("F{}", s.name)) {
+        if let Some(off) = crate::lisp::builtins::misc::doc_offset(i, s.name) {
             return Ok(Value::Int(off as i128));
         }
     }

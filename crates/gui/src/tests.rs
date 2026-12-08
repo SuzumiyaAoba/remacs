@@ -19,6 +19,35 @@ mod fallback_prompts;
 mod frame_order;
 mod frame_visibility;
 
+#[test]
+fn managed_view_reports_viewport_geometry_before_first_render() {
+    let mut app = gpui::TestAppContext::single();
+    let (tx, rx) = mpsc::channel();
+    let _handle = app.add_window(|window, cx| {
+        let mut view = super::build_managed_editor_view(
+            window,
+            cx,
+            tx,
+            Default::default(),
+            Some(42),
+            None,
+            false,
+            false,
+        );
+        view.report_initial_geometry(window, cx);
+        let geometry = rx.try_iter().find_map(|event| match event {
+            GuiEvent::ForFrame { frame_id: 42, event } => match *event {
+                GuiEvent::Geometry(geometry) => Some(geometry),
+                _ => None,
+            },
+            _ => None,
+        });
+        let geometry = geometry.expect("geometry before the first render");
+        assert!(geometry.pixel_width > 0 && geometry.pixel_height > 0);
+        view
+    });
+}
+
 fn monitor_bounds(x: f32, y: f32, width: f32, height: f32) -> gpui::Bounds<gpui::Pixels> {
     gpui::Bounds::new(point(px(x), px(y)), gpui::size(px(width), px(height)))
 }
@@ -302,15 +331,33 @@ fn gui_initial_frame_visibility_loads_init_and_honors_quick() {
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let first: Vec<FrameSnapshot> = loop {
-            if let Ok(GuiRequest::FrameSnapshots(mailbox)) = requests.try_recv() {
-                if let Some(snapshots) = mailbox.take_latest() {
-                    break snapshots;
+            match requests.try_recv() {
+                Ok(GuiRequest::FrameSnapshots(mailbox)) => {
+                    if let Some(snapshots) = mailbox.take_latest() {
+                        break snapshots;
+                    }
                 }
+                Ok(GuiRequest::OpenDisplay { reply }) => {
+                    reply.send(()).unwrap();
+                }
+                #[cfg(target_os = "macos")]
+                Ok(GuiRequest::DisplayMetrics { reply }) => {
+                    reply.send(None).unwrap();
+                }
+                #[cfg(target_os = "macos")]
+                Ok(GuiRequest::DefaultFixedPitchFont { reply }) => {
+                    reply.send(None).unwrap();
+                }
+                Ok(GuiRequest::FrameVisibility { .. } | GuiRequest::FrameOrder { .. }) => {}
+                Ok(other) => panic!(
+                    "unexpected startup service: {:?}",
+                    std::mem::discriminant(&other)
+                ),
+                Err(_) => {}
             }
-            assert!(
-                !requests.is_closed(),
-                "startup closed before a frame snapshot"
-            );
+            if requests.is_closed() {
+                panic!("startup closed before a frame snapshot: {:?}", logic.join());
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "startup produced no snapshot"
@@ -1688,7 +1735,7 @@ fn registered_input_delivers_text_once_and_keeps_commands_separate() {
             | GuiEvent::MouseMove { .. } => None,
             GuiEvent::ForFrame { .. } => None,
             GuiEvent::FrameVisibility { .. } => None,
-            GuiEvent::FrameFocus { .. } => None,
+            GuiEvent::FrameFocus { .. } | GuiEvent::FrameAppearance { .. } => None,
             GuiEvent::FrameFontMetrics { .. } => None,
             GuiEvent::SystemSleep { .. } | GuiEvent::Xwidget(_) => None,
             GuiEvent::ColorDrop { .. } => None,
@@ -1731,7 +1778,7 @@ fn registered_input_delivers_text_once_and_keeps_commands_separate() {
             | GuiEvent::MouseMove { .. } => None,
             GuiEvent::ForFrame { .. } => None,
             GuiEvent::FrameVisibility { .. } => None,
-            GuiEvent::FrameFocus { .. } => None,
+            GuiEvent::FrameFocus { .. } | GuiEvent::FrameAppearance { .. } => None,
             GuiEvent::FrameFontMetrics { .. } => None,
             GuiEvent::SystemSleep { .. } | GuiEvent::Xwidget(_) => None,
             GuiEvent::ColorDrop { .. } => None,
@@ -2141,7 +2188,7 @@ fn isearch_mouse_echo_area_click_edits_query_and_swallows_release() {
     let trace = interp.symbol_value(trace_symbol);
     assert_eq!(
         interp.prin1_to_string(&result).to_unicode_lossy(),
-        "(\"foo bar baz\" 8 (\"bar\") nil 1 0)",
+        "(\"foo bar baz\" 8 (#(\"bar\" 0 3 (isearch-case-fold-search t isearch-regexp-function nil))) nil 1 0)",
         "minibuffer commands: {}",
         interp.prin1_to_string(&trace)
     );
@@ -2150,4 +2197,16 @@ fn isearch_mouse_echo_area_click_edits_query_and_swallows_release() {
         edit_prompt_seen |= grid.rows.iter().any(|row| row.contains("I-search edit: "));
     }
     assert!(edit_prompt_seen, "the actual edit prompt must be rendered");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_document_deduplication_preserves_explicit_line_requests() {
+    let path = std::path::PathBuf::from("qa-launch-document.txt");
+    let arguments = std::collections::HashSet::from([super::launch_document_path(&path)]);
+    let plain = gpui::OpenFileRequest { path: path.clone(), line: None };
+    let with_line = gpui::OpenFileRequest { path, line: Some(3) };
+    assert!(super::is_duplicate_launch_document(&arguments, &plain));
+    assert!(!super::is_duplicate_launch_document(&arguments, &with_line));
+    assert!(!super::is_duplicate_launch_document(&Default::default(), &plain));
 }

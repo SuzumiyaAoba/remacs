@@ -15,6 +15,31 @@ import tempfile
 from pathlib import Path
 
 
+def resource_ignore(root: Path, name: str):
+    ignore_temporary = shutil.ignore_patterns(".DS_Store", ".#*", "#*#", "*~", "__pycache__")
+    if name != "etc" or not (root / ".git").exists():
+        return ignore_temporary
+
+    # A checkout's etc/ can contain output written by Lisp probes. Package
+    # the shipped assets, including local edits to them, without those files.
+    # Source archives have no index and already supply the distribution tree.
+    indexed = subprocess.check_output(["git", "-C", root, "ls-files", "-z", "--", "etc"])
+    entries = set()
+    for filename in indexed.split(b"\0"):
+        if filename:
+            path = Path(os.fsdecode(filename))
+            entries.add(path)
+            entries.update(path.parents)
+
+    def ignore(directory, names):
+        source = Path(directory).relative_to(root)
+        return set(ignore_temporary(directory, names)) | {
+            child for child in names if source / child not in entries
+        }
+
+    return ignore
+
+
 def publish_bundle(staged: Path, destination: Path) -> None:
     try:
         staged.rename(destination)
@@ -77,7 +102,7 @@ def main() -> int:
             shutil.copytree(
                 root / name,
                 contents / "Resources" / name,
-                ignore=shutil.ignore_patterns(".DS_Store", ".#*", "#*#", "*~", "__pycache__"),
+                ignore=resource_ignore(root, name),
             )
         shutil.copyfile(
             root / "crates/runtime/src/lisp/prelude.el",

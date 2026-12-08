@@ -1,15 +1,14 @@
 use crate::buffer::SharedText;
 use crate::buffer::primitives::{char_prop_at_overlay_for_window, char_width_with_ctl};
 use crate::editor::{WindowRef, frame_is_graphical, frame_of_window, win_body_width};
-use crate::frontend::{buffer_setting, buffer_tab_width, window_display_tables};
+use crate::frontend::{display_glyph_character, buffer_setting, buffer_tab_width, window_display_table};
 use crate::lisp::builtins::misc::{
-    CT_MAX_CHAR, MotionCompositionStop, char_table_extra_slot_value, char_table_ref,
+    MotionCompositionStop, char_table_extra_slot_value, char_table_ref,
     motion_automatic_clusters, motion_automatic_stop, static_composition_column_width,
     static_composition_ranges,
 };
 use crate::lisp::builtins::strfn::gnu_char_code_width;
 use crate::lisp::error::Flow;
-use crate::lisp::text::EmacsChar;
 use crate::lisp::value::BufferRef;
 use crate::lisp::{Interp, Value};
 use rustc_hash::FxHashMap;
@@ -96,10 +95,7 @@ impl<'a> LegacyMotion<'a> {
         let window_value = Value::Window(window.clone());
         let multibyte = buffer.text.is_multibyte();
         let ctl_arrow = buffer_setting(interp, "ctl-arrow", buffer.id).truthy();
-        let display_table = window_display_tables(interp, buffer.id, &window_value)
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Nil);
+        let display_table = window_display_table(interp, buffer.id, &window_value);
         let selective_ellipsis_width = match char_table_extra_slot_value(&display_table, 4) {
             Some(Value::Vec(glyphs)) => glyphs.borrow().len() as i128,
             _ => 0,
@@ -521,15 +517,4 @@ impl<'a> LegacyMotion<'a> {
             .line_start(self.text.line_of_pos(offset))
             .max(self.accessible.start)
     }
-}
-
-fn display_glyph_character(glyph: &Value) -> EmacsChar {
-    let code = match glyph {
-        Value::Int(code) if *code >= 0 => Some(*code & CT_MAX_CHAR as i128),
-        Value::Cons(pair) => pair.borrow().car.int(),
-        _ => None,
-    };
-    code.and_then(|value| u32::try_from(value).ok())
-        .and_then(EmacsChar::new)
-        .unwrap_or_else(|| EmacsChar::from(' '))
 }

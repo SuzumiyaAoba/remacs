@@ -204,6 +204,215 @@ fn read_string_initial_input_is_installed_in_the_minibuffer() {
 }
 
 #[test]
+fn minibuffer_inherits_input_method_only_on_request() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        ev_in(&mut i, r#"
+          (progn
+            (register-input-method
+             "qa-minibuffer" "Test"
+             (lambda (&rest _)
+               (setq-local input-method-function (lambda (key) (list key)))
+               (setq-local deactivate-current-input-method-function #'ignore))
+             "QA" "Test input method")
+            (set-input-method "qa-minibuffer")
+            (set-buffer-multibyte nil))"#);
+        let states = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let observed = states.clone();
+        i.minibuf_reader = Some(Rc::new(move |interp, _, _| {
+            let state = ev_in(interp, "(list current-input-method enable-multibyte-characters)");
+            observed.borrow_mut().push(interp.prin1_to_string(&state).to_unicode_lossy());
+            Ok(MinibufInput::Text("answer".into()))
+        }));
+        ev_in(&mut i, r#"
+          (progn
+            (read-string "Probe: ")
+            (read-from-minibuffer "Probe: " nil nil nil nil nil t)
+            (read-string "Probe: " nil nil nil t)
+            (completing-read "Probe: " '("answer") nil nil nil nil nil t)
+            (read-string "Probe: "))"#);
+        assert_eq!(&*states.borrow(), &[
+            "(nil t)",
+            "(\"qa-minibuffer\" nil)",
+            "(\"qa-minibuffer\" nil)",
+            "(\"qa-minibuffer\" nil)",
+            "(\"qa-minibuffer\" t)",
+        ]);
+        let caller_method = ev_in(&mut i, "current-input-method");
+        assert_eq!(i.prin1_to_string(&caller_method), "\"qa-minibuffer\"");
+    })
+}
+
+#[test]
+fn minibuffer_translates_keys_with_inherited_input_method() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        ev_in(&mut i, r#"
+          (progn
+            (register-input-method
+             "qa-minibuffer-translation" "Test"
+             (lambda (&rest _)
+               (setq-local input-method-function
+                           (lambda (key) (list (if (= key ?a) ?あ key))))
+               (setq-local deactivate-current-input-method-function #'ignore))
+             "QA" "Test input method")
+            (set-input-method "qa-minibuffer-translation"))"#);
+        for (inherit, expected) in [("nil", "\"a\""), ("t", "\"あ\"")] {
+            canned(&mut i, vec![MinibufInput::Key('a' as i128), MinibufInput::Key(13)]);
+            let result = ev_in(
+                &mut i,
+                &format!("(read-string \"Probe: \" nil nil nil {inherit})"),
+            );
+            assert_eq!(i.prin1_to_string(&result), expected);
+        }
+        canned(&mut i, vec![
+            MinibufInput::Key(21),
+            MinibufInput::Key('a' as i128),
+            MinibufInput::Key(13),
+        ]);
+        let result = ev_in(&mut i, "(read-string \"Probe: \" nil nil nil t)");
+        assert_eq!(i.prin1_to_string(&result), "\"ああああ\"");
+
+        i.noninteractive = false;
+        canned(&mut i, vec![MinibufInput::Key('a' as i128), MinibufInput::Key(13)]);
+        let recording = ev_in(&mut i, r#"
+          (progn
+            (start-kbd-macro nil)
+            (let ((input (read-string "Probe: " nil nil nil t)))
+              (end-kbd-macro)
+              (list input last-kbd-macro)))"#);
+        assert_eq!(i.prin1_to_string(&recording), r#"("あ" [97 13])"#);
+    })
+}
+
+#[test]
+fn recorded_ascii_macro_uses_an_event_vector() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        i.noninteractive = false;
+        canned(&mut i, vec![MinibufInput::Key('a' as i128), MinibufInput::Key(13)]);
+        let result = ev_in(&mut i, r#"
+          (progn
+            (start-kbd-macro nil)
+            (let ((input (read-string "Probe: ")))
+              (end-kbd-macro)
+              (list input last-kbd-macro)))"#);
+        assert_eq!(i.prin1_to_string(&result), r#"("a" [97 13])"#);
+    })
+}
+
+#[test]
+fn nested_macro_waits_for_real_input_without_consuming_parent_keys() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        canned(&mut i, vec![MinibufInput::Key('a' as i128)]);
+        let result = ev_in(&mut i, r#"
+          (let ((events nil)
+                (map (make-sparse-keymap)))
+            (define-key map [1]
+              (lambda () (interactive)
+                (push (list 'inner (read-event) executing-kbd-macro-index) events)))
+            (define-key map [2]
+              (lambda () (interactive)
+                (execute-kbd-macro [1])
+                (push (list 'outer executing-kbd-macro-index) events)))
+            (define-key map [?z]
+              (lambda () (interactive) (push 'tail events)))
+            (use-local-map map)
+            (execute-kbd-macro [2 ?z])
+            (nreverse events))"#);
+        assert_eq!(i.prin1_to_string(&result), "((inner 97 1) (outer 1) tail)");
+    })
+}
+
+#[test]
+fn minibuffer_exit_skips_its_post_command_hook() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        canned(&mut i, vec![MinibufInput::Key('a' as i128), MinibufInput::Key(13)]);
+        let result = ev_in(&mut i, r#"
+          (let* ((qa-post-commands nil)
+                (minibuffer-setup-hook
+                 (list (lambda ()
+                         (add-hook 'post-command-hook
+                                   (lambda () (push this-command qa-post-commands))
+                                   nil t)))))
+            (list (read-string "Probe: ") qa-post-commands))"#);
+        assert_eq!(i.prin1_to_string(&result), r#"("a" (self-insert-command))"#);
+    })
+}
+
+#[test]
+fn minibuffer_initial_positions_cannot_run_past_the_input() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        let reads = Rc::new(std::cell::Cell::new(0));
+        let reader_count = reads.clone();
+        i.minibuf_reader = Some(Rc::new(move |_, _, _| {
+            reader_count.set(reader_count.get() + 1);
+            Ok(MinibufInput::Text("answer".into()))
+        }));
+        for form in [
+            "(read-from-minibuffer \"Probe: \" '(\"日本x\" . 5))",
+            "(read-string \"Probe: \" '(\"日本x\" . 5))",
+            "(completing-read \"Probe: \" '(\"answer\") nil nil '(\"日本x\" . 4))",
+        ] {
+            assert_eq!(ev_err_in(&mut i, form), "end-of-buffer");
+        }
+        assert_eq!(reads.get(), 0);
+        let answer = ev_in(&mut i, "(read-string \"Probe: \" '(\"日本x\" . 4))");
+        assert_eq!(i.prin1_to_string(&answer), "\"answer\"");
+        assert_eq!(reads.get(), 1);
+    })
+}
+
+#[test]
+fn read_expression_installs_elisp_minibuffer_state() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        i.minibuf_reader = Some(Rc::new(|interp, _, _| {
+            let state = ev_in(interp, "(list (eq (syntax-table) emacs-lisp-mode-syntax-table)
+                                             (memq 'elisp-completion-at-point completion-at-point-functions)
+                                             (eq trusted-content :all)
+                                             (eq (current-local-map) read--expression-map)
+                                             qa-expression-hook-ran)");
+            let values = state.list_to_vec().unwrap();
+            assert_eq!(values.len(), 5);
+            assert!(values.iter().all(Value::truthy));
+            Ok(MinibufInput::Text("(+ 2 3)".into()))
+        }));
+        ev_in(&mut i, "(add-hook 'eval-expression-minibuffer-setup-hook
+                               (lambda () (setq qa-expression-hook-ran t)))");
+        let result = ev_in(&mut i, "(read--expression \"Eval: \" \"initial\")");
+        assert_eq!(i.prin1_to_string(&result), "(+ 2 3)");
+    })
+}
+
+#[test]
+fn read_expression_preserves_reader_errors_and_history() {
+    common::on_big_stack(move || {
+        let (mut i, _) = interp();
+        canned(&mut i, vec![
+            MinibufInput::Text(")".into()),
+            MinibufInput::Text("(".into()),
+            MinibufInput::Text("1 2".into()),
+        ]);
+        let result = ev_in(&mut i, r#"
+          (let (read-expression-history)
+            (let ((errors
+                   (mapcar (lambda (_)
+                             (condition-case err (read--expression "Eval: ")
+                               (error err)))
+                           '(1 2 3))))
+              (list errors read-expression-history)))"#);
+        assert_eq!(
+            i.prin1_to_string(&result),
+            r#"(((invalid-read-syntax ")") (end-of-file) (invalid-read-syntax "Trailing garbage following expression")) ("1 2" "(" ")"))"#
+        );
+    })
+}
+
+#[test]
 fn read_command_and_variable_require_matching_names() {
     common::on_big_stack(move || {
         let (mut i, _) = interp();

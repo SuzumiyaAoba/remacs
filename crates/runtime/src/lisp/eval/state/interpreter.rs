@@ -38,9 +38,15 @@ pub(crate) struct SpecialMacroSnapshot {
 pub struct Interp {
     pub(in crate::lisp::eval) symbol_position_flag: std::cell::Cell<Option<SymId>>,
     pub obarray: Obarray,
+    pub(crate) subr_doc_offsets: Option<BTreeMap<String, usize>>,
+    pub(crate) startup_doc_directory: EmacsText,
+    pub(crate) auto_save_generation: u64,
+    pub(crate) auto_save_session_list: Option<std::path::PathBuf>,
     pub(in crate::lisp::eval) specbind: Vec<SpecBind>,
     /// Current lexical environment (non-nil only under lexical-binding).
     pub lexenv: LexEnv,
+    /// Shared (t) alist used by (eval FORM t). Each call gets its own frame.
+    pub(crate) eval_lexical_root: Value,
     /// Names a bare `(defvar X)' declared at file top-level — GNU's
     /// scoped `defvar' marker unwinds with the load, but the same file
     /// byte-compiled would emit a permanent `specbind' for X, so
@@ -61,6 +67,7 @@ pub struct Interp {
     /// object identity because ordinary records may use the same tag.
     pub(crate) special_records: Vec<(std::rc::Weak<RefCell<Vec<Value>>>, SpecialRecordKind)>,
     pub current_buffer: usize,
+    pub(crate) last_column: Option<crate::buffer::primitives::ColumnCache>,
     /// Keymap selected by use-global-map. Lisp's global-map variable holds the default.
     pub(crate) current_global_map: Value,
     /// Symbols provided via `provide` (the `features` variable).
@@ -84,6 +91,7 @@ pub struct Interp {
     pub(crate) native_menus: Vec<crate::frontend::GridMenu>,
     pub(crate) native_menu_commands: crate::frontend::NativeMenuCommands,
     pub(crate) preparing_native_menus: bool,
+    pub(crate) menu_shortcut_index: Option<crate::editor::MenuShortcutIndex>,
     pub(crate) popup_menu_reader: Option<
         Rc<
             dyn Fn(&mut Interp, Rc<crate::frontend::PopupMenu>)
@@ -185,8 +193,6 @@ pub struct Interp {
     pub combine_after_change_buffer: Option<usize>,
     /// True in `--batch`: `princ` goes to stdout, `message` to stderr.
     pub noninteractive: bool,
-    /// Monotonic process start used by `get-internal-run-time'.
-    pub(crate) runtime_started: std::time::Instant,
     /// The `obarray' variable's record value; its Rc identity marks the
     /// default symbol table, so `intern'/`mapatoms'/completion over
     /// `obarray' route to `self.obarray' instead of a (stub) record vec.
@@ -278,7 +284,10 @@ pub struct Interp {
     /// (GNU's `environ'/"TZ" flip).  We keep it per-`Interp' instead of
     /// touching the process `TZ' so parallel interpreters (tests) see
     /// independent wall clocks — `None' means the ambient system zone.
-    pub tz_rule: Option<String>,
+    pub(crate) tz_rule: Option<crate::lisp::builtins::misc::TimeZoneRule>,
+    /// Last offset used by encode-time to resolve ambiguous local times.
+    pub(crate) encode_time_offset: i64,
+    pub(crate) time_locale: Option<(String, crate::lisp::builtins::misc::NativeLocale)>,
     /// All frames (the first is the initial tty frame).
     pub frames: Vec<crate::editor::FrameRef>,
     /// Next unused automatic terminal frame name (the initial frame is F1).
@@ -287,6 +296,10 @@ pub struct Interp {
     pub(crate) provisional_primary_frame_id: Option<usize>,
     /// The selected frame.
     pub selected_frame: Option<crate::editor::FrameRef>,
+    /// Batch mode retains the initial display selection, even if it is deleted.
+    pub(crate) batch_initial_window: Option<crate::editor::WindowRef>,
+    /// Original screen row and horizontal pixel for consecutive terminal scrolls.
+    pub(crate) terminal_scroll_goal: std::cell::Cell<Option<(usize, usize)>>,
     /// The frame selected at the last window-change notification.
     pub(crate) old_selected_frame: Option<crate::editor::FrameRef>,
     pub(crate) last_nonminibuffer_frame: Option<crate::editor::FrameRef>,
@@ -348,8 +361,10 @@ pub struct Interp {
     pub(crate) frame_window_backend: Option<Rc<dyn crate::frontend::FrameWindowBackend>>,
     pub(crate) attached_terminal_backend: Option<Rc<dyn crate::frontend::AttachedTerminalBackend>>,
     pub(crate) local_terminal: Option<crate::frontend::LocalTerminal>,
+    pub(crate) tty_suppress_bold_inverse_default_colors: bool,
     pub(crate) terminal_encoder: Option<Rc<crate::frontend::TerminalEncoder>>,
     pub(crate) poll_local_terminal_quit: bool,
+    pub(crate) input_interrupt_mode: bool,
     /// Host native color panel bridge, installed by a GUI front-end.
     pub(crate) color_panel_backend: Option<Rc<dyn crate::frontend::ColorPanelBackend>>,
     /// Host external drag bridge, installed by a GUI front-end.
@@ -487,7 +502,13 @@ pub struct Interp {
     pub keyboard_coding: Value,
     /// Key events queued by `execute-kbd-macro'; the key loop replays
     /// them ahead of real input.
-    pub macro_replay: std::collections::VecDeque<i128>,
+    pub macro_replay: std::collections::VecDeque<(i128, Option<Value>)>,
+    /// Keys belonging to suspended parent macros at the end of the queue.
+    pub(crate) macro_replay_floor: usize,
+    pub(crate) macro_replay_position: i128,
+    pub(crate) macro_replay_source: Option<Value>,
+    pub(crate) macro_replay_generation: u64,
+    pub(crate) macro_array_mutation_generation: u64,
     /// Whether the key currently being dispatched came from macro
     /// replay (replayed keys are not re-recorded).
     pub macro_replaying: bool,
@@ -502,6 +523,7 @@ pub struct Interp {
     pub macro_strict: bool,
     /// Events recorded for the keyboard macro being defined.
     pub kbd_macro_events: Vec<Value>,
+    pub(crate) macro_reading_input_method: bool,
     /// `kbd_macro_events` length at the last command boundary; used by
     /// `cancel-kbd-macro-events`.
     pub kbd_macro_mark: usize,
@@ -512,7 +534,9 @@ pub struct Interp {
     /// Raw events for the last key sequence, before keymap translations.
     pub(crate) command_raw_key_events: Vec<Value>,
     /// Recent input history, including `(nil . COMMAND)` markers.
-    pub(crate) recent_key_events: Vec<Value>,
+    pub(crate) recent_key_events: std::collections::VecDeque<Value>,
+    pub(crate) input_event_count: u64,
+    pub(crate) recent_key_limit: usize,
     /// True while a command is running and `read-event` keys should be
     /// appended to `this-command-keys`.
     pub(crate) command_key_capture_active: bool,
@@ -521,8 +545,6 @@ pub struct Interp {
     pub char_code_props: Vec<(String, Vec<(i64, Value)>)>,
     /// char-code property name → char-table backing store.
     pub char_code_prop_tables: Vec<(String, Value)>,
-    /// Cycle phase for `move-to-window-line-top-bottom' repeats.
-    pub mtwlb_phase: u8,
     /// Path of the dribble file opened by `open-dribble-file'.
     pub dribble_file: Option<String>,
     /// `handler-bind' dynamic chain: conditions, handler, and the active

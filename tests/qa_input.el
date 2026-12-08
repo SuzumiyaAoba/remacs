@@ -256,6 +256,20 @@
  '([97] [27 91 54 50 126 97] (("Prompt 2: " [27 91 54 50 126])) nil))
 
 (qa
+ (let* ((input-decode-map (make-sparse-keymap))
+        (overriding-local-map (make-sparse-keymap))
+        (unread-command-events '(27 91 54 52 126))
+        (event (list 'down-mouse-1
+                     (list (selected-window) 'vertical-line '(39 . 1) 0))))
+   (define-key overriding-local-map [vertical-line down-mouse-1] #'ignore)
+   (define-key input-decode-map "\e[64~" (lambda (_prompt) (vector event)))
+   (let ((keys (read-key-sequence-vector nil)))
+     (list (eq (aref keys 0) 'vertical-line)
+           (equal (aref keys 1) event)
+           (this-single-command-raw-keys))))
+ '(t t [27 91 54 52 126]))
+
+(qa
  (let ((input-decode-map (make-sparse-keymap))
        (unread-command-events '(27 91 54 51 126)))
    (define-key input-decode-map "\e[63~" (lambda (_prompt) 1))
@@ -263,5 +277,93 @@
        (read-key-sequence-vector nil)
      (error (list (car problem) (cadr problem) current-key-remap-sequence))))
  '(error "Function returns invalid key sequence" nil))
+
+(qa (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (let ((overriding-local-map (make-sparse-keymap)))
+        (define-key overriding-local-map "a" (lambda () (interactive) (insert "override")))
+        (execute-kbd-macro "a")
+        (buffer-string)))
+    "override")
+
+;; Return on a graphical keyboard translates to CR inside a prefix.
+(qa (let ((unread-command-events '(24 56 return)))
+      (list (read-key-sequence-vector "") (this-single-command-raw-keys)))
+    '([24 56 13] [24 56 return]))
+
+;; A numeric shifted control character and the named S-tab are distinct.
+(qa (let* ((shifted (event-convert-list '(shift 9)))
+           (unread-command-events (list shifted))
+           (this-command-keys-shift-translated nil))
+      (list (read-key-sequence-vector "") this-command-keys-shift-translated))
+    '([9] t))
+(qa (let* ((shifted (event-convert-list '(shift 9)))
+           (unread-command-events (list shifted))
+           (this-command-keys-shift-translated nil))
+      (list (read-key-sequence-vector "" nil t) this-command-keys-shift-translated))
+    (list (kbd "S-TAB") nil))
+(qa (let ((unread-command-events '(S-tab)))
+      (read-key-sequence-vector ""))
+    [backtab])
+
+;; Shrinking the keyboard history retains its newest commands.
+(qa (let ((size (lossage-size)))
+      (unwind-protect
+          (save-window-excursion
+            (with-temp-buffer
+              (switch-to-buffer (current-buffer))
+              (clear-this-command-keys)
+              (let ((configured (lossage-size 105)))
+                (execute-kbd-macro (make-string 110 ?x))
+                (execute-kbd-macro [1])
+                (let ((before (length (recent-keys t))))
+                  (lossage-size 100)
+                  (let ((after (recent-keys t)))
+                    (lossage-size 120)
+                    (list configured before (length after)
+                          (aref after 99) (recent-keys)
+                          (equal after (recent-keys t)) (lossage-size)))))))
+        (clear-this-command-keys)
+        (lossage-size size)))
+    '(105 105 100 (nil . move-beginning-of-line) [] t 120))
+
+(qa-lex (let ((prefix-command--needs-update t)
+              (prefix-command--last-echo "local echo")
+              (prefix-command-echo-keystrokes-functions
+               (list (lambda () "unexpected hook"))))
+          (list (special-variable-p 'prefix-command--needs-update)
+                (special-variable-p 'prefix-command--last-echo)
+                (internal-echo-keystrokes-prefix)))
+    '(nil nil nil))
+
+(qa (list (mouse-position-in-root-frame)
+          (let ((mouse-position-function
+                 (lambda (_) (cons (selected-frame) '(17 . 23)))))
+            (mouse-position-in-root-frame)))
+    '((0 . 0) (17 . 23)))
+
+(qa (let ((terminal (frame-terminal)))
+      (list (set-output-flow-control t nil)
+            (set-output-flow-control t terminal)
+            (set-output-flow-control nil (selected-frame))
+            (nth 1 (current-input-mode))))
+    '(nil nil nil nil))
+(qa-err-data (set-output-flow-control t 'qa-invalid-terminal)
+             'wrong-type-argument '(terminal-live-p qa-invalid-terminal))
+
+(qa (let ((saved (current-input-mode)))
+      (unwind-protect
+          (progn
+            (set-input-mode nil t (nth 2 saved))
+            (let ((disabled (current-input-mode)))
+              (set-input-interrupt-mode t)
+              (list (car disabled) (nth 1 disabled) (car (current-input-mode)))))
+        (apply #'set-input-mode saved)))
+    '(nil nil t))
+
+;; The batch pseudo-terminal has no controlling TTY.
+(qa (list (set-quit-char 24) (set-quit-char 300)
+          (nth 3 (current-input-mode)))
+    '(nil nil 7))
 
 (princ (qa--done))

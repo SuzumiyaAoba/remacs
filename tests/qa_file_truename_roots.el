@@ -56,4 +56,149 @@
               (file-truename "~/link/..")) (concat qa104-base "/real")))
     (delete-directory directory t)))
 
+(qa
+ (let* ((root (make-temp-file "qa-coded-truename-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (let ((file-name-coding-system 'utf-8-unix))
+           (make-directory "parentÿ/deep" t)
+           (make-symbolic-link "parentÿ/deep" "aliasÿ")
+           (make-symbolic-link (unibyte-string ?x #xff) "raw"))
+         (list
+          (let ((file-name-coding-system 'iso-latin-1))
+            (mapcar (lambda (name) (file-name-nondirectory (file-truename name)))
+                    '("aliasÃ¿" "aliasÃ¿/.." "aliasÃ¿/../missing")))
+          (let ((file-name-coding-system 'utf-8-unix))
+            (string-to-list (file-name-nondirectory (file-truename "raw"))))))
+     (delete-directory root t)))
+ '(("deep" "parentÃ¿" "missing") (120 #x3fffff)))
+
+(qa
+ (let* ((root (make-temp-file "qa-truename-cycle-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (make-directory "real")
+         (make-symbolic-link "real" "good")
+         (make-symbolic-link "loop" "loop")
+         (make-symbolic-link "second" "first")
+         (make-symbolic-link "first" "second")
+         (let ((cycle-error
+                (lambda (function arguments)
+                  (condition-case err
+                      (apply function arguments)
+                    (error (string-prefix-p "Apparent cycle of symbolic links for "
+                                            (error-message-string err)))))))
+           (list (funcall cycle-error 'file-truename '("loop"))
+                 (funcall cycle-error 'file-truename '("first"))
+                 (funcall cycle-error 'file-truename '("loop/child"))
+                 (funcall cycle-error 'file-in-directory-p (list "loop/child" root))
+                 (file-name-nondirectory (file-truename "good/../good")))))
+     (delete-directory root t)))
+ '(t t t t "real"))
+
+(qa
+ (let* ((root (make-temp-file "qa-truename-state-" t))
+        (default-directory (file-name-as-directory root))
+        (exhausted (list 0))
+        (counter (list 1000))
+        (cache (list nil))
+        (root-counter (list 1)))
+   (unwind-protect
+       (progn
+         (make-directory "real")
+         (make-symbolic-link "real" "link")
+         (let* ((failure (condition-case err
+                             (file-truename "link" exhausted)
+                           (error (car err))))
+                (first (file-truename "link" counter cache))
+                (after-first (car counter))
+                (second (file-truename "link" counter cache)))
+           (list failure (car exhausted)
+                 (file-name-nondirectory first) (equal first second)
+                 (> (- 1000 after-first) (- after-first (car counter)))
+                 (consp (car cache))
+                 (file-truename "/" root-counter) (car root-counter))))
+     (delete-directory root t)))
+ '(error -1 "real" t t t "/" 0))
+
+(qa
+ (let ((default-directory temporary-file-directory)
+       (file-name-handler-alist
+        (list (cons "^qa-relative:" (lambda (operation name) (list operation name))))))
+   (list (file-truename "qa-relative:target")
+         (file-truename "qa-relative:target" (list 1))))
+ '((file-truename "qa-relative:target")
+   (file-truename "qa-relative:target")))
+
+(qa
+ (let* ((root (make-temp-file "qa-truename-handler-" t))
+        (physical (file-name-as-directory (file-truename root)))
+        (virtual (concat physical "virtual"))
+        (default-directory (file-name-as-directory virtual))
+        (calls nil)
+        (handler (make-symbol "qa-truename-handler"))
+        (file-name-handler-alist
+         (list (cons (concat "^" (regexp-quote virtual) "$") handler))))
+   (fset handler (lambda (operation name)
+                   (push (list operation name) calls)
+                   (directory-file-name physical)))
+   (put handler 'operations '(file-truename))
+   (unwind-protect
+       (let ((link (concat physical "link")))
+         (make-symbolic-link virtual link)
+         (list (equal (file-truename "child") (concat physical "child"))
+               (equal (file-truename link) (directory-file-name physical))
+               (equal calls (make-list 2 (list 'file-truename virtual)))))
+     (delete-directory root t)))
+ '(t t t))
+
+(qa
+ (let* ((root (make-temp-file "qa-file-in-directory-case-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (make-directory "real")
+         (make-directory "real-other")
+         (write-region "data" nil "real/file" nil 'quiet)
+         (make-symbolic-link "real" "alias")
+         (make-symbolic-link "real/missing" "dangling")
+         (mapcar (lambda (pair) (apply #'file-in-directory-p pair))
+                 '(("REAL/file" "real") ("REAL/missing" "real")
+                   ("real/missing" "REAL") ("real" "REAL")
+                   ("alias/missing" "real") ("dangling" "real")
+                   ("real-other/missing" "real") ("real/missing" "alias")
+                   ("real/file" "real") ("real" "real"))))
+     (delete-directory root t)))
+ '(nil nil nil nil t t nil t t t))
+
+(defvar qa104-resolved-directory)
+(defvar qa104-directory-operations)
+(defun qa104-directory-handler (operation name)
+  (push (list operation (file-name-nondirectory name)) qa104-directory-operations)
+  (if (eq operation 'file-directory-p) t qa104-resolved-directory))
+(put 'qa104-directory-handler 'operations '(file-directory-p file-truename))
+
+(qa
+ (let* ((root (make-temp-file "qa-directory-handler-" t))
+        (default-directory (file-name-as-directory root))
+        (physical (expand-file-name "physical"))
+        (virtual (expand-file-name "virtual"))
+        (inside (expand-file-name "file" physical))
+        (qa104-directory-operations nil)
+        (qa104-resolved-directory (file-truename physical)))
+   (unwind-protect
+       (progn
+         (make-directory physical)
+         (write-region "data" nil inside nil 'quiet)
+         (make-symbolic-link "virtual" "alias")
+         (let ((file-name-handler-alist
+                (list (cons (regexp-quote virtual) 'qa104-directory-handler))))
+           (list (file-in-directory-p inside virtual)
+                 (file-in-directory-p "alias/file" physical)
+                 (nreverse qa104-directory-operations))))
+     (delete-directory root t)))
+ '(t t ((file-directory-p "virtual") (file-truename "virtual") (file-truename "virtual"))))
+
 (princ (qa--done)) (terpri)

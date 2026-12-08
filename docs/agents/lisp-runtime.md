@@ -302,13 +302,19 @@ with nil.  The GNU constructor now creates the actual functions in both
 AOT and source boot modes.  Regenerate its twin with
 `python3 tools/gen_boot_elc.py --only menu-bar`.
 
+The bundled `facemenu.elc` preserves the lexical binding of menu callbacks
+when user code subsequently declares a local variable name special or adds
+a watcher to it. Regenerate it with `python3 tools/gen_boot_elc.py --only facemenu`.
+
 `Ffunction` and runtime `lambda`/`defun`/`defmacro` construction honor
 `internal-make-interpreted-closure-function`'s five-argument protocol.
 The variable is nil during bootstrap and becomes
 `cconv-make-interpreted-closure` after the dumped libraries are ready.
 Lexical environments have persistent alist heads and shared mutable
 binding conses: optimizer trimming must retain those cells, and captures
-must not acquire later `let*` bindings.  The printer exposes the actual
+must not acquire later `let*` bindings. Each `(eval FORM t)` starts its
+own frame over the same interpreter-owned `(t)` cons; portable images
+retain this cons together with closures that reference it. The printer exposes the actual
 environment instead of sorting or reconstructing its contents.  Keep
 nativecomp metadata on new closures built by dumped code; a custom
 constructor can return a shared object or even a non-function value.

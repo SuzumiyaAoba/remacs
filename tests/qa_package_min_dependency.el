@@ -2,6 +2,23 @@
 
 (require 'package-activate)
 
+(qa (cdr (assq 'cl-lib package--builtin-versions)) '(1 0))
+(qa (package-built-in-p 'cl-lib '(1 0)) t)
+(qa (package-built-in-p 'cl-lib '(1 1)) nil)
+
+(qa
+ (let* ((app (package-desc-create :name 'qa-cl-lib-client :version '(1 0)
+                                  :reqs '((cl-lib (1 0)))
+                                  :dir temporary-file-directory))
+        (package-alist `((qa-cl-lib-client ,app)))
+        (package-activated-list nil)
+        (package-load-list '(all))
+        (package--quickstart-pkgs nil))
+   (and (package-activate 'qa-cl-lib-client)
+        (memq 'qa-cl-lib-client package-activated-list)
+        t))
+ t)
+
 (qa
  (let ((root (make-temp-file "remacs-package-min-dependency-" t)))
    (unwind-protect

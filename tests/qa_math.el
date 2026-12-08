@@ -144,7 +144,7 @@
 (qa (sqrt 4) 2.0)
 (qa (sqrt 2.0) 1.4142135623730951)
 (qa (sqrt 0) 0.0)
-(qa (sqrt -1) 0.0e+NaN) ;; NaN, no error
+(qa (isnan (sqrt -1)) t)
 
 ;; == mixed comparisons ==
 (qa (= 3 3.0) t)

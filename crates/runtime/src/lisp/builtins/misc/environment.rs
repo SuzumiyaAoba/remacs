@@ -5,6 +5,10 @@ use crate::lisp::{Interp, error::EvalResult, text::EmacsText, value::Value};
 use rustc_hash::FxHashSet;
 use std::rc::Rc;
 
+// libc keeps an enumeration cursor between getpwent/getgrent calls.
+#[cfg(unix)]
+static ACCOUNT_ENUMERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // ---------- environment / user ----------
 
 pub(super) fn f_setenv(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -508,21 +512,21 @@ pub(super) fn f_system_groups(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalRes
     // the groups the current user belongs to.
     #[cfg(unix)]
     unsafe {
-        let mut out = Vec::new();
+        let _cursor = ACCOUNT_ENUMERATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Value::Nil;
         libc::setgrent();
         loop {
             let grp = libc::getgrent();
             if grp.is_null() {
                 break;
             }
-            out.push(Value::string(
-                std::ffi::CStr::from_ptr((*grp).gr_name)
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
+            let name = std::ffi::CStr::from_ptr((*grp).gr_name);
+            out = Value::cons(Value::string(name.to_string_lossy().into_owned()), out);
         }
         libc::endgrent();
-        return Ok(Value::list(out));
+        return Ok(out);
     }
     #[allow(unreachable_code)]
     Ok(Value::Nil)
@@ -598,73 +602,59 @@ pub(super) fn f_group_real_gid(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalRe
     Ok(Value::Int(unsafe { getgid() } as i128))
 }
 
-pub(super) fn f_system_users(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // User names from the passwd database (like GNU's getpwent walk).
-    let names: Vec<Value> = std::fs::read_to_string("/etc/passwd")
-        .map(|txt| {
-            txt.lines()
-                .filter_map(|l| l.split(':').next())
-                .filter(|n| !n.is_empty() && !n.starts_with('#'))
-                .map(Value::string)
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Value::list(names))
+pub(super) fn f_system_users(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    #[cfg(unix)]
+    unsafe {
+        let _cursor = ACCOUNT_ENUMERATION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut users = Value::Nil;
+        libc::setpwent();
+        loop {
+            let entry = libc::getpwent();
+            if entry.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*entry).pw_name);
+            users = Value::cons(Value::string(name.to_string_lossy().into_owned()), users);
+        }
+        libc::endpwent();
+        if users.truthy() {
+            return Ok(users);
+        }
+    }
+    let login = i.q("user-real-login-name");
+    Ok(Value::list(vec![i.symbol_value(login)]))
 }
 
 pub(super) fn f_locale_info(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let item = match &a[0] {
-        Value::Sym(s) => i.symbol_name(*s),
-        _ => return Ok(Value::Nil),
+    let Some(item) = i.sym_id(&a[0]) else {
+        return Ok(Value::Nil);
     };
-    let lang = |n: i32| -> Option<String> {
-        unsafe extern "C" {
-            fn nl_langinfo(item: i32) -> *const std::ffi::c_char;
-            fn setlocale(category: i32, locale: *const std::ffi::c_char)
-            -> *const std::ffi::c_char;
-        }
-        // GNU calls setlocale(LC_ALL, "") at startup; do it lazily here.
-        // LC_ALL is 6 on glibc, 0 on BSD/macOS.
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        let lc_all: i32 = if cfg!(target_os = "linux") { 6 } else { 0 };
-        ONCE.call_once(|| unsafe {
-            setlocale(lc_all, c"".as_ptr());
-        });
-        let p = unsafe { nl_langinfo(n) };
-        if p.is_null() {
-            return None;
-        }
-        let s = unsafe { std::ffi::CStr::from_ptr(p) }
-            .to_string_lossy()
-            .into_owned();
-        if s.is_empty() { None } else { Some(s) }
-    };
-    // nl_item constants differ between glibc and BSD/macOS.
-    let codeset: i32 = if cfg!(target_os = "linux") { 14 } else { 0 };
-    let day1: i32 = if cfg!(target_os = "linux") {
-        0x20007
-    } else {
-        7
-    };
-    let mon1: i32 = if cfg!(target_os = "linux") {
-        0x2000e
-    } else {
-        21
-    };
-    match item.as_str() {
-        "codeset" => Ok(lang(codeset).map(Value::string).unwrap_or(Value::Nil)),
-        "days" => Ok(Value::vector(
-            (0..7)
-                .map(|d| lang(day1 + d).map(Value::string).unwrap_or(Value::Nil))
-                .collect(),
-        )),
-        "months" => Ok(Value::vector(
-            (0..12)
-                .map(|m| lang(mon1 + m).map(Value::string).unwrap_or(Value::Nil))
-                .collect(),
-        )),
-        _ => Ok(Value::Nil),
+    if item == i.q("codeset") {
+        return Ok(super::NativeLocale::codeset()
+            .map(|bytes| {
+                Value::string_with_kind(
+                    EmacsText::from_internal_bytes(&bytes, false).unwrap(),
+                    false,
+                )
+            })
+            .unwrap_or(Value::Nil));
     }
+    let (first, count) = if item == i.q("days") {
+        (libc::DAY_1, 7)
+    } else if item == i.q("months") {
+        (libc::MON_1, 12)
+    } else {
+        return Ok(Value::Nil);
+    };
+    let locale = super::system_time_locale(i)?;
+    let names: Vec<_> = (first..first + count).map(|id| locale.item(id)).collect();
+    let decoded = names
+        .iter()
+        .map(|s| super::coding::decode_locale_bytes(i, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Value::vector(decoded))
 }
 
 #[cfg(test)]

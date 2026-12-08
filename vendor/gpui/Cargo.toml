@@ -187,6 +187,9 @@ version = "2.0.0"
 [dependencies.parking_lot]
 version = "0.12.1"
 
+[dependencies.percent-encoding]
+version = "2.3"
+
 [dependencies.pin-project]
 version = "1.1.10"
 
@@ -214,6 +217,7 @@ features = [
     "text",
     "system-fonts",
     "memmap-fonts",
+    "raster-images",
 ]
 default-features = false
 

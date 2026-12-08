@@ -102,6 +102,7 @@ POSTBOOT_LIBS = [
     "emoji-zwj",
     "epg",
     "eww",
+    "facemenu",
     "filenotify",
     "frameset",
     "gnus",
@@ -237,8 +238,13 @@ def main() -> int:
             w.write(r.read())
         staged.append(dst)
 
+    command = [emacs, "-Q", "--batch"]
+    if any(name.split("-", 1)[0] in {"org", "ob", "oc", "ol"} for name in selected):
+        # org-assert-version embeds org-release at compile time. Use the
+        # bundled version even if the compiler ships a different Org release.
+        command.extend(["-l", os.path.join(LISP, "org-version.el")])
     r = subprocess.run(
-        [emacs, "-Q", "--batch", "-l", script] + staged,
+        command + ["-l", script] + staged,
         capture_output=True,
         text=True,
     )

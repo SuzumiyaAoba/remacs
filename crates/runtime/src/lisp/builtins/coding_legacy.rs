@@ -187,12 +187,22 @@ pub(crate) fn terminal_coding(
     coding: &Value,
     keyboard: bool,
 ) -> crate::frontend::TerminalCoding {
-    use crate::frontend::TerminalCoding;
-    let decoder = terminal_decoder(i, coding);
+    use crate::frontend::{TerminalCoding, TerminalDecoder};
     if keyboard {
+        let decoder = if !coding.is_nil()
+            && attrs(i, coding).is_some_and(|(_, kind, _)| kind == "raw-text")
+        {
+            Some(TerminalDecoder {
+                single_bytes: Box::new(std::array::from_fn(|index| 128 + index as u32)),
+                lead_bytes: Vec::new(),
+                iso_2022_jp: None,
+            })
+        } else {
+            terminal_decoder(i, coding)
+        };
         TerminalCoding::Keyboard(decoder)
     } else {
-        TerminalCoding::Display(decoder.map(|decoder| std::rc::Rc::new(decoder.encoder())))
+        TerminalCoding::Display(terminal_decoder(i, coding).map(|decoder| std::rc::Rc::new(decoder.encoder())))
     }
 }
 

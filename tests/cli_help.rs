@@ -164,6 +164,28 @@ fn help_retains_selected_image_validation_and_restore() {
 }
 
 #[test]
+fn fingerprint_preempts_chdir_and_help_but_not_version() {
+    let fixture = Fixture::new();
+    let reference = fixture.run(&["--fingerprint"], false);
+    assert!(reference.status.success());
+    assert_eq!(reference.stdout.len(), 65);
+    assert!(reference.stdout[..64].iter().all(u8::is_ascii_hexdigit));
+    assert_eq!(reference.stdout[64], b'\n');
+    assert!(reference.stderr.is_empty());
+
+    let early = fixture.run(
+        &["--chdir=missing-directory", "--help", "--fing", "--eval", "(kill-emacs 17)"],
+        false,
+    );
+    assert!(early.status.success());
+    assert_eq!(early.stdout, reference.stdout);
+    let version = fixture.run(&["--version"], false);
+    let combined = fixture.run(&["-fingerprint", "--version"], false);
+    assert!(combined.status.success());
+    assert_eq!(combined.stdout, version.stdout);
+}
+
+#[test]
 fn version_keeps_priority_over_help_in_either_order() {
     let fixture = Fixture::new();
     let version = fixture.run(&["--version"], false);

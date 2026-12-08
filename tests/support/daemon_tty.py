@@ -255,6 +255,36 @@ def check(binary, emacsclient):
                     expected = f'("{os.ttyname(client.slave)}" "xterm-256color" t t nil {rows} {cols})'
                     assert info == expected, (info, expected)
                 first, second = clients
+                assert query("(set-input-interrupt-mode nil)") == "nil"
+                assert query("(car (current-input-mode))") == "nil"
+                assert query("(set-input-interrupt-mode t)") == "nil"
+                assert query("(car (current-input-mode))") == "t"
+                assert query(f"(set-output-flow-control t (frame-terminal {first.frame}))") == "nil"
+                assert termios.tcgetattr(first.slave)[0] & termios.IXON
+                assert not termios.tcgetattr(second.slave)[0] & termios.IXON
+                assert query(f"""(list (with-selected-frame {first.frame} (nth 1 (current-input-mode)))
+                                        (with-selected-frame {second.frame} (nth 1 (current-input-mode))))""") == "(t nil)"
+                assert query(f"(set-output-flow-control nil {first.frame})") == "nil"
+                assert not termios.tcgetattr(first.slave)[0] & termios.IXON
+                assert query(f"(set-input-meta-mode t (frame-terminal {first.frame}))") == "nil"
+                assert query(f"(set-input-meta-mode 'encoded {second.frame})") == "nil"
+                assert query(f"""(list (with-selected-frame {first.frame} (nth 2 (current-input-mode)))
+                                        (with-selected-frame {second.frame} (nth 2 (current-input-mode))))""") == "(t encoded)"
+                # An explicit target saves its own Meta mode even when
+                # another terminal is selected.
+                assert query(f"""(with-selected-frame {first.frame}
+                                  (let ((target (frame-terminal {second.frame})))
+                                    (set-keyboard-coding-system 'iso-2022-jp target)
+                                    (set-input-meta-mode 'encoded target)
+                                    (set-keyboard-coding-system 'utf-8 target)
+                                    (terminal-parameter target 'keyboard-coding-saved-meta-mode)))""") == "(encoded)"
+                assert query(f"""(with-selected-frame {first.frame}
+                                  (set-keyboard-coding-system 'iso-2022-jp {second.frame})
+                                  (list (nth 2 (current-input-mode))
+                                        (with-selected-frame {second.frame} (nth 2 (current-input-mode)))))""") == "(t encoded)"
+                assert query(f"(set-keyboard-coding-system 'utf-8 {second.frame})") == "utf-8-unix"
+                for client in clients:
+                    assert query(f"(set-input-meta-mode 8 {client.frame})") == "nil"
                 gui = os.environ.get("REMACS_DAEMON_TEST_MIXED") == "1"
                 if gui:
                     from daemon_gui import native_windows, open_frame
@@ -274,10 +304,50 @@ def check(binary, emacsclient):
                                           (not (null (memq second
                                                           (mapcar #'window-frame
                                                                   (window-list-1 nil 'nomini t))))))))''') == "(t t)"
+                color_query = f"""(mapcar (lambda (frame)
+                    (let ((cells (tty-display-color-cells frame)))
+                      (and (> cells 0)
+                           (= cells (display-color-cells frame))
+                           (= cells (display-color-cells (frame-terminal frame))))))
+                  (list {first.frame} {second.frame}))"""
+                assert query(color_query) == "(t t)"
+                assert query(f"""(mapcar (lambda (frame)
+                    (display-supports-face-attributes-p '(:underline t) frame))
+                  (list {first.frame} {second.frame}))""") == "(t t)"
+                assert query(f"""(progn
+                    (tty-no-underline (frame-terminal {first.frame}))
+                    (mapcar (lambda (frame)
+                        (display-supports-face-attributes-p '(:underline t) frame))
+                      (list {first.frame} {second.frame})))""") == "(nil t)"
+                termscript = root / "client-termscript"
+                assert query(f"""(progn
+                    (with-selected-frame {first.frame}
+                      (open-termscript {json.dumps(str(termscript))}))
+                    (send-string-to-terminal "bell-start" {first.frame})
+                    (with-selected-frame {first.frame} (let ((visible-bell nil)) (ding)))
+                    (send-string-to-terminal "recorded client" {first.frame})
+                    (send-string-to-terminal "other client" {second.frame})
+                    (with-selected-frame {first.frame} (open-termscript nil))
+                    (send-string-to-terminal "closed client" {first.frame}))""") == "nil"
+                recorded = termscript.read_bytes()
+                assert b"bell-start\x07recorded client" in recorded
+                assert b"other client" not in recorded and b"closed client" not in recorded
                 first.resize(25, 82)
                 wait_for(lambda: query(f'''(let ((f {first.frame}))
                          (list (frame-total-lines f) (frame-total-cols f)))''') == "(25 82)", "PTY resize")
 
+                # Exercise the device APIs independently of emacsclient's
+                # job control forwarding, covered by daemon_tty_suspend.py.
+                assert query(f"""(let ((suspend-tty-functions nil))
+                    (suspend-tty {first.frame})
+                    (list (frame-visible-p {first.frame}) (frame-visible-p {second.frame})))""") == "(nil t)"
+                first.resize(27, 83)
+                assert query(f"""(let* (geometry
+                    (resume-tty-functions (list (lambda (_)
+                      (setq geometry (list (frame-total-lines {first.frame})
+                                           (frame-total-cols {first.frame})))))))
+                    (resume-tty {first.frame})
+                    (list (frame-visible-p {first.frame}) (frame-visible-p {second.frame}) geometry))""") == "(t t (27 83))"
                 check_keymaps(query, first, second)
                 check_bracketed_paste(query, clients)
                 def focus_states():

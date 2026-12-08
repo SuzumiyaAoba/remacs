@@ -17,12 +17,14 @@ An Emacs-compatible editor.
 Startup options:
   --help, -help                 Display this help and exit
   --version                    Display the version and exit
+  --fingerprint                Display the portable image fingerprint and exit
   --batch                      Run without an interactive editor
   --daemon[=NAME], --bg-daemon[=NAME]
                                Start an Emacs server in the background
   --fg-daemon[=NAME]            Start an Emacs server in the foreground
   --chdir DIR                  Change working directory before startup
   -nw, --no-window-system       Use the terminal UI instead of the GUI
+  -t, --terminal DEVICE         Use DEVICE for terminal input and output
   -Q, --quick                   Skip init files and X resources
   -q, --no-init-file            Skip user init files
       --init-directory DIR      Set the user initialization directory
@@ -66,7 +68,7 @@ pub fn run(gui: Option<GuiRunner>) {
     if let Some(daemon) = startup
         .daemon
         .as_ref()
-        .filter(|_| !startup.version && !startup.help)
+        .filter(|_| !startup.version && !startup.fingerprint && !startup.help)
     {
         match remacs_runtime::lifecycle::daemon::start(daemon.name.clone(), daemon.background) {
             Ok(true) => {}
@@ -154,10 +156,55 @@ mod headless_tests {
     }
 }
 
+#[cfg(unix)]
+fn redirect_to_terminal(path: &str) -> std::io::Result<()> {
+    use std::io::{self, IsTerminal};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let device = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    if !device.is_terminal() {
+        return Err(io::Error::other("not a tty"));
+    }
+    // Stage the descriptor above stdio even when the caller closed stdin or
+    // stdout. dup2 then installs both descriptors without close-on-exec.
+    let fd = unsafe { libc::fcntl(device.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let terminal = unsafe { OwnedFd::from_raw_fd(fd) };
+    drop(device);
+    for stream in [libc::STDIN_FILENO, libc::STDOUT_FILENO] {
+        if unsafe { libc::dup2(terminal.as_raw_fd(), stream) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn redirect_to_terminal(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "selecting a terminal device is unsupported on this platform",
+    ))
+}
+
 fn real_main(mut args: Vec<String>, gui: Option<GuiRunner>, startup: cli::StartupOptions) {
     // GNU prints the version without booting the interpreter.
     if startup.version {
         remacs_runtime::stdio::write(b"remacs 0.1 (Emacs-compatible editor in Rust)\n");
+        return;
+    }
+    if startup.fingerprint {
+        let mut text = match remacs_runtime::lisp::dump::executable_fingerprint_hex() {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("remacs: Cannot fingerprint executable: {error}");
+                remacs_runtime::lifecycle::exit(1);
+            }
+        };
+        text.push('\n');
+        remacs_runtime::stdio::write(text.as_bytes());
         return;
     }
     if let Some(directory) = cli::take_working_directory(&mut args) {
@@ -171,6 +218,15 @@ fn real_main(mut args: Vec<String>, gui: Option<GuiRunner>, startup: cli::Startu
             );
             remacs_runtime::lifecycle::exit(1);
         }
+    }
+    let mut selected_terminal = None;
+    while let Some(path) = cli::take_terminal(&mut args) {
+        if let Err(error) = redirect_to_terminal(&path) {
+            eprintln!("remacs: {path}: {}", remacs_runtime::lifecycle::os_error_message(&error));
+            remacs_runtime::lifecycle::exit(1);
+        }
+        eprintln!("Using {path}");
+        selected_terminal = Some(path);
     }
     if startup.module_assertions {
         remacs_runtime::lisp::module::enable_assertions();
@@ -244,7 +300,11 @@ fn real_main(mut args: Vec<String>, gui: Option<GuiRunner>, startup: cli::Startu
     }
 
     #[cfg(feature = "terminal")]
-    match crate::terminal::run_session(&mut i, terminal_startup.then_some(&args)) {
+    match crate::terminal::run_session(
+        &mut i,
+        terminal_startup.then_some(&args),
+        selected_terminal.as_deref(),
+    ) {
         Ok(()) => {}
         Err(e) => {
             eprintln!("remacs: terminal error: {}", e);
@@ -253,6 +313,7 @@ fn real_main(mut args: Vec<String>, gui: Option<GuiRunner>, startup: cli::Startu
     }
     #[cfg(not(feature = "terminal"))]
     {
+        let _ = selected_terminal;
         eprintln!("remacs: terminal frontend is not enabled in this build");
         remacs_runtime::lifecycle::exit(1);
     }

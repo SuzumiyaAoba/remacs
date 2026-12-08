@@ -12,13 +12,40 @@ pub(crate) mod textprops;
 
 pub use primitives::install_primitives;
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
 use crate::lisp::text::{EmacsText, TextSource};
 use crate::lisp::value::{BufferRef, Marker, MarkerRef, SymId, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VisitedFileModtime {
+    Unknown,
+    Missing,
+    /// Signed nanoseconds since the Unix epoch.
+    Recorded(i128),
+}
+
+impl From<std::time::SystemTime> for VisitedFileModtime {
+    fn from(time: std::time::SystemTime) -> Self {
+        match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => Self::Recorded(duration.as_nanos() as i128),
+            Err(error) => Self::Recorded(-(error.duration().as_nanos() as i128)),
+        }
+    }
+}
+
+impl VisitedFileModtime {
+    pub(crate) fn lisp_value(self, i: &mut crate::lisp::Interp) -> Value {
+        match self {
+            Self::Unknown => Value::Int(0),
+            Self::Missing => Value::Int(-1),
+            Self::Recorded(ns) => crate::lisp::builtins::misc::ns_to_lisp_time_i(i, ns),
+        }
+    }
+}
 
 pub use gapbuf::{EditObserver, EditSubscription, GapBuffer, SharedText, TextChange};
 
@@ -31,6 +58,7 @@ pub struct Buffer {
     /// Unique id in the BufferSet.
     pub id: usize,
     pub name: EmacsText,
+    pub(crate) name_object: Option<Value>,
     /// Buffer text. Indirect buffers share the base buffer's storage
     /// via `SharedText` (`Rc<RefCell<GapBuffer>>`), so edits made in
     /// any buffer of the chain are visible in all of them.
@@ -38,6 +66,9 @@ pub struct Buffer {
     /// GNU BUF_AUTOSAVE_MODIFF: per-buffer, unlike the shared text's
     /// modification/save ticks. Indirect views keep their own value.
     pub auto_save_tick: u64,
+    /// Length of the last saved text, or -1 while large-deletion protection is active.
+    pub(crate) auto_save_length: i64,
+    pub(crate) auto_save_failure: Option<std::time::Instant>,
     /// Point (0-based char offset). Emacs `point` = `self.point + 1`.
     pub point: usize,
     /// Start remembered when this buffer was last removed from a window.
@@ -105,16 +136,14 @@ pub struct Buffer {
     /// `internal--labeled-narrow-to-region' so `internal--labeled-widen'
     /// can restore the bounds it replaced.
     pub narrow_labels: Vec<(usize, usize, crate::lisp::value::Value)>,
-    /// Recorded visited-file modtime, in nanoseconds since the epoch.
-    /// GNU encodes flags in the timespec's tv_nsec: -2 means "modtime
-    /// unknown" (`visited-file-modtime' returns 0) and -1 means "the
-    /// visited file did not exist" (returns -1).
-    pub file_modtime_ns: i128,
+    pub file_modtime: VisitedFileModtime,
     /// Recorded visited-file size, or -1 when unknown (GNU
     /// modtime_size); verified by `verify-visited-file-modtime'.
     pub file_modtime_size: i128,
     /// Name of the lock file (`.#FILE') created by `lock-buffer'.
     pub file_lock_name: Option<EmacsText>,
+    /// Visited name and native lock path prepared for the next modification.
+    pub(crate) prepared_file_lock: Option<(EmacsText, EmacsText)>,
     /// Cached snapshot of the `create-lockfiles' Lisp variable, taken
     /// when the file is visited (Buffer methods cannot see Lisp state).
     pub create_lockfiles: bool,
@@ -124,7 +153,7 @@ pub struct Buffer {
     pub suspended_mode: Option<crate::lisp::value::Value>,
     /// Name before the last rename or kill (GNU `b->last_name'),
     /// reported by `buffer-last-name'.
-    pub last_name: Option<EmacsText>,
+    pub last_name: Option<Value>,
     /// GNU `b->inhibit_buffer_hooks': set by make-indirect-buffer's
     /// INHIBIT-BUFFER-HOOKS arg; such buffers skip `kill-buffer-hook'
     /// and `kill-buffer-query-functions' when killed.
@@ -135,6 +164,8 @@ pub struct Buffer {
 /// remain usable names; a later `..' can cancel one and expose a real link.
 /// Relative links preserve the root, while absolute links replace it.
 pub fn file_truename<T: TextSource + ?Sized>(path: &T) -> EmacsText {
+    const SYMLINK_LIMIT: usize = 100;
+
     path.with_text(|path| {
         use std::collections::VecDeque;
         let absolute = if path.starts_with('/') {
@@ -175,7 +206,7 @@ pub fn file_truename<T: TextSource + ?Sized>(path: &T) -> EmacsText {
                 candidate.push('/');
             }
             candidate.append(&component);
-            if links < 100 {
+            if links < SYMLINK_LIMIT {
                 let target = candidate
                     .to_os_string()
                     .ok()
@@ -576,6 +607,7 @@ impl Buffer {
         undo_inhibit: Rc<std::cell::Cell<bool>>,
     ) -> Buffer {
         let name: EmacsText = name.into();
+        let name_object = Value::string(name.clone());
         let mut locals = indexmap::IndexMap::default();
         // Buffers with space-prefixed (internal) names start with undo
         // disabled, like GNU get-buffer-create (undo_list = Qt).
@@ -585,8 +617,11 @@ impl Buffer {
         Buffer {
             id,
             name: name.clone(),
+            name_object: Some(name_object.clone()),
             text: SharedText::new(),
             auto_save_tick: 0,
+            auto_save_length: 0,
+            auto_save_failure: None,
             point: 0,
             last_window_start: 0,
             last_selected_window: None,
@@ -607,15 +642,16 @@ impl Buffer {
             case_table: None,
             category_table: None,
             narrow_labels: Vec::new(),
-            file_modtime_ns: -2,
+            file_modtime: VisitedFileModtime::Unknown,
             file_modtime_size: -1,
             file_lock_name: None,
+            prepared_file_lock: None,
             create_lockfiles: true,
             // GNU get-buffer-create sets last_name to the creation
             // name (renames/kill update it later); only `*scratch*',
             // born via init_buffer, keeps nil — see
             // `create_exact_nolast'.
-            last_name: Some(name),
+            last_name: Some(name_object),
             inhibit_buffer_hooks: false,
         }
     }
@@ -704,7 +740,10 @@ impl Buffer {
         #[cfg(unix)]
         {
             // GNU locks the visited file's truename.
-            let lname = lock_file_name(&file_truename(&file));
+            let lname = match self.prepared_file_lock.take() {
+                Some((visited, name)) if visited == file => name,
+                _ => lock_file_name(&file_truename(&file)),
+            };
             let Ok(native) = lname.to_os_string() else {
                 return;
             };
@@ -718,7 +757,7 @@ impl Buffer {
     pub fn release_lock_file(&mut self) {
         if let Some(lname) = self.file_lock_name.take() {
             if let Ok(native) = lname.to_os_string() {
-                let _ = std::fs::remove_file(native);
+                primitives::release_owned_lock(std::path::Path::new(&native));
             }
         }
     }
@@ -870,18 +909,13 @@ impl Buffer {
     /// Also applied to sibling buffers sharing this text (their
     /// markers/zv/begv live in the same shared chain in GNU).
     pub fn adjust_markers_insert(&mut self, pos: usize, n: usize, before_markers: bool) {
-        for w in &self.markers {
-            if let Some(m) = w.upgrade() {
-                let mut mm = m.borrow_mut();
-                if mm.buffer == Some(self.id) {
-                    if mm.position > pos
-                        || (mm.position == pos && (before_markers || mm.insertion_type))
-                    {
-                        mm.position += n;
-                    }
-                }
+        self.adjust_live_markers(|marker| {
+            if marker.position > pos
+                || (marker.position == pos && (before_markers || marker.insertion_type))
+            {
+                marker.position += n;
             }
-        }
+        });
         // Inactive sibling restrictions are stored in markers: ZV advances
         // at insertion, while BEGV advances at equality only before markers.
         // Active before-markers insertion restores its field-valued BEGV.
@@ -924,18 +958,13 @@ impl Buffer {
     /// on sibling buffers when an indirect buffer edits shared text.
     pub fn adjust_markers_delete(&mut self, start: usize, end: usize) {
         let n = end - start;
-        for w in &self.markers {
-            if let Some(m) = w.upgrade() {
-                let mut mm = m.borrow_mut();
-                if mm.buffer == Some(self.id) {
-                    if mm.position >= end {
-                        mm.position -= n;
-                    } else if mm.position > start {
-                        mm.position = start;
-                    }
-                }
+        self.adjust_live_markers(|marker| {
+            if marker.position >= end {
+                marker.position -= n;
+            } else if marker.position > start {
+                marker.position = start;
             }
-        }
+        });
         if self.zv >= end {
             self.zv -= n;
         } else if self.zv > start {
@@ -1072,12 +1101,7 @@ impl Buffer {
                     buffer.adjust_markers_insert(start, inserted, false);
                     return;
                 }
-                for marker in buffer.markers.iter().filter_map(Weak::upgrade) {
-                    let mut marker = marker.borrow_mut();
-                    if marker.buffer == Some(buffer.id) {
-                        marker.position = relocate(marker.position);
-                    }
-                }
+                buffer.adjust_live_markers(|marker| marker.position = relocate(marker.position));
                 buffer.begv = if buffer.begv == start {
                     start
                 } else {
@@ -1115,12 +1139,7 @@ impl Buffer {
         };
         let adjust = |buffer: &mut Buffer, inactive: bool| {
             buffer.point = map(buffer.point);
-            for marker in buffer.markers.iter().filter_map(Weak::upgrade) {
-                let mut marker = marker.borrow_mut();
-                if marker.buffer == Some(buffer.id) {
-                    marker.position = map(marker.position);
-                }
-            }
+            buffer.adjust_live_markers(|marker| marker.position = map(marker.position));
             if inactive {
                 let (begv, zv) = (map(buffer.begv), map(buffer.zv));
                 // GNU can reverse inactive restriction markers when both
@@ -1139,14 +1158,30 @@ impl Buffer {
         // A marker must appear once per buffer: repeated `set-marker'
         // calls on the same marker must not multiply-count its
         // position adjustments on edits.
-        if self
-            .markers
-            .iter()
-            .any(|w| w.upgrade().is_some_and(|x| Rc::ptr_eq(&x, m)))
-        {
-            return;
+        let marker = Rc::downgrade(m);
+        let mut registered = false;
+        self.markers.retain(|entry| {
+            registered |= entry.ptr_eq(&marker);
+            entry.strong_count() != 0
+        });
+        if !registered {
+            self.markers.push(marker);
         }
-        self.markers.push(Rc::downgrade(m));
+    }
+
+    fn adjust_live_markers(&mut self, mut adjust: impl FnMut(&mut Marker)) {
+        let id = self.id;
+        self.markers.retain(|entry| {
+            let Some(marker) = entry.upgrade() else {
+                return false;
+            };
+            let mut marker = marker.borrow_mut();
+            if marker.buffer != Some(id) {
+                return false;
+            }
+            adjust(&mut marker);
+            true
+        });
     }
 
     /// Map buffer character positions after the shared text's multibyte
@@ -1172,12 +1207,7 @@ impl Buffer {
             *begv = remap(*begv);
             *zv = remap(*zv);
         }
-        for marker in self.markers.iter().filter_map(Weak::upgrade) {
-            let mut marker = marker.borrow_mut();
-            if marker.buffer == Some(self.id) {
-                marker.position = remap(marker.position);
-            }
-        }
+        self.adjust_live_markers(|marker| marker.position = remap(marker.position));
         for overlay in &mut self.overlays {
             if overlay.buffer == Some(self.id) {
                 overlay.start = remap(overlay.start);
@@ -1262,10 +1292,12 @@ impl Buffer {
         }
         let mt = if self.file_name.is_none() {
             Value::Int(0)
-        } else if self.file_modtime_ns < 0 {
-            Value::Int(-2 - self.file_modtime_ns)
         } else {
-            crate::lisp::builtins::misc::ns_to_lisp_time(self.file_modtime_ns)
+            match self.file_modtime {
+                VisitedFileModtime::Unknown => Value::Int(0),
+                VisitedFileModtime::Missing => Value::Int(-1),
+                VisitedFileModtime::Recorded(ns) => crate::lisp::builtins::misc::ns_to_lisp_time(ns),
+            }
         };
         self.push_undo(Value::cons(Value::t(), mt));
     }
@@ -1513,6 +1545,36 @@ fn before_markers_flag(_pos: usize, _point: usize) -> bool {
     false
 }
 
+#[cfg(test)]
+#[test]
+fn marker_registrations_discard_dropped_and_moved_markers() {
+    let mut buffer = Buffer::new(0, "marker-test", 0, Default::default());
+    let make_marker = || {
+        Rc::new(RefCell::new(Marker {
+            buffer: Some(0),
+            position: 0,
+            insertion_type: true,
+        }))
+    };
+    let live = make_marker();
+    buffer.register_marker(&live);
+    for _ in 0..128 {
+        buffer.register_marker(&make_marker());
+    }
+    assert_eq!(buffer.markers.len(), 2);
+    buffer.register_marker(&live);
+    assert_eq!(buffer.markers.len(), 1);
+
+    let moved = make_marker();
+    buffer.register_marker(&moved);
+    moved.borrow_mut().buffer = Some(1);
+    buffer.register_marker(&make_marker());
+    buffer.insert_at(0, "x");
+    assert_eq!(buffer.markers.len(), 1);
+    assert_eq!(live.borrow().position, 1);
+    assert_eq!(moved.borrow().position, 0);
+}
+
 /// Registry of live buffers: id -> BufferRef, plus name lookup and
 /// buffer-list ordering (most recently used first).
 pub struct BufferSet {
@@ -1520,6 +1582,8 @@ pub struct BufferSet {
     /// Buffer ids in LRU order (index 0 = most recent).
     order: Vec<usize>,
     name_map: HashMap<EmacsText, usize>,
+    name_objects: HashMap<usize, usize>,
+    duplicate_names: HashSet<EmacsText>,
     counter: u64,
     /// SymId of `buffer-undo-list', stamped onto new buffers (set by
     /// the interpreter once the obarray exists).
@@ -1571,8 +1635,18 @@ impl BufferSet {
                 }
                 buffer.undo_sym = undo_sym;
                 buffer.undo_inhibit = self.undo_inhibit.clone();
-                if buffer.live && names.insert(buffer.name.clone(), id).is_some() {
-                    return Err("Duplicate live buffer names in dump".into());
+                if buffer.live {
+                    match names.entry(buffer.name.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            self.duplicate_names.insert(entry.key().clone());
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(id);
+                        }
+                    }
+                    if let Some(Value::Str(name)) = &buffer.name_object {
+                        self.name_objects.insert(Rc::as_ptr(name) as usize, id);
+                    }
                 }
             }
         }
@@ -1583,6 +1657,14 @@ impl BufferSet {
             return Err("Invalid dumped buffer order".into());
         }
         self.name_map = names;
+        // Killed buffers can still be reachable via Lisp references. The
+        // decoder needs their slots while reconnecting those references,
+        // but the live registry must release them just as kill-buffer does.
+        for slot in &mut self.bufs {
+            if slot.as_ref().is_some_and(|buffer| !buffer.borrow().live) {
+                *slot = None;
+            }
+        }
         self.order = order;
         self.counter = counter;
         self.undo_sym = undo_sym;
@@ -1595,6 +1677,8 @@ impl BufferSet {
             bufs: Vec::new(),
             order: Vec::new(),
             name_map: HashMap::default(),
+            name_objects: HashMap::default(),
+            duplicate_names: HashSet::default(),
             counter: 0,
             undo_sym: 0,
             undo_inhibit: Rc::new(std::cell::Cell::new(false)),
@@ -1642,6 +1726,7 @@ impl BufferSet {
             );
             let rc = crate::lisp::memory::allocate(buf, crate::lisp::Value::Buffer);
             rc.borrow().text.add_viewer(&rc);
+            self.name_value(&rc);
             self.bufs.push(Some(rc));
             self.name_map.insert(final_name, id);
             self.order.push(id);
@@ -1676,8 +1761,9 @@ impl BufferSet {
             }
             let rc = crate::lisp::memory::allocate(buf, crate::lisp::Value::Buffer);
             rc.borrow().text.add_viewer(&rc);
+            self.name_value(&rc);
             self.bufs.push(Some(rc));
-            self.name_map.insert(name.to_string(), id);
+            self.index_name(name.to_string(), id);
             self.order.push(id);
             id
         })
@@ -1688,7 +1774,92 @@ impl BufferSet {
     }
 
     pub fn by_name<T: TextSource + ?Sized>(&self, name: &T) -> Option<usize> {
-        name.with_text(|name| self.name_map.get(name).copied())
+        name.with_text(|name| {
+            if self.duplicate_names.contains(name) {
+                // GNU's buffer alist follows buffer-list order, which can
+                // change even while the matching names remain identical.
+                self.order.iter().copied().find(|&id| self.has_name(id, name))
+            } else {
+                self.name_map.get(name).copied()
+            }
+        })
+    }
+
+    pub(crate) fn name_value(&mut self, buffer: &BufferRef) -> Value {
+        let mut buffer = buffer.borrow_mut();
+        if !buffer.live {
+            return Value::Nil;
+        }
+        let name = buffer.name.clone();
+        let id = buffer.id;
+        let value = buffer.name_object.get_or_insert_with(|| Value::string(name));
+        if let Value::Str(name) = value {
+            self.name_objects.insert(Rc::as_ptr(name) as usize, id);
+        }
+        value.clone()
+    }
+
+    pub(crate) fn set_name_value(&mut self, id: usize, value: Value) {
+        let Value::Str(name) = &value else { return };
+        if let Some(buffer) = self.get(id) {
+            let mut buffer = buffer.borrow_mut();
+            if let Some(Value::Str(previous)) = buffer.name_object.take() {
+                self.name_objects.remove(&(Rc::as_ptr(&previous) as usize));
+                buffer.last_name = Some(Value::Str(previous));
+            }
+            self.name_objects.insert(Rc::as_ptr(name) as usize, id);
+            buffer.name_object = Some(value);
+        }
+    }
+
+    pub(crate) fn sync_name_object(&mut self, name: &crate::lisp::value::StrRef) {
+        let Some(&id) = self.name_objects.get(&(Rc::as_ptr(name) as usize)) else { return };
+        let Some(buffer) = self.get(id) else { return };
+        let previous = {
+            let mut buffer = buffer.borrow_mut();
+            if buffer.name == *name.borrow() {
+                return;
+            }
+            std::mem::replace(&mut buffer.name, name.borrow().clone())
+        };
+        self.remove_name_mapping(&previous, id);
+        self.index_name(buffer.borrow().name.clone(), id);
+    }
+
+    fn index_name(&mut self, name: EmacsText, id: usize) {
+        match self.name_map.entry(name) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                self.duplicate_names.insert(entry.key().clone());
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(id);
+            }
+        }
+    }
+
+    fn has_name(&self, id: usize, name: &crate::lisp::text::EmacsStr) -> bool {
+        self.get(id).is_some_and(|buffer| {
+            let buffer = buffer.borrow();
+            buffer.live && buffer.name.as_str() == name
+        })
+    }
+
+    fn remove_name_mapping(&mut self, name: &crate::lisp::text::EmacsStr, id: usize) {
+        if self.duplicate_names.contains(name) {
+            let mut remaining = self.order.iter().copied()
+                .filter(|&other| other != id && self.has_name(other, name));
+            let first = remaining.next();
+            if remaining.next().is_none() {
+                self.duplicate_names.remove(name);
+            }
+            if let Some(replacement) = first {
+                self.name_map.insert(name.to_owned(), replacement);
+            } else {
+                self.name_map.remove(name);
+            }
+        } else if self.name_map.get(name) == Some(&id) {
+            self.name_map.remove(name);
+        }
     }
 
     /// Kill buffer `id`.  `always_local` identifies DEFVAR_PER_BUFFER
@@ -1704,7 +1875,7 @@ impl BufferSet {
             let mut bb = self.bufs[id].as_ref().unwrap().borrow_mut();
             bb.live = false;
             // GNU: last_name = name before unchaining from the alist.
-            bb.last_name = Some(bb.name.clone());
+            bb.last_name = Some(bb.name_object.clone().unwrap_or_else(|| Value::string(bb.name.clone())));
             // GNU: `bset_undo_list (b, Qnil)' happens before teardown.
             let undo = bb.undo_sym;
             bb.locals.insert(undo, Value::Nil);
@@ -1737,8 +1908,15 @@ impl BufferSet {
                 }
             }
         }
-        let name = self.bufs[id].as_ref().unwrap().borrow().name.clone();
-        self.name_map.remove(&name);
+        let buffer = self.bufs[id].as_ref().unwrap().clone();
+        let name = {
+            let mut buffer = buffer.borrow_mut();
+            if let Some(Value::Str(name)) = buffer.name_object.take() {
+                self.name_objects.remove(&(Rc::as_ptr(&name) as usize));
+            }
+            buffer.name.clone()
+        };
+        self.remove_name_mapping(&name, id);
         self.bufs[id] = None;
         self.order.retain(|&x| x != id);
         true
@@ -1751,7 +1929,10 @@ impl BufferSet {
                 Some(b) => b.borrow().name.clone(),
                 None => return EmacsText::new(),
             };
-            self.name_map.remove(&old_name);
+            if old_name == new_name {
+                return old_name;
+            }
+            self.remove_name_mapping(&old_name, id);
             let mut final_name = new_name.to_string();
             let mut n = 2;
             while self.name_map.contains_key(&final_name) {
@@ -1761,8 +1942,12 @@ impl BufferSet {
             }
             if let Some(b) = self.get(id) {
                 let mut bb = b.borrow_mut();
+                let previous_name = bb.name_object.take();
+                if let Some(Value::Str(name)) = &previous_name {
+                    self.name_objects.remove(&(Rc::as_ptr(name) as usize));
+                }
                 // GNU Frename_buffer: last_name records the previous name.
-                bb.last_name = Some(old_name.clone());
+                bb.last_name = Some(previous_name.unwrap_or_else(|| Value::string(old_name.clone())));
                 bb.name = final_name.clone();
             }
             self.name_map.insert(final_name.clone(), id);

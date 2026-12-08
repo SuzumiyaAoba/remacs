@@ -320,6 +320,30 @@
 (qa (length (window-list)) 2)
 (qa (get-buffer "qkh-explicit-dedicated") nil)
 (delete-other-windows)
+(qa
+ (let ((target (generate-new-buffer "qa-kill-and-window-target"))
+       (neighbor (generate-new-buffer "qa-kill-and-window-neighbor")))
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let ((first (selected-window))
+               (second (split-window-below)))
+           (switch-to-buffer target)
+           (set-window-buffer second neighbor)
+           (with-current-buffer target
+             (let ((kill-buffer-query-functions (list #'ignore)))
+               (kill-buffer-and-window)))
+           (let ((veto-preserved-window (window-live-p first))
+                 (veto-preserved-buffer (buffer-live-p target)))
+             (kill-buffer-and-window)
+             (list veto-preserved-window veto-preserved-buffer
+                   (window-live-p first) (buffer-live-p target)
+                   (eq (selected-window) second)
+                   (eq (window-buffer second) neighbor)))))
+     (when (buffer-live-p target) (kill-buffer target))
+     (kill-buffer neighbor)))
+ '(t t nil nil t t))
+
 ;; The loadup guard must not suppress missing helpers after initialization.
 (defvar qkh-unrecord-fn (symbol-function 'unrecord-window-buffer))
 (setq qkh-unshown (get-buffer-create "qkh-unshown"))
@@ -328,4 +352,71 @@
 (qa (buffer-live-p qkh-unshown) t)
 (fset 'unrecord-window-buffer qkh-unrecord-fn)
 (kill-buffer qkh-unshown)
+
+(qa-lex
+ (mapcar
+  (lambda (operation)
+    (let ((name (format "qa-buffer-create-hook-%s" operation))
+          (create (if (eq operation 'make-indirect-buffer)
+                      (lambda (name &optional inhibit)
+                        (make-indirect-buffer (current-buffer) name nil inhibit))
+                    operation)))
+      (unwind-protect
+          (let* ((failure
+                  (let ((buffer-list-update-hook
+                         (list (lambda () (error "creation hook failed")))))
+                    (condition-case err (funcall create name) (error err))))
+                 (live-after-error (buffer-live-p (get-buffer name))))
+            (when live-after-error (kill-buffer name))
+            (let* ((killed
+                    (let ((buffer-list-update-hook
+                           (list (lambda ()
+                                   (let ((buffer-list-update-hook nil))
+                                     (kill-buffer name))))))
+                      (funcall create name)))
+                   (removed (not (get-buffer name)))
+                   (inhibited
+                    (let ((buffer-list-update-hook
+                           (list (lambda () (error "inhibited hook ran")))))
+                      (funcall create name t))))
+              (list failure live-after-error (bufferp killed)
+                    (buffer-live-p killed) removed (buffer-live-p inhibited))))
+        (when (get-buffer name) (kill-buffer name)))))
+  '(get-buffer-create generate-new-buffer make-indirect-buffer))
+ '(((error "creation hook failed") t t nil t t)
+   ((error "creation hook failed") t t nil t t)
+   ((error "creation hook failed") t t nil t t)))
+
+(qa-lex
+ (let ((ordinary (get-buffer-create "qa-kill-update-ordinary"))
+       (inhibited (get-buffer-create "qa-kill-update-inhibited" t))
+       calls)
+   (let ((buffer-list-update-hook
+          (list (lambda ()
+                  (push (list (buffer-live-p ordinary)
+                              (buffer-live-p (current-buffer)))
+                        calls)
+                  (error "kill update hook failed")))))
+     (let ((failure (condition-case err (kill-buffer ordinary) (error err))))
+       (list failure (get-buffer "qa-kill-update-ordinary")
+             (kill-buffer inhibited) calls))))
+ '((error "kill update hook failed") nil t ((nil t))))
+
+(qa-lex
+ (save-window-excursion
+   (let* ((first (get-buffer-create "qa-collision-a"))
+          (second (get-buffer-create "qa-collision-b"))
+          (name (buffer-name first)))
+     (unwind-protect
+         (progn
+           (aset name (1- (length name)) ?b)
+           (list (eq (get-buffer name) first)
+                 (progn (switch-to-buffer second) (eq (get-buffer name) second))
+                 (progn (bury-buffer second) (eq (get-buffer name) first))
+                 (progn (bury-buffer first) (eq (get-buffer name) second))
+                 (progn (kill-buffer second) (eq (get-buffer name) first))))
+       (when (buffer-live-p first) (kill-buffer first))
+       (when (buffer-live-p second) (kill-buffer second)))))
+ '(t t t t t))
+
 (princ (qa--done))

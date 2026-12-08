@@ -42,6 +42,16 @@
   (qa (x-parse-geometry "100 200 24")
       '((top . 100) (left . 200) (height . 24))))
 
+;; A NUL terminates the native geometry spelling. Only a space before it
+;; selects the Nextstep parser, which receives the original Lisp string.
+(qa (x-parse-geometry "80x24\0 ignored") '((height . 24) (width . 80)))
+(when (eq system-type 'darwin)
+  (require 'cl-lib)
+  (qa (cl-letf (((symbol-function 'ns-parse-geometry)
+                 (lambda (text) (list 'delegated text))))
+        (x-parse-geometry "100 200\0suffix"))
+      '(delegated "100 200\0suffix")))
+
 ;; Issue #3147: a negative zero offset retains its right/bottom origin.
 (qa (x-parse-geometry "-0-0") '((top - 0) (left - 0)))
 (qa (x-parse-geometry "-0+0") '((top . 0) (left - 0)))

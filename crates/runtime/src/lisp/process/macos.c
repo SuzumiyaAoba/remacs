@@ -10,6 +10,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <stdint.h>
+#include <errno.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -22,6 +23,31 @@ struct remacs_process_info {
 };
 
 enum { BASE = 1, USER = 2, GROUP = 4, USAGE = 8, TASK = 16, ARGS = 32, TTY = 64 };
+
+static int process_time_scale(uint64_t *numerator, uint64_t *denominator) {
+#if defined(__x86_64__)
+    // Rosetta virtualizes mach_timebase_info for the caller, but
+    // proc_pid_rusage returns ticks in the host kernel's timebase.
+    int translated = 0;
+    size_t size = sizeof translated;
+    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) == 0 &&
+        translated == 1) {
+        uint64_t frequency = 0;
+        size = sizeof frequency;
+        if (sysctlbyname("hw.tbfrequency", &frequency, &size, NULL, 0) != 0 ||
+            frequency == 0)
+            return 0;
+        *numerator = 1000000000;
+        *denominator = frequency;
+        return 1;
+    }
+#endif
+    mach_timebase_info_data_t scale;
+    if (mach_timebase_info(&scale) != KERN_SUCCESS || scale.denom == 0) return 0;
+    *numerator = scale.numer;
+    *denominator = scale.denom;
+    return 1;
+}
 
 int remacs_macos_process_attributes(int pid, struct remacs_process_info *out,
                                    size_t out_size, char *args, size_t args_size) {
@@ -70,10 +96,10 @@ int remacs_macos_process_attributes(int pid, struct remacs_process_info *out,
 
     struct rusage_info_v0 usage;
     if (proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&usage) == 0) {
-        mach_timebase_info_data_t scale;
-        if (mach_timebase_info(&scale) == KERN_SUCCESS && scale.denom != 0) {
-            out->user_ns = (__uint128_t)usage.ri_user_time * scale.numer / scale.denom;
-            out->system_ns = (__uint128_t)usage.ri_system_time * scale.numer / scale.denom;
+        uint64_t numerator, denominator;
+        if (process_time_scale(&numerator, &denominator)) {
+            out->user_ns = (__uint128_t)usage.ri_user_time * numerator / denominator;
+            out->system_ns = (__uint128_t)usage.ri_system_time * numerator / denominator;
             out->pageins = usage.ri_pageins;
             out->flags |= USAGE;
         }
@@ -117,24 +143,28 @@ int remacs_macos_process_attributes(int pid, struct remacs_process_info *out,
     return 1;
 }
 
-/* Return the required PID capacity when pids is NULL, or fill GNU's list order. */
+/* Estimate capacity when pids is NULL. SIZE_MAX requests a larger buffer. */
 size_t remacs_macos_system_processes(int32_t *pids, size_t capacity) {
     int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
-    size_t size = 0;
-    if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
-    size_t count = size / sizeof(struct kinfo_proc);
-    if (!pids) return count;
-    if (count > capacity) return 0;
+    if (!pids) {
+        size_t size = 0;
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0) return 0;
+        return size / sizeof(struct kinfo_proc);
+    }
+
+    if (capacity == 0 || capacity > SIZE_MAX / sizeof(struct kinfo_proc)) return 0;
+    size_t size = capacity * sizeof(struct kinfo_proc);
     struct kinfo_proc *processes = malloc(size);
     if (!processes) return 0;
     if (sysctl(mib, 3, processes, &size, NULL, 0) != 0) {
+        int error = errno;
         free(processes);
-        return 0;
+        return error == ENOMEM ? SIZE_MAX : 0;
     }
-    count = size / sizeof *processes;
+    size_t count = size / sizeof *processes;
     if (count > capacity) {
         free(processes);
-        return 0;
+        return SIZE_MAX;
     }
     for (size_t i = 0; i < count; i++)
         pids[count - i - 1] = processes[i].kp_proc.p_pid;

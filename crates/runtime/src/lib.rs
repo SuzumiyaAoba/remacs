@@ -200,10 +200,10 @@ mod coverage_tests {
                 MinibufInput::Text("5".into()),       // n
                 MinibufInput::Text("str".into()),     // s
                 MinibufInput::Text("".into()),        // b → current buffer
-                MinibufInput::Text("mksym".into()),   // a → symbol
+                MinibufInput::Text("car".into()),     // a → an existing function
                 MinibufInput::Text("seq".into()),     // k
-                MinibufInput::Text("(+ 1 2)".into()), // x → evals
-                MinibufInput::Text("(+ 1 2)".into()), // X → evals+prints
+                MinibufInput::Text("(+ 1 2)".into()), // x → read a Lisp form
+                MinibufInput::Text("(+ 1 2)".into()), // X → read and evaluate
                 MinibufInput::Key(65),                // c → char code
                 MinibufInput::Text("txt".into()),     // c → Text arm
             ]));
@@ -219,7 +219,14 @@ mod coverage_tests {
                         (call-interactively 'g) (fmakunbound 'g))",
                     code
                 ))
-                .unwrap();
+                .unwrap_or_else(|flow| match flow {
+                    crate::lisp::Flow::Signal(signal) => panic!(
+                        "interactive {code}: {} {}",
+                        i.prin1_to_string(&signal.symbol()),
+                        i.prin1_to_string(&signal.data())
+                    ),
+                    other => panic!("interactive {code}: {other:?}"),
+                });
             }
         });
     }

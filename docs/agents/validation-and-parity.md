@@ -5,9 +5,11 @@
 `crates/runtime/src/lisp/builtins/timefmt.rs` implements GNU flag ordering, field widths,
 numeric fields, composite dates, fractional precision, and zone formatting.
 Never forward GNU flags or widths to libc: macOS strftime does not support
-those extensions. `misc::strftime_spec` supplies only unadorned locale text
+those extensions. `NativeLocale::strftime` supplies only unadorned locale bytes
 (names, locale composites, and eras). Keep the resolved zone name owned while
 native locale conversion runs, since restoring TZ can invalidate `tm_zone`.
+The formatter encodes the format and decodes the result with `locale-coding-system`.
+It shares an interpreter-owned LC_TIME with `locale-info`.
 Width is measured in bytes, numeric zero-padding follows the sign, text
 normally space-pads, and the last padding flag wins. `%N` uses nanoseconds
 and right-padding; `%F` applies its width to the year field. Regressions:

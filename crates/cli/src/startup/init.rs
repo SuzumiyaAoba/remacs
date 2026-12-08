@@ -27,6 +27,16 @@ fn call(i: &mut Interp, name: &str, args: Vec<Value>) -> EvalResult {
 pub(super) fn set_init_directory(i: &mut Interp, directory: Value) -> EvalResult {
     let directory = call(i, "expand-file-name", vec![directory])?;
     let directory = call(i, "file-name-as-directory", vec![directory])?;
+    let prefix = get(i, "auto-save-list-file-prefix");
+    if matches!(prefix, Value::Str(_)) {
+        let suffix = Value::string("auto-save-list/.saves-");
+        let previous = call(i, "expand-file-name", vec![suffix.clone(), get(i, "user-emacs-directory")])?;
+        let expanded = call(i, "expand-file-name", vec![prefix])?;
+        if call(i, "equal", vec![expanded, previous])?.truthy() {
+            let replacement = call(i, "expand-file-name", vec![suffix, directory.clone()])?;
+            set(i, "auto-save-list-file-prefix", replacement)?;
+        }
+    }
     set(i, "user-emacs-directory", directory.clone())?;
     set(i, "startup-init-directory", directory.clone())?;
     Ok(directory)
@@ -112,7 +122,7 @@ pub(super) fn apply_basic_display(i: &mut Interp) -> EvalResult {
 pub(super) fn setup_terminal(i: &mut Interp) -> EvalResult {
     let initialize = host::symbol(i, "tty-run-terminal-initialization");
     if i.fbound_p(initialize)
-        && call(i, "controlling-tty-p", vec![])?.truthy()
+        && call(i, "tty-type", vec![])?.truthy()
         && let Some(frame) = i.selected_frame.clone()
     {
         i.apply(
@@ -269,7 +279,7 @@ pub fn prepare(i: &mut Interp, args: &[String]) -> EvalResult {
         remacs_runtime::editor::ns_frame::initialize_primary_layout(i, &frame, &ns_parameters)?;
     }
     let erase_setup = host::symbol(i, "normal-erase-is-backspace-setup-frame");
-    if i.fbound_p(erase_setup) && call(i, "controlling-tty-p", vec![])?.truthy() {
+    if i.fbound_p(erase_setup) && call(i, "tty-type", vec![])?.truthy() {
         i.apply(&Value::Sym(erase_setup), vec![])?;
     }
     if !skip_init {
@@ -297,6 +307,16 @@ pub fn prepare(i: &mut Interp, args: &[String]) -> EvalResult {
             vec![primary, alternate, Value::t()],
         )?;
         update_eln_cache(i)?;
+    }
+    if get(i, "auto-save-list-file-name").is_nil() {
+        let prefix = get(i, "auto-save-list-file-prefix");
+        if matches!(prefix, Value::Str(_)) {
+            let pid = call(i, "emacs-pid", vec![])?;
+            let system = call(i, "system-name", vec![])?;
+            let name = call(i, "format", vec![Value::string("%s%d-%s~"), prefix, pid, system])?;
+            let name = call(i, "expand-file-name", vec![name])?;
+            set(i, "auto-save-list-file-name", name)?;
+        }
     }
     let after = call(i, "current-time", vec![])?;
     set(i, "after-init-time", after)?;
@@ -332,6 +352,45 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn startup_configures_auto_save_session_list_after_user_init() {
+        let directory = std::env::temp_dir().join(format!(
+            "remacs-auto-save-startup-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let _temp = TempInit(directory.clone());
+        let mut i = Interp::new_with_noninteractive(false);
+        let args = vec![
+            "--init-directory".to_owned(),
+            directory.to_string_lossy().into_owned(),
+            "--no-site-file".to_owned(),
+        ];
+        prepare(&mut i, &args).unwrap();
+        let default = i.eval_str(
+            r#"(equal auto-save-list-file-name
+                      (expand-file-name
+                        (format "auto-save-list/.saves-%d-%s~" (emacs-pid) (system-name))
+                        user-emacs-directory))"#,
+        ).unwrap();
+        assert!(
+            default.truthy(),
+            "{}",
+            i.eval_str("(prin1-to-string (list noninteractive user-emacs-directory auto-save-list-file-prefix auto-save-list-file-name))")
+                .map(|value| i.princ_to_string(&value)).unwrap(),
+        );
+
+        std::fs::write(directory.join("init.el"), "(setq auto-save-list-file-prefix nil)").unwrap();
+        set(&mut i, "auto-save-list-file-name", Value::Nil).unwrap();
+        prepare(&mut i, &args).unwrap();
+        assert!(get(&i, "auto-save-list-file-name").is_nil());
+
+        std::fs::write(directory.join("init.el"), "(setq auto-save-list-file-name \"explicit-session\")").unwrap();
+        prepare(&mut i, &args).unwrap();
+        assert_eq!(i.prin1_to_string(&get(&i, "auto-save-list-file-name")), "\"explicit-session\"");
     }
 
     #[test]

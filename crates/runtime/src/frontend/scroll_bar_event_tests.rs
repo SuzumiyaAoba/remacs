@@ -43,7 +43,7 @@ fn vertical_scroll_bar_click_and_drag_dispatch_to_its_keymap_inner() {
         let window = frame.selected.clone();
         (window.borrow().id, window.clone())
     };
-    let initial_start = window.borrow().start;
+    let initial_start = window.borrow().start();
     let mut keys = Vec::new();
     let mut arg_mode = false;
     let mut dispatch_scroll_bar = |mouse| {
@@ -84,5 +84,5 @@ fn vertical_scroll_bar_click_and_drag_dispatch_to_its_keymap_inner() {
         i.prin1_to_string(&events),
         "((drag-mouse-1 vertical-scroll-bar) (mouse-1 vertical-scroll-bar))"
     );
-    assert_eq!(window.borrow().start, initial_start);
+    assert_eq!(window.borrow().start(), initial_start);
 }

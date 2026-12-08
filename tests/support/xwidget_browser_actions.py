@@ -142,7 +142,9 @@ LISP = r''';;; -*- lexical-binding: t; -*-
             (qa-webkit-fail (buffer-string))))
         (qa-webkit-log "WEBKIT ACTIONS OK")
         (kill-emacs 0))
-    (xwidget-webkit-callback widget kind)))
+    (condition-case problem
+        (xwidget-webkit-callback widget kind)
+      (error (qa-webkit-fail problem)))))
 (defun qa-webkit-tick ()
   (pcase qa-webkit-stage
     ('begin (when (and (xwidget-view-lookup qa-webkit-widget)

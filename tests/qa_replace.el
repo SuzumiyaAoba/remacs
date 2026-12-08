@@ -231,6 +231,10 @@
 ;; non-string args → error
 (qa-err (replace-regexp-in-string 5 "x" "abc") 'wrong-type-argument)
 
+;; Remacs supports matches at the initial end position (#1492).
+(qa (replace-regexp-in-string "$" "|" "") "|")
+(qa (replace-regexp-in-string "$" "|" "abc" nil nil nil 3) "|")
+
 ;; == match-data after replace-regexp-in-string (does it clobber?) ==
 ;; GNU: it runs inside save-match-data, preserving caller's state
 (qa (progn

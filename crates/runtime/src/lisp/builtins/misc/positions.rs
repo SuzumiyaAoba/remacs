@@ -39,9 +39,11 @@ pub(crate) fn as_sympos(value: &Value) -> Option<(SymId, i128)> {
 }
 
 pub(crate) fn symbol_position_for(i: &Interp, value: &Value) -> Option<(SymId, i128)> {
-    i.positioned_symbols_enabled()
-        .then(|| raw_symbol_position(value))
-        .flatten()
+    if matches!(value, Value::Record(_)) && i.positioned_symbols_enabled() {
+        raw_symbol_position(value)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn unpos(i: &Interp, value: &Value) -> Value {

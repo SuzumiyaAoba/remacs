@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--gnu", required=True)
+    ap.add_argument("--remacs", type=Path, default=ROOT / "target/debug/remacs")
     ap.add_argument("--output-dir", default="tests/audit/current/full-suite")
     args = ap.parse_args()
     out = ROOT / args.output_dir
@@ -71,7 +72,7 @@ def main():
         (list (and (string-match-p "tls-ok" (buffer-string)) t) (process-type p))))))
    (when p (ignore-errors (delete-process p))) (kill-buffer buffer))))'''
             form = form.replace("CERT", json.dumps(str(cert))).replace("PORT", str(port))
-            for side, binary in (("gnu", args.gnu), ("remacs", str(ROOT / "target/debug/remacs"))):
+            for side, binary in (("gnu", args.gnu), ("remacs", args.remacs.resolve())):
                 try:
                     p = subprocess.run([binary, "-Q", "--batch", "--eval", form],
                                        capture_output=True, text=True, timeout=45)

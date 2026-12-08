@@ -3,6 +3,32 @@
 (setq treesit-extra-load-path
       (cons (expand-file-name "~/.emacs.d/tree-sitter") treesit-extra-load-path))
 
+(qa
+ (let* ((root (make-temp-file "remacs-grammar-order-" t))
+        (first (expand-file-name "first" root))
+        (second (expand-file-name "second" root))
+        (user-emacs-directory (expand-file-name "init" root))
+        (treesit-extra-load-path (list first second))
+        (dynamic-library-suffixes '(".so"))
+        (library "libtree-sitter-qa-unavailable-grammar.so"))
+   (unwind-protect
+       (let* ((detail (treesit-language-available-p 'qa-unavailable-grammar t))
+              (errors (cddr detail))
+              (first-file (regexp-quote (expand-file-name library first)))
+              (second-file (regexp-quote (expand-file-name library second)))
+              (home-file (expand-file-name (concat "tree-sitter/" library)
+                                          user-emacs-directory))
+              (second-dir (seq-find (lambda (error)
+                                     (string-search second error))
+                                   errors)))
+         (and (eq (cadr detail) 'not-found)
+              (string-match-p (concat first-file "[,:' ]") (car errors))
+              (string-match-p (concat second-file "[,:' ]") second-dir)
+              (seq-some (lambda (error) (string-search home-file error)) errors)
+              t))
+     (delete-directory root t)))
+ t)
+
 (defun qa216-result (ranges &optional narrow)
   (with-temp-buffer
     (insert "[1,2]")
@@ -36,6 +62,13 @@
 
 (if (and (fboundp 'treesit-language-available-p) (treesit-language-available-p 'json))
     (progn
+      (qa
+       (let ((treesit-load-name-override-list
+              '((qa-json-symbol "libtree-sitter-json" "tree_sitter_qa_missing"))))
+         (let ((detail (treesit-language-available-p 'qa-json-symbol t)))
+           (list (car detail) (cadr detail)
+                 (and (string-search "tree_sitter_qa_missing" (nth 2 detail)) t))))
+       '(nil symbol-error t))
       (qa (qa216-result '((0 . 99)))
           '(treesit-range-invalid "RANGE is either overlapping, out-of-order or out-of-range" ((0 . 99))))
       (qa (qa216-result '((0 . 3)))

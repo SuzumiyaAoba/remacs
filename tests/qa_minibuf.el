@@ -14,6 +14,10 @@
 
 ;; == fboundp inventory ==
 (qa (fboundp 'read-from-minibuffer) t)
+(qa-err-data (read--expression 'function "valid") 'wrong-type-argument '(stringp function))
+(qa-err-data (read--expression "Eval: " 'function) 'wrong-type-argument '(stringp function))
+(qa-err-data (read-from-minibuffer "Eval: " 'initial 'invalid-map)
+             'wrong-type-argument '(keymapp invalid-map))
 (qa (fboundp 'read-string) t)
 (qa (fboundp 'read-buffer) t)
 (qa (fboundp 'read-variable) t)

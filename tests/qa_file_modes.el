@@ -65,11 +65,100 @@
         (qa (stringp (nth 2 (cdar (directory-files-and-attributes alias nil "^\\.$" nil 'string))))
             t))
     (delete-directory root t)))
+(qa
+ (let* ((root (make-temp-file "qa-set-file-modes-" t))
+        (file (expand-file-name "file" root))
+        (link (expand-file-name "link" root))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (with-temp-file file (insert "test"))
+         (make-symbolic-link "file" link)
+         (set-file-modes "link" #o10600)
+         (cons (file-modes file)
+               (mapcar (lambda (flag)
+                         (set-file-modes "file" #o640)
+                         ;; Some filesystems cannot change a symlink's own mode.
+                         (condition-case nil
+                             (set-file-modes "link" #o600 flag)
+                           (file-error nil))
+                         (file-modes file))
+                       '(nofollow t other 0 "nofollow"))))
+     (delete-directory root t)))
+ '(#o600 #o640 #o640 #o640 #o640 #o640))
+
 (qa-err-data (file-modes 5) 'wrong-type-argument '(stringp 5))
 (qa-err-data (file-modes "a\0b") 'wrong-type-argument '(filenamep "a\0b"))
 
+(qa (let ((original (default-file-modes)))
+      (unwind-protect
+          (mapcar (lambda (mode)
+                    (set-default-file-modes mode)
+                    (default-file-modes))
+                  '(0 420 4095 -1 -423))
+        (set-default-file-modes original)))
+    '(0 420 511 511 89))
+
+(qa (let ((high-bit (ash 1 160)))
+      (list (file-modes-symbolic-to-number "u=rw,g=u,o=g" high-bit)
+            (file-modes-symbolic-to-number "u=rw,g=u,o=g" (lognot high-bit))))
+    (let ((high-bit (ash 1 160)))
+      (list (logior high-bit #o666)
+            (logior (logand (lognot high-bit) (lognot #o7777)) #o666))))
+
+(qa (let* ((root (make-temp-file "qa-read-file-modes-" t))
+           (file (expand-file-name "file" root))
+           (link (expand-file-name "link" root))
+           (original-reader (symbol-function 'read-string))
+           (captured-default nil))
+      (unwind-protect
+          (progn
+            (with-temp-file file (insert "test"))
+            (make-symbolic-link "file" link)
+            (fset 'read-string
+                  (lambda (_prompt _initial _history initial-default &rest _)
+                    (setq captured-default initial-default)
+                    initial-default))
+            (mapcar (lambda (mode)
+                      (set-file-modes file mode)
+                      (let ((read-mode (read-file-modes nil link)))
+                        (list (file-modes file) read-mode captured-default)))
+                    '(#o755 #o1744 #o1755)))
+        (fset 'read-string original-reader)
+        (delete-directory root t)))
+    '((#o755 #o755 "u=rwx,g=rx,o=rx")
+      (#o1744 #o1744 "1744")
+      (#o1755 #o1755 "1755")))
+
+(qa (let ((original-reader (symbol-function 'read-string))
+          (original-file-modes (symbol-function 'file-modes))
+          (mode-to-read nil)
+          (captured-default nil))
+      (unwind-protect
+          (progn
+            (fset 'file-modes (lambda (&rest _) mode-to-read))
+            (fset 'read-string
+                  (lambda (_prompt _initial _history initial-default &rest _)
+                    (setq captured-default initial-default)
+                    initial-default))
+            (mapcar (lambda (mode)
+                      (setq mode-to-read mode)
+                      (let ((read-mode (read-file-modes nil "file")))
+                        (list read-mode captured-default)))
+                    '(#o4755 #o4644 #o2755)))
+        (fset 'read-string original-reader)
+        (fset 'file-modes original-file-modes)))
+    '((#o4755 "4755") (#o4644 "4644") (#o2755 "2755")))
+
 (when qa--remacs
   (qa-err (file-modes-symbolic-to-number "u+r,") 'error)
+  (qa (file-modes-symbolic-to-number "u+ra+w" #o600) #o622)
+  (qa (file-modes-symbolic-to-number (concat "u+r" (string 0) "a+w") #o200)
+      #o600)
+  (qa (let ((text-quoting-style 'straight))
+        (condition-case err (file-modes-symbolic-to-number "u+r,")
+          (error (cadr err))))
+      "Parse error in modes near ','")
   (let ((read-string-original (symbol-function 'read-string)))
     (unwind-protect
 	(progn
@@ -78,11 +167,70 @@
       (fset 'read-string read-string-original)))
   (qa (file-modes-symbolic-to-number "g=u" #o4000) #o4000)
   (qa (file-modes-symbolic-to-number "u=g" #o2000) #o2000)
+  ;; Copying the other class only copies rwx. Removing that copy
+  ;; must preserve a sticky directory.
+  (qa (file-modes-char-to-right ?o #o1705) #o555)
+  (qa (file-modes-rights-to-number "-o" #o1007 #o1705 t) #o1700)
+  (qa (file-modes-symbolic-to-number "o-o" #o1705 t) #o1700)
   (qa (file-modes-char-to-right ?u #o4000) 0)
   (qa (file-modes-char-to-right ?X #o600 t) #o111)
   (qa (file-modes-rights-to-number "+X" #o4700 #o600 t) #o700)
   (qa (file-modes-symbolic-to-number "u+s") #o4000)
   (qa (file-modes-symbolic-to-number "g+s") #o2000)
   (qa (file-modes-symbolic-to-number "o+t") #o1000))
+
+(qa
+ (let* ((root (make-temp-file "qa-writable-directory-name-" t))
+        (missing (expand-file-name "missing" root))
+        (broken (expand-file-name "broken" root)))
+   (unwind-protect
+       (progn
+         (make-symbolic-link "missing-target" broken)
+         (list (file-writable-p missing)
+               (file-writable-p (concat missing "/"))
+               (file-writable-p (concat missing "///"))
+               (file-writable-p (concat missing "/child"))
+               (file-writable-p broken)
+               (file-writable-p (concat broken "/"))
+               (file-writable-p (file-name-as-directory root))))
+     (delete-directory root t)))
+ '(t nil nil nil t nil t))
+
+(when (and (eq system-type 'darwin) (/= (user-real-uid) 0))
+  (qa
+   (let* ((root (make-temp-file "qa-file-access-" t))
+          (file (expand-file-name "file" root))
+          (dir (expand-file-name "dir" root))
+          (child (expand-file-name "child" dir)))
+     (unwind-protect
+         (progn
+           (write-region "test" nil file nil 'quiet)
+           (make-directory dir)
+           (set-file-modes file #o611)
+           (set-file-modes dir #o200)
+           (let ((before (list (file-executable-p file)
+                               (file-writable-p (concat file "/child"))
+                               (file-writable-p dir)
+                               (file-writable-p child))))
+             (set-file-modes file #o700)
+             (set-file-modes dir #o300)
+             (append before (list (file-executable-p file)
+                                  (file-writable-p child)))))
+       (when (file-directory-p dir) (set-file-modes dir #o700))
+       (delete-directory root t)))
+   '(nil nil t nil t t)))
+
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa-copy-nonregular-" t))
+          (destination (expand-file-name "destination" root)))
+     (unwind-protect
+         (list (mapcar (lambda (source)
+                         (condition-case err (copy-file source destination)
+                           (file-error (list (cadr err) (caddr err)))))
+                       (list root "/dev/null"))
+               (file-exists-p destination))
+       (delete-directory root t)))
+   '((("Non-regular file" "Is a directory") ("Non-regular file" "Invalid argument")) nil)))
 
 (princ (qa--done))

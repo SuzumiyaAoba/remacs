@@ -1051,4 +1051,196 @@
                                            (current-window-configuration)))))
     t)
 
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((window (selected-window))
+             (table (make-display-table))
+             (limit (list 'limit)))
+        (set-window-parameter window 'display-table 'parameter)
+        (set-window-display-table window table)
+        (let* ((other (split-window-right)) (root (window-parent window)))
+          (set-window-combination-limit root limit)
+          (let ((before (current-window-configuration)))
+            (set-window-display-table window 'another)
+            (set-window-combination-limit root nil)
+            (let ((different (not (compare-window-configurations
+                                   before (current-window-configuration)))))
+              (set-window-configuration before)
+              (list different (eq (window-display-table window) table)
+                    (window-parameter window 'display-table) (window-display-table other)
+                    (eq (window-combination-limit root) limit)
+                    (eq (cdr (assq 'combination-limit (window-state-get root))) limit)
+                    (condition-case e (set-window-display-table root table)
+                      (wrong-type-argument (cadr e)))))))))
+    '(t t parameter nil t t window-live-p))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((leaf (selected-window))
+             (_ (split-window-right))
+             (root (window-parent leaf)))
+        (mapcar (lambda (window)
+                  (list (condition-case err (window-text-height window)
+                          (wrong-type-argument (and (eq (nth 2 err) window) (cadr err))))
+                        (condition-case err (window-line-height nil window)
+                          (wrong-type-argument (and (eq (nth 2 err) window) (cadr err))))))
+                (list root "invalid"))))
+    '((window-live-p window-live-p) (window-live-p window-live-p)))
+
+(qa (condition-case err (window-body-edges "invalid")
+      (error err))
+    '(error "invalid is not a live window"))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((left (selected-window))
+            (right (split-window-right)))
+        (mapcar (lambda (window)
+                  (let ((edges (window-body-edges window)))
+                    (= (- (nth 2 edges) (car edges))
+                       (window-body-width window))))
+                (list left right))))
+    '(t t))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((window (selected-window))
+            (header-line-format nil))
+        (let ((before (window-body-edges window)))
+          (set-window-parameter window 'header-line-format "header")
+          (let ((shown (window-body-edges window)))
+            (set-window-parameter window 'header-line-format 'none)
+            (list (= (nth 1 shown) (1+ (nth 1 before)))
+                  (= (nth 3 shown) (nth 3 before))
+                  (equal before (window-body-edges window)))))))
+    '(t t t))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((left (selected-window))
+             (right (split-window-right))
+             (root (frame-root-window)))
+        (list (mapcar (lambda (side) (window-at-side-p root side))
+                      '(left top right bottom))
+              (window-at-side-p left 'right)
+              (window-at-side-p right 'right))))
+    '((t t t t) nil t))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((deleted (split-window-right)))
+        (delete-window deleted)
+        (let ((live (split-window-right)))
+          (mapcar (lambda (window)
+                    (condition-case err (window-cursor-info window)
+                      (wrong-type-argument
+                       (and (eq window (nth 2 err)) (cadr err)))))
+                  (list deleted (frame-root-window) live)))))
+    '(window-live-p window-live-p nil))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((window (split-window-below)))
+        (with-temp-buffer
+          (insert "one\ntwo\n")
+          (set-window-buffer window (current-buffer))
+          (fit-window-to-buffer window 6 6)
+          (window-total-height window))))
+    6)
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((window (split-window-right))
+            (fit-window-to-buffer-horizontally t))
+        (with-temp-buffer
+          (insert "one\ntwo\n")
+          (set-window-buffer window (current-buffer))
+          (fit-window-to-buffer window nil nil 20 20)
+          (window-total-width window))))
+    20)
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((main (selected-window))
+            (other (split-window-right)))
+        (with-temp-buffer
+          (let ((target (current-buffer)))
+            (set-window-buffer other target)
+            (set-window-next-buffers main (list target))
+            (set-window-prev-buffers main (list (list target 1 1)))
+            (delete-windows-on (buffer-name target) t)
+            (list (window-live-p other)
+                  (eq (selected-window) main)
+                  (buffer-live-p target)
+                  (memq target (window-next-buffers main))
+                  (assq target (window-prev-buffers main)))))))
+    '(nil t t nil nil))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((original (selected-window))
+            (other (split-window-right)))
+        (with-temp-buffer
+          (use-local-map (make-sparse-keymap))
+          (define-key (current-local-map) [remap scroll-up-command]
+            (lambda (arg) (list (buffer-name) arg)))
+          (define-key (current-local-map) [remap scroll-down-command]
+            (lambda (_arg) (error "scroll remap was called")))
+          (let ((buffer (current-buffer)))
+            (set-window-buffer other buffer)
+            (with-current-buffer (window-buffer original)
+              (let ((other-window-scroll-buffer buffer)
+                    (caller (current-buffer)))
+                (list (equal (scroll-other-window 3) (list (buffer-name buffer) 3))
+                      (eq (other-window-for-scrolling) other)
+                      (condition-case failure (scroll-other-window-down 1)
+                        (error (cadr failure)))
+                      (eq (selected-window) original)
+                      (eq (current-buffer) caller))))))))
+    '(t t "scroll remap was called" t t))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((middle (split-window-right))
+             (last (split-window middle nil 'right)))
+        (select-window middle)
+        (eq (other-window-for-scrolling) last)))
+    t)
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let ((destination (split-window-right))
+            (used-display-action nil))
+        (with-temp-buffer
+          (let ((other-window-scroll-buffer (current-buffer))
+                (display-buffer-overriding-action
+                 (list (lambda (buffer _alist)
+                         (setq used-display-action t)
+                         (set-window-buffer destination buffer)
+                         destination))))
+            (list (eq (other-window-for-scrolling) destination)
+                  used-display-action
+                  (= (length (window-list)) 2))))))
+    '(t t t))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((original (selected-window))
+             (near (split-window-right))
+             (destination (split-window near nil 'right))
+             (selector (lambda () destination)))
+        (with-temp-buffer
+          (use-local-map (make-sparse-keymap))
+          (define-key (current-local-map) [remap scroll-up-command]
+            (lambda (arg) (cons (selected-window) arg)))
+          (set-window-buffer destination (current-buffer))
+          (advice-add 'other-window-for-scrolling :override selector)
+          (unwind-protect
+              (with-current-buffer (window-buffer original)
+                (let ((result (scroll-other-window 4)))
+                  (and (eq (car result) destination) (= (cdr result) 4)
+                       (eq (selected-window) original))))
+            (advice-remove 'other-window-for-scrolling selector)))))
+    t)
+
 (princ (qa--done)) (terpri)

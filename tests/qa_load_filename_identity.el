@@ -52,4 +52,91 @@
     (dolist (feature '(qa767-feature-a qa767-feature-b))
       (when (featurep feature) (unload-feature feature t)))
     (delete-directory directory t)))
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa-load-coded-name-" t))
+          (physical (expand-file-name "dirÿ" root))
+          (qa-load-coded-name nil))
+     (unwind-protect
+         (progn
+           (let ((file-name-coding-system 'utf-8-unix))
+             (make-directory physical)
+             (write-region "(setq qa-load-coded-name load-file-name)\n" nil
+                           (expand-file-name "leafÿ.el" physical) nil 'quiet))
+           (let* ((file-name-coding-system 'iso-latin-1)
+                  (directory (expand-file-name "dirÃ¿" root))
+                  (expected (expand-file-name "leafÃ¿.el" directory))
+                  (load-path (list directory)))
+             (mapcar (lambda (name)
+                       (setq qa-load-coded-name nil)
+                       (list (load name t t) (equal qa-load-coded-name expected)))
+                     (list "leafÃ¿" expected))))
+       (let ((file-name-coding-system 'utf-8-unix))
+         (delete-directory root t))))
+   '((t t) (t t))))
+
+(qa
+ (let* ((root (make-temp-file "qa-load-default-" t))
+        (default-directory (file-name-as-directory root))
+        (file (expand-file-name "qa-load-default-leaf.el"))
+        (qa-loaded-default-name nil))
+   (unwind-protect
+       (progn
+         (write-region "(setq qa-loaded-default-name load-file-name)\n" nil file nil 'quiet)
+         (let ((load-path nil))
+           (list (load "qa-load-default-leaf" t t)
+                 (equal qa-loaded-default-name file)
+                 (load "./qa-load-default-leaf" t t)
+                 (let ((load-path (list (expand-file-name "missing"))))
+                   (load "./qa-load-default-leaf" t t)))))
+     (delete-directory root t)))
+ '(t t t nil))
+
+(when (and (eq system-type 'darwin) (/= (user-real-uid) 0))
+  (qa
+   (let* ((root (make-temp-file "qa-load-permission-" t))
+          (first (expand-file-name "first" root))
+          (second (expand-file-name "second" root))
+          (unreadable (expand-file-name "qa-load-access.el" first))
+          (readable (expand-file-name "qa-load-access.el" second))
+          (load-path (list first second))
+          qa-loaded-access)
+     (unwind-protect
+         (progn
+           (make-directory first)
+           (make-directory second)
+           (write-region "(setq qa-loaded-access 'first)\n" nil unreadable nil 'quiet)
+           (write-region "(setq qa-loaded-access 'second)\n" nil readable nil 'quiet)
+           (set-file-modes unreadable 0)
+           (list (load "qa-load-access" t t)
+                 qa-loaded-access
+                 (load unreadable t t)
+                 (condition-case err (load unreadable nil t)
+                   (permission-denied (list (car err) (cadr err) (caddr err))))))
+       (delete-directory root t)))
+   '(t second nil (permission-denied "Cannot open load file" "Permission denied"))))
+
+(qa
+ (let* ((root (make-temp-file "qa-load-directory-" t))
+        (first (expand-file-name "first" root))
+        (second (expand-file-name "second" root))
+        (shadow (expand-file-name "qa-load-dir.el" first))
+        (compiled (expand-file-name "qa-load-dir.elc" second))
+        (source (expand-file-name "qa-load-dir.el" second))
+        (load-path (list first second))
+        qa-loaded-directory)
+   (unwind-protect
+       (progn
+         (make-directory shadow t)
+         (make-directory compiled t)
+         (write-region "(setq qa-loaded-directory load-file-name)\n"
+                       nil source nil 'quiet)
+         (list (load "qa-load-dir" t t)
+               (equal qa-loaded-directory source)
+               (load shadow t t t)
+               (condition-case err (load shadow nil t t)
+                 (file-error (list (car err) (caddr err))))))
+     (delete-directory root t)))
+ '(t t nil (file-error "Is a directory")))
+
 (princ (qa--done))

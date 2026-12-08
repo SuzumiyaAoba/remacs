@@ -179,4 +179,118 @@
   (put s 'x nil)
   (qa (symbol-plist s) '(x nil)))
 
+;; Snarf-documentation concatenates DOC-DIRECTORY and the supplied name.
+(let ((root (make-temp-file "remacs-doc-" t)))
+  (unwind-protect
+      (let ((doc-directory (file-name-as-directory root))
+            (internal-doc-file-name internal-doc-file-name))
+        (qa (condition-case err
+                (Snarf-documentation "/dev/null")
+              (file-missing (car (last err))))
+            (concat doc-directory "/dev/null"))
+        (qa-err-data (Snarf-documentation ".") 'error
+                     (list "DOC file invalid at position 0"))
+        (qa (let ((doc-directory nil))
+              (condition-case err (Snarf-documentation "DOC")
+                (error err)))
+            '(wrong-type-argument stringp nil)))
+    (delete-directory root t)))
+
+(defvar qa-snarf-doc-var 1 "Initial documentation.")
+(defalias 'qa-snarf-doc-car 'car)
+(let ((root (make-temp-file "remacs-doc-entries-" t)))
+  (unwind-protect
+      (let ((doc-directory (file-name-as-directory root))
+            (internal-doc-file-name internal-doc-file-name)
+            (coding-system-for-write 'no-conversion))
+        (write-region "\037Vqa-snarf-doc-var\nReplacement variable documentation.\n\037Fcar\nReplacement function documentation.\n"
+                      nil (concat doc-directory "ALT") nil 'silent)
+        (write-region "\037Vqa-snarf-doc-var" nil
+                      (concat doc-directory "TRUNCATED") nil 'silent)
+        (qa (Snarf-documentation "ALT") nil)
+        (qa internal-doc-file-name "ALT")
+        (qa (documentation-property 'qa-snarf-doc-var 'variable-documentation t)
+            "Replacement variable documentation.\n")
+        (qa (documentation 'car t) "Replacement function documentation.\n")
+        (qa (integerp (function-documentation (symbol-function 'car))) t)
+        (qa (documentation 'qa-snarf-doc-car t) "Replacement function documentation.\n")
+        (write-region "\037Vqa-snarf-doc-var\nReloaded.\n" nil
+                      (concat doc-directory "ALT") nil 'silent)
+        (qa (Snarf-documentation "ALT") nil)
+        (qa (documentation-property 'qa-snarf-doc-var 'variable-documentation t)
+            "Reloaded.\n")
+        (qa (function-documentation (symbol-function 'car))
+            (1+ (length "\037Vqa-snarf-doc-var\nReplacement variable documentation.\n\037Fcar")))
+        (write-region "\037Fcar\nA\001\001B\0010C\001_D\n\037Vqa-snarf-doc-var\nInvalid\001X"
+                      nil (concat doc-directory "QUOTED") nil 'silent)
+        (qa (Snarf-documentation "QUOTED") nil)
+        (qa (documentation 'car t) "A\001B\000C\037D\n")
+        (let ((internal-doc-file-name (concat doc-directory "QUOTED"))
+              (doc-directory "/missing-doc-root/"))
+          (qa (documentation 'car t) "A\001B\000C\037D\n"))
+        (qa-err-data (documentation-property 'qa-snarf-doc-var 'variable-documentation t)
+                     'error
+                     (list "Invalid data in documentation file -- \001 followed by code 130"))
+        (write-region "\037Fcar\nZ\001\001B\0010C\001_D\n\037Vqa-snarf-doc-var\nUpdated!\n"
+                      nil (concat doc-directory "QUOTED") nil 'silent)
+        (qa (documentation 'car t) "Z\001B\000C\037D\n")
+        (qa (documentation-property 'qa-snarf-doc-var 'variable-documentation t)
+            "Updated!\n")
+        (delete-file (concat doc-directory "QUOTED"))
+        (qa (documentation 'car t) "Cannot open doc string file \"QUOTED\"\n")
+        (qa (documentation-property 'qa-snarf-doc-var 'variable-documentation t)
+            "Cannot open doc string file \"QUOTED\"\n")
+        (let ((internal-doc-file-name "QUOTED/child"))
+          (write-region "not a directory" nil (concat doc-directory "QUOTED") nil 'silent)
+          (qa (documentation 'car t) "Cannot open doc string file \"QUOTED/child\"\n"))
+        (let ((file (concat doc-directory "MOVED")))
+          (dolist (reader (list (lambda () (documentation 'car t))
+                                (lambda ()
+                                  (documentation-property
+                                   'qa-snarf-doc-var 'variable-documentation t))))
+            (write-region "\037Fcar\nOld text\n\037Vqa-snarf-doc-var\nOld text\n"
+                          nil file nil 'silent)
+            (Snarf-documentation "MOVED")
+            (write-region "abcdefghij\n\037Fcar\nMoved text\n\037Vqa-snarf-doc-var\nMoved text\n"
+                          nil file nil 'silent)
+            (qa (let ((documentation-dynamic-reload nil)) (funcall reader)) nil)
+            (qa (let ((documentation-dynamic-reload t)) (funcall reader)) "Moved text\n"))
+          (qa (let ((documentation-dynamic-reload nil)) (documentation 'car t))
+              "Moved text\n"))
+        (let ((file (concat doc-directory "moved-doc.el")))
+          (write-region "(string-match \"x\" \"x\")\n(put 'qa-snarf-doc-var 'variable-documentation \"Loaded text\")\n(defun qa-snarf-reload-function () \"Loaded function.\" nil)\n"
+                        nil file nil 'silent)
+          (put 'qa-snarf-doc-var 'variable-documentation (cons file 1))
+          (save-match-data
+            (string-match "cd" "abcdef")
+            (qa (let ((documentation-dynamic-reload t))
+                  (documentation-property 'qa-snarf-doc-var 'variable-documentation t))
+                "Loaded text")
+            (qa (match-data) '(2 4)))
+          (fmakunbound 'qa-snarf-reload-function)
+          (autoload 'qa-snarf-reload-function file (cons file 1))
+          (qa (let ((documentation-dynamic-reload t))
+                (documentation 'qa-snarf-reload-function t))
+              "Loaded function."))
+        (qa-err-data (Snarf-documentation "TRUNCATED") 'error
+                     (list "DOC file invalid at position 0"))
+        (let ((function (byte-compile '(lambda (x) "Old bytecode doc." x))))
+          (fset 'qa-snarf-bytecode function)
+          (defalias 'qa-snarf-byte-alias 'qa-snarf-bytecode)
+          (fset 'qa-snarf-byte-undocumented (byte-compile '(lambda (x) x)))
+          (fset 'qa-snarf-byte-tagged
+                (make-byte-code 0 (unibyte-string 192 135) [ok] 1 'qa-doc-type))
+          (write-region "\037Fqa-snarf-bytecode\nNew bytecode doc.\n\037Fqa-snarf-byte-alias\nAlias placeholder.\n\037Fqa-snarf-byte-undocumented\nNo slot.\n\037Fqa-snarf-byte-tagged\nReserved slot.\n"
+                        nil (concat doc-directory "BYTECODE") nil 'silent)
+          (qa (Snarf-documentation "BYTECODE") nil)
+          (qa (integerp (aref function 4)) t)
+          (qa (documentation function t) "New bytecode doc.\n")
+          (qa (documentation 'qa-snarf-byte-alias t) "New bytecode doc.\n")
+          (qa (documentation 'qa-snarf-byte-undocumented t) nil)
+          (qa (aref (symbol-function 'qa-snarf-byte-tagged) 4) 'qa-doc-type)
+          (qa (funcall function 'preserved) 'preserved)))
+    (put 'qa-snarf-doc-var 'variable-documentation "Initial documentation.")
+    (ignore-errors (Snarf-documentation internal-doc-file-name))
+    (delete-directory root t)))
+
 (princ (qa--done))

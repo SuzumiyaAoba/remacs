@@ -18,6 +18,7 @@ pub(crate) struct FormattedLineGlyph {
 pub(crate) struct FormattedLine {
     pub(crate) plain: Option<crate::lisp::value::StrRef>,
     pub(crate) glyphs: Vec<FormattedLineGlyph>,
+    pub(crate) help_echoes: Vec<super::GridHelpEcho>,
 }
 
 #[derive(Default)]
@@ -94,8 +95,38 @@ pub(crate) fn format_for_lisp(i: &mut Interp, args: crate::lisp::Argv) -> crate:
 const FORMATS: [&str; 3] = ["mode-line-format", "header-line-format", "tab-line-format"];
 const CACHE: &str = "remacs--mode-line-formats";
 
-pub(super) fn format(i: &Interp, buffer: usize, window: usize, name: &str) -> Value {
-    let original = mode_line_variable(i, buffer, name).unwrap_or(Value::Nil);
+pub(crate) fn window_line_format(i: &Interp, window: &crate::editor::Window, name: &str) -> Value {
+    window_line_format_using(i, window, name, mode_line_variable)
+}
+
+/// Lisp geometry queries see bindings that redisplay deliberately ignores.
+pub(crate) fn window_line_format_for_lisp(
+    i: &Interp, window: &crate::editor::Window, name: &str,
+) -> Value {
+    window_line_format_using(i, window, name, lisp_mode_line_variable)
+}
+
+fn window_line_format_using(
+    i: &Interp,
+    window: &crate::editor::Window,
+    name: &str,
+    variable: fn(&Interp, usize, &str) -> Option<Value>,
+) -> Value {
+    let parameter = i.q_soft(name).map_or(Value::Nil, |key| {
+        crate::lisp::eval::plist_get(&window.params, key)
+    });
+    if i.q_soft("none").is_some_and(|symbol| i.sym_is(&parameter, symbol)) {
+        Value::Nil
+    } else if parameter.is_nil() {
+        variable(i, window.buffer, name).unwrap_or(Value::Nil)
+    } else {
+        parameter
+    }
+}
+
+pub(super) fn format(i: &Interp, window: &crate::editor::Window, name: &str) -> Value {
+    let original = window_line_format(i, window, name);
+    let buffer = window.buffer;
     let Some(index) = FORMATS.iter().position(|candidate| *candidate == name) else {
         return original;
     };
@@ -110,7 +141,7 @@ pub(super) fn format(i: &Interp, buffer: usize, window: usize, name: &str) -> Va
             continue;
         };
         let entry = entry.borrow();
-        if entry.car.int() != Some(window as i128) {
+        if entry.car.int() != Some(window.id as i128) {
             continue;
         }
         let Ok(formats) = entry.cdr.list_to_vec() else {
@@ -159,7 +190,7 @@ pub(super) fn with_window<T>(
     windows.extend(frames.iter().map(|(_, selected, _)| selected.clone()));
     let window_points: Vec<_> = windows
         .iter()
-        .map(|window| (window.clone(), window.borrow().point))
+        .map(|window| (window.clone(), window.borrow().point()))
         .collect();
     let buffer = window.borrow().buffer;
     let mut seen = HashSet::new();
@@ -187,7 +218,7 @@ pub(super) fn with_window<T>(
         i.selected_frame = Some(frame);
         i.set_current_buffer(buffer);
         if !selected && let Some(buffer) = i.buffers.get(buffer) {
-            buffer.borrow_mut().set_point(window.borrow().point);
+            buffer.borrow_mut().set_point(window.borrow().point());
         }
         body(i)
     })();
@@ -199,7 +230,7 @@ pub(super) fn with_window<T>(
     }
     for (window, point) in window_points {
         if !window.borrow().dead {
-            window.borrow_mut().point = point;
+            window.borrow_mut().set_point(point);
         }
     }
     for (frame, selected, old_selected) in frames {
@@ -575,6 +606,45 @@ fn literal_mode_line_string(
     result
 }
 
+/// Put the effective properties on the strings returned by posn-string.
+/// Keep the format constructs for the renderer, which also emits padding.
+fn prepare_line_sources(
+    i: &mut Interp,
+    value: Value,
+    properties: &[Value],
+) -> Result<Value, Flow> {
+    match &value {
+        Value::Str(_) if properties.len() >= 2 => {
+            let mut args = vec![value];
+            args.extend_from_slice(&properties[..properties.len() / 2 * 2]);
+            crate::buffer::primitives::f_propertize(i, args.into())
+        }
+        Value::Cons(_) => {
+            let Ok(mut parts) = value.list_to_vec() else {
+                return Ok(value);
+            };
+            if parts.first().is_some_and(|head| {
+                i.q_soft(":propertize").is_some_and(|symbol| i.sym_is(head, symbol))
+            }) {
+                if parts.len() >= 2 {
+                    parts[1] = prepare_line_sources(i, parts[1].clone(), &parts[2..])?;
+                }
+                Ok(Value::list(parts))
+            } else {
+                parts.into_iter()
+                    .map(|part| prepare_line_sources(i, part, properties))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Value::list)
+            }
+        }
+        Value::Vec(parts) => parts.borrow().iter().cloned()
+            .map(|part| prepare_line_sources(i, part, properties))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::vector),
+        _ => Ok(value),
+    }
+}
+
 pub(super) fn prepare(i: &mut Interp, windows: &[WindowRef]) -> Result<(), Flow> {
     let cache = i.q(CACHE);
     let mut buffers = HashSet::new();
@@ -596,9 +666,12 @@ pub(super) fn prepare(i: &mut Interp, windows: &[WindowRef]) -> Result<(), Flow>
         }
         let mut formats = Vec::new();
         for name in FORMATS {
-            let original = mode_line_variable(i, buffer, name).unwrap_or(Value::Nil);
+            let original = window_line_format(i, &window.borrow(), name);
             let prepared = with_window(i, window, |i| {
-                prepare_value(i, buffer, &original, 0, false, &mut false, ModeLineTarget::Redisplay)
+                let value = prepare_value(
+                    i, buffer, &original, 0, false, &mut false, ModeLineTarget::Redisplay,
+                )?;
+                prepare_line_sources(i, value, &[])
             })?;
             if window.borrow().dead || frame_of_window(i, window).is_none() {
                 break;

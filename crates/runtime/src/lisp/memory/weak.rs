@@ -282,6 +282,7 @@ impl Graph {
         }
         self.root(&i.cur_head_form);
         self.root(&i.current_global_map);
+        self.root(&i.eval_lexical_root);
         self.root(&i.read_expression_history);
         self.root(&i.thread_last_error);
         self.root(&i.unread_switch_frame);
@@ -301,6 +302,8 @@ impl Graph {
             .chain(i.pending_insert_behind.iter())
             .chain(i.pending_insert_front.iter())
             .chain(i.kbd_macro_events.iter())
+            .chain(i.macro_replay_source.iter())
+            .chain(i.macro_replay.iter().filter_map(|(_, event)| event.as_ref()))
             .chain(i.command_key_events.iter())
             .chain(i.command_raw_key_events.iter())
             .chain(i.recent_key_events.iter())
@@ -542,6 +545,8 @@ impl Graph {
                         &buffer.case_table,
                         &buffer.category_table,
                         &buffer.suspended_mode,
+                        &buffer.name_object,
+                        &buffer.last_name,
                     ] {
                         if let Some(value) = value {
                             self.edge(owner, value, true);
@@ -563,6 +568,8 @@ impl Graph {
                     let window = borrow!(window);
                     for value in [
                         &window.dedicated,
+                        &window.display_table,
+                        &window.combination_limit,
                         &window.params,
                         &window.prev_buffers,
                         &window.next_buffers,
@@ -573,6 +580,8 @@ impl Graph {
                     ] {
                         self.edge(owner, value, true);
                     }
+                    self.rc_edge(owner, &window.point_marker, Value::Marker);
+                    self.rc_edge(owner, &window.start_marker, Value::Marker);
                     for string in window.formatted_lines.source_strings() {
                         self.rc_edge(owner, string, Value::Str);
                     }

@@ -577,7 +577,11 @@ history, parameters, and persistent Rust-side metadata (faces, charset and
 coding definitions, advice, watchers, char-table relations, etc.). Execution
 stacks and derived caches are reset. Process-specific startup variables,
 environment, command line and standard I/O come from the new process;
-embedded source-cache paths are relocated. `after-pdump-load-hook` runs
+embedded source-cache paths are relocated. The default `doc-directory`
+also follows the new process. When that changes the DOC location, built-in
+function and variable offsets are refreshed before the startup hook.
+An explicitly customized directory stays with the saved DOC references.
+`after-pdump-load-hook` runs
 after restoration and can inspect the new load statistics.
 
 An undumped session's `pdumper-stats` is nil, as GNU specifies. Only a

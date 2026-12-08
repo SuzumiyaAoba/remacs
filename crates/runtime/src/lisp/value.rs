@@ -36,6 +36,8 @@ pub(crate) enum RecordKind {
     SubCharTable,
     Xwidget,
     XwidgetView,
+    WindowConfiguration,
+    Terminal,
 }
 pub type HashRef = Rc<RefCell<LispHash>>;
 pub type LambdaRef = Rc<Lambda>;

@@ -203,7 +203,7 @@ fn frame_title_eval_runs_once_in_frame_context_and_preserves_order_and_unwinds()
       (setq frame-title-format '(:eval (progn (goto-char (point-max)) "%p"))))"#,
     );
     check(&mut i, &a, &b, ["40%", "All"]);
-    assert_eq!(a.borrow().selected.borrow().start, 200);
+    assert_eq!(a.borrow().selected.borrow().start(), 200);
     let point = eval(&mut i, r#"(with-current-buffer "eval-primary" (point))"#);
     assert_eq!(point.int(), Some(211));
     eval(

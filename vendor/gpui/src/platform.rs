@@ -44,14 +44,14 @@ use crate::{
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Font, FontId, FontMetrics, FontRun,
     ForegroundExecutor, GlyphId, GpuSpecs, ImageSource, Keymap, LineLayout, Pixels, PlatformInput,
     Point, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene, ShapedGlyph,
-    ShapedRun, SharedString, Size, SMOOTH_SVG_SCALE_FACTOR, SvgRenderer, SvgSize, SystemWindowTab,
+    ShapedRun, SharedString, Size, SvgRenderer, SystemWindowTab,
     Task, TaskLabel, Window, WindowControlArea, hash, point, px, size,
 };
 use anyhow::Result;
 use async_task::Runnable;
 use futures::channel::oneshot;
-use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder as _, Frame};
+use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+use image::{AnimationDecoder as _, DynamicImage, Frame, Rgba};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 use schemars::JsonSchema;
 use seahash::SeaHasher;
@@ -2133,6 +2133,20 @@ impl Image {
 
     /// Decode portable anymap data and normalize it to PNG for rendering.
     pub fn from_pnm_bytes(bytes: Vec<u8>) -> Option<Self> {
+        Self::from_pnm_bytes_with_size_limit(bytes, None)
+    }
+
+    /// Normalize portable anymap data after checking its source dimensions.
+    pub fn from_pnm_bytes_with_size_limit(bytes: Vec<u8>, limit: Option<(u64, u64)>) -> Option<Self> {
+        if let Some(limit) = limit {
+            let (width, height) =
+                image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Pnm)
+                    .into_dimensions()
+                    .ok()?;
+            if crate::image_exceeds_limit(width, height, limit) {
+                return None;
+            }
+        }
         let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Pnm).ok()?;
         let mut encoded = Cursor::new(Vec::new());
         decoded
@@ -2194,6 +2208,26 @@ impl Image {
         base_uri: Option<&Path>,
         css: Option<&str>,
     ) -> Result<Arc<RenderImage>> {
+        self.to_image_data_with_size_limit(svg_renderer, base_uri, css, None)
+    }
+
+    /// Decode the image with an optional bound on the dimensions of the decoded bitmap.
+    pub fn to_image_data_with_size_limit(
+        &self,
+        svg_renderer: SvgRenderer,
+        base_uri: Option<&Path>,
+        css: Option<&str>,
+        limit: Option<(u64, u64)>,
+    ) -> Result<Arc<RenderImage>> {
+        if let Some(limit) = limit
+            && self.format != ImageFormat::Svg
+        {
+            let (width, height) = crate::image_dimensions_from_bytes(
+                &self.bytes, Some(self.format), &svg_renderer, base_uri, css,
+            )?;
+            anyhow::ensure!(!crate::image_exceeds_limit(width, height, limit), "image exceeds size limit");
+        }
+
         fn frames_for_image(
             bytes: &[u8],
             format: image::ImageFormat,
@@ -2226,30 +2260,16 @@ impl Image {
             }
             ImageFormat::Png => frames_for_image(&self.bytes, image::ImageFormat::Png)?,
             ImageFormat::Jpeg => frames_for_image(&self.bytes, image::ImageFormat::Jpeg)?,
-            ImageFormat::Webp => frames_for_image(&self.bytes, image::ImageFormat::WebP)?,
+            ImageFormat::Webp => decode_webp_frames(&self.bytes)?,
             ImageFormat::Bmp => frames_for_image(&self.bytes, image::ImageFormat::Bmp)?,
             ImageFormat::Tiff => frames_for_image(&self.bytes, image::ImageFormat::Tiff)?,
             ImageFormat::Svg => {
-                let pixmap = svg_renderer.render_pixmap_with_svg_options(
-                    &self.bytes,
-                    SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR),
-                    base_uri,
-                    css,
-                )?;
-
-                let buffer =
-                    image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
-                        .unwrap();
-
-                SmallVec::from_elem(Frame::new(buffer), 1)
+                let image = svg_renderer.render_image(&self.bytes, base_uri, css, limit)?;
+                return Ok(Arc::new(image));
             }
         };
 
-        let mut image = RenderImage::new(frames);
-        if self.format == ImageFormat::Svg {
-            image.scale_factor = SMOOTH_SVG_SCALE_FACTOR;
-        }
-        Ok(Arc::new(image))
+        Ok(Arc::new(RenderImage::new(frames)))
     }
 
     /// Get the format of the clipboard image
@@ -2261,6 +2281,24 @@ impl Image {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
+}
+
+pub(crate) fn decode_webp_frames(bytes: &[u8]) -> image::ImageResult<SmallVec<[Frame; 1]>> {
+    let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+    let mut frames: SmallVec<[Frame; 1]> = if decoder.has_animation() {
+        let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+        decoder.into_frames().collect::<image::ImageResult<_>>()?
+    } else {
+        let data = DynamicImage::from_decoder(decoder)?.into_rgba8();
+        SmallVec::from_elem(Frame::new(data), 1)
+    };
+
+    for frame in &mut frames {
+        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+    }
+    Ok(frames)
 }
 
 /// A clipboard item that should be copied to the clipboard

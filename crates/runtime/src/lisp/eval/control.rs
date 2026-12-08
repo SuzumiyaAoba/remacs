@@ -375,7 +375,7 @@ impl Interp {
         let mut flag = self.symbol_value(symbol);
         if flag.is_nil()
             && ((self.poll_local_terminal_quit
-                && self.local_terminal.as_ref().is_some_and(|tty| (tty.take_quit)()))
+                && self.local_terminal.as_ref().is_some_and(|tty| (tty.take_quit)(self.minibuf_level > 0)))
                 || crate::editor::attached_tty::take_quit(self))
         {
             flag = Value::t();

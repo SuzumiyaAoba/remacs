@@ -150,4 +150,56 @@
         (kill-buffer stderr)))
     '(0 (233 13 10) (255 13 10)))
 
+(when (eq system-type 'darwin)
+  (qa
+   (let ((directory (make-temp-file "qa-process-coded-redir-" t)))
+     (unwind-protect
+         (let ((default-directory (file-name-as-directory directory)))
+           (let ((file-name-coding-system 'utf-8-unix))
+             (write-region "input" nil "inÿ" nil 'quiet))
+           (let ((status
+                  (let ((file-name-coding-system 'iso-latin-1))
+                    (call-process "/bin/sh" "inÃ¿" '((:file "outÃ¿") "errÃ¿")
+                                  nil "-c" "cat; printf error >&2"))))
+             (cons status
+                   (let ((file-name-coding-system 'utf-8-unix))
+                     (mapcar (lambda (file)
+                               (with-temp-buffer
+                                 (insert-file-contents file)
+                                 (buffer-string)))
+                             '("outÿ" "errÿ"))))))
+       (delete-directory directory t)))
+   '(0 "input" "error")))
+
+(qa
+ (let ((coding-system-for-write 'iso-latin-1-unix)
+       (coding-system-for-read 'iso-latin-1-unix))
+   (list (string-trim
+          (car (process-lines "/bin/sh" "-c"
+                              "printf %s \"$1\" | /usr/bin/od -An -tu1" "sh" "é")))
+         (process-lines-ignore-status "/bin/sh" "-c" "printf '\\351'; exit 3")))
+ '("233" ("é")))
+
+(qa-lex
+ (let ((arg (concat "head" (string 0) "tail")))
+   (list (with-temp-buffer
+           (call-process "/usr/bin/printf" nil t nil "%s" arg)
+           (buffer-string))
+         (with-temp-buffer
+           (call-process-region "" nil "/usr/bin/printf" nil t nil "%s" arg)
+           (buffer-string))
+         (with-temp-buffer
+           (let ((child (make-process :name "qa-argv-nul" :buffer (current-buffer)
+                                      :command (list "/usr/bin/printf" "%s" arg)
+                                      :connection-type 'pipe :sentinel #'ignore)))
+             (while (process-live-p child) (accept-process-output child 0.05))
+             (accept-process-output child 0.05)
+             (buffer-string)))
+         (with-temp-buffer
+           (let ((coding-system-for-write 'no-conversion)
+                 (coding-system-for-read 'no-conversion))
+             (call-process-region arg nil "/bin/cat" nil t)
+             (equal (buffer-string) arg)))))
+ '("head" "head" "head" t))
+
 (princ (qa--done)) (terpri)

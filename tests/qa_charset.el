@@ -323,4 +323,22 @@
 (qa (mapcar #'string-to-list (cdr (car (quail-lookup-key "z|"))))
     '((#xfe31) (#xfe32) (#x114019) (#xff5c)))
 
+;; Updating a writable LEIM tree should skip absent quail/ subdirectories
+;; and still register packages from the remaining directories.
+(when qa--remacs
+  (qa (let* ((root (make-temp-file "qa-leim-" t))
+             (packages (expand-file-name "packages" root))
+             (source (expand-file-name "quail/qa-input.el" packages)))
+        (unwind-protect
+            (progn
+              (make-directory (file-name-directory source) t)
+              (with-temp-file source
+                (insert "(quail-define-package \"qa-input\" \"Japanese\" \"Q\" nil \"test\")\n"))
+              (update-leim-list-file root packages)
+              (with-temp-buffer
+                (insert-file-contents (expand-file-name leim-list-file-name root))
+                (and (search-forward "\"qa-input\"" nil t) t)))
+          (delete-directory root t)))
+      t))
+
 (princ (qa--done))

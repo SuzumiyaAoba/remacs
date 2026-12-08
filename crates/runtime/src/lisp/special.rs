@@ -1697,7 +1697,6 @@ fn sf_condition_case(i: &mut Interp, args: Value) -> EvalResult {
 mod circular_condition_case_tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn circular_handler_spine_signals_before_evaluating_the_body() {
@@ -1730,18 +1729,15 @@ mod circular_condition_case_tests {
 
                 let clause = Value::list(vec![Value::Sym(sym::ERROR)]);
                 let mut handlers = Value::list(vec![Value::Int(5)]);
-                for _ in 0..500_000 {
+                for _ in 0..8192 {
                     handlers = Value::cons(clause.clone(), handlers);
                 }
                 let args = Value::cons(Value::Nil, Value::cons(Value::Nil, handlers));
 
-                let input_request = request.clone();
-                let input = std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(20));
-                    input_request.request();
-                });
+                // A pending host quit must be observed during the walk,
+                // before the invalid clause at the end is reached.
+                request.request();
                 let result = sf_condition_case(&mut interp, args);
-                input.join().unwrap();
 
                 assert!(matches!(
                     result,

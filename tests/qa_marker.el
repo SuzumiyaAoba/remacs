@@ -223,4 +223,22 @@
 (qa-err (copy-marker 1 t 'extra) 'wrong-number-of-arguments)
 (qa-err (set-marker-insertion-type (make-marker)) 'wrong-number-of-arguments)
 
+(qa
+ (with-temp-buffer
+   (insert "abcdef")
+   (let ((source (copy-marker 6)))
+     (with-temp-buffer
+       (insert "x")
+       (let ((target (make-marker)))
+         (set-marker target source (current-buffer))
+         (let ((explicit (marker-position target)))
+           (set-marker target source)
+           (list explicit (marker-position target)
+                 (eq (marker-buffer target) (current-buffer))
+                 (condition-case err
+                     (set-marker target (1+ (expt 2 64)))
+                   (wrong-type-argument (cadr err)))
+                 (marker-position target)))))))
+ '(2 2 t integer-or-marker-p 2))
+
 (princ (qa--done))

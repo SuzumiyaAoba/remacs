@@ -247,4 +247,25 @@
 (qa (qa201-network nil) '((iso-latin-1 . iso-latin-1-unix) t (233) nil (233)))
 (qa (qa201-network t) '((iso-latin-1 . iso-latin-1-unix) t (233) nil (233)))
 
+(qa
+ (mapcar
+  (lambda (mode)
+    (with-temp-buffer
+      (let* ((coding-system-for-write
+              (pcase mode ('binding 'iso-latin-1-unix) ('explicit 'utf-8-unix)))
+             (process-coding-system-alist
+              (when (eq mode 'rule)
+                '(("/bin/sh" . (utf-8-unix . iso-latin-1-unix)))))
+             (process
+              (make-process
+               :name "qa-process-argument-coding" :buffer (current-buffer)
+               :connection-type 'pipe :sentinel #'ignore :noquery t
+               :coding (when (eq mode 'explicit) '(utf-8-unix . iso-latin-1-unix))
+               :command '("/bin/sh" "-c" "printf %s \"$1\" | /usr/bin/od -An -tu1"
+                          "sh" "é"))))
+        (while (accept-process-output process 0.1))
+        (string-trim (buffer-string)))))
+  '(explicit binding rule))
+ '("233" "233" "233"))
+
 (princ (qa--done)) (terpri)

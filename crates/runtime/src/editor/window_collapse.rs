@@ -6,7 +6,7 @@ use crate::lisp::eval::plist_get;
 use super::{
     EvalResult, Flow, FrameRef, Interp, Value, WindowRef, arg, atomic_window_root,
     f_set_frame_selected_window, frame_of_window, mark_tree_dead,
-    materialize_menu_bar_after_root_collapse, relay_children, subtree_leaves, sym, w_parent,
+    batch_frame_bar_rows, position_batch_frame_windows, relay_children, subtree_leaves, sym, w_parent,
     win_err_valid, win_valid, window_parameters_ignored,
 };
 
@@ -190,9 +190,12 @@ fn collapse(i: &mut Interp, frame: &FrameRef, window: &WindowRef, root: &WindowR
             }
         }
     } else {
+        let rows = batch_frame_bar_rows(i, frame);
         let mut frame = frame.borrow_mut();
         frame.root = Some(window.clone());
-        materialize_menu_bar_after_root_collapse(&mut frame);
+        if window.borrow().horiz.is_none() && let Some(rows) = rows {
+            position_batch_frame_windows(&mut frame, rows, true);
+        }
     }
     relay_children(window);
     root.borrow_mut().parent = None;
@@ -210,7 +213,7 @@ fn collapse(i: &mut Interp, frame: &FrameRef, window: &WindowRef, root: &WindowR
         let offset = previous_top.saturating_sub(frame_top);
         let start = crate::buffer::extra::window_start_after_expansion(i, window, offset);
         if let Some(start) = start {
-            window.borrow_mut().start = start;
+            window.borrow_mut().set_start(start);
         }
     }
     Ok(Value::Nil)

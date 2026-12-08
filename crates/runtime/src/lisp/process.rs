@@ -12,7 +12,7 @@ use crate::lisp::text::{EmacsChar, EmacsText, TextSource};
 use num_traits::ToPrimitive;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
 
 pub(crate) mod address;
@@ -97,6 +97,7 @@ pub struct TcpConnect {
     socket: Option<std::net::TcpStream>,
     remote: std::net::SocketAddr,
     remaining: VecDeque<std::net::SocketAddr>,
+    options: Vec<SocketOption>,
 }
 
 /// In-flight Unix-domain connection. Keep the caller's remote spelling for
@@ -112,30 +113,89 @@ impl std::os::fd::AsRawFd for TcpConnect {
     }
 }
 
-/// Set O_NONBLOCK before connect(2), not after TcpStream::connect has waited.
-/// The TcpStream owns the descriptor immediately, including all error paths.
-fn nonblocking_tcp_connect(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let fd = unsafe {
-        libc::socket(
-            if addr.is_ipv6() {
-                libc::AF_INET6
-            } else {
-                libc::AF_INET
-            },
-            libc::SOCK_STREAM,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
+#[derive(Debug)]
+enum StreamConnectError {
+    Io(std::io::Error),
+    Option(usize, std::io::Error),
+}
+
+impl From<std::io::Error> for StreamConnectError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
     }
-    let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-    if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
+}
+
+fn configure_stream_socket(fd: RawFd, options: &[SocketOption]) -> Result<(), StreamConnectError> {
+    for (index, option) in options.iter().enumerate() {
+        option
+            .apply(fd)
+            .map_err(|error| StreamConnectError::Option(index, error))?;
     }
-    socket.set_nonblocking(true)?;
-    let result = match addr {
+    Ok(())
+}
+
+fn finish_stream_connect(
+    fd: RawFd,
+    result: libc::c_int,
+    nowait: bool,
+    local: bool,
+    take_error: impl FnOnce() -> std::io::Result<Option<std::io::Error>>,
+) -> std::io::Result<()> {
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EISCONN) => Ok(()),
+        Some(libc::EINPROGRESS | libc::EINTR | libc::EALREADY) if nowait => Ok(()),
+        Some(libc::EAGAIN) if nowait && local => Ok(()),
+        Some(libc::EINTR) => {
+            // An interrupted blocking connect keeps running in the kernel.
+            // Wait for the original attempt rather than calling connect again.
+            let mut pollfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            loop {
+                if unsafe { libc::poll(&mut pollfd, 1, -1) } >= 0 {
+                    return take_error()?.map_or(Ok(()), Err);
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        _ => Err(error),
+    }
+}
+
+fn connect_tcp_socket(
+    address: std::net::SocketAddr,
+    nowait: bool,
+    options: &[SocketOption],
+) -> Result<std::net::TcpStream, StreamConnectError> {
+    let socket = std::net::TcpStream::from(open_stream_socket(inet_family(address))?);
+    if nowait {
+        socket.set_nonblocking(true)?;
+    }
+    let fd = socket.as_raw_fd();
+    configure_stream_socket(fd, options)?;
+    let result = inet_socket_operation(fd, address, libc::connect);
+    finish_stream_connect(fd, result, nowait, false, || socket.take_error())?;
+    if !nowait {
+        socket.set_nonblocking(true)?;
+    }
+    Ok(socket)
+}
+
+fn inet_socket_operation(
+    fd: RawFd,
+    addr: std::net::SocketAddr,
+    operation: unsafe extern "C" fn(RawFd, *const libc::sockaddr, libc::socklen_t) -> libc::c_int,
+) -> libc::c_int {
+    match addr {
         std::net::SocketAddr::V4(addr) => {
             let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             raw.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -152,7 +212,7 @@ fn nonblocking_tcp_connect(addr: std::net::SocketAddr) -> std::io::Result<std::n
                 raw.sin_len = std::mem::size_of_val(&raw) as u8;
             }
             unsafe {
-                libc::connect(
+                operation(
                     fd,
                     (&raw as *const libc::sockaddr_in).cast(),
                     std::mem::size_of_val(&raw) as libc::socklen_t,
@@ -177,31 +237,43 @@ fn nonblocking_tcp_connect(addr: std::net::SocketAddr) -> std::io::Result<std::n
                 raw.sin6_len = std::mem::size_of_val(&raw) as u8;
             }
             unsafe {
-                libc::connect(
+                operation(
                     fd,
                     (&raw as *const libc::sockaddr_in6).cast(),
                     std::mem::size_of_val(&raw) as libc::socklen_t,
                 )
             }
         }
+    }
+}
+
+fn connect_local_socket(
+    path: &std::path::Path,
+    nowait: bool,
+    options: &[SocketOption],
+) -> Result<std::os::unix::net::UnixStream, StreamConnectError> {
+    let (address, length) = unix_socket_address(path)?;
+    let socket = std::os::unix::net::UnixStream::from(open_stream_socket(libc::AF_UNIX)?);
+    if nowait {
+        socket.set_nonblocking(true)?;
+    }
+    let fd = socket.as_raw_fd();
+    configure_stream_socket(fd, options)?;
+    let result = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            length as libc::socklen_t,
+        )
     };
-    if result < 0 {
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EINPROGRESS | libc::EINTR | libc::EALREADY)
-        ) {
-            return Err(error);
-        }
+    finish_stream_connect(fd, result, nowait, true, || socket.take_error())?;
+    if !nowait {
+        socket.set_nonblocking(true)?;
     }
     Ok(socket)
 }
 
-/// Start a Unix-domain stream connect without waiting for the peer backlog.
-fn nonblocking_unix_connect(
-    path: &std::path::Path,
-) -> std::io::Result<std::os::unix::net::UnixStream> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+fn unix_socket_address(path: &std::path::Path) -> std::io::Result<(libc::sockaddr_un, usize)> {
     use std::os::unix::ffi::OsStrExt;
 
     let bytes = path.as_os_str().as_bytes();
@@ -212,24 +284,12 @@ fn nonblocking_unix_connect(
         ));
     }
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() >= address.sun_path.len() {
+    if bytes.len() > address.sun_path.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Unix socket path too long",
         ));
     }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
-    if flags < 0
-        || unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    socket.set_nonblocking(true)?;
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -238,7 +298,8 @@ fn nonblocking_unix_connect(
             bytes.len(),
         );
     }
-    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let terminator = usize::from(bytes.len() < address.sun_path.len());
+    let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + terminator;
     #[cfg(any(
         target_os = "macos",
         target_os = "freebsd",
@@ -249,41 +310,21 @@ fn nonblocking_unix_connect(
     {
         address.sun_len = length as u8;
     }
-    let result = unsafe {
-        libc::connect(
-            socket.as_raw_fd(),
-            (&address as *const libc::sockaddr_un).cast(),
-            length as libc::socklen_t,
-        )
-    };
-    if result < 0 {
-        let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::EINPROGRESS | libc::EINTR | libc::EALREADY | libc::EAGAIN)
-        ) {
-            return Err(error);
-        }
-    }
-    Ok(socket)
+    Ok((address, length))
 }
 
 impl TcpConnect {
-    fn start(mut remaining: VecDeque<std::net::SocketAddr>) -> std::io::Result<Self> {
-        let mut error = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
-        while let Some(addr) = remaining.pop_front() {
-            match nonblocking_tcp_connect(addr) {
-                Ok(socket) => {
-                    return Ok(Self {
-                        socket: Some(socket),
-                        remote: addr,
-                        remaining,
-                    });
-                }
-                Err(e) => error = e,
-            }
-        }
-        Err(error)
+    fn start(
+        mut remaining: VecDeque<std::net::SocketAddr>,
+        options: Vec<SocketOption>,
+    ) -> Result<Self, StreamConnectError> {
+        let (socket, remote) = connect_tcp_addresses(&mut remaining, true, &options)?;
+        Ok(Self {
+            socket: Some(socket),
+            remote,
+            remaining,
+            options,
+        })
     }
 
     /// SO_ERROR is meaningful only after readiness. Reading it too early can
@@ -321,7 +362,12 @@ impl TcpConnect {
                 }
                 // Each replacement is also nonblocking. Defer completion to
                 // the next event-loop turn instead of spinning on readiness.
-                *self = Self::start(std::mem::take(&mut self.remaining))?;
+                let (socket, remote) = connect_tcp_addresses(&mut self.remaining, true, &self.options)
+                    .map_err(|error| match error {
+                        StreamConnectError::Io(error) | StreamConnectError::Option(_, error) => error,
+                    })?;
+                self.socket = Some(socket);
+                self.remote = remote;
                 Ok(None)
             }
         }
@@ -329,14 +375,6 @@ impl TcpConnect {
 }
 
 impl LocalConnect {
-    fn start(path: &std::path::Path, remote: EmacsText) -> std::io::Result<Self> {
-        Ok(Self {
-            socket: Some(nonblocking_unix_connect(path)?),
-            remote,
-        })
-    }
-
-    /// SO_ERROR is only final after the nonblocking socket becomes writable.
     fn poll(&mut self) -> std::io::Result<Option<std::os::unix::net::UnixStream>> {
         use std::os::fd::AsRawFd;
         let socket = self.socket.as_ref().expect("connecting local socket");
@@ -391,19 +429,8 @@ pub struct DatagramIo {
     address_size: usize,
     /// GNU snapshots read-process-output-max when the socket is created.
     read_max: usize,
-    /// UTF-8 decoders retain incomplete characters across receive calls.
-    /// Only unlink a pathname this process successfully bound itself.
-    bound_path: Option<std::path::PathBuf>,
     /// Whole messages survive nonblocking retries; GNU uses the current peer.
     pending: VecDeque<Vec<u8>>,
-}
-
-impl Drop for DatagramIo {
-    fn drop(&mut self) {
-        if let Some(path) = &self.bound_path {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 impl DatagramAddress {
@@ -483,31 +510,64 @@ impl DatagramIo {
             DatagramSocket::Inet(s) => s
                 .recv_from(bytes)
                 .map(|(n, addr)| (n, DatagramAddress::Inet(addr))),
-            DatagramSocket::Local(s) => s.recv_from(bytes).map(|(n, addr)| {
-                (
-                    n,
-                    DatagramAddress::Local(
-                        addr.as_pathname()
-                            .map(|p| EmacsText::from_os_str(p.as_os_str()))
-                            .unwrap_or_default(),
-                    ),
-                )
-            }),
+            DatagramSocket::Local(s) => {
+                let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of_val(&address) as libc::socklen_t;
+                let count = unsafe {
+                    libc::recvfrom(
+                        s.as_raw_fd(),
+                        bytes.as_mut_ptr().cast(),
+                        bytes.len(),
+                        0,
+                        (&mut address as *mut libc::sockaddr_un).cast(),
+                        &mut len,
+                    )
+                };
+                if count < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // GNU's local datagram peer buffer has the full sockaddr_un
+                // size on Darwin, including the zero padding of an unnamed peer.
+                let len = if cfg!(target_os = "macos") {
+                    std::mem::size_of_val(&address) as libc::socklen_t
+                } else {
+                    len
+                };
+                let peer = unix_address_bytes(&address, len);
+                Ok((
+                    count as usize,
+                    DatagramAddress::Local(EmacsText::from_os_str(
+                        std::os::unix::ffi::OsStrExt::from_bytes(&peer),
+                    )),
+                ))
+            }
         }
     }
 
     fn send(&self, bytes: &[u8], remote: &Option<DatagramAddress>) -> std::io::Result<usize> {
         match (&self.socket, remote) {
             (DatagramSocket::Inet(s), Some(DatagramAddress::Inet(addr))) => s.send_to(bytes, addr),
-            (DatagramSocket::Local(s), Some(DatagramAddress::Local(path))) => s.send_to(
-                bytes,
-                path.to_os_string().map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Cannot encode socket path",
+            (DatagramSocket::Local(s), Some(DatagramAddress::Local(path))) => {
+                let path = path.to_os_string().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Cannot encode socket path")
+                })?;
+                let (address, length) = unix_socket_address(std::path::Path::new(&path))?;
+                let count = unsafe {
+                    libc::sendto(
+                        s.as_raw_fd(),
+                        bytes.as_ptr().cast(),
+                        bytes.len(),
+                        0,
+                        (&address as *const libc::sockaddr_un).cast(),
+                        length as libc::socklen_t,
                     )
-                })?,
-            ),
+                };
+                if count < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(count as usize)
+                }
+            }
             _ => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
         }
     }
@@ -1224,20 +1284,14 @@ fn event_string(status: &str, code: i32) -> String {
     match status {
         "exit" if code == 0 => "finished\n".to_string(),
         "exit" => format!("exited abnormally with code {code}\n"),
-        "signal" => {
-            let name = match code {
-                libc::SIGHUP => "hangup",
-                libc::SIGINT => "interrupt",
-                libc::SIGQUIT => "quit",
-                libc::SIGKILL => "killed",
-                libc::SIGTERM => "terminated",
-                libc::SIGSTOP => "stopped",
-                libc::SIGTSTP => "stopped",
-                libc::SIGPIPE => "broken pipe",
-                _ => "signal",
-            };
-            format!("{name}: {code}\n")
+        "signal" | "stop" => {
+            let mut description = synchronous::signal_description(code);
+            if let Some(initial) = description.first_mut() {
+                initial.make_ascii_lowercase();
+            }
+            format!("{}\n", String::from_utf8_lossy(&description))
         }
+        "run" => "run".to_string(),
         "open" => "open\n".to_string(),
         "failed" => format!("failed with code {code}\n"),
         "closed" if code == 256 => "connection broken by remote peer\n".to_string(),
@@ -1331,14 +1385,14 @@ fn poll_proc(i: &mut Interp, pref: &ProcessRef) -> Result<PollOutput, Flow> {
     if matches!(pref.borrow().io, ProcIo::Datagram(_)) {
         // The message-oriented path already dispatches between reads
         // and bounds each turn to 64 packets.
-        return poll_proc_once(i, pref, false, false);
+        return poll_proc_once(i, pref, false);
     }
     let mut output = PollOutput::default();
     // Dispatch each read before reading again: a filter may stop input,
     // delete the process, or recursively wait on the same descriptor.
     // Bound a busy channel so other processes and timers get a turn.
     for turn in 0..64 {
-        let got = poll_proc_once(i, pref, output.any, turn % 2 != 0)?;
+        let got = poll_proc_once(i, pref, turn % 2 != 0)?;
         output.main |= got.main;
         output.any |= got.any;
         if !got.any {
@@ -1351,7 +1405,6 @@ fn poll_proc(i: &mut Interp, pref: &ProcessRef) -> Result<PollOutput, Flow> {
 fn poll_proc_once(
     i: &mut Interp,
     pref: &ProcessRef,
-    defer_child_exit: bool,
     stderr_first: bool,
 ) -> Result<PollOutput, Flow> {
     {
@@ -1382,7 +1435,7 @@ fn poll_proc_once(
                 p.io,
                 ProcIo::Child { .. } | ProcIo::Listen(_) | ProcIo::LocalListen(..)
             ))
-            || (p.kind == "network" && p.status == "stop")
+            || (p.kind != "real" && p.status == "stop")
         {
             return Ok(PollOutput::default());
         }
@@ -1394,6 +1447,7 @@ fn poll_proc_once(
     enum Ev {
         Out(Vec<u8>, bool),
         Exit(&'static str, i32),
+        Stop(i32),
         Accepted(std::net::TcpStream, std::net::SocketAddr),
         AcceptedLocal(std::os::unix::net::UnixStream, Vec<u8>),
     }
@@ -1519,10 +1573,10 @@ fn poll_proc_once(
                             events.push(Ev::Out(bytes, true));
                         }
                     }
-                    // GNU notices process exit asynchronously; when output
-                    // arrived this poll the exit is picked up next round.
+                    // Deliver the sentinel once previously queued output has
+                    // run through its filters, including within the same wait.
                     match exited {
-                        Ok(Some(st)) if events.is_empty() && !defer_child_exit => {
+                        Ok(Some(st)) if events.is_empty() => {
                             // Child is reaped; release both data channels and
                             // the optional terminal control descriptor.
                             input_fd.take();
@@ -1531,15 +1585,14 @@ fn poll_proc_once(
                             stderr.take();
                             *pending_input = VecDeque::new();
                             paused_output.clear();
-                            if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&st) {
-                                p.status = "signal";
-                                p.exit_status = sig;
-                                events.push(Ev::Exit("signal", sig));
-                            } else {
-                                let code = st.code().unwrap_or(-1);
-                                p.status = "exit";
-                                p.exit_status = code;
-                                events.push(Ev::Exit("exit", code));
+                            (p.status, p.exit_status) = child_exit_status(st);
+                            events.push(Ev::Exit(p.status, p.exit_status));
+                        }
+                        Ok(None) if events.is_empty() => {
+                            if let Some(signal) = child_stop_signal(child.id() as i32) {
+                                p.status = "stop";
+                                p.exit_status = signal;
+                                events.push(Ev::Stop(signal));
                             }
                         }
                         _ => {}
@@ -1672,6 +1725,7 @@ fn poll_proc_once(
     for ev in events {
         match ev {
             Ev::Out(bytes, stderr) => deliver_output(i, pref, bytes, stderr)?,
+            Ev::Stop(signal) => run_sentinel(i, pref, "stop", signal)?,
             Ev::Exit(st, code) => {
                 if matches!(pref.borrow().filter, Value::Sym(s) if s == sym::T) {
                     // GNU discards unread stdout when a paused child exits;
@@ -2116,11 +2170,22 @@ fn base_proc(name: crate::lisp::text::EmacsText, kind: &'static str, io: ProcIo)
 /// Shared :buffer/:filter/:sentinel/etc keyword handling.
 fn finish_setup(
     i: &mut Interp,
-    mut p: Proc,
+    p: Proc,
     args: &Value,
     want_command: bool,
 ) -> Result<ProcessRef, Flow> {
-    p.coding = coding::constructor(i, args, p.kind == "pipe")?;
+    let coding = coding::constructor(i, args, p.kind == "pipe")?;
+    finish_setup_with_coding(i, p, args, want_command, coding)
+}
+
+fn finish_setup_with_coding(
+    i: &mut Interp,
+    mut p: Proc,
+    args: &Value,
+    want_command: bool,
+    coding: (String, String),
+) -> Result<ProcessRef, Flow> {
+    p.coding = coding;
     p.thread = Value::Thread(i.threads[i.current_thread].clone());
     let b = kw(i, args, ":buffer");
     if b.truthy() {
@@ -2249,31 +2314,31 @@ fn f_make_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         (pty, pty)
     };
     let command = kw(i, &args, ":command");
-    let cmd: Vec<EmacsText> = match &command {
+    let cmd = match &command {
         // GNU: non-list :command → (wrong-type-argument listp VALUE),
         // not a generic error; nil stays a no-command process.
         Value::Cons(_) | Value::Nil => {
             let items = command
                 .list_to_vec()
                 .map_err(|_| i.wrong_type_mut("listp", &command))?;
-            let mut v = Vec::new();
-            for it in items {
-                match &it {
-                    Value::Str(s) => v.push(s.borrow().clone()),
+            for it in &items {
+                match it {
+                    Value::Str(_) => {},
                     // GNU CHECK_STRINGs each element.
-                    _ => return Err(i.wrong_type_mut("stringp", &it)),
+                    _ => return Err(i.wrong_type_mut("stringp", it)),
                 }
             }
-            v
+            items
         }
         _ => return Err(i.wrong_type_mut("listp", &command)),
     };
-    coding::constructor(i, &args, false)?;
+    let coding = coding::child(i, &args, &cmd)?;
     if cmd.is_empty() {
         // GNU allows make-process without :command — a "run"-status
         // process with no io backend.
-        let p = base_proc(name.clone(), "real", ProcIo::None);
-        let pr = finish_setup(i, p, &args, true)?;
+        let mut p = base_proc(name.clone(), "real", ProcIo::None);
+        p.pid = -2; // GNU's placeholder PID, never sent to kill.
+        let pr = finish_setup_with_coding(i, p, &args, true, coding)?;
         i.processes.push(pr.clone());
         return Ok(Value::Process(pr));
     }
@@ -2295,10 +2360,12 @@ fn f_make_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     };
     // Resolve against Lisp exec-path before installing the child's PATH.
     let directory = crate::editor::process_directory(i)?;
-    let resolved = crate::editor::dif_resolve_program(i, &cmd[0], &directory, true)?;
-    let mut child_command = std::process::Command::new(crate::editor::native_path(i, &resolved)?);
-    child_command.current_dir(crate::editor::native_path(i, &directory)?);
-    child_command.args(command_arguments(&cmd[1..]).map_err(|error| i.error(error.to_string()))?);
+    let program = super::builtins::want_string(i, &cmd[0])?;
+    let resolved = crate::editor::dif_resolve_program(i, &program, &directory, true)?;
+    let mut child_command = std::process::Command::new(&resolved);
+    child_command.current_dir(&directory.native);
+    let encoding = coding_value(i, &coding.1);
+    child_command.args(crate::editor::sync_coding::child_arguments(i, &cmd[1..], encoding)?);
     environment::apply(i, &mut child_command)?;
     // Transfer an explicitly supplied pipe's writer to the child, as GNU
     // does. Other :stderr destinations are drained through a separate pipe.
@@ -2332,7 +2399,7 @@ fn f_make_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 vec![
                     Value::string("Searching for program"),
                     Value::string("No such file or directory"),
-                    Value::string(cmd[0].clone()),
+                    cmd[0].clone(),
                 ],
             ));
         }
@@ -2346,7 +2413,7 @@ fn f_make_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     p.tty_name = tty_name.map(Value::string).unwrap_or(Value::Nil);
     p.codecs.stderr_name = stderr_coding;
     p.pid = pid;
-    let pref = finish_setup(i, p, &args, true)?;
+    let pref = finish_setup_with_coding(i, p, &args, true, coding)?;
     i.processes.push(pref.clone());
     if pref.borrow().start_stopped {
         unsafe { libc::kill(pid, libc::SIGSTOP) };
@@ -2418,42 +2485,71 @@ pub(crate) fn validate_hostname(i: &Interp, value: &Value) -> Result<(), Flow> {
     Ok(())
 }
 
-fn service_port(i: &mut Interp, v: &Value) -> Result<u16, Flow> {
-    match v {
-        Value::Int(n) => Ok((*n).clamp(0, 65535) as u16),
-        Value::Str(s) => {
-            let t = s.borrow().clone();
-            if let Ok(n) = t.parse::<u16>() {
-                return Ok(n);
-            }
-            const SERVICES: &[(&str, u16)] = &[
-                ("http", 80),
-                ("https", 443),
-                ("ftp", 21),
-                ("ssh", 22),
-                ("telnet", 23),
-                ("smtp", 25),
-                ("domain", 53),
-                ("imap", 143),
-                ("imaps", 993),
-                ("pop3", 110),
-                ("pop3s", 995),
-            ];
-            let port = SERVICES
-                .iter()
-                .find(|(name, _)| t == *name)
-                .map(|(_, port)| *port)
-                .ok_or_else(|| {
-                    let mut message = EmacsText::from("Unknown service: ");
-                    message.append(&t);
-                    i.error(message)
-                })?;
-            Ok(port)
-        }
-        // GNU accepts integers or strings; anything else gets a
-        // stringp type error.
-        _ => Err(i.wrong_type_mut("stringp", v)),
+fn network_host(
+    i: &mut Interp,
+    host: &Value,
+    ipv6: bool,
+) -> Result<crate::lisp::text::EmacsText, Flow> {
+    validate_hostname(i, host)?;
+    let loopback = if ipv6 { "::1" } else { "127.0.0.1" };
+    match host {
+        Value::Nil => Ok(loopback.into()),
+        Value::Sym(symbol) if *symbol == i.q("local") => Ok(loopback.into()),
+        Value::Str(text) => Ok(text.borrow().clone()),
+        _ => Err(i.wrong_type_mut("stringp", host)),
     }
+}
+
+fn service_value(i: &mut Interp, value: &Value) -> Result<EmacsText, Flow> {
+    match value {
+        Value::Int(n) if value.fixnump() => Ok(n.to_string().into()),
+        Value::Str(text) => Ok(text.borrow().clone()),
+        Value::Sym(sym::T) => Ok("0".into()),
+        _ => Err(i.wrong_type_mut("stringp", value)),
+    }
+}
+
+fn network_addresses(
+    i: &mut Interp,
+    host: &Value,
+    service: &Value,
+    family: libc::c_int,
+    datagram: bool,
+) -> Result<Vec<std::net::SocketAddr>, Flow> {
+    let host = network_host(i, host, family == libc::AF_INET6)?;
+    let service = service_value(i, service)?;
+    address::process_addresses(&host, &service, family, datagram)
+        .map_err(|error| i.error(format!("{host}/{service} {error}")))
+}
+
+fn network_family(i: &mut Interp, family: &Value) -> Result<libc::c_int, Flow> {
+    match family {
+        Value::Nil => Ok(libc::AF_UNSPEC),
+        Value::Sym(s) if *s == i.q("local") => Ok(libc::AF_UNIX),
+        Value::Sym(s) if *s == i.q("ipv4") => Ok(libc::AF_INET),
+        Value::Sym(s) if *s == i.q("ipv6") => Ok(libc::AF_INET6),
+        Value::Int(n) => libc::c_int::try_from(*n).map_err(|_| i.error("Unknown address family")),
+        _ => Err(i.error("Unknown address family")),
+    }
+}
+
+fn local_network_service(i: &mut Interp, args: &Value) -> Result<EmacsText, Flow> {
+    let host = kw(i, args, ":host");
+    if host.truthy() {
+        if !matches!(host, Value::Str(_)) && i.sym_id(&host) != Some(i.q("local")) {
+            return Err(i.wrong_type_mut("stringp", &host));
+        }
+        i.message_with_string(":family local ignores the :host property");
+        // The key already exists in this constructor's argument plist.
+        super::eval::plist_put(args, i.q(":host"), Value::Nil);
+    }
+    let service = kw(i, args, ":service");
+    let path = str_value(&service).ok_or_else(|| i.wrong_type_mut("stringp", &service))?;
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if super::builtins::misc::lisp_string_bytes(i, &service).len() >= address.sun_path.len() {
+        return Err(i.error("Service name too long"));
+    }
+    Ok(path)
 }
 
 /// GNU leaves UDP clients unbound/unconnected until the first sendto. Using
@@ -2479,7 +2575,7 @@ fn unbound_udp(ipv6: bool) -> std::io::Result<std::net::UdpSocket> {
     Ok(socket)
 }
 
-fn datagram_error(i: &mut Interp, operation: &str, error: std::io::Error) -> Flow {
+fn network_io_error(i: &mut Interp, operation: &str, error: std::io::Error) -> Flow {
     let symbol = process_error_symbol(i, &error);
     let message = error.to_string();
     i.signal_data(
@@ -2510,68 +2606,23 @@ fn make_datagram_process(
     }
     let explicit = kw(i, args, if server { ":local" } else { ":remote" });
     let address = if explicit.truthy() {
-        DatagramAddress::from_value(&explicit).ok_or_else(|| i.error("Malformed address"))?
+        let address = if server {
+            DatagramAddress::from_value(&explicit)
+        } else {
+            datagram_remote_from_value(i, &explicit)
+        };
+        address.ok_or_else(|| i.error("Malformed address"))?
     } else {
         let family_value = kw(i, args, ":family");
-        let local_family = i.q("local");
-        let unix_family = i.q("unix");
-        let ipv4_family = i.q("ipv4");
-        let ipv6_family = i.q("ipv6");
-        let mut unsupported_numeric_family = None;
-        let family = match &family_value {
-            Value::Nil => None,
-            Value::Sym(s) if *s == local_family => Some("local".to_owned()),
-            Value::Sym(s) if *s == unix_family => Some("unix".to_owned()),
-            Value::Sym(s) if *s == ipv4_family => Some("ipv4".to_owned()),
-            Value::Sym(s) if *s == ipv6_family => Some("ipv6".to_owned()),
-            Value::Int(n) if *n == libc::AF_UNIX as i128 => Some("local".to_owned()),
-            Value::Int(n) if *n == libc::AF_UNSPEC as i128 => None,
-            Value::Int(n) if *n == libc::AF_INET as i128 => Some("ipv4".to_owned()),
-            Value::Int(n) if *n == libc::AF_INET6 as i128 => Some("ipv6".to_owned()),
-            Value::Int(n) if i32::try_from(*n).is_ok() => {
-                unsupported_numeric_family = Some(*n);
-                None
-            }
-            Value::Int(_) => return Err(i.error("Unknown address family")),
-            _ => return Err(i.error("Unsupported address family")),
-        };
-        let service = kw(i, args, ":service");
-        if matches!(family.as_deref(), Some("local" | "unix")) {
-            DatagramAddress::Local(
-                str_value(&service).ok_or_else(|| i.wrong_type_mut("stringp", &service))?,
-            )
+        let family = network_family(i, &family_value)?;
+        if family == libc::AF_UNIX {
+            DatagramAddress::Local(local_network_service(i, args)?)
         } else {
-            if !matches!(family.as_deref(), None | Some("ipv4" | "ipv6")) {
-                return Err(i.error("Unsupported address family"));
-            }
-            let port = if server && matches!(service, Value::Sym(s) if s == sym::T) {
-                0
-            } else {
-                service_port(i, &service)?
-            };
+            let service = kw(i, args, ":service");
             let host = kw(i, args, ":host");
-            validate_hostname(i, &host)?;
-            let host = match host {
-                Value::Nil => {
-                    if family.as_deref() == Some("ipv6") {
-                        "::1".into()
-                    } else {
-                        "127.0.0.1".into()
-                    }
-                }
-                Value::Str(s) => s.borrow().clone(),
-                other => return Err(i.wrong_type_mut("stringp", &other)),
-            };
-            if unsupported_numeric_family.is_some() {
-                return Err(i.error(format!("{host}/{port} ai_family not supported")));
-            }
-            let address = address::resolve(&host, port)
-                .map_err(|e| datagram_error(i, "make network process failed", e))?
-                .find(|addr| match family.as_deref() {
-                    Some("ipv4") => addr.is_ipv4(),
-                    Some("ipv6") => addr.is_ipv6(),
-                    _ => true,
-                })
+            let address = network_addresses(i, &host, &service, family, true)?
+                .into_iter()
+                .next()
                 .ok_or_else(|| i.error("No address in requested family"))?;
             DatagramAddress::Inet(address)
         }
@@ -2582,25 +2633,43 @@ fn make_datagram_process(
         "make client process failed"
     };
     let socket = match &address {
-        DatagramAddress::Inet(addr) => DatagramSocket::Inet(
+        DatagramAddress::Inet(addr) => DatagramSocket::Inet({
+            let socket = unbound_udp(addr.is_ipv6())
+                .map_err(|e| network_io_error(i, operation, e))?;
             if server {
-                std::net::UdpSocket::bind(addr)
-            } else {
-                unbound_udp(addr.is_ipv6())
+                let fd = socket.as_raw_fd();
+                apply_network_server_options(i, fd, args, true)?;
+                if inet_socket_operation(fd, *addr, libc::bind) < 0 {
+                    return Err(network_io_error(i, operation, std::io::Error::last_os_error()));
+                }
             }
-            .map_err(|e| datagram_error(i, operation, e))?,
-        ),
-        DatagramAddress::Local(path) => DatagramSocket::Local(
+            socket
+        }),
+        DatagramAddress::Local(path) => DatagramSocket::Local({
+            let socket = std::os::unix::net::UnixDatagram::unbound()
+                .map_err(|e| network_io_error(i, operation, e))?;
             if server {
-                std::os::unix::net::UnixDatagram::bind(crate::editor::native_path(i, path)?)
-            } else {
-                std::os::unix::net::UnixDatagram::unbound()
+                let path = crate::editor::native_path(i, path)?;
+                let (address, length) = unix_socket_address(&path)
+                    .map_err(|e| network_io_error(i, operation, e))?;
+                let fd = socket.as_raw_fd();
+                apply_network_server_options(i, fd, args, false)?;
+                if unsafe {
+                    libc::bind(
+                        fd,
+                        (&address as *const libc::sockaddr_un).cast(),
+                        length as libc::socklen_t,
+                    )
+                } < 0 {
+                    return Err(network_io_error(i, operation, std::io::Error::last_os_error()));
+                }
             }
-            .map_err(|e| datagram_error(i, operation, e))?,
-        ),
+            socket
+        }),
     };
     let remote = if server {
-        DatagramAddress::from_value(&kw(i, args, ":remote")).filter(|a| a.size() == address.size())
+        let remote = kw(i, args, ":remote");
+        datagram_remote_from_value(i, &remote).filter(|a| a.size() == address.size())
     } else {
         Some(address.clone())
     };
@@ -2623,52 +2692,30 @@ fn make_datagram_process(
                 requested
             }
         },
-        bound_path: if server {
-            match &address {
-                DatagramAddress::Local(p) => Some(crate::editor::native_path(i, p)?),
-                _ => None,
-            }
-        } else {
-            None
-        },
         pending: VecDeque::new(),
     };
     let local = match &io.socket {
         DatagramSocket::Inet(s) => {
             s.set_nonblocking(true)
-                .map_err(|e| datagram_error(i, operation, e))?;
+                .map_err(|e| network_io_error(i, operation, e))?;
             socket_addr_value(
                 s.local_addr()
-                    .map_err(|e| datagram_error(i, operation, e))?,
+                    .map_err(|e| network_io_error(i, operation, e))?,
             )
         }
         DatagramSocket::Local(s) => {
             s.set_nonblocking(true)
-                .map_err(|e| datagram_error(i, operation, e))?;
-            s.local_addr()
-                .map(|a| {
-                    Value::string(
-                        a.as_pathname()
-                            .map(|p| EmacsText::from_os_str(p.as_os_str()))
-                            .unwrap_or_default(),
-                    )
-                })
-                .map_err(|e| datagram_error(i, operation, e))?
+                .map_err(|e| network_io_error(i, operation, e))?;
+            unix_local_addr(i, s.as_raw_fd()).unwrap_or(Value::Nil)
         }
     };
-    let mut contact = args.clone();
-    // Only numeric IP services are resolved; Unix services remain pathnames.
-    if server && let Value::Vec(parts) = &local {
-        contact = super::eval::plist_put(
-            &contact,
-            i.q(":service"),
-            parts.borrow().last().unwrap().clone(),
-        );
-    }
-    contact = super::eval::plist_put(&contact, i.q(":local"), local);
-    if !server {
-        contact = super::eval::plist_put(&contact, i.q(":remote"), address.value(i));
-    }
+    let contact = if server {
+        network_server_contact(i, args, local)
+    } else {
+        let contact = super::eval::plist_put(args, i.q(":local"), local);
+        let remote = address.value(i);
+        super::eval::plist_put(&contact, i.q(":remote"), remote)
+    };
     let mut p = base_proc(name, "network", ProcIo::Datagram(io));
     p.status = "open";
     p.contact = contact;
@@ -2677,16 +2724,140 @@ fn make_datagram_process(
     Ok(Value::Process(pref))
 }
 
-fn network_server_bind_error(i: &mut Interp, error: std::io::Error) -> Flow {
-    let symbol = process_error_symbol(i, &error);
-    let message = error.to_string();
-    i.signal_data(
-        symbol,
-        vec![
-            Value::string("Cannot bind server socket"),
-            Value::string(message.split(" (os error").next().unwrap_or(&message)),
-        ],
-    )
+fn network_server_contact(i: &mut Interp, args: &Value, local: Value) -> Value {
+    // An explicit IP address supplies the service even if the original plist
+    // omitted it or specified a different service. Unix sockets keep theirs.
+    let port = match &local {
+        Value::Vec(parts) => parts.borrow().last().cloned(),
+        _ => None,
+    };
+    let contact = if let Some(port) = port {
+        super::eval::plist_put(args, i.q(":service"), port)
+    } else {
+        args.clone()
+    };
+    super::eval::plist_put(&contact, i.q(":local"), local)
+}
+
+fn inet_family(address: std::net::SocketAddr) -> libc::c_int {
+    if address.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET }
+}
+
+fn connect_tcp_addresses(
+    addresses: &mut VecDeque<std::net::SocketAddr>,
+    nowait: bool,
+    options: &[SocketOption],
+) -> Result<(std::net::TcpStream, std::net::SocketAddr), StreamConnectError> {
+    let mut error = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+    while let Some(address) = addresses.pop_front() {
+        match connect_tcp_socket(address, nowait, options) {
+            Ok(socket) => return Ok((socket, address)),
+            Err(StreamConnectError::Io(err)) => error = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(error.into())
+}
+
+fn connect_tcp_client(
+    mut addresses: VecDeque<std::net::SocketAddr>,
+    nowait: bool,
+    options: Vec<SocketOption>,
+) -> Result<ProcIo, StreamConnectError> {
+    if nowait {
+        TcpConnect::start(addresses, options).map(ProcIo::Connecting)
+    } else {
+        connect_tcp_addresses(&mut addresses, false, &options)
+            .map(|(socket, _)| ProcIo::Net(socket))
+    }
+}
+
+fn open_stream_socket(family: libc::c_int) -> std::io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_vendor = "apple")]
+    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, &1)?;
+    Ok(socket)
+}
+
+fn listen_on_socket(i: &mut Interp, fd: RawFd, args: &Value) -> Result<(), Flow> {
+    let server = kw(i, args, ":server");
+    let backlog = match server {
+        Value::Int(n) if server.fixnump() => libc::c_int::try_from(n).unwrap_or(5),
+        _ => 5,
+    };
+    if unsafe { libc::listen(fd, backlog) } < 0 {
+        return Err(network_io_error(
+            i,
+            "Cannot listen on server socket",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+fn make_tcp_listener(
+    i: &mut Interp,
+    args: &Value,
+    addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Result<std::net::TcpListener, Flow> {
+    let mut error = std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "could not resolve to any addresses",
+    );
+    for address in addresses {
+        let socket = match open_stream_socket(inet_family(address)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                error = err;
+                continue;
+            }
+        };
+        let fd = socket.as_raw_fd();
+        apply_network_server_options(i, fd, args, true)?;
+        if inet_socket_operation(fd, address, libc::bind) < 0 {
+            return Err(network_io_error(
+                i,
+                "Cannot bind server socket",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        listen_on_socket(i, fd, args)?;
+        return Ok(std::net::TcpListener::from(socket));
+    }
+    Err(network_io_error(i, "Cannot bind server socket", error))
+}
+
+fn make_local_listener(
+    i: &mut Interp,
+    args: &Value,
+    path: &std::path::Path,
+) -> Result<std::os::unix::net::UnixListener, Flow> {
+    let bind_error = |i: &mut Interp, error| network_io_error(i, "Cannot bind server socket", error);
+    let (address, length) = unix_socket_address(path).map_err(|error| bind_error(i, error))?;
+    let socket = open_stream_socket(libc::AF_UNIX).map_err(|error| bind_error(i, error))?;
+    let fd = socket.as_raw_fd();
+    apply_network_server_options(i, fd, args, false)?;
+    if unsafe {
+        libc::bind(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            length as libc::socklen_t,
+        )
+    } < 0 {
+        return Err(bind_error(i, std::io::Error::last_os_error()));
+    }
+    if let Err(error) = listen_on_socket(i, fd, args) {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(std::os::unix::net::UnixListener::from(socket))
 }
 
 /// Create a stream process from an explicit `:local' or `:remote'
@@ -2705,8 +2876,7 @@ fn make_stream_network_process_for_address(
         }
         let (io, local) = match address {
             DatagramAddress::Inet(address) => {
-                let listener = std::net::TcpListener::bind(address)
-                    .map_err(|error| network_server_bind_error(i, error))?;
+                let listener = make_tcp_listener(i, args, [address])?;
                 let _ = listener.set_nonblocking(true);
                 let local = listener
                     .local_addr()
@@ -2717,8 +2887,7 @@ fn make_stream_network_process_for_address(
             }
             DatagramAddress::Local(path) => {
                 let native_path = crate::editor::native_path(i, &path)?;
-                let listener = std::os::unix::net::UnixListener::bind(&native_path)
-                    .map_err(|error| network_server_bind_error(i, error))?;
+                let listener = make_local_listener(i, args, &native_path)?;
                 let _ = listener.set_nonblocking(true);
                 let local =
                     unix_local_addr(i, listener.as_raw_fd()).unwrap_or_else(|| Value::string(path));
@@ -2727,36 +2896,31 @@ fn make_stream_network_process_for_address(
         };
         let mut process = base_proc(name, "network", io);
         process.status = "listen";
-        process.contact = super::eval::plist_put(args, i.q(":local"), local);
+        process.contact = network_server_contact(i, args, local);
         let process = finish_setup(i, process, args, false)?;
         i.processes.push(process.clone());
         return Ok(Value::Process(process));
     }
 
     let remote = address.value(i);
+    let (options, option_args) = stream_client_options(i, args)?;
     let connection = match &address {
-        DatagramAddress::Inet(address) => {
-            if nowait {
-                TcpConnect::start(VecDeque::from([*address])).map(ProcIo::Connecting)
-            } else {
-                std::net::TcpStream::connect(*address).and_then(|stream| {
-                    stream.set_nonblocking(true)?;
-                    Ok(ProcIo::Net(stream))
-                })
-            }
-        }
+        DatagramAddress::Inet(address) => connect_tcp_client([*address].into(), nowait, options),
         DatagramAddress::Local(path) => {
             let native_path = crate::editor::native_path(i, path)?;
-            if nowait {
-                LocalConnect::start(&native_path, path.clone()).map(ProcIo::LocalConnecting)
-            } else {
-                std::os::unix::net::UnixStream::connect(native_path).and_then(|stream| {
-                    stream.set_nonblocking(true)?;
-                    Ok(ProcIo::LocalNet(stream))
-                })
-            }
+            connect_local_socket(&native_path, nowait, &options).map(|socket| {
+                if nowait {
+                    ProcIo::LocalConnecting(LocalConnect {
+                        socket: Some(socket),
+                        remote: path.clone(),
+                    })
+                } else {
+                    ProcIo::LocalNet(socket)
+                }
+            })
         }
     };
+    let connection = stream_connect_result(i, connection, &option_args)?;
     let io = match connection {
         Ok(io) => io,
         Err(error) => {
@@ -2930,47 +3094,10 @@ fn f_make_network_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     let service = kw(i, &args, ":service");
     let host_v = kw(i, &args, ":host");
-    let host = match &host_v {
-        Value::Str(s) => s.borrow().clone(),
-        Value::Sym(id) if host_v.truthy() => i.symbol_name_text(*id),
-        _ => EmacsText::from("127.0.0.1"),
-    };
-    // GNU's `process-contact' returns the creation plist with :service
-    // resolved, plus :local (and :remote for clients) address vectors.
-    let service_key = i.q(":service");
-    let contact_plist = |port: u16, extra: Vec<Value>| -> Value {
-        let mut items: Vec<Value> = Vec::new();
-        let mut skip = false;
-        for v in args.list_to_vec().unwrap_or_default() {
-            if skip {
-                skip = false;
-                items.push(Value::Int(port as i128));
-                continue;
-            }
-            if matches!(&v, Value::Sym(s) if *s == service_key) {
-                skip = true;
-            }
-            items.push(v);
-        }
-        let mut contact = Value::list(items);
-        for pair in extra.chunks_exact(2) {
-            if let Value::Sym(key) = pair[0] {
-                contact = super::eval::plist_put(&contact, key, pair[1].clone());
-            }
-        }
-        contact
-    };
-    // `:family local' — Unix-domain sockets; :service is the socket path.
     let family_v = kw(i, &args, ":family");
-    let local_family = i.q("local");
-    let unix_family = i.q("unix");
-    let is_local = matches!(&family_v, Value::Sym(s) if *s == local_family || *s == unix_family)
-        || matches!(&family_v, Value::Int(family) if *family == libc::AF_UNIX as i128);
-    if is_local {
-        let path = match &service {
-            Value::Str(s) => s.borrow().clone(),
-            _ => return Err(i.wrong_type_mut("stringp", &service)),
-        };
+    let family = network_family(i, &family_v)?;
+    if family == libc::AF_UNIX {
+        let path = local_network_service(i, &args)?;
         return make_stream_network_process_for_address(
             i,
             name,
@@ -2979,113 +3106,25 @@ fn f_make_network_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             DatagramAddress::Local(path),
         );
     }
-    let ipv4_family = i.q("ipv4");
-    let ipv6_family = i.q("ipv6");
-    let mut unsupported_numeric_family = None;
-    let family = match family_v {
-        Value::Nil => String::new(),
-        Value::Sym(s) if s == ipv4_family => "ipv4".to_owned(),
-        Value::Sym(s) if s == ipv6_family => "ipv6".to_owned(),
-        Value::Sym(_) => return Err(i.error("Unknown address family")),
-        Value::Int(n) if n == libc::AF_UNSPEC as i128 => String::new(),
-        Value::Int(n) if n == libc::AF_INET as i128 => "ipv4".to_owned(),
-        Value::Int(n) if n == libc::AF_INET6 as i128 => "ipv6".to_owned(),
-        Value::Int(n) if i32::try_from(n).is_ok() => {
-            unsupported_numeric_family = Some(n);
-            String::new()
-        }
-        Value::Int(_) => return Err(i.error("Unknown address family")),
-        _ => return Err(i.error("Unknown address family")),
-    };
+    let addresses = network_addresses(i, &host_v, &service, family, false)?;
     if server {
-        if kw(i, &args, ":nowait").truthy() {
-            return Err(i.error_q::<str>("`:server' is incompatible with `:nowait'", &[]));
-        }
-        // GNU's :service t asks the kernel to choose an ephemeral port for
-        // an Internet server, just like port zero. This server-only case
-        // does not change client parsing or local-domain socket paths.
-        let port = if matches!(service, Value::Sym(s) if s == sym::T) {
-            0
-        } else {
-            service_port(i, &service)?
-        };
-        // An address family does not replace the requested host.  In
-        // particular, :family ipv4 must not broaden a loopback bind to
-        // every interface (issue #232).
-        validate_hostname(i, &host_v)?;
-        if unsupported_numeric_family.is_some() {
-            return Err(i.error(format!(
-                "{}/{} ai_family not supported",
-                host.to_unicode_lossy(),
-                port
-            )));
-        }
-        let listener = address::resolve(&host, port)
-            .and_then(|addresses| {
-                let addresses: Vec<_> = addresses
-                    .filter(|address| match family.as_str() {
-                        "ipv4" => address.is_ipv4(),
-                        "ipv6" => address.is_ipv6(),
-                        _ => true,
-                    })
-                    .collect();
-                std::net::TcpListener::bind(&addresses[..])
-            })
-            .map_err(|e| {
-                // GNU reports bind failures via the errno-derived condition:
-                // EACCES → permission-denied, others → file-error, with data
-                // ("Cannot bind server socket" <strerror>).
-                let sig = process_error_symbol(i, &e);
-                let msg = e.to_string();
-                let msg = msg.split(" (os error").next().unwrap_or(&msg).to_string();
-                i.signal_data(
-                    sig,
-                    vec![
-                        Value::string("Cannot bind server socket"),
-                        Value::string(msg),
-                    ],
-                )
-            })?;
+        let listener = make_tcp_listener(i, &args, addresses)?;
         let _ = listener.set_nonblocking(true);
-        let local_address = listener.local_addr().ok();
-        let local_port = local_address.map(|address| address.port()).unwrap_or(port);
+        let local = listener
+            .local_addr()
+            .ok()
+            .map(socket_addr_value)
+            .unwrap_or(Value::Nil);
         let mut p = base_proc(name, "network", ProcIo::Listen(listener));
         p.status = "listen";
-        let local_kw = Value::Sym(i.q(":local"));
-        let local_v = local_address.map(socket_addr_value).unwrap_or(Value::Nil);
-        p.contact = contact_plist(local_port, vec![local_kw, local_v]);
+        p.contact = network_server_contact(i, &args, local);
         let pref = finish_setup(i, p, &args, false)?;
         i.processes.push(pref.clone());
         return Ok(Value::Process(pref));
     }
-    let port = service_port(i, &service)?;
-    validate_hostname(i, &host_v)?;
-    if unsupported_numeric_family.is_some() {
-        return Err(i.error(format!(
-            "{}/{} ai_family not supported",
-            host.to_unicode_lossy(),
-            port
-        )));
-    }
-    let connection = address::resolve(&host, port).and_then(|addresses| {
-        let addresses: Vec<_> = addresses
-            .filter(|address| match family.as_str() {
-                "ipv4" => address.is_ipv4(),
-                "ipv6" => address.is_ipv6(),
-                _ => true,
-            })
-            .collect();
-        if nowait {
-            // Resolution follows the system resolver; every attempted
-            // handshake remains nonblocking, including address fallback.
-            TcpConnect::start(addresses.into()).map(ProcIo::Connecting)
-        } else {
-            std::net::TcpStream::connect(addresses.as_slice()).and_then(|stream| {
-                stream.set_nonblocking(true)?;
-                Ok(ProcIo::Net(stream))
-            })
-        }
-    });
+    let (options, option_args) = stream_client_options(i, &args)?;
+    let connection = connect_tcp_client(addresses.into(), nowait, options);
+    let connection = stream_connect_result(i, connection, &option_args)?;
     let io = match connection {
         Ok(io) => io,
         Err(e) => {
@@ -3147,9 +3186,8 @@ fn f_make_network_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // Even an immediately successful nonblocking connect is observable as
     // `connect' until an event-loop turn delivers its open sentinel.
     p.status = if nowait { "connect" } else { "open" };
-    let remote_kw = Value::Sym(i.q(":remote"));
-    let local_kw = Value::Sym(i.q(":local"));
-    p.contact = contact_plist(port, vec![remote_kw, remote, local_kw, local]);
+    let contact = super::eval::plist_put(&args, i.q(":remote"), remote);
+    p.contact = super::eval::plist_put(&contact, i.q(":local"), local);
     let pref = finish_setup(i, p, &args, false)?;
     i.processes.push(pref.clone());
     Ok(Value::Process(pref))
@@ -3338,40 +3376,6 @@ fn f_process_list(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::list(v))
 }
 
-fn f_list_processes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU displays a "*Process List*" buffer and returns nil; when called
-    // with QUERY-ONLY it filters. Keep the display minimal: create the
-    // buffer and return nil like GNU.
-    let _ = a;
-    let bid = i.create_buffer("*Process List*");
-    let mut lines = String::from(
-        "Proc         Status   Buffer         Tty         Command\n----         ------   ------         ---         -------\n",
-    );
-    let procs = i.processes.clone();
-    for p in procs {
-        let pb = p.borrow();
-        if pb.dead {
-            continue;
-        }
-        let bufname = pb
-            .buffer
-            .and_then(|b| i.buffer_name(b))
-            .unwrap_or_else(|| "(none)".into());
-        lines.push_str(&format!(
-            "{:<13}{:<9}{:<15}{:<12}{}\n",
-            pb.name, pb.status, bufname, "-", "-"
-        ));
-    }
-    if i.buffers.get(bid).is_some() {
-        let _ = crate::buffer::primitives::chg_with_buffer(i, bid, |i| {
-            crate::buffer::primitives::chg_insert(i, 0, &lines)?;
-            crate::buffer::primitives::cur(i).borrow_mut().point = 0;
-            Ok(Value::Nil)
-        });
-    }
-    Ok(Value::Nil)
-}
-
 fn f_process_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let p = want_proc(i, &a[0])?;
     Ok(Value::string(p.borrow().name.clone()))
@@ -3417,12 +3421,48 @@ fn f_process_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_process_id(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let p = want_proc(i, &a[0])?;
-    Ok(Value::Int(p.borrow().pid as i128))
+    let process = p.borrow();
+    Ok(if process.kind == "real" {
+        Value::Int(i128::from(process.pid))
+    } else {
+        Value::Nil
+    })
+}
+
+/// Collect a stop notification without reaping the child's exit status.
+fn child_stop_signal(pid: i32) -> Option<i32> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG)
+    };
+    if result == 0 && info.si_code == libc::CLD_STOPPED {
+        Some(unsafe { info.si_status() })
+    } else {
+        None
+    }
+}
+
+fn child_exit_status(status: std::process::ExitStatus) -> (&'static str, i32) {
+    use std::os::unix::process::ExitStatusExt;
+    match status.signal() {
+        Some(signal) => ("signal", signal),
+        None => ("exit", status.code().unwrap_or(-1)),
+    }
+}
+
+// GNU exposes the raw child status before delivering any queued output
+// or invoking its sentinel. try_wait retains the exit status for the pump.
+fn refresh_child_status(p: &mut Proc) {
+    if !p.dead
+        && !p.reported
+        && let ProcIo::Child { child, .. } = &mut p.io
+        && let Ok(Some(status)) = child.try_wait()
+    {
+        (p.status, p.exit_status) = child_exit_status(status);
+    }
 }
 
 fn f_process_status(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU reads the cached status — updated only by status notification
-    // during waits (accept-process-output et al), not by this query.
     // A string is a quiet Fget_process lookup (nil when unknown); nil
     // and buffers go through `get_process' and can signal.
     let p = match &a[0] {
@@ -3432,15 +3472,19 @@ fn f_process_status(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         },
         _ => get_process(i, &a[0])?,
     };
-    Ok(q_symv(i, p.borrow().status))
+    let mut process = p.borrow_mut();
+    refresh_child_status(&mut process);
+    Ok(q_symv(i, process.status))
 }
 
 fn f_process_exit_status(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let p = want_proc(i, &a[0])?;
-    if p.borrow().connect_error.truthy() {
-        return Ok(p.borrow().connect_error.clone());
+    let mut process = p.borrow_mut();
+    refresh_child_status(&mut process);
+    if process.connect_error.truthy() {
+        return Ok(process.connect_error.clone());
     }
-    Ok(Value::Int(p.borrow().exit_status as i128))
+    Ok(Value::Int(process.exit_status as i128))
 }
 
 fn f_process_mark(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -3451,6 +3495,171 @@ fn f_process_mark(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         .get_or_insert_with(free_process_marker)
         .clone();
     Ok(Value::Marker(mark))
+}
+
+fn set_socket_option<T>(
+    fd: RawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: &T,
+) -> std::io::Result<()> {
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (value as *const T).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+enum SocketOption {
+    Int(libc::c_int, libc::c_int, libc::c_int),
+    Linger(libc::linger),
+}
+
+impl SocketOption {
+    fn parse(name: &str, value: &Value) -> Option<Self> {
+        let boolean = libc::c_int::from(value.truthy());
+        let option = match name {
+            ":broadcast" => libc::SO_BROADCAST,
+            ":dontroute" => libc::SO_DONTROUTE,
+            ":keepalive" => libc::SO_KEEPALIVE,
+            ":oobinline" => libc::SO_OOBINLINE,
+            ":reuseaddr" => libc::SO_REUSEADDR,
+            ":nodelay" => return Some(Self::Int(libc::IPPROTO_TCP, libc::TCP_NODELAY, boolean)),
+            ":linger" => {
+                let span = match value {
+                    Value::Int(seconds) if value.fixnump() => libc::c_int::try_from(*seconds).unwrap_or(0),
+                    _ => 0,
+                };
+                return Some(Self::Linger(libc::linger { l_onoff: boolean, l_linger: span }));
+            }
+            _ => return None,
+        };
+        Some(Self::Int(libc::SOL_SOCKET, option, boolean))
+    }
+
+    fn apply(&self, fd: RawFd) -> std::io::Result<()> {
+        match self {
+            Self::Int(level, option, value) => set_socket_option(fd, *level, *option, value),
+            Self::Linger(value) => set_socket_option(fd, libc::SOL_SOCKET, libc::SO_LINGER, value),
+        }
+    }
+}
+
+fn stream_client_options(
+    i: &mut Interp,
+    args: &Value,
+) -> Result<(Vec<SocketOption>, Vec<[Value; 2]>), Flow> {
+    let mut options = Vec::new();
+    let mut option_args = Vec::new();
+    let args = args.list_to_vec().unwrap_or_default();
+    for pair in args.chunks_exact(2) {
+        let key = super::builtins::want_sym(i, &pair[0])?;
+        if let Some(option) = SocketOption::parse(&i.symbol_name(key), &pair[1]) {
+            options.push(option);
+            option_args.push([pair[0].clone(), pair[1].clone()]);
+        }
+    }
+    Ok((options, option_args))
+}
+
+fn stream_connect_result(
+    i: &mut Interp,
+    result: Result<ProcIo, StreamConnectError>,
+    option_args: &[[Value; 2]],
+) -> Result<std::io::Result<ProcIo>, Flow> {
+    match result {
+        Ok(io) => Ok(Ok(io)),
+        Err(StreamConnectError::Io(error)) => Ok(Err(error)),
+        Err(StreamConnectError::Option(index, error)) => Err(crate::editor::report_file_errno(
+            i,
+            "Cannot set network option",
+            option_args[index].to_vec(),
+            &error,
+        )),
+    }
+}
+
+fn apply_network_server_options(
+    i: &mut Interp,
+    fd: RawFd,
+    args: &Value,
+    inet: bool,
+) -> Result<(), Flow> {
+    let mut reuseaddr = false;
+    let options = args.list_to_vec().unwrap_or_default();
+    for pair in options.chunks_exact(2) {
+        let id = super::builtins::want_sym(i, &pair[0])?;
+        let name = i.symbol_name(id);
+        if let Some(option) = SocketOption::parse(&name, &pair[1]) {
+            option.apply(fd).map_err(|error| {
+                crate::editor::report_file_errno(
+                    i,
+                    "Cannot set network option",
+                    pair.to_vec(),
+                    &error,
+                )
+            })?;
+            reuseaddr |= name == ":reuseaddr";
+        }
+    }
+    if inet && !reuseaddr {
+        set_socket_option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &1).map_err(|error| {
+            network_io_error(i, "Cannot set reuse option on server socket", error)
+        })?;
+    }
+    Ok(())
+}
+
+fn f_set_network_process_option(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let process = want_proc(i, &a[0])?;
+    if process.borrow().kind != "network" {
+        return Err(i.error("Process is not a network process"));
+    }
+    // The nonblocking constructors already own a socket while the
+    // handshake is in progress. Setting an option need not dispatch I/O.
+    let fd = match &process.borrow().io {
+        ProcIo::Connecting(state) => state.socket.as_ref().map(AsRawFd::as_raw_fd),
+        ProcIo::LocalConnecting(state) => state.socket.as_ref().map(AsRawFd::as_raw_fd),
+        ProcIo::Net(socket) => Some(socket.as_raw_fd()),
+        ProcIo::Listen(socket) => Some(socket.as_raw_fd()),
+        ProcIo::LocalNet(socket) => Some(socket.as_raw_fd()),
+        ProcIo::LocalListen(socket, _) => Some(socket.as_raw_fd()),
+        ProcIo::Datagram(io) => match &io.socket {
+            DatagramSocket::Inet(socket) => Some(socket.as_raw_fd()),
+            DatagramSocket::Local(socket) => Some(socket.as_raw_fd()),
+        },
+        _ => None,
+    }
+    .ok_or_else(|| i.error("Process is not running"))?;
+    let option = super::builtins::want_sym(i, &a[1])?;
+    let Some(setting) = SocketOption::parse(&i.symbol_name(option), &a[2]) else {
+        return if arg(&a, 3).truthy() {
+            Ok(Value::Nil)
+        } else {
+            Err(i.error("Unknown or unsupported option"))
+        };
+    };
+    setting.apply(fd).map_err(|error| {
+        crate::editor::report_file_errno(
+            i,
+            "Cannot set network option",
+            vec![a[1].clone(), a[2].clone()],
+            &error,
+        )
+    })?;
+    let mut process = process.borrow_mut();
+    if let ProcIo::Connecting(connect) = &mut process.io {
+        if !connect.remaining.is_empty() {
+            connect.options.push(setting);
+        }
+    }
+    process.contact = super::eval::plist_put(&process.contact, option, a[2].clone());
+    Ok(Value::t())
 }
 
 fn f_process_contact(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -3470,7 +3679,6 @@ fn f_process_contact(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         // GNU returns t for ordinary child processes.
         return Ok(Value::t());
     }
-    let key = a.get(1).cloned().unwrap_or(Value::Nil);
     match &key {
         Value::Nil => match kind {
             // (host service) list — :local for servers, :remote for clients.
@@ -3485,6 +3693,7 @@ fn f_process_contact(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 let speed = crate::lisp::eval::plist_get(&c, i.q(":speed"));
                 Ok(Value::list(vec![port, speed]))
             }
+            "pipe" => Ok(Value::t()),
             _ => Ok(Value::Nil),
         },
         Value::Sym(id) if *id == sym::T => Ok(c),
@@ -3492,7 +3701,7 @@ fn f_process_contact(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             let v = crate::lisp::eval::plist_get(&c, *id);
             Ok(v)
         }
-        _ => Ok(c),
+        _ => Ok(Value::Nil),
     }
 }
 
@@ -3698,10 +3907,27 @@ fn f_process_datagram_address(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
     })
 }
 
+fn datagram_remote_from_value(i: &Interp, value: &Value) -> Option<DatagramAddress> {
+    if !matches!(value, Value::Str(_)) {
+        return DatagramAddress::from_value(value);
+    }
+    // GNU copies the string into the fixed-width, initially zeroed sun_path.
+    // A leading NUL keeps the complete field, while a named path ends at NUL.
+    let raw = super::builtins::misc::lisp_string_bytes(i, value);
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let capacity = address.sun_path.len();
+    let mut bytes = raw;
+    bytes.resize(capacity, 0);
+    if bytes[0] != 0 {
+        bytes.truncate(bytes.iter().position(|byte| *byte == 0).unwrap_or(capacity));
+    }
+    Some(DatagramAddress::Local(EmacsText::from_external_bytes(&bytes)))
+}
+
 fn f_set_process_datagram_address(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let p = want_proc(i, &a[0])?;
     if let ProcIo::Datagram(io) = &mut p.borrow_mut().io {
-        if let Some(remote) = DatagramAddress::from_value(&a[1]) {
+        if let Some(remote) = datagram_remote_from_value(i, &a[1]) {
             if remote.size() == io.address_size {
                 io.remote = Some(remote);
                 return Ok(a[1].clone());
@@ -3711,12 +3937,13 @@ fn f_set_process_datagram_address(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
     Ok(Value::Nil)
 }
 
-/// The same first registered, non-deleted process used by get-buffer-process.
+/// The latest registered, non-deleted process used by get-buffer-process.
 /// Finished processes can remain associated until status notification removes
 /// them; redisplay must read that cached status without polling or callbacks.
 pub(crate) fn buffer_process(i: &Interp, buffer: usize) -> Option<ProcessRef> {
     i.processes
         .iter()
+        .rev()
         .find(|process| {
             let process = process.borrow();
             !process.dead && process.buffer == Some(buffer)
@@ -3847,6 +4074,7 @@ fn f_accept_process_output(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return poll(i).map(Value::from_bool);
         }
         timeout.validate(i, inhibit_timers)?;
+        crate::editor::sync_batch_terminal_frames(i)?;
         let got = poll(i)?;
         if got || timeout.expired() {
             return Ok(Value::from_bool(got));
@@ -4483,12 +4711,8 @@ pub(crate) fn get_process(i: &mut Interp, v: &Value) -> Result<ProcessRef, Flow>
                 return Ok(p.clone());
             }
             if let Some(bid) = i.buffers.by_name(&name) {
-                if let Some(p) = i
-                    .processes
-                    .iter()
-                    .find(|p| !p.borrow().dead && p.borrow().buffer == Some(bid))
-                {
-                    return Ok(p.clone());
+                if let Some(p) = buffer_process(i, bid) {
+                    return Ok(p);
                 }
                 return Err(i.error(format!("Buffer {name} has no process")));
             }
@@ -4496,24 +4720,16 @@ pub(crate) fn get_process(i: &mut Interp, v: &Value) -> Result<ProcessRef, Flow>
         }
         Value::Buffer(b) => {
             let bid = b.borrow().id;
-            if let Some(p) = i
-                .processes
-                .iter()
-                .find(|p| !p.borrow().dead && p.borrow().buffer == Some(bid))
-            {
-                return Ok(p.clone());
+            if let Some(p) = buffer_process(i, bid) {
+                return Ok(p);
             }
             let name = b.borrow().name.clone();
             Err(i.error(format!("Buffer {name} has no process")))
         }
         Value::Nil => {
             let bid = i.current_buffer;
-            if let Some(p) = i
-                .processes
-                .iter()
-                .find(|p| !p.borrow().dead && p.borrow().buffer == Some(bid))
-            {
-                return Ok(p.clone());
+            if let Some(p) = buffer_process(i, bid) {
+                return Ok(p);
             }
             let name = i
                 .buffers
@@ -4535,7 +4751,7 @@ fn process_send_signal(i: &mut Interp, a: &[Value], signo: i32) -> EvalResult {
     let target = get_process(i, &proc_arg)?;
     let (pid, pty_input, tty_fd) = {
         let pb = target.borrow();
-        if !matches!(pb.io, ProcIo::Child { .. }) {
+        if pb.kind != "real" {
             let name = pb.name.clone();
             return Err(i.error(format!("Process {name} is not a subprocess")));
         }
@@ -4551,7 +4767,7 @@ fn process_send_signal(i: &mut Interp, a: &[Value], signo: i32) -> EvalResult {
                 *pty_input,
                 tty_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             ),
-            _ => unreachable!(),
+            _ => (pb.pid, false, -1),
         }
     };
     // GNU ignores CURRENT-GROUP for pipe input. Otherwise it signals the
@@ -4585,14 +4801,21 @@ fn process_send_signal(i: &mut Interp, a: &[Value], signo: i32) -> EvalResult {
             return Ok(proc_arg);
         }
     }
-    if pid > 0 && group > 0 {
-        if signo == libc::SIGCONT {
-            // GNU psets the status to `run' and notifies the sentinel.
-            let mut pb = target.borrow_mut();
-            pb.pending_status = None;
-            pb.status = "run";
+    if signo == libc::SIGCONT {
+        if pid > 0 {
+            // Consume any undelivered stop before resuming the child.
+            child_stop_signal(pid);
         }
+        let mut pb = target.borrow_mut();
+        pb.pending_status = None;
+        pb.status = "run";
+        pb.exit_status = 0;
+    }
+    if pid > 0 && group > 0 {
         unsafe { libc::kill(-group, signo) };
+    }
+    if signo == libc::SIGCONT {
+        run_sentinel(i, &target, "run", 0)?;
     }
     Ok(proc_arg)
 }
@@ -4624,17 +4847,15 @@ fn f_stop_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if let Value::Process(p) = a.first().cloned().unwrap_or(Value::Nil) {
         let is_conn = {
             let pb = p.borrow();
-            !matches!(pb.io, ProcIo::Child { .. })
+            matches!(pb.kind, "pipe" | "network" | "serial")
         };
         if is_conn {
             let mut pb = p.borrow_mut();
-            if pb.status != "stop" {
+            if pb.alive() && pb.status != "stop" {
                 pb.pending_status = Some(pb.status);
+                pb.status = "stop";
             }
-            pb.status = "stop";
-            if pb.kind == "network" {
-                pb.command = Value::t();
-            }
+            pb.command = Value::t();
             return Ok(Value::Process(p.clone()));
         }
     }
@@ -4647,16 +4868,15 @@ fn f_continue_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if let Value::Process(p) = a.first().cloned().unwrap_or(Value::Nil) {
         let is_conn = {
             let pb = p.borrow();
-            !matches!(pb.io, ProcIo::Child { .. })
+            matches!(pb.kind, "pipe" | "network" | "serial")
         };
         if is_conn {
             let mut pb = p.borrow_mut();
-            if let Some(prev) = pb.pending_status.take() {
-                pb.status = prev;
+            let previous = pb.pending_status.take();
+            if pb.status == "stop" && let Some(previous) = previous {
+                pb.status = previous;
             }
-            if pb.kind == "network" {
-                pb.command = Value::Nil;
-            }
+            pb.command = Value::Nil;
             return Ok(Value::Process(p.clone()));
         }
     }
@@ -4679,6 +4899,7 @@ fn f_delete_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             pb.connect_error = Value::Nil;
             pb.pending_status = None;
         }
+        refresh_child_status(&mut pb);
         pb.dead = true;
         pb.pending_output.clear();
         pb.pending_tls_output = None;
@@ -4686,6 +4907,7 @@ fn f_delete_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         // exited process leaves `process-status' showing `exit'.
         let final_seen =
             pb.reported || matches!(pb.status, "exit" | "signal" | "closed" | "failed");
+        let real_child = pb.kind == "real";
         ev = match &mut pb.io {
             ProcIo::Child {
                 child,
@@ -4706,8 +4928,7 @@ fn f_delete_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 tty_fd.take();
                 stderr.take();
                 if final_seen {
-                    // Keep the observed status; the sentinel already ran.
-                    ("signal", libc::SIGKILL)
+                    (pb.status, pb.exit_status)
                 } else {
                     pb.status = "signal";
                     pb.exit_status = libc::SIGKILL;
@@ -4734,7 +4955,8 @@ fn f_delete_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 *child_wfd = -1;
                 *sink_fd = -1;
                 pb.status = "closed";
-                ("deleted", 0)
+                pb.exit_status = 0;
+                ("finished", 0)
             }
             // GNU marks deleted network/serial processes "closed" and
             // closes the fd immediately — the peer sees EOF even while
@@ -4774,6 +4996,13 @@ fn f_delete_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 }
                 ("deleted", 0)
             }
+            ProcIo::None if real_child => {
+                if !final_seen {
+                    pb.status = "signal";
+                    pb.exit_status = libc::SIGKILL;
+                }
+                (pb.status, pb.exit_status)
+            }
             ProcIo::Serial(_) | ProcIo::None => {
                 if !final_seen {
                     pb.status = "closed";
@@ -4804,13 +5033,16 @@ fn f_process_running_child_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     let p = get_process(i, a.first().unwrap_or(&Value::Nil))?;
     let (pid, master_fd) = {
         let pb = p.borrow();
-        if !matches!(pb.io, ProcIo::Child { .. }) {
+        if pb.kind != "real" {
             let name = pb.name.clone();
             return Err(i.error(format!("Process {name} is not a subprocess")));
         }
         if pb.dead || matches!(pb.status, "exit" | "signal" | "closed" | "failed") {
             let name = pb.name.clone();
             return Err(i.error(format!("Process {name} is not active")));
+        }
+        if pb.pid <= 0 {
+            return Ok(Value::Int(0));
         }
         let fd = match &pb.io {
             ProcIo::Child { tty_fd, .. } => tty_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd),
@@ -4852,6 +5084,7 @@ fn f_internal_default_process_filter(i: &mut Interp, a: crate::lisp::Argv) -> Ev
 
 // ---------- synchronous helpers ----------
 
+#[cfg(test)]
 fn command_arguments(arguments: &[EmacsText]) -> std::io::Result<Vec<std::ffi::OsString>> {
     arguments
         .iter()
@@ -4866,65 +5099,16 @@ fn command_arguments(arguments: &[EmacsText]) -> std::io::Result<Vec<std::ffi::O
         .collect()
 }
 
-fn run_lines<T: TextSource + ?Sized>(
-    i: &mut Interp,
-    prog: &T,
-    args: &[EmacsText],
-    ignore_status: bool,
-) -> EvalResult {
-    prog.with_text(|prog| {
-        let directory = crate::editor::process_directory(i)?;
-        let resolved = crate::editor::dif_resolve_program(i, prog, &directory, false)?;
-        let mut command = std::process::Command::new(crate::editor::native_path(i, &resolved)?);
-        command.current_dir(crate::editor::native_path(i, &directory)?);
-        environment::apply(i, &mut command)?;
-        let out = command
-            .args(command_arguments(args).map_err(|error| i.error(error.to_string()))?)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        match out {
-            Ok(o) => {
-                if !o.status.success() && !ignore_status {
-                    return Err(i.error(format!(
-                        "{prog} exited with status {}",
-                        o.status.code().unwrap_or(-1)
-                    )));
-                }
-                let text = decode(&o.stdout);
-                let mut lines: Vec<&str> = text.split('\n').collect();
-                if matches!(lines.last(), Some(l) if l.is_empty()) {
-                    lines.pop();
-                }
-                Ok(Value::list(lines.into_iter().map(Value::string).collect()))
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => Err(i.signal_data(
-                sym::FILE_MISSING,
-                vec![
-                    Value::string("Searching for program"),
-                    Value::string("No such file or directory"),
-                    Value::string(prog),
-                ],
-            )),
-            Err(e) => Err(i.error(format!("{prog}: {e}"))),
-        }
-    })
-}
-
-fn process_lines(i: &mut Interp, a: &[Value], ignore: bool) -> EvalResult {
-    let prog = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        _ => return Err(i.wrong_type_mut("stringp", &a[0])),
+fn process_lines(i: &mut Interp, args: &[Value], ignore: bool) -> EvalResult {
+    let handler = if ignore {
+        Value::Sym(i.q("ignore"))
+    } else {
+        Value::Nil
     };
-    let mut rest = Vec::new();
-    for v in &a[1..] {
-        match v {
-            Value::Str(s) => rest.push(s.borrow().clone()),
-            Value::Int(n) => rest.push(EmacsText::from(n.to_string())),
-            _ => return Err(i.wrong_type_mut("stringp", v)),
-        }
-    }
-    run_lines(i, &prog, &rest, ignore)
+    let mut parameters = vec![args[0].clone(), handler];
+    parameters.extend_from_slice(&args[1..]);
+    let function = Value::Sym(i.q("process-lines-handling-status"));
+    i.apply(&function, parameters)
 }
 
 fn f_process_lines(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -5095,116 +5279,8 @@ fn ps_time_secs_f(s: &str) -> f64 {
 
 // ---------- network interfaces ----------
 
-unsafe fn sockaddr_to_value(sa: *const libc::sockaddr) -> Option<Value> {
-    // SAFETY: callers pass valid ifaddrs pointers; derefs stay in unsafe block.
-    if sa.is_null() {
-        return None;
-    }
-    match unsafe { (*sa).sa_family } as i32 {
-        libc::AF_INET => {
-            let sin = unsafe { &*(sa as *const libc::sockaddr_in) };
-            let b = sin.sin_addr.s_addr.to_ne_bytes();
-            let port = u16::from_be(sin.sin_port) as i128;
-            Some(Value::vector(vec![
-                Value::Int(b[0] as i128),
-                Value::Int(b[1] as i128),
-                Value::Int(b[2] as i128),
-                Value::Int(b[3] as i128),
-                Value::Int(port),
-            ]))
-        }
-        libc::AF_INET6 => {
-            let sin6 = unsafe { &*(sa as *const libc::sockaddr_in6) };
-            let b = sin6.sin6_addr.s6_addr;
-            let mut elems: Vec<Value> = Vec::with_capacity(9);
-            for pair in b.chunks(2) {
-                elems.push(Value::Int(
-                    (((pair[0] as u16) << 8) | pair[1] as u16) as i128,
-                ));
-            }
-            elems.push(Value::Int(u16::from_be(sin6.sin6_port) as i128));
-            Some(Value::vector(elems))
-        }
-        _ => None,
-    }
-}
-
-fn f_network_interface_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let full = a.get(0).is_some_and(Value::truthy);
-    let ipv4 = i.q("ipv4");
-    let ipv6 = i.q("ipv6");
-    let family = match a.get(1) {
-        None | Some(Value::Nil) => None,
-        Some(Value::Sym(symbol)) if *symbol == ipv4 => Some(libc::AF_INET as i32),
-        Some(Value::Sym(symbol)) if *symbol == ipv6 => Some(libc::AF_INET6 as i32),
-        Some(Value::Sym(_)) => return Err(i.error("Unsupported address family")),
-        Some(_) => return Err(i.error("Unsupported address family")),
-    };
-    let mut out = Vec::new();
-    unsafe {
-        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut addrs) == 0 {
-            let mut cur = addrs;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                if let Some(addr) = sockaddr_to_value(ifa.ifa_addr)
-                    && family.is_none_or(|family| family == (*ifa.ifa_addr).sa_family as i32)
-                {
-                    let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
-                        .to_string_lossy()
-                        .into_owned();
-                    if full {
-                        let broadcast = sockaddr_to_value(ifa.ifa_dstaddr).unwrap_or(Value::Nil);
-                        let netmask = sockaddr_to_value(ifa.ifa_netmask).unwrap_or(Value::Nil);
-                        out.push(Value::list(vec![
-                            Value::string(name),
-                            addr,
-                            broadcast,
-                            netmask,
-                        ]));
-                    } else {
-                        out.push(Value::cons(Value::string(name), addr));
-                    }
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(addrs);
-        }
-    }
-    Ok(Value::list(out))
-}
-
-fn f_network_interface_info(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let name = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        _ => return Err(i.wrong_type_mut("stringp", &a[0])),
-    };
-    let mut result: Option<(Value, Value, Value)> = None;
-    unsafe {
-        let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut addrs) == 0 {
-            let mut cur = addrs;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                let iname = std::ffi::CStr::from_ptr(ifa.ifa_name)
-                    .to_string_lossy()
-                    .into_owned();
-                if iname == name && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                    let addr = sockaddr_to_value(ifa.ifa_addr).unwrap_or(Value::Nil);
-                    let bcast = sockaddr_to_value(ifa.ifa_dstaddr).unwrap_or(Value::Nil);
-                    let mask = sockaddr_to_value(ifa.ifa_netmask).unwrap_or(Value::Nil);
-                    result = Some((addr, bcast, mask));
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(addrs);
-        }
-    }
-    match result {
-        Some((addr, bcast, mask)) => Ok(Value::list(vec![addr, bcast, mask, Value::Nil])),
-        None => Ok(Value::Nil),
-    }
-}
+mod interfaces;
+use interfaces::{f_network_interface_info, f_network_interface_list};
 
 fn f_format_network_address(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let omit_port = a.get(1).map(|v| v.truthy()).unwrap_or(false);
@@ -5254,6 +5330,8 @@ pub(crate) static SUBRS: &[Subr] = &[
     S!("make-process", many 0, f_make_process, "Start a subprocess (keyword args)."),
     S!("make-pipe-process", many 0, f_make_pipe_process, "Create an Emacs-internal pipe process."),
     S!("make-network-process", many 0, f_make_network_process, "Open a network connection or server."),
+    S!("set-network-process-option", 3, 4, f_set_network_process_option,
+       "Set OPTION to VALUE on a network process. NO-ERROR allows unsupported options."),
     S!("make-serial-process", many 0, f_make_serial_process, "Open a serial port process."),
     S!("serial-process-configure", many 0, f_serial_process_configure, "Configure serial port parameters."),
     S!("start-process", many 3, f_start_process, "Start PROGRAM in BUFFER (returns process)."),
@@ -5273,13 +5351,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         0,
         f_process_list,
         "List of live processes."
-    ),
-    S!(
-        "list-processes",
-        0,
-        2,
-        f_list_processes,
-        "Show a process list buffer."
     ),
     S!("process-name", 1, 1, f_process_name, "Process name string."),
     S!(
@@ -5626,7 +5697,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         1,
         1,
         f_network_interface_info,
-        "(ADDR BCAST MASK HW) for IFNAME."
+        "(ADDR BCAST MASK HW FLAGS) for IFNAME."
     ),
     S!(
         "format-network-address",
@@ -6001,7 +6072,6 @@ mod wide_local_datagram_tests {
                 remote: None,
                 address_size: std::mem::size_of::<libc::sockaddr_un>(),
                 read_max: 1024,
-                bound_path: Some(native),
                 pending: VecDeque::new(),
             }
         };
@@ -6039,81 +6109,63 @@ mod wide_local_datagram_tests {
                     std::rc::Rc::new(std::cell::RefCell::new(proc))
                 };
 
-                let (sender, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-                sender.set_nonblocking(true).unwrap();
-                receiver.set_nonblocking(true).unwrap();
+                let socket_pair = || {
+                    let (sender, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                    sender.set_nonblocking(true).unwrap();
+                    set_socket_option(sender.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, &8192)
+                        .unwrap();
+                    peer.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                    (sender, peer)
+                };
+                let (sender, mut receiver) = socket_pair();
                 let proc = make_process("qa-local-backpressure", sender);
-                let bytes = vec![b'x'; 2 * 1024 * 1024];
+                let bytes = vec![b'x'; 128 * 1024];
                 let expected_len = bytes.len();
                 let reader = std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    let mut received = Vec::with_capacity(expected_len);
-                    let mut chunk = [0u8; 8192];
-                    while received.len() < expected_len {
-                        match std::io::Read::read(&mut receiver, &mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => received.extend_from_slice(&chunk[..n]),
-                            Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                continue;
-                            }
-                            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            Err(error) => panic!("local peer read failed: {error}"),
-                        }
-                    }
+                    let mut received = vec![0; expected_len];
+                    receiver
+                        .read_exact(&mut received)
+                        .expect("local peer did not receive the full write");
                     received
                 });
                 proc_write(&mut interp, &proc, &bytes).expect("large stream send");
                 assert_eq!(reader.join().unwrap(), bytes);
 
-                let (sender, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-                sender.set_nonblocking(true).unwrap();
-                peer.set_nonblocking(true).unwrap();
+                let (sender, mut peer) = socket_pair();
                 let proc = make_process("qa-local-quit-backpressure", sender);
                 let process_symbol = interp.intern("qa-local-quit-backpressure-process");
                 interp
                     .set_symbol(process_symbol, crate::lisp::Value::Process(proc.clone()))
                     .unwrap();
+                let expected = vec![b'y'; 128 * 1024];
+                let payload = interp.intern("qa-local-quit-payload");
                 interp
-                    .eval_str(
-                        "(require 'timer) \
-                         (run-at-time 0.02 nil (lambda () (setq quit-flag t)))",
-                    )
+                    .set_symbol(payload, Value::string(String::from_utf8(expected.clone()).unwrap()))
                     .unwrap();
-                let bytes = vec![b'y'; 8 * 1024 * 1024];
+                interp.eval_str("(require 'timer)").unwrap();
                 let send_result = interp
                     .eval_str(
-                        "(let ((inhibit-quit nil)) \
-                           (condition-case nil \
-                               (process-send-string qa-local-quit-backpressure-process \
-                                 (make-string (* 8 1024 1024) ?y)) \
+                        "(let ((inhibit-quit nil))
+                           (condition-case nil
+                               (progn
+                                 (run-at-time 0.25 nil (lambda () (setq quit-flag t)))
+                                 (process-send-string qa-local-quit-backpressure-process
+                                                      qa-local-quit-payload))
                              (quit 'quit)))",
                     )
                     .unwrap();
                 assert_eq!(interp.prin1_to_string(&send_result), "quit");
+                let pending = proc.borrow().pending_output.len();
                 assert!(
-                    !proc.borrow().pending_output.is_empty(),
-                    "a quit during backpressure retains the unwritten suffix"
+                    (1..expected.len()).contains(&pending),
+                    "the quit must interrupt a partial write, with bytes still queued"
                 );
-                let expected = vec![b'y'; 8 * 1024 * 1024];
                 let expected_len = expected.len();
                 let reader = std::thread::spawn(move || {
                     let mut received = Vec::with_capacity(expected_len);
-                    let mut chunk = [0u8; 8192];
-                    loop {
-                        match std::io::Read::read(&mut peer, &mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => received.extend_from_slice(&chunk[..n]),
-                            Err(ref error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                continue;
-                            }
-                            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            Err(error) => panic!("local peer read failed: {error}"),
-                        }
-                    }
+                    peer.read_to_end(&mut received)
+                        .expect("local peer did not receive the pending write and EOF");
                     received
                 });
                 interp
@@ -6129,13 +6181,15 @@ mod wide_local_datagram_tests {
 
 #[cfg(all(test, unix))]
 mod local_stream_connect_path_tests {
-    use super::nonblocking_unix_connect;
+    use super::{StreamConnectError, connect_local_socket};
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn nonblocking_connect_rejects_embedded_nul_in_path() {
         let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/remacs\0socket"));
-        let error = nonblocking_unix_connect(path).unwrap_err();
+        let StreamConnectError::Io(error) = connect_local_socket(path, true, &[]).unwrap_err() else {
+            panic!("expected a pathname error");
+        };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "Unix socket path contains NUL");
     }
@@ -6256,7 +6310,6 @@ mod process_contact_symbol_identity_tests {
             remote: None,
             address_size: 16,
             read_max: 1024,
-            bound_path: None,
             pending: VecDeque::new(),
         };
         let mut process = base_proc(
@@ -6310,7 +6363,7 @@ mod process_keyword_identity_tests {
             let condition = interp.q(name);
             assert!(interp.obarray.unintern_symbol(condition));
             let replacement = interp.intern(name);
-            let flow = datagram_error(
+            let flow = network_io_error(
                 &mut interp,
                 "send",
                 std::io::Error::new(kind, "qa process error"),

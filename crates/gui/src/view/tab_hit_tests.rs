@@ -2,7 +2,7 @@ use super::{EditorView, GuiEvent};
 use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, point, px};
 use remacs_runtime::{
     editor::CHAR_SHIFT,
-    frontend::{CellStyle, Grid, GridTabBarItem, MouseArea, render_grid_with_input_cached},
+    frontend::{CellStyle, Grid, GridTabBarItem, GridTabBarRow, MouseArea, MouseObject, render_grid_with_input_cached},
     lisp::Interp,
 };
 use std::sync::mpsc;
@@ -262,6 +262,13 @@ fn wheel_on_tab_dispatches_tab_navigation_and_shift_moves_tabs_inner() {
         command_id: None,
         argument: Some(2),
     });
+    if grid.tab_bar_rows.is_empty() {
+        grid.tab_bar_rows.push(GridTabBarRow {
+            row: 0,
+            positions: Vec::new(),
+            image_positions: Vec::new(),
+        });
+    }
 
     let mut app = gpui::TestAppContext::single();
     let (tx, rx) = mpsc::channel();
@@ -339,4 +346,16 @@ fn wheel_on_tab_dispatches_tab_navigation_and_shift_moves_tabs_inner() {
         .all(|(_, horizontal, pixels, _, area)| !horizontal
             && pixels.is_none()
             && *area == Some(MouseArea::TabBar)));
+
+    visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+    visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+    let positions: Vec<_> = rx.try_iter().filter_map(|event| match event {
+        GuiEvent::MouseDown { position, .. } | GuiEvent::MouseUp { position, .. } => Some(position),
+        _ => None,
+    }).collect();
+    assert_eq!(positions.len(), 2);
+    for position in positions {
+        assert_eq!(position.area, Some(MouseArea::TabBar));
+        assert_eq!(position.object, Some(MouseObject::TabBarItem { number: 2, close: false }));
+    }
 }

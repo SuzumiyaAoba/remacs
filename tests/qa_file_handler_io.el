@@ -191,4 +191,47 @@
             (set-buffer-modified-p nil))))
     (delete-directory dir t)))
 
+(defvar qa-io-expand-log nil)
+(defvar qa-io-expand-root nil)
+(defun qa-io-expand-handler (operation path directory)
+  (push (list operation path directory) qa-io-expand-log)
+  (if (equal path "qa-expand-io:local")
+      (concat qa-io-expand-root "/input")
+    (concat "/qa-expanded-io/" path)))
+(put 'qa-io-expand-handler 'operations '(expand-file-name))
+(defun qa-io-expanded-handler (operation &rest args)
+  (push (cons operation args) qa-io-expand-log)
+  (if (eq operation 'insert-file-contents)
+      (list (car args) 0)
+    'handled-write))
+(put 'qa-io-expanded-handler 'operations '(insert-file-contents write-region))
+
+(qa-lex
+ (let* ((qa-io-expand-root (make-temp-file "qa-expand-io-" t))
+        (file-name-handler-alist
+         '(("^qa-expand-io:" . qa-io-expand-handler)
+           ("^/qa-expanded-io/" . qa-io-expanded-handler)))
+        (qa-io-expand-log nil))
+   (unwind-protect
+       (progn
+         (write-region "local" nil (concat qa-io-expand-root "/input") nil 'silent)
+         (list (with-temp-buffer
+                 (insert-file-contents "qa-expand-io:local")
+                 (buffer-string))
+               (with-temp-buffer (insert-file-contents-literally "qa-expand-io:remote"))
+               (with-temp-buffer
+                 (list (write-region "text" nil "qa-expand-io:output" nil "qa-expand-io:visit")
+                       buffer-file-name))
+               (nreverse qa-io-expand-log)))
+     (delete-directory qa-io-expand-root t)))
+ '("local" ("/qa-expanded-io/qa-expand-io:remote" 0)
+   (handled-write "/qa-expanded-io/qa-expand-io:visit")
+   ((expand-file-name "qa-expand-io:local" nil)
+    (expand-file-name "qa-expand-io:remote" nil)
+    (insert-file-contents "/qa-expanded-io/qa-expand-io:remote" nil nil nil nil)
+    (expand-file-name "qa-expand-io:output" nil)
+    (expand-file-name "qa-expand-io:visit" nil)
+    (write-region "text" nil "/qa-expanded-io/qa-expand-io:output"
+                  nil "qa-expand-io:visit" "/qa-expanded-io/qa-expand-io:visit" nil))))
+
 (princ (qa--done)) (terpri)

@@ -21,16 +21,50 @@ fn native_resolve(host: &[u8], port: u16) -> io::Result<Vec<SocketAddr>> {
     native_resolve_flags(host, port, false)
 }
 
-#[cfg(unix)]
+pub(super) fn process_addresses(
+    host: &EmacsStr,
+    service: &EmacsStr,
+    family: libc::c_int,
+    datagram: bool,
+) -> io::Result<Vec<SocketAddr>> {
+    let socket = if datagram { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+    native_resolve_service(
+        &host.to_external_bytes(),
+        &service.to_external_bytes(),
+        family,
+        socket,
+        0,
+    )
+}
+
 fn native_resolve_flags(host: &[u8], port: u16, numeric: bool) -> io::Result<Vec<SocketAddr>> {
+    let flags = libc::AI_NUMERICSERV | if numeric { libc::AI_NUMERICHOST } else { 0 };
+    native_resolve_service(
+        host,
+        port.to_string().as_bytes(),
+        libc::AF_UNSPEC,
+        libc::SOCK_STREAM,
+        flags,
+    )
+}
+
+#[cfg(unix)]
+fn native_resolve_service(
+    host: &[u8],
+    service: &[u8],
+    family: libc::c_int,
+    socket: libc::c_int,
+    flags: libc::c_int,
+) -> io::Result<Vec<SocketAddr>> {
     use std::ffi::{CStr, CString};
     let host = CString::new(host)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "hostname contains NUL"))?;
-    let service = CString::new(port.to_string()).unwrap();
+    let service = CString::new(service)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "service contains NUL"))?;
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_family = libc::AF_UNSPEC;
-    hints.ai_socktype = libc::SOCK_STREAM;
-    hints.ai_flags = libc::AI_NUMERICSERV | if numeric { libc::AI_NUMERICHOST } else { 0 };
+    hints.ai_family = family;
+    hints.ai_socktype = socket;
+    hints.ai_flags = flags;
     let mut answer = std::ptr::null_mut();
     let result = unsafe { libc::getaddrinfo(host.as_ptr(), service.as_ptr(), &hints, &mut answer) };
     if result != 0 {
@@ -85,7 +119,13 @@ fn native_resolve_flags(host: &[u8], port: u16, numeric: bool) -> io::Result<Vec
 }
 
 #[cfg(not(unix))]
-fn native_resolve_flags(_host: &[u8], _port: u16, _numeric: bool) -> io::Result<Vec<SocketAddr>> {
+fn native_resolve_service(
+    _host: &[u8],
+    _service: &[u8],
+    _family: libc::c_int,
+    _socket: libc::c_int,
+    _flags: libc::c_int,
+) -> io::Result<Vec<SocketAddr>> {
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         "hostname is not Unicode",

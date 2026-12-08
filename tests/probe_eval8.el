@@ -92,12 +92,8 @@
   (prin1 (mapcan 'list '(1 2 3)))
   (prin1 (seq-remove #'evenp '(1 2 3 4)))
   (prin1 (seq-remove (lambda (x) (> x 2)) [1 2 3 4]))
-  ;; GNU 31.1 removed `string-to-sequence' entirely (even after
-  ;; (require 'seq)); exercise the hidden dump-time definition.
-  (let ((s2s (get 'string-to-sequence 'remacs--dump-fn)))
-    (prin1 (funcall s2s "ab" 'list))
-    (prin1 (funcall s2s "ab" 'vector))
-    (prin1 (funcall s2s "ab" 'string)))
+  (dolist (type '(list vector string))
+    (prin1 (seq-into "ab" type)))
   ;; ---- field functions -------------------------------------------------------------------------
   (with-temp-buffer
     (insert "aabbcc")
@@ -159,12 +155,9 @@
   (prin1 (frame-parameters (selected-frame)))
   (prin1 (selected-frame))
   ;; ---- string-compare (extension) ---------------------------------------------------------------------------
-  ;; GNU 31.1 leaves `string-compare' void at -Q (even after
-  ;; (require 'subr-x)); exercise the hidden dump-time definition.
-  (let ((sc (get 'string-compare 'remacs--dump-fn)))
-    (prin1 (funcall sc "a" "b" 1))
-    (prin1 (funcall sc "b" "a" 1))
-    (prin1 (funcall sc "a" "a" 1)))
+  (prin1 (compare-strings "a" 0 1 "b" 0 1))
+  (prin1 (compare-strings "b" 0 1 "a" 0 1))
+  (prin1 (compare-strings "a" 0 1 "a" 0 1))
   ;; ---- format widths ----------------------------------------------------------------------------------------
   (prin1 (format "%08.3f" 1.5))
   (prin1 (format "%-10s|" "x"))
@@ -178,10 +171,9 @@
   (prin1 (stringp (emacs-uptime "%d days")))
   (prin1 (stringp (emacs-uptime)))
   ;; ---- values / multiple values ---------------------------------------------------------------------------------
-  ;; GNU 31.1 leaves `values' void at -Q; use the dump-time definition.
-  (let ((vf (get 'values 'remacs--dump-fn)))
-    (prin1 (funcall vf 1 2 3))
-    (prin1 (funcall vf)))
+  (require 'cl-lib)
+  (prin1 (cl-values 1 2 3))
+  (prin1 (cl-values))
   ;; ---- nthcdr/cdr errors --------------------------------------------------------------------------------------
   (condition-case e (cdr 5) (error (prin1 (car e))))
   (condition-case e (nthcdr 1 5) (error (prin1 (car e))))

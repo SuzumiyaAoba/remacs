@@ -3,13 +3,13 @@
 (require 'cl-lib)
 (require 'dired-aux)
 
-(defun qa-dired-chmod-directory-x (directory)
+(defun qa-dired-chmod-directory (directory &optional reader)
   (cl-letf (((symbol-function 'dired-get-marked-files)
              (lambda (&rest _) (list directory)))
             ((symbol-function 'dired-get-filename)
              (lambda (&rest _) directory))
             ((symbol-function 'dired-mark-read-string)
-             (lambda (&rest _) "u+X"))
+             (or reader (lambda (&rest _) "u+X")))
             ((symbol-function 'dired-do-redisplay) #'ignore)
             ((symbol-function 'dired-post-do-command) #'ignore))
     (with-temp-buffer
@@ -32,7 +32,7 @@
             (unwind-protect
                 (progn
                   (set-file-modes directory #o600)
-                  (qa-dired-chmod-directory-x directory)
+                  (qa-dired-chmod-directory directory)
                   (file-modes directory))
               (set-file-modes directory #o700)
               (delete-directory directory t)))
@@ -42,11 +42,26 @@
            (unwind-protect
                (progn
                  (set-file-modes directory #o600)
-                 (qa-dired-chmod-directory-x directory)
+                 (qa-dired-chmod-directory directory)
                  (file-modes directory))
              (set-file-modes directory #o700)
              (delete-directory directory t)))
          #o700
          "Dired applies X to directories without existing execute bits"))
+
+(when qa--remacs
+  (qa (let ((directory (make-temp-file "dired-chmod-default-" t))
+            prompt-default)
+        (unwind-protect
+            (progn
+              (set-file-modes directory #o1744)
+              (qa-dired-chmod-directory
+               directory
+               (lambda (_prompt _initial _operation _arg _files default)
+                 (setq prompt-default default)
+                 (copy-sequence default)))
+              (list prompt-default (file-modes directory)))
+          (delete-directory directory t)))
+      '("1744" #o1744)))
 
 (princ (qa--done))

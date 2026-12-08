@@ -138,6 +138,54 @@
      (delete-directory directory)))
  '(listen open t t t "explicit-local"))
 
+(qa-lex
+ (let ((directory (make-temp-file "/tmp/qa220-family-" t)))
+   (unwind-protect
+       (mapcar
+        (lambda (type)
+          (let* ((path (expand-file-name "socket" directory))
+                 (p (make-network-process :name "qa-local-family" :type type :family 'local
+                                          :host 'local :service path :server t :noquery t
+                                          :sentinel #'ignore)))
+            (unwind-protect
+                (list (process-contact p :host) (process-status p))
+              (delete-process p)
+              (when (file-exists-p path) (delete-file path)))))
+        '(nil datagram))
+     (delete-directory directory)))
+ '((nil listen) (nil open)))
+
+(qa-err-data
+ (make-network-process :name "qa-invalid-local-host" :family 'local :host 42
+                       :type 'datagram :service "/tmp/unused")
+ 'wrong-type-argument '(stringp 42))
+(qa-err-data
+ (make-network-process :name "qa-unsupported-family" :family 'unix :service "/tmp/unused")
+ 'error '("Unknown address family"))
+(qa-err-data
+ (make-network-process :name "qa-long-local-service" :family 'local :type 'datagram
+                       :service (concat "/tmp/" (make-string 128 ?x)))
+ 'error '("Service name too long"))
+
+(defun qa220-explicit-ip-service (address &rest options)
+  (let ((server (apply #'make-network-process
+                       :name "qa-explicit-ip-service" :local address
+                       :server t :noquery t :sentinel #'ignore options)))
+    (unwind-protect
+        (let ((port (process-contact server :service))
+              (local (process-contact server :local)))
+          (list (and (integerp port) (> port 0) (= port (qa220-port local)))
+                local))
+      (delete-process server))))
+
+(qa (car (qa220-explicit-ip-service [127 0 0 1 0])) t)
+(qa (car (qa220-explicit-ip-service [127 0 0 1 0] :service "unused")) t)
+(qa-lex
+ (let ((assigned (cadr (qa220-explicit-ip-service [127 0 0 1 0]))))
+   (equal (qa220-explicit-ip-service assigned :service "unused")
+          (list t assigned)))
+ t)
+
 (defvar qa220-v6-host (if (= (byteorder) 108) "0:0:0:0:0:0:0:100" "0:0:0:0:0:0:0:1"))
 (let ((probe (condition-case nil
                  (make-network-process :name "qa220-v6-probe" :family 'ipv6 :host "::1" :server t
@@ -146,6 +194,7 @@
   (if probe
       (progn
         (delete-process probe)
+        (qa (car (qa220-explicit-ip-service [0 0 0 0 0 0 0 1 0])) t)
         (qa (qa220-run 'ipv6 "::1" nil #'qa220-inet)
             (qa220-expected "::1" qa220-v6-host 'ipv6 '(0 0 0 0 0 0 0 1) '(0 0 0 0 0 0 0 1)))
         (qa (qa220-run 'ipv6 "localhost" nil #'qa220-inet)
@@ -174,4 +223,119 @@
         (when (file-symlink-p alias) (delete-file alias)) (when (file-exists-p path) (delete-file path))
         (delete-directory directory)))
     '(t t nil))
+(qa-lex
+ (mapcar
+  (lambda (case)
+    (let* ((family (nth 0 case))
+           (host (nth 1 case))
+           (type (nth 2 case))
+           (process (make-network-process :name "qa-local-host" :server t
+                                          :family family :host host :type type
+                                          :service t :sentinel #'ignore)))
+      (unwind-protect
+          (let ((address (process-contact process :local)))
+            (list (process-contact process :host) (substring address 0 -1)))
+        (delete-process process))))
+  '((ipv4 local nil) (ipv4 local datagram)
+    (ipv6 nil nil) (ipv6 local nil) (ipv6 local datagram)))
+ '((local [127 0 0 1]) (local [127 0 0 1])
+   (nil [0 0 0 0 0 0 0 1]) (local [0 0 0 0 0 0 0 1])
+   (local [0 0 0 0 0 0 0 1])))
+
+(qa-err-data
+ (make-network-process :name "qa-invalid-host" :server t :family 'ipv4 :host 42 :service t)
+ 'wrong-type-argument '(stringp 42))
+(qa-err-data
+ (make-network-process :name "qa-invalid-host" :server t :family 'ipv4 :host 'localhost :service t)
+ 'wrong-type-argument '(stringp localhost))
+
+(when (eq system-type 'darwin)
+  (qa-lex
+   (let* ((server (make-network-process :name "qa-empty-host" :host "" :family 'ipv4
+                                            :service t :server t :noquery t :sentinel #'ignore))
+          (service (number-to-string (process-contact server :service)))
+          client)
+     (unwind-protect
+         (progn
+           (setq client (make-network-process :name "qa-string-service" :host "127.0.0.1"
+                                              :service service :noquery t :sentinel #'ignore))
+           (list (substring (process-contact server :local) 0 -1)
+                 (equal (process-contact client :service) service)
+                 (equal (process-contact client :remote) (process-contact server :local))))
+       (when client (delete-process client))
+       (delete-process server)))
+   '([127 0 0 1] t t)))
+
+(qa-lex
+ (let ((process (make-network-process :name "qa-udp-zero-service" :type 'datagram
+                                      :host "127.0.0.1" :service t :noquery t)))
+   (unwind-protect
+       (list (process-contact process :service) (process-contact process :remote))
+     (delete-process process)))
+ '(t [127 0 0 1 0]))
+
+(when (eq system-type 'darwin)
+  (qa-lex
+   (let ((process (make-network-process :name "qa-mapped-address" :type 'datagram
+                                        :family 'ipv6 :host "127.0.0.1" :service 0 :noquery t)))
+     (unwind-protect
+         (process-contact process :remote)
+       (delete-process process)))
+   [0 0 0 0 0 65535 32512 1 0])
+  (qa-err-data
+   (make-network-process :name "qa-mismatched-family" :family 'ipv4 :host "::1"
+                         :service 0 :server t)
+   'error '("::1/0 nodename nor servname provided, or not known"))
+  (qa-lex
+   (let ((process (make-network-process :name "qa-named-service" :type 'datagram
+                                        :family 'ipv4 :host 'local :service "syslog"
+                                        :sentinel #'ignore)))
+     (unwind-protect
+         (list (process-contact process :service)
+               (process-datagram-address process))
+       (delete-process process)))
+   '("syslog" [127 0 0 1 514]))
+  (qa-lex
+   (mapcar
+    (lambda (service)
+      (let (process)
+        (unwind-protect
+            (condition-case err
+                (setq process
+                      (make-network-process :name "qa-invalid-service" :type 'datagram
+                                            :family 'ipv4 :host 'local :service service
+                                            :sentinel #'ignore))
+              (error (car err)))
+          (when process (delete-process process)))))
+    '(-1 65536 "65537" "qa-unknown-service"))
+   '(error error error error)))
+(qa-lex
+ (let ((before (process-list)) server client datagram)
+   (unwind-protect
+       (progn
+         (setq server (make-network-process :name "qa-socket-option-server" :server t
+                                            :host "127.0.0.1" :service t :sentinel #'ignore))
+         (setq client (make-network-process :name "qa-socket-option-client" :host "127.0.0.1"
+                                            :service (process-contact server :service)
+                                            :nowait t :sentinel #'ignore))
+         (setq datagram (make-network-process :name "qa-socket-option-datagram" :type 'datagram
+                                              :host "127.0.0.1" :service 9 :sentinel #'ignore))
+         (list (set-network-process-option client :keepalive 7)
+               (process-contact client :keepalive)
+               (process-status client)
+               (set-network-process-option client :nodelay t)
+               (set-network-process-option client :keepalive nil)
+               (process-contact client :keepalive)
+               (set-network-process-option client :qa-unknown t t)
+               (condition-case err (set-network-process-option client :qa-unknown t)
+                 (error err))
+               (set-network-process-option datagram :broadcast t)
+               (condition-case err (set-network-process-option datagram :nodelay t t)
+                 (file-error (list (car err) (nth 1 err) (nth 3 err) (nth 4 err))))
+               (process-contact datagram :nodelay)))
+     (dolist (process (process-list))
+       (unless (memq process before) (delete-process process)))))
+ '(t 7 connect t t nil nil (error "Unknown or unsupported option")
+     t (file-error "Cannot set network option" :nodelay t) nil))
+
 (princ (qa--done)) (terpri)

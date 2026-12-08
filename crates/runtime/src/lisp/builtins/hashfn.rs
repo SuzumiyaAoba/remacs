@@ -400,7 +400,7 @@ fn equal_key(
         // `equal' compares records elementwise — hash contents too,
         // tagged so records never collide with plain vectors.
         Value::Record(_)
-            if v.record_kind() == Some(crate::lisp::value::RecordKind::Obarray)
+            if matches!(v.record_kind(), Some(crate::lisp::value::RecordKind::Obarray | crate::lisp::value::RecordKind::Terminal))
                 || super::xwidget::is_xwidget_object(v) =>
         {
             eq_key(v)
@@ -413,8 +413,8 @@ fn equal_key(
                 Some(crate::lisp::value::RecordKind::FontSpec) => 7,
                 Some(crate::lisp::value::RecordKind::SymbolWithPos) => 8,
                 Some(crate::lisp::value::RecordKind::SubCharTable) => 9,
-                Some(crate::lisp::value::RecordKind::Xwidget | crate::lisp::value::RecordKind::XwidgetView) => unreachable!(),
-                None => 1,
+                Some(crate::lisp::value::RecordKind::Xwidget | crate::lisp::value::RecordKind::XwidgetView | crate::lisp::value::RecordKind::Terminal) => unreachable!(),
+                Some(crate::lisp::value::RecordKind::WindowConfiguration) | None => 1,
             },
             r.borrow()
                 .iter()

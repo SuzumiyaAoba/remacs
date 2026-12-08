@@ -17,6 +17,34 @@ pub(super) fn temporary_directory() -> Value {
     })
 }
 
+pub(super) fn executable_paths() -> (Value, Value) {
+    use std::ffi::OsString;
+
+    let path = std::env::var_os("PATH").filter(|path| !path.is_empty());
+    #[cfg(unix)]
+    let path = path.or_else(crate::lifecycle::default_path);
+    let helpers = std::env::var_os("EMACSPATH")
+        .unwrap_or_else(|| OsString::from("/usr/local/bin"));
+    let helpers: Vec<_> = std::env::split_paths(&helpers).collect();
+    let directory = helpers
+        .first()
+        .map(|path| directory_value(path))
+        .unwrap_or_else(|| Value::string("./"));
+    let search = path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .chain(helpers)
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                Value::string(".")
+            } else {
+                Value::string(EmacsText::from_os_str(path.as_os_str()))
+            }
+        })
+        .collect();
+    (Value::list(search), directory)
+}
+
 fn resource_dir(name: &str, marker: &str) -> Option<PathBuf> {
     if let Some(root) = bundle_resources() {
         return Some(root.join(name));

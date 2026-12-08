@@ -190,6 +190,17 @@ fn headless_queries() {
         ev("(ns-font-name \"fontset-default\")"),
         "\"fontset-default\""
     );
+    assert_eq!(
+        ev(r#"(mapcar #'ns-font-name
+                     '("-apple-äpsilon-medium-r" "-apple-dejá_école-medium-r"
+                       "--menlo-medium-r" "---medium-r" "-apple-deja_vu$sans-medium-r"))"#),
+        r#"("äpsilon" "Dejá école" "Medium" "Monaco" "Deja Vu-Sans")"#
+    );
+    assert_eq!(
+        ev(r#"(let ((name (ns-font-name (concat "-apple-" (make-string 91 ?é) "-medium-r"))))
+                (list (length name) (string-bytes name) (aref name 0)))"#),
+        "(89 178 233)"
+    );
     assert_eq!(ev_err("(ns-font-name 42)"), "wrong-type-argument");
     // Accessibility trust is a plain boolean.
     assert_eq!(

@@ -97,16 +97,24 @@ impl Interp {
     /// Buffer text after the prompt field of the active minibuffer —
     /// what a finished `read-from-minibuffer' returns.
     pub fn minibuf_contents(&self) -> crate::lisp::text::EmacsText {
-        let Some(b) = self.buffers.get(self.current_buffer) else {
+        // A completion can exit the minibuffer while its list window
+        // is still selected. Read from the buffer that owns the prompt.
+        let buffer = usize::try_from(self.minibuf_level)
+            .ok()
+            .filter(|depth| *depth > 0)
+            .and_then(|depth| self.minibuf_list.get(depth).copied())
+            .unwrap_or(self.current_buffer);
+        let Some(b) = self.buffers.get(buffer) else {
             return crate::lisp::text::EmacsText::new();
         };
         let bb = b.borrow();
-        let end = bb.text_len();
+        let end = bb.zv.min(bb.text_len());
         let start = self
             .minibuf_prompts
             .last()
             .map(|p| p.chars().count())
             .unwrap_or(0)
+            .max(bb.begv)
             .min(end);
         bb.text.substring(start, end)
     }
@@ -140,6 +148,7 @@ impl Interp {
     fn set_minibuf_window_buffer(&mut self, window: Option<&crate::editor::WindowRef>, id: usize) {
         if let Some(window) = window.filter(|window| !window.borrow().dead) {
             window.borrow_mut().buffer = id;
+            crate::editor::register_window_buffer(self, window);
             crate::editor::record_buffer_display(self, id);
         }
     }
@@ -162,8 +171,28 @@ impl Interp {
         prompt: &T,
         args: MinibufArgs,
     ) -> Result<crate::lisp::text::EmacsText, Flow> {
+        let Value::Str(text) = self.minibuf_read_value(prompt, args)? else {
+            unreachable!("a minibuffer line is a string");
+        };
+        let text = text.borrow().clone();
+        Ok(text)
+    }
+
+    pub(crate) fn minibuf_read_value<T: crate::lisp::text::TextSource + ?Sized>(
+        &mut self,
+        prompt: &T,
+        args: MinibufArgs,
+    ) -> EvalResult {
         self.check_minibuffer_initial_contents(&args.initial)?;
         prompt.with_text(|prompt| {
+            let inherited_method = args.inherit_input_method
+                .then(|| self.q_soft("current-input-method"))
+                .flatten()
+                .filter(|id| self.bound_p(*id))
+                .map(|id| self.symbol_value(id))
+                .filter(Value::truthy);
+            let multibyte = self.q("enable-multibyte-characters");
+            let use_multibyte = !args.inherit_input_method || self.symbol_value(multibyte).truthy();
             // Fread_from_minibuffer's HIST handling: symbol → (sym . 0),
             // cons → (HISTVAR . HISTPOS), nil HISTVAR → `minibuffer-history'.
             let (histvar, histpos) = match &args.hist {
@@ -284,6 +313,12 @@ impl Interp {
             let minibuffer_frame = minibuffer_window.as_ref()
                 .and_then(|window| crate::editor::frame_of_window(self, window))
                 .or_else(|| self.selected_frame.clone());
+            let tty_view = minibuffer_frame.as_ref()
+                .filter(|frame| frame.borrow().tty_layout.is_some())
+                .and_then(|_| minibuffer_window.as_ref().map(|window| {
+                    let window = window.borrow();
+                    (window.height, window.start(), window.hscroll, window.min_hscroll, window.point())
+                }));
             let host_selection = minibuffer_frame.as_ref()
                 .filter(|host| self.selected_frame.as_ref().is_some_and(|frame| !Rc::ptr_eq(host, frame)))
                 .map(|host| (host.clone(), host.borrow().selected.clone()));
@@ -327,6 +362,16 @@ impl Interp {
                 frame.borrow_mut().selected = window.clone();
             }
             self.set_minibuf_window_buffer(minibuffer_window.as_ref(), mb_id);
+            if tty_view.is_some() && let Some(window) = &minibuffer_window {
+                let mut window = window.borrow_mut();
+                window.set_start(0);
+                window.hscroll = 0;
+                window.min_hscroll = 0;
+                window.set_point(0);
+                window.redisplay_end = None;
+                window.last_display_end = None;
+                window.tty_display_rows = Default::default();
+            }
 
             // Erase, insert prompt + initial input — GNU binds
             // inhibit-read-only and inhibit-modification-hooks around it.
@@ -337,6 +382,10 @@ impl Interp {
                 let r = (|| {
                     self.specbind(iro, Value::t())?;
                     self.specbind(imh, Value::t())?;
+                    if use_multibyte != self.symbol_value(multibyte).truthy() {
+                        let set_multibyte = Value::Sym(self.q("set-buffer-multibyte"));
+                        self.apply(&set_multibyte, vec![Value::from_bool(use_multibyte)])?;
+                    }
                     self.minibuf_install(prompt, &args.initial, mb_id)
                 })();
                 self.unbind_to(m2)?;
@@ -361,6 +410,10 @@ impl Interp {
                 if let Some(b) = self.buffers.get(mb_id) {
                     b.borrow_mut().set_undo_list(Value::Nil);
                 }
+                if let Some(method) = inherited_method {
+                    let activate = Value::Sym(self.q("activate-input-method"));
+                    self.apply(&activate, vec![method])?;
+                }
                 // `minibuffer-setup-hook' — GNU `run_hook' (not safe):
                 // an error aborts the read after unwinding.
                 match crate::lisp::builtins::evalfn::call_hook(self, "minibuffer-setup-hook") {
@@ -372,9 +425,10 @@ impl Interp {
                         // (a raw Flow::Throw can't cross its io boundary).
                         let exit_sym = Value::Sym(self.q("exit"));
                         self.catch_tags.push(exit_sym.clone());
-                        let prev_catching = self.minibuf_catching_exit;
-                        self.minibuf_catching_exit = true;
-                        self.minibuf_exited = false;
+                        let prev_catching = std::mem::replace(&mut self.minibuf_catching_exit, true);
+                        let prev_exited = std::mem::take(&mut self.minibuf_exited);
+                        let prev_exit_fn = self.minibuf_exit_fn.take();
+                        let prev_pending_flow = self.minibuf_pending_flow.take();
                         // A scripted `MinibufInput::Key' is dispatched
                         // through the minibuffer's real keymaps (the
                         // front-end's `minibuf_loop' behavior): remap
@@ -408,6 +462,9 @@ impl Interp {
                             }
                         };
                         self.minibuf_catching_exit = prev_catching;
+                        self.minibuf_exited = prev_exited;
+                        self.minibuf_exit_fn = prev_exit_fn;
+                        self.minibuf_pending_flow = prev_pending_flow;
                         self.catch_tags.pop();
                         match r {
                             // An `exit' throw that bypassed the front-end
@@ -432,6 +489,13 @@ impl Interp {
                                 Ok(_) => Ok(MinibufInput::Text(self.minibuf_contents())),
                                 Err(e) => Err(e),
                             },
+                            // A tty interrupt can reach the input loop as
+                            // quit before C-g runs abort-minibuffers. Report
+                            // it as a cancelled read to the calling loop.
+                            Err(Flow::Signal(signal)) if signal.is_symbol(sym::QUIT) => {
+                                let quit = self.q("minibuffer-quit");
+                                Err(self.signal(quit, Value::Nil))
+                            }
                             other => other,
                         }
                     }
@@ -443,11 +507,54 @@ impl Interp {
             if self.buffer_live(mb_id) {
                 self.set_current_buffer(mb_id);
             }
+            let line = match &input_r {
+                Ok(MinibufInput::Text(text)) => {
+                    let line = Value::string(text.clone());
+                    let allow = self.q("minibuffer-allow-text-properties");
+                    if self.symbol_value(allow).truthy()
+                        && let (Value::Str(string), Some(buffer)) = (&line, self.buffers.get(mb_id))
+                    {
+                        let properties = {
+                            let buffer = buffer.borrow();
+                            let end = buffer.zv.min(buffer.text_len());
+                            let start = prompt.chars().count().max(buffer.begv).min(end);
+                            let properties = if buffer.text.substring(start, end) == *text {
+                                buffer.text.props.borrow().slice(start, end)
+                            } else {
+                                Vec::new()
+                            };
+                            properties
+                        };
+                        self.set_str_props(string, properties);
+                    }
+                    line
+                }
+                _ => Value::Nil,
+            };
             let hook_r =
                 crate::lisp::builtins::evalfn::safe_call_hook(self, "minibuffer-exit-hook");
             self.minibuf_level -= 1;
             self.minibuf_prompts.pop();
             let per_level_unbind_r = self.unbind_to(per_level_mark);
+            // The input has already been copied out. Erase the expired
+            // buffer before its inactive mode and any caller cleanup run.
+            let erase_r = if self.buffer_live(mb_id) {
+                self.set_current_buffer(mb_id);
+                let depth = self.specbind_depth();
+                let read_only = self.q("inhibit-read-only");
+                let modification_hooks = self.q("inhibit-modification-hooks");
+                let deactivate_mark = self.q("deactivate-mark");
+                let saved_deactivate_mark = self.symbol_value(deactivate_mark);
+                let result = (|| {
+                    self.specbind(read_only, Value::t())?;
+                    self.specbind(modification_hooks, Value::t())?;
+                    crate::lisp::builtins::call_canonical_builtin(self, "erase-buffer", vec![])
+                })();
+                self.store_internal_value(deactivate_mark, saved_deactivate_mark);
+                self.unbind_to(depth).and(result)
+            } else {
+                Ok(Value::Nil)
+            };
             // GNU calls `minibuffer-inactive-mode' in the expired
             // minibuffer after restoring the per-level vars, while the
             // outer minibuffer bindings are still active.
@@ -468,6 +575,31 @@ impl Interp {
             let idle_depth = if same_window { self.minibuf_level.max(0) as usize } else { 0 };
             let idle = self.get_minibuffer(idle_depth);
             self.set_minibuf_window_buffer(minibuffer_window.as_ref(), idle);
+            if let (Some((height, start, hscroll, min_hscroll, point)), Some(window), Some(frame)) =
+                (tty_view, &minibuffer_window, &minibuffer_frame)
+                && !frame.borrow().dead && !window.borrow().dead
+            {
+                let resized = {
+                    let mut window = window.borrow_mut();
+                    let resized = window.height != height;
+                    window.height = height;
+                    window.set_start(start);
+                    window.hscroll = hscroll;
+                    window.min_hscroll = min_hscroll;
+                    window.set_point(point);
+                    window.redisplay_end = None;
+                    window.last_display_end = None;
+                    window.tty_display_rows = Default::default();
+                    resized
+                };
+                if resized {
+                    let (width, height) = {
+                        let frame = frame.borrow();
+                        (frame.width, frame.height)
+                    };
+                    crate::editor::reflow_frame_windows(frame, width, height);
+                }
+            }
             if let Some((host, selected)) = host_selection
                 && !host.borrow().dead && !selected.borrow().dead
             {
@@ -481,6 +613,7 @@ impl Interp {
             let unbind_r = self.unbind_to(mark);
             unbind_r?;
             inactive_mode_r?;
+            erase_r?;
             per_level_unbind_r?;
             let minibuffer_exit_r = if self.minibuf_level == 0 {
                 match &minibuffer_frame {
@@ -507,14 +640,14 @@ impl Interp {
                     .map(|id| self.symbol_value(id).truthy())
                     .unwrap_or(true);
                 let histstring = if !text.is_empty() {
-                    Some(text.clone())
+                    Some(line.clone())
                 } else {
                     match &args.defalt {
-                        Value::Str(s) => Some(s.borrow().clone()),
+                        Value::Str(_) => Some(args.defalt.clone()),
                         Value::Cons(c) => {
                             let h = c.borrow().car.clone();
-                            if let Value::Str(s) = h {
-                                Some(s.borrow().clone())
+                            if matches!(h, Value::Str(_)) {
+                                Some(h)
                             } else {
                                 None
                             }
@@ -527,21 +660,22 @@ impl Interp {
                     if self.fbound_p(ah) {
                         self.apply(
                             &Value::Sym(ah),
-                            vec![histvar.clone(), Value::string(histstring.unwrap())],
+                            vec![histvar.clone(), histstring.unwrap()],
                         )?;
                     }
                 }
             }
 
             match input {
-                MinibufInput::Text(t) => Ok(t),
-                MinibufInput::Key(k) => Ok(crate::lisp::value::lisp_char(k as u32)
+                MinibufInput::Text(_) => Ok(line),
+                MinibufInput::Key(k) => Ok(Value::string(crate::lisp::value::lisp_char(k as u32)
                     .map(|c| c.to_string())
-                    .unwrap_or_default()),
-                MinibufInput::Event(_) => Ok(crate::lisp::text::EmacsText::new()),
+                    .unwrap_or_default())),
                 // Handled in the input phase (applied before unwinding);
                 // unreachable here.
-                MinibufInput::Call(_) => Ok(crate::lisp::text::EmacsText::new()),
+                MinibufInput::Event(_) | MinibufInput::Call(_) => {
+                    Ok(Value::string(crate::lisp::text::EmacsText::new()))
+                }
             }
         })
     }
@@ -661,13 +795,17 @@ impl Interp {
                 }
                 v => (v.clone(), 0),
             };
-            if let Value::Str(s) = &init {
-                let s = s.borrow().clone();
+            if matches!(init, Value::Str(_)) {
+                crate::lisp::builtins::call_canonical_builtin(self, "insert", vec![init])?;
                 if let Some(b) = self.buffers.get(mb_id) {
                     let mut bb = b.borrow_mut();
-                    bb.insert(&s);
                     let len = bb.text_len();
-                    let target = (bb.point() as i128 + pos).clamp(pend as i128, len as i128);
+                    let target = (bb.point() as i128 + pos).max(pend as i128);
+                    if target > len as i128 {
+                        drop(bb);
+                        let end = self.q("end-of-buffer");
+                        return Err(self.signal_data(end, Vec::new()));
+                    }
                     bb.set_point(target as usize);
                 }
             }
@@ -799,27 +937,15 @@ impl Interp {
             _ => crate::lisp::text::EmacsText::new(),
         };
         let multibyte = crate::lisp::builtins::strfn::string_multibyte_p(self, &source);
-        match self.read_from_string_kind(&text, 0, None, multibyte) {
-            Ok((form, pos)) => {
-                // Only trailing whitespace may follow the form.
-                if text
-                    .chars()
-                    .skip(pos)
-                    .any(|c| c != ' ' && c != '\t' && c != '\n')
-                {
-                    let irs = self.q("invalid-read-syntax");
-                    return Err(self.signal_data(
-                        irs,
-                        vec![Value::string("Trailing garbage following expression")],
-                    ));
-                }
-                Ok(form)
-            }
-            Err(_) => {
-                let eof = self.q("end-of-file");
-                Err(self.signal_data(eof, vec![Value::string("End of file during parsing")]))
-            }
+        let (form, pos) = self.read_from_string_kind(&text, 0, None, multibyte)?;
+        if text.chars().skip(pos).any(|c| c != ' ' && c != '\t' && c != '\n') {
+            let irs = self.q("invalid-read-syntax");
+            return Err(self.signal_data(
+                irs,
+                vec![Value::string("Trailing garbage following expression")],
+            ));
         }
+        Ok(form)
     }
 }
 
@@ -848,6 +974,7 @@ pub struct MinibufArgs {
     pub initial: Value,
     /// KEYMAP override; nil substitutes `minibuffer-local-map'.
     pub keymap: Value,
+    pub inherit_input_method: bool,
 }
 
 impl Default for MinibufArgs {
@@ -857,6 +984,7 @@ impl Default for MinibufArgs {
             defalt: Value::Nil,
             initial: Value::Nil,
             keymap: Value::Nil,
+            inherit_input_method: false,
         }
     }
 }

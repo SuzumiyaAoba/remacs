@@ -182,7 +182,8 @@ fn relocated_app_reads_its_own_libraries_manuals_and_data() {
         String::from_utf8_lossy(&packaged.stderr)
     );
 
-    let relocated = root.0.join("日本語 Remacs.app");
+    let relocated = root.0.join("資料").join("日本語 Remacs.app");
+    std::fs::create_dir_all(relocated.parent().unwrap()).unwrap();
     std::fs::rename(profile.join("Remacs.app"), &relocated).unwrap();
     let resources = relocated.join("Contents/Resources").canonicalize().unwrap();
     assert_eq!(

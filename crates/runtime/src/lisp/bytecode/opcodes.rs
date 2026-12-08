@@ -39,8 +39,9 @@ fn temp_output_buffer_setup(i: &mut Interp, name: &Value) -> Result<Value, Flow>
     let kill_locals = lisp_call(i, "kill-all-local-variables", Vec::new());
     let delete_overlays = lisp_call(i, "delete-all-overlays", Vec::new());
     let enable_multibyte = Value::Sym(i.q("enable-multibyte-characters"));
-    let quoted_enable_multibyte = lisp_quote(i, enable_multibyte.clone());
+    let quoted_enable_multibyte = lisp_quote(i, enable_multibyte);
     let default_multibyte = lisp_call(i, "default-value", vec![quoted_enable_multibyte]);
+    let set_multibyte = lisp_call(i, "set-buffer-multibyte", vec![default_multibyte]);
     let assignments = Value::list(vec![
         Value::Sym(i.q("setq")),
         Value::Sym(i.q("default-directory")),
@@ -51,8 +52,6 @@ fn temp_output_buffer_setup(i: &mut Interp, name: &Value) -> Result<Value, Flow>
         Value::Nil,
         Value::Sym(i.q("buffer-undo-list")),
         Value::t(),
-        enable_multibyte,
-        default_multibyte,
     ]);
     let inhibit_bindings = Value::list(vec![
         Value::list(vec![Value::Sym(i.q("inhibit-read-only")), Value::t()]),
@@ -69,6 +68,7 @@ fn temp_output_buffer_setup(i: &mut Interp, name: &Value) -> Result<Value, Flow>
         Value::Sym(i.q("let")),
         inhibit_bindings,
         erase,
+        set_multibyte,
         run_setup_hook,
     ]);
     let setup_body = Value::list(vec![

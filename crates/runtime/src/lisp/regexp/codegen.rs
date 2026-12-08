@@ -1,8 +1,10 @@
 //! Translate a validated pattern AST into ordered backtracking instructions.
 
-use super::parser::{Ast, ParsedPattern, RegexError, parse_pattern};
+use super::parser::{
+    Ast, ParsedPattern, RegexError, parse_pattern, parse_with_substitutions, substitute_spaces,
+};
 use super::{CharSet, Inst, Regex};
-use crate::lisp::text::TextSource;
+use crate::lisp::text::{EmacsText, TextSource};
 
 // ---------- codegen ----------
 
@@ -185,7 +187,24 @@ pub fn compile_case<T: TextSource + ?Sized>(
     case_fold: bool,
 ) -> Result<Regex, RegexError> {
     let pattern = pattern.with_text(|text| text.to_owned());
-    let ParsedPattern { ast, n_groups } = parse_pattern(&pattern)?;
+    let parsed = parse_pattern(&pattern)?;
+    Ok(compile_parsed(pattern, parsed, case_fold))
+}
+
+pub(crate) fn compile_search(
+    pattern: &EmacsText,
+    case_fold: bool,
+    spaces: Option<&EmacsText>,
+) -> Result<Regex, RegexError> {
+    if let Some((expanded, substitutions)) = spaces.and_then(|s| substitute_spaces(pattern, s)) {
+        let parsed = parse_with_substitutions(&expanded, substitutions)?;
+        return Ok(compile_parsed(pattern.clone(), parsed, case_fold));
+    }
+    compile_case(pattern, case_fold)
+}
+
+fn compile_parsed(pattern: EmacsText, parsed: ParsedPattern, case_fold: bool) -> Regex {
+    let ParsedPattern { ast, n_groups } = parsed;
     let mut cg = Codegen {
         prog: Vec::with_capacity(64),
         next_reg: 2 * (n_groups + 1),
@@ -194,11 +213,11 @@ pub fn compile_case<T: TextSource + ?Sized>(
     cg.emit(&ast);
     cg.push(Inst::Save(1));
     cg.push(Inst::Match);
-    Ok(Regex {
+    Regex {
         prog: cg.prog,
         n_groups,
         extra_regs: cg.next_reg - 2 * (n_groups + 1),
         case_fold,
-        source: pattern.to_string(),
-    })
+        source: pattern,
+    }
 }

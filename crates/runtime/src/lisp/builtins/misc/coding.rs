@@ -11,6 +11,7 @@ use crate::lisp::{
     Interp,
     error::{EvalResult, Flow},
     obarray::sym,
+    text::EmacsText,
     value::{StrRef, SymId, Value},
 };
 
@@ -1969,10 +1970,34 @@ pub(super) fn f_set_binary_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
     Ok(Value::t())
 }
 
-/// `set-input-meta-mode' — META arg is ignored on our model; GNU
-/// checks the optional TERMINAL with terminal-live-p.
 pub(super) fn f_set_input_meta_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    crate::editor::winxtra::want_terminal_live(i, &arg(&a, 1))
+    let terminal = arg(&a, 1);
+    crate::editor::winxtra::want_terminal_live(i, &terminal)?;
+    set_input_meta_mode(i, &terminal, &a[0]);
+    Ok(Value::Nil)
+}
+
+pub(super) fn set_input_meta_mode(i: &mut Interp, terminal: &Value, setting: &Value) {
+    use crate::frontend::TerminalMetaMode;
+    let mode = match setting {
+        Value::Nil => TerminalMetaMode::Strip,
+        value if i.sym_is(value, sym::T) => TerminalMetaMode::Meta,
+        Value::Sym(symbol) if i.q_soft("encoded") == Some(*symbol) => TerminalMetaMode::Encoded,
+        _ => TerminalMetaMode::EightBit,
+    };
+    if let Some(index) = crate::editor::attached_tty::index(i, terminal) {
+        let tty = &mut i.attached_terminals[index];
+        if let Some(backend) = &i.attached_terminal_backend {
+            backend.set_meta_mode(&tty.name, mode);
+        }
+        tty.meta_mode = mode;
+    } else if crate::editor::winxtra::local_terminal(i, terminal).is_some() {
+        let tty = i.local_terminal.as_mut().unwrap();
+        if let Some(set_mode) = &tty.set_meta_mode {
+            set_mode(mode);
+        }
+        tty.meta_mode = mode;
+    }
 }
 
 /// Shared body for `set-terminal-coding-system' /
@@ -2129,29 +2154,25 @@ pub(super) fn f_set_keyboard_coding_system(i: &mut Interp, a: crate::lisp::Argv)
         };
         return Err(i.error(format!("Unsupported coding system for keyboard: {name}")));
     };
-    let pkey = i.q("keyboard-coding-saved-meta-mode");
-    let parameters = crate::editor::winxtra::terminal_params(i, &terminal);
-    let saved_meta = parameters
-        .iter()
-        .find(|(k, _)| matches!(k, Value::Sym(s) if *s == pkey))
-        .map(|(_, v)| v.clone())
-        .unwrap_or(Value::Nil);
+    let parameter = Value::Sym(i.q("keyboard-coding-saved-meta-mode"));
+    let saved_meta = crate::lisp::builtins::call_canonical_builtin(
+        i, "terminal-parameter", vec![terminal.clone(), parameter.clone()],
+    )?;
     if accept_8_bit {
         if saved_meta.is_nil() {
-            // Save `(nth 2 (current-input-mode))' — the meta flag —
-            // under the saved-meta parameter; set meta-mode 8.
-            let meta_flag = Value::t();
-            parameters.push((Value::Sym(pkey), Value::list(vec![meta_flag])));
+            let mode = super::events::f_terminal_input_meta_mode(i, vec![terminal.clone()].into())?;
+            crate::lisp::builtins::call_canonical_builtin(
+                i, "set-terminal-parameter",
+                vec![terminal.clone(), parameter, Value::list(vec![mode])],
+            )?;
         }
         f_set_input_meta_mode(i, vec![Value::Int(8), terminal.clone()].into())?;
     } else if saved_meta.truthy() {
-        let meta = saved_meta
-            .list_to_vec()
-            .ok()
-            .and_then(|v| v.first().cloned())
-            .unwrap_or(Value::Nil);
-        parameters.retain(|(k, _)| !matches!(k, Value::Sym(s) if *s == pkey));
+        let meta = crate::lisp::builtins::call_canonical_builtin(i, "car", vec![saved_meta])?;
         f_set_input_meta_mode(i, vec![meta, terminal.clone()].into())?;
+        crate::lisp::builtins::call_canonical_builtin(
+            i, "set-terminal-parameter", vec![terminal.clone(), parameter, Value::Nil],
+        )?;
     }
     // EOL: `(coding-system-change-eol-conversion CS 'unix)' — on
     // variant-less systems this returns CS unchanged (no bogus
@@ -2549,7 +2570,10 @@ pub(super) fn decode_coding_bytes(
     let (text, spans, metadata) = match converted {
         Some((text, spans)) => (text, spans, true),
         None => (
-            if matches!(canonical, "utf-8" | "utf-8-auto" | "undecided") {
+            if matches!(
+                canonical,
+                "utf-8" | "utf-8-auto" | "utf-8-hfs" | "utf-8-nfd" | "undecided"
+            ) {
                 decode_file_utf8(bytes)
             } else {
                 decode_bytes(canonical, bytes).into()
@@ -3889,12 +3913,163 @@ pub(super) fn code_convert_string(
     a: crate::lisp::Argv,
     encode: bool,
 ) -> EvalResult {
+    code_convert_string_impl(i, a, encode, StringConversion::Lisp)
+}
+
+enum StringConversion {
+    Lisp,
+    Internal,
+    File { selective_display: bool },
+}
+
+pub(crate) fn encode_file_text(
+    i: &mut Interp,
+    text: &Value,
+    coding: Value,
+    selective_display: bool,
+) -> EvalResult {
+    code_convert_string_impl(
+        i,
+        vec![text.clone(), coding].into(),
+        true,
+        StringConversion::File { selective_display },
+    )
+}
+
+pub(crate) fn file_name_coding_system(i: &Interp) -> Option<Value> {
+    let coding = ["file-name-coding-system", "default-file-name-coding-system"]
+        .into_iter()
+        .filter_map(|name| i.q_soft(name))
+        .filter(|&symbol| i.bound_p(symbol))
+        .map(|symbol| i.symbol_value(symbol))
+        .find(Value::truthy);
+    // The macOS filename normalization hook can load Lisp libraries.
+    // During bootstrap, those lookups themselves need to encode paths
+    // before the normalization library and its tables are ready.
+    if cfg!(target_os = "macos")
+        && i.boot_loading
+        && matches!(&coding, Some(Value::Sym(id)) if Some(*id) == i.q_soft("utf-8-hfs-unix"))
+    {
+        return i.q_soft("utf-8-unix").map(Value::Sym);
+    }
+    coding
+}
+
+pub(crate) fn encode_file_name_bytes(i: &mut Interp, name: &Value) -> Result<Vec<u8>, Flow> {
+    let encoded = if crate::lisp::builtins::strfn::string_multibyte_p(i, name)
+        && let Some(coding) = file_name_coding_system(i)
+    {
+        code_convert_string_impl(
+            i,
+            vec![name.clone(), coding, Value::t()].into(),
+            true,
+            StringConversion::Internal,
+        )?
+    } else {
+        name.clone()
+    };
+    let bytes = lisp_string_bytes(i, &encoded);
+    if bytes.contains(&0) {
+        return Err(i.wrong_type_mut("filenamep", &encoded));
+    }
+    Ok(bytes)
+}
+
+pub(crate) struct FileNameCompletionPrefix {
+    pub(crate) text: EmacsText,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) check_decoded: bool,
+}
+
+pub(crate) fn file_name_completion_prefix(
+    i: &mut Interp,
+    prefix: &Value,
+) -> Result<FileNameCompletionPrefix, Flow> {
+    let mut text = want_string(i, prefix)?;
+    let coding = file_name_coding_system(i);
+    let bytes = encode_file_name_bytes(i, prefix)?;
+    let mut check_decoded = false;
+    if let Some(coding) = coding {
+        let property = Value::Sym(i.q("decomposed-characters"));
+        check_decoded = f_coding_system_get(i, vec![coding.clone(), property].into())?.truthy();
+        if check_decoded && crate::lisp::builtins::strfn::string_multibyte_p(i, prefix) {
+            // Match the same composed form used when decoding directory
+            // entries, even if the user's prefix was itself decomposed.
+            let decoded = decode_file_name_bytes_using(i, &bytes, Some(coding))?;
+            text = want_string(i, &decoded)?;
+        }
+    }
+    Ok(FileNameCompletionPrefix { text, bytes, check_decoded })
+}
+
+pub(crate) fn decode_file_name_bytes(i: &mut Interp, bytes: &[u8]) -> EvalResult {
+    let coding = file_name_coding_system(i);
+    decode_file_name_bytes_using(i, bytes, coding)
+}
+
+pub(crate) fn decode_file_name_bytes_using(
+    i: &mut Interp,
+    bytes: &[u8],
+    coding: Option<Value>,
+) -> EvalResult {
+    let source =
+        Value::string_with_kind(EmacsText::from_internal_bytes(bytes, false).unwrap(), false);
+    if let Value::Str(string) = &source {
+        i.mark_unibyte(string);
+    }
+    if let Some(coding) = coding {
+        code_convert_string_impl(
+            i,
+            vec![source, coding, Value::t()].into(),
+            false,
+            StringConversion::Internal,
+        )
+    } else {
+        Ok(source)
+    }
+}
+
+pub(crate) fn decode_locale_bytes(i: &mut Interp, bytes: &[u8]) -> EvalResult {
+    let source =
+        Value::string_with_kind(EmacsText::from_internal_bytes(bytes, false).unwrap(), false);
+    if let Value::Str(s) = &source {
+        i.mark_unibyte(s);
+    }
+    let id = i.q("locale-coding-system");
+    let coding = i.symbol_value(id);
+    code_convert_string_impl(i, vec![source, coding].into(), false, StringConversion::Internal)
+}
+
+pub(crate) fn encode_locale_bytes(i: &mut Interp, source: &Value) -> Result<Vec<u8>, Flow> {
+    let id = i.q("locale-coding-system");
+    let coding = i.symbol_value(id);
+    let encoded = code_convert_string_impl(
+        i,
+        vec![source.clone(), coding].into(),
+        true,
+        StringConversion::Internal,
+    )?;
+    Ok(lisp_string_bytes(i, &encoded))
+}
+
+fn code_convert_string_impl(
+    i: &mut Interp,
+    a: crate::lisp::Argv,
+    encode: bool,
+    conversion: StringConversion,
+) -> EvalResult {
     let text = want_string(i, &a[0])?;
+    let record = !matches!(conversion, StringConversion::Internal);
+    let writing_file = matches!(conversion, StringConversion::File { .. });
+    let selective_display =
+        matches!(conversion, StringConversion::File { selective_display: true });
     let destination = arg(&a, 3);
     let last = i.q("last-coding-system-used");
     if a[1].is_nil() && destination.is_nil() {
         let no_conversion = Value::Sym(i.q("no-conversion"));
-        i.set_symbol(last, no_conversion)?;
+        if record {
+            i.set_symbol(last, no_conversion)?;
+        }
         return if arg(&a, 2).truthy() {
             Ok(a[0].clone())
         } else {
@@ -3915,14 +4090,24 @@ pub(super) fn code_convert_string(
     let plist = f_coding_system_plist(i, vec![coding.clone()].into())?;
     let ascii_key = i.q(":ascii-compatible-p");
     let inhibit = i.q("inhibit-eol-conversion");
+    let pre_write = i.q(":pre-write-conversion");
+    // The Lisp string API can skip conversion for ASCII. A file write still
+    // runs its pre-write hook for nonempty input.
+    let file_hook = writing_file
+        && !text.is_empty()
+        && crate::lisp::eval::plist_get(&plist, pre_write).truthy();
     if target.is_none()
+        && !selective_display
+        && !file_hook
         && text.is_ascii()
         && crate::lisp::eval::plist_get(&plist, ascii_key).truthy()
         && (coding_fixed_eol(i, &coding) == Some(0)
             || i.symbol_value(inhibit).truthy()
             || !text.contains(if encode { '\n' } else { '\r' }))
     {
-        i.set_symbol(last, coding)?;
+        if record {
+            i.set_symbol(last, coding)?;
+        }
         if arg(&a, 2).truthy() {
             return Ok(a[0].clone());
         }
@@ -3938,12 +4123,21 @@ pub(super) fn code_convert_string(
     }
     let hook = region_conversion_hook(i, &coding, encode)?;
     let mut source = a[0].clone();
-    if encode && !hook.is_nil() {
+    if encode && !hook.is_nil() && (!writing_file || !text.is_empty()) {
         source = with_coding_buffer(i, &source, true, |i| {
             let len = crate::buffer::primitives::cur(i).borrow().text_len();
             coding_safe_call(i, &hook, vec![Value::Int(1), Value::Int(len as i128 + 1)])?;
             coding_buffer_string(i)
         })?;
+    }
+    if selective_display && want_string(i, &source)?.contains('\r') {
+        // Convert the hidden line separators before applying the coding
+        // system's EOL convention, preserving character positions and properties.
+        source = copy_coding_string(i, &source)?;
+        if let Value::Str(string) = &source {
+            let mut string = string.borrow_mut();
+            *string = string.replace('\r', '\n');
+        }
     }
     let (converted, used, raw) = if encode {
         (
@@ -3987,7 +4181,9 @@ pub(super) fn code_convert_string(
             result
         }
     };
-    i.set_symbol(last, used)?;
+    if record {
+        i.set_symbol(last, used)?;
+    }
     Ok(result)
 }
 

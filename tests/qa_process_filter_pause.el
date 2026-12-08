@@ -86,24 +86,27 @@
 
 ;; Pending decoder bytes cannot reappear after a paused child exits.
 (qa-lex
- (let ((buffer (generate-new-buffer " *qa206-partial*")) (first nil) p)
+ (let ((buffer (generate-new-buffer " *qa206-partial*")) first notified p)
    (unwind-protect
        (progn
          (setq p (make-process :name "qa206-partial" :buffer buffer :noquery t
-                              :coding 'utf-8-unix :connection-type 'pipe :sentinel #'ignore
+                              :coding 'utf-8-unix :connection-type 'pipe
+                              :sentinel (lambda (_process _event) (setq notified t))
                               :command '("/bin/sh" "-c" "printf '\\343'; read go; printf '\\201\\202'")))
          (let ((deadline (+ (float-time) 3)))
            (while (and (not first) (< (float-time) deadline))
              (setq first (accept-process-output p 0.01 nil t))))
          (set-process-filter p t)
          (process-send-string p "go\n")
-         (qa206-until nil (lambda () (not (process-live-p p))))
+         ;; The child can be reaped before its exit notification discards
+         ;; the paused output. Keep the filter paused through that callback.
+         (qa206-until nil (lambda () notified))
          (set-process-filter p nil)
          (accept-process-output p 0.01 nil t)
-         (list first (with-current-buffer buffer (buffer-string))))
+         (list first notified (with-current-buffer buffer (buffer-string))))
      (when (and p (process-live-p p)) (delete-process p))
      (kill-buffer buffer)))
- '(t ""))
+ '(t t ""))
 
 ;; Separate stderr continues to arrive while stdout is paused, and
 ;; satisfies a global wait but not a wait for the child's stdout.

@@ -78,4 +78,22 @@
          (condition-case nil (display-buffer buffer) (quit (quote quit))))))
     (quote quit))
 
+(qa (qa-display-fallback-run
+     (lambda (buffer)
+       (let* ((original (selected-window))
+              (window (split-window-below))
+              (height (window-total-height window))
+              (even-window-sizes nil))
+         (set-window-parameter window 'quit-restore
+                               (list 'other (list (window-buffer window) 1 1 height)
+                                     original (window-buffer window)))
+         (window-resize window -4)
+         (list (= (window-total-height window) (- height 4))
+               (eq (display-buffer-use-some-window
+                    buffer (list (cons 'some-window (lambda (_buffer _alist) window))))
+                   window)
+               (= (window-total-height window) height)
+               (eq (window-buffer window) buffer)))))
+    '(t t t t))
+
 (princ (qa--done))

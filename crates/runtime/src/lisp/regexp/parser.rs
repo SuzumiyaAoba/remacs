@@ -14,6 +14,7 @@ struct Parser {
     pos: usize,
     n_groups: usize,
     open_groups: Vec<usize>,
+    substitutions: Vec<std::ops::Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,18 @@ pub(super) enum Ast {
 }
 
 impl Parser {
+    fn new(pattern: &EmacsText) -> Self {
+        let originals = pattern.chars().collect::<Vec<_>>();
+        Self {
+            chars: originals.iter().map(|c| c.unicode().unwrap_or('\u{fffd}')).collect(),
+            originals,
+            pos: 0,
+            n_groups: 0,
+            open_groups: Vec::new(),
+            substitutions: Vec::new(),
+        }
+    }
+
     fn last_character(&self) -> EmacsChar {
         self.originals[self.pos - 1]
     }
@@ -79,9 +92,9 @@ impl Parser {
                 None => break,
                 Some('\\') => match self.chars.get(self.pos + 1) {
                     Some('|') | Some(')') => break,
-                    _ => items.push(self.parse_repeat()?),
+                    _ => items.push(self.parse_repeat(items.is_empty())?),
                 },
-                _ => items.push(self.parse_repeat()?),
+                _ => items.push(self.parse_repeat(items.is_empty())?),
             }
         }
         if items.is_empty() {
@@ -94,28 +107,33 @@ impl Parser {
     }
 
     /// repeat := atom (quantifier)?
-    fn parse_repeat(&mut self) -> Result<Ast, RegexError> {
-        let atom = self.parse_atom()?;
+    fn parse_repeat(&mut self, branch_start: bool) -> Result<Ast, RegexError> {
+        let atom = self.parse_atom(branch_start)?;
+        // GNU treats postfix operators after beginning-of-line and
+        // beginning-of-buffer assertions as literal characters.
+        if matches!(atom, Ast::Anchor('^' | '`')) {
+            return Ok(atom);
+        }
         let mut node = atom;
         loop {
             match self.peek() {
                 Some('*') | Some('+') | Some('?') => {
-                    let q = self.next().unwrap();
-                    let greedy = if self.peek() == Some('?') {
+                    let mut allow_zero = false;
+                    let mut allow_many = false;
+                    let mut greedy = true;
+                    while let Some(q @ ('*' | '+' | '?')) = self.peek() {
                         self.pos += 1;
-                        false
-                    } else {
-                        true
-                    };
-                    let (min, max) = match q {
-                        '*' => (0, None),
-                        '+' => (1, None),
-                        _ => (0, Some(1)),
-                    };
+                        if q == '?' && (allow_zero || allow_many) {
+                            greedy = false;
+                        } else {
+                            allow_zero |= q != '+';
+                            allow_many |= q != '?';
+                        }
+                    }
                     node = Ast::Repeat {
                         node: Box::new(node),
-                        min,
-                        max,
+                        min: usize::from(!allow_zero),
+                        max: (!allow_many).then_some(1),
                         greedy,
                     };
                 }
@@ -178,12 +196,18 @@ impl Parser {
     }
 
     /// atom := char | '.' | '^' | '$' | '[' class ']' | '\' escaped | '(' group ')'
-    fn parse_atom(&mut self) -> Result<Ast, RegexError> {
+    fn parse_atom(&mut self, branch_start: bool) -> Result<Ast, RegexError> {
         match self.next() {
             None => Err(RegexError("Premature end of regular expression".into())),
             Some('.') => Ok(Ast::Any),
-            Some('^') => Ok(Ast::Anchor('^')),
-            Some('$') => Ok(Ast::Anchor('$')),
+            Some('^') if branch_start || self.substitutions.iter().any(|part| part.start + 1 == self.pos) =>
+                Ok(Ast::Anchor('^')),
+            Some('$')
+                if self.substitutions.iter().any(|part| part.end == self.pos)
+                    || matches!(self.chars.get(self.pos..), Some([] | ['\\', ')' | '|', ..])) =>
+            {
+                Ok(Ast::Anchor('$'))
+            }
             Some('[') => self.parse_class(),
             // Emacs syntax: bare parens are literal; groups use \( \).
             Some('(') | Some(')') => Ok(Ast::Char(self.last_character())),
@@ -461,6 +485,57 @@ impl Parser {
     }
 }
 
+/// Substitute lax-search whitespace without touching class members,
+/// escaped characters or a run whose last space has a postfix operator.
+pub(super) fn substitute_spaces(
+    pattern: &EmacsText,
+    whitespace: &EmacsText,
+) -> Option<(EmacsText, Vec<std::ops::Range<usize>>)> {
+    if !pattern.contains(' ') {
+        return None;
+    }
+    let mut p = Parser::new(pattern);
+    let mut result = EmacsText::new();
+    let mut substitutions = Vec::new();
+    let mut written = 0;
+    while let Some(ch) = p.next() {
+        match ch {
+            '[' => {
+                if p.parse_class().is_err() {
+                    // Isearch also compiles incomplete patterns while typing.
+                    break;
+                }
+            }
+            '\\' => {
+                if matches!(p.next(), Some('s' | 'S' | 'c' | 'C' | '_')) {
+                    p.next();
+                }
+            }
+            ' ' => {
+                let start = p.pos - 1;
+                while p.peek() == Some(' ') {
+                    p.pos += 1;
+                }
+                if !matches!(p.chars.get(p.pos..), Some(['*' | '+' | '?', ..] | ['\\', '{', ..])) {
+                    result.extend(p.originals[written..start].iter().copied());
+                    let begin = result.len();
+                    result.append(whitespace);
+                    if begin != result.len() {
+                        substitutions.push(begin..result.len());
+                    }
+                    written = p.pos;
+                }
+            }
+            _ => {}
+        }
+    }
+    if written == 0 {
+        return None;
+    }
+    result.extend(p.originals[written..].iter().copied());
+    Some((result, substitutions))
+}
+
 /// Completed parse state; no mutable parser fields escape this stage.
 pub(super) struct ParsedPattern {
     pub ast: Ast,
@@ -468,17 +543,15 @@ pub(super) struct ParsedPattern {
 }
 
 pub(super) fn parse_pattern(pattern: &EmacsText) -> Result<ParsedPattern, RegexError> {
-    let originals = pattern.chars().collect::<Vec<_>>();
-    let mut p = Parser {
-        chars: originals
-            .iter()
-            .map(|c| c.unicode().unwrap_or('\u{fffd}'))
-            .collect(),
-        originals,
-        pos: 0,
-        n_groups: 0,
-        open_groups: Vec::new(),
-    };
+    parse_with_substitutions(pattern, Vec::new())
+}
+
+pub(super) fn parse_with_substitutions(
+    pattern: &EmacsText,
+    substitutions: Vec<std::ops::Range<usize>>,
+) -> Result<ParsedPattern, RegexError> {
+    let mut p = Parser::new(pattern);
+    p.substitutions = substitutions;
     let ast = p.parse_alt()?;
     if p.pos != p.chars.len() {
         // GNU re_compile_pattern: a leftover `\)' or `\|' is a

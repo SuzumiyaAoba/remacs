@@ -29,13 +29,18 @@ impl Fixture {
     fn image(&self) -> PathBuf {
         self.0.join("work/image.pdmp")
     }
-    fn eval(&self, cache: &str, args: &[&str], code: &str) -> Output {
-        Command::new(self.binary())
+    fn command(&self, cache: &str) -> Command {
+        let mut command = Command::new(self.binary());
+        command
             .current_dir(self.0.join("work"))
             .env("TMPDIR", self.0.join(cache))
             .env_remove("EMACSLOADPATH")
             .env_remove("REMACS_NO_ELC")
-            .args(["-Q", "--batch"])
+            .args(["-Q", "--batch"]);
+        command
+    }
+    fn eval(&self, cache: &str, args: &[&str], code: &str) -> Output {
+        self.command(cache)
             .args(args)
             .args(["--eval", code])
             .output()
@@ -58,6 +63,191 @@ impl Drop for Fixture {
 }
 fn literal(path: &Path) -> String {
     format!("{:?}", path.to_string_lossy())
+}
+
+#[test]
+fn image_preserves_explicit_doc_directory_and_refreshes_the_startup_default() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let producer_docs = fixture.0.join("producer-docs");
+    let consumer_docs = fixture.0.join("consumer-docs");
+    let custom_docs = fixture.0.join("custom-docs");
+    for directory in [&producer_docs, &consumer_docs, &custom_docs] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    std::fs::write(
+        producer_docs.join("DOC"),
+        b"\x1fFcar\nProducer function.\n\x1fVqa-restored-var\nProducer variable.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        consumer_docs.join("DOC"),
+        b"\x1fFcdr\nDifferent function.\n\x1fFcar\nConsumer function.\n\x1fVqa-restored-var\nConsumer variable.\n\x1fVqa-restored-user-doc\nStock variable.\n",
+    )
+    .unwrap();
+    std::fs::write(custom_docs.join("ALT"), b"\x1fFcar\nSaved documentation.\n").unwrap();
+
+    for explicit in [false, true] {
+        let setup = if explicit {
+            format!(
+                r#"(setq doc-directory (file-name-as-directory {}))
+                   (Snarf-documentation "ALT")"#,
+                literal(&custom_docs)
+            )
+        } else {
+            r#"(defvar qa-restored-var t)
+               (defvar qa-restored-user-doc t "User documentation.")
+               (Snarf-documentation "DOC")"#.to_owned()
+        };
+        let save = format!(
+            r#"(progn {setup}
+                 (add-hook 'after-pdump-load-hook
+                           (lambda ()
+                             (let ((documentation-dynamic-reload nil))
+                               (setq restored-doc (documentation 'car t)
+                                     restored-var (documentation-property
+                                                   'qa-restored-var 'variable-documentation t)))))
+                 (dump-emacs-portable {}))"#,
+            literal(&image)
+        );
+        Fixture::ok(
+            fixture
+                .command("producer-cache")
+                .env("EMACSDOC", &producer_docs)
+                .args(["--eval", &save])
+                .output()
+                .unwrap(),
+        );
+        let expected = if explicit {
+            &custom_docs
+        } else {
+            &consumer_docs
+        };
+        let assert_doc = format!(
+            r#"(progn
+                 (unless (equal doc-directory (file-name-as-directory {}))
+                   (error "Unexpected DOC directory %s" doc-directory))
+                 {})"#,
+            literal(expected),
+            if explicit {
+                r#"(unless (equal restored-doc "Saved documentation.\n")
+                      (error "Restored documentation was %S" restored-doc))"#
+            } else {
+                r#"(unless (equal (list restored-doc restored-var
+                                        (documentation-property
+                                         'qa-restored-user-doc 'variable-documentation t))
+                                  '("Consumer function.\n" "Consumer variable.\n" "User documentation."))
+                      (error "Restored DOC references differ: %S" (list restored-doc restored-var)))"#
+            }
+        );
+        Fixture::ok(
+            fixture
+                .command("consumer-cache")
+                .env("EMACSDOC", &consumer_docs)
+                .args([
+                    "--dump-file",
+                    image.to_str().unwrap(),
+                    "--eval",
+                    &assert_doc,
+                ])
+                .output()
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn image_preserves_large_deletion_auto_save_protection() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let file = fixture.0.join("work/large-deletion.txt");
+    std::fs::write(&file, "x".repeat(6000)).unwrap();
+    let save = format!(
+        r#"(progn
+            (setq auto-save-list-file-name nil auto-save-file-name-transforms nil
+                  auto-save-include-big-deletions nil)
+            (find-file {})
+            (auto-save-mode 1)
+            (goto-char (point-max))
+            (insert "!")
+            (do-auto-save t t)
+            (delete-region (point-min) (point-max))
+            (insert "short")
+            (do-auto-save nil t)
+            (dump-emacs-portable {}))"#,
+        literal(&file),
+        literal(&image)
+    );
+    Fixture::ok(fixture.eval("producer-cache", &[], &save));
+    Fixture::ok(fixture.eval(
+        "consumer-cache",
+        &["--dump-file", image.to_str().unwrap()],
+        r#"(let ((copy buffer-auto-save-file-name))
+             (unless (equal (buffer-string) "short")
+               (error "Deleted buffer content was not restored"))
+             (do-auto-save t t)
+             (unless (with-temp-buffer
+                       (insert-file-contents copy)
+                       (= (buffer-size) 6001))
+               (error "Restore lost large-deletion protection"))
+             (save-buffer)
+             (goto-char (point-max))
+             (insert "new edit")
+             (do-auto-save t t)
+             (unless (with-temp-buffer
+                       (insert-file-contents copy)
+                       (search-forward "new edit" nil t))
+               (error "Normal saving did not re-enable auto-save")))"#,
+    ));
+}
+
+#[test]
+fn image_restores_signed_match_positions_before_startup_hooks() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let source = format!(
+        r#"(progn
+          (add-hook 'after-pdump-load-hook
+                    (lambda () (setq qa-restored-match-data (match-data t))))
+          (set-match-data '(2 -1))
+          (dump-emacs-portable {} t))"#,
+        literal(&image)
+    );
+    Fixture::ok(fixture.eval("producer-cache", &[], &source));
+    let restored = Fixture::ok(fixture.eval(
+        "consumer-cache",
+        &["--dump-file", image.to_str().unwrap()],
+        "(prin1 qa-restored-match-data)",
+    ));
+    assert_eq!(restored, "(2 -1)");
+}
+
+#[test]
+fn image_preserves_window_configuration_identity_and_layout() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let source = format!(
+        r#"(progn
+          (split-window-below)
+          (setq qa-layout (current-window-configuration)
+                qa-layout-alias qa-layout
+                qa-ordinary-record (record 'window-configuration))
+          (delete-other-windows)
+          (dump-emacs-portable {} t))"#,
+        literal(&image)
+    );
+    Fixture::ok(fixture.eval("producer-cache", &[], &source));
+    let restored = Fixture::ok(fixture.eval(
+        "consumer-cache",
+        &["--dump-file", image.to_str().unwrap()],
+        r#"(prin1
+             (list (window-configuration-p qa-layout)
+                   (eq qa-layout qa-layout-alias)
+                   (window-configuration-p qa-ordinary-record)
+                   (set-window-configuration qa-layout)
+                   (length (window-list))))"#,
+    ));
+    assert_eq!(restored, "(t t nil t 2)");
 }
 
 #[test]
@@ -159,7 +349,8 @@ fn image_preserves_interpreted_closure_body_identity_and_mutations() {
     let producer = format!(
         "(progn (setq closure-body-source (list 42) \
          closure-body-function \
-         (make-interpreted-closure nil closure-body-source nil)) \
+         (make-interpreted-closure nil closure-body-source nil) \
+         closure-root-function (eval '(function (lambda (x) x)) t)) \
          (dump-emacs-portable {} t))",
         literal(&fixture.image())
     );
@@ -169,9 +360,10 @@ fn image_preserves_interpreted_closure_body_identity_and_mutations() {
         &["--dump-file", fixture.image().to_str().unwrap()],
         "(prin1 (list (eq (aref closure-body-function 1) closure-body-source) \
          (funcall closure-body-function) \
-         (progn (setcar closure-body-source 7) (funcall closure-body-function))))",
+         (progn (setcar closure-body-source 7) (funcall closure-body-function)) \
+         (eq (aref closure-root-function 2) (aref (eval '(function (lambda () 1)) t) 2))))",
     ));
-    assert_eq!(result, "(t 42 7)");
+    assert_eq!(result, "(t 42 7 t)");
 }
 
 #[test]
@@ -481,12 +673,164 @@ fn image_restores_shared_lisp_state_buffers_and_reports_actual_startup() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn restored_process_search_and_shell_use_the_new_environment() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    for role in ["producer", "consumer"] {
+        let dir = fixture.0.join(role);
+        std::fs::create_dir(&dir).unwrap();
+        let helper = dir.join("qa-dump-command");
+        std::fs::write(&helper, format!("#!/bin/sh\nprintf '%s' '{role}'\n")).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let start = |role: &str, shell: &str| {
+        let mut command = Command::new(fixture.binary());
+        command
+            .current_dir(fixture.0.join("work"))
+            .env("TMPDIR", fixture.0.join(format!("{role}-cache")))
+            .env_remove("EMACSLOADPATH")
+            .env_remove("REMACS_NO_ELC")
+            .env("PATH", fixture.0.join(role).as_os_str())
+            .env("EMACSPATH", fixture.0.join(role).as_os_str())
+            .env("SHELL", shell)
+            .args(["-Q", "--batch"]);
+        command
+    };
+    let producer = format!(
+        r#"(progn
+             (add-hook 'after-pdump-load-hook
+                       (lambda () (setq qa-saved-lookup
+                                        (list (car exec-path) shell-file-name
+                                              (directory-file-name exec-directory)))))
+             (dump-emacs-portable {}))"#,
+        literal(&image)
+    );
+    Fixture::ok(
+        start("producer", "/bin/sh")
+            .args(["--eval", &producer])
+            .output()
+            .unwrap(),
+    );
+    let consumer = r#"(prin1
+        (list (mapcar #'file-name-nondirectory qa-saved-lookup)
+              (with-temp-buffer
+                (call-process "qa-dump-command" nil t)
+                (buffer-string))))"#;
+    let output = start("consumer", "/bin/zsh")
+        .arg("--dump-file")
+        .arg(&image)
+        .args(["--eval", consumer])
+        .output()
+        .unwrap();
+    assert_eq!(
+        Fixture::ok(output),
+        r#"(("consumer" "zsh" "consumer") "consumer")"#
+    );
+}
+
+#[test]
+fn restored_command_line_uses_the_new_working_directory() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let source = fixture.0.join("work");
+    let target = fixture.0.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(source.join("relative.txt"), "saved directory").unwrap();
+    std::fs::write(target.join("relative.txt"), "new directory").unwrap();
+    let producer = format!(
+        r#"(let ((directory default-directory))
+             (with-current-buffer (get-buffer-create "image-local-dir")
+               (setq-local default-directory directory))
+             (setq-local default-directory directory)
+             (add-hook 'after-pdump-load-hook
+                       (lambda ()
+                         (setq qa-startup-dirs
+                               (list default-directory command-line-default-directory))))
+             (dump-emacs-portable {}))"#,
+        literal(&image)
+    );
+    Fixture::ok(fixture.eval("producer-cache", &[], &producer));
+
+    let output = Command::new(fixture.binary())
+        .current_dir(&target)
+        .env("TMPDIR", fixture.0.join("consumer-cache"))
+        .args(["-Q", "--batch", "--dump-file"])
+        .arg(&image)
+        .arg("relative.txt")
+        .args([
+            "--eval",
+            r#"(prin1 (list (buffer-string)
+                            (mapcar (lambda (dir)
+                                      (file-name-nondirectory (directory-file-name dir)))
+                                    qa-startup-dirs)
+                            (file-name-nondirectory
+                             (directory-file-name command-line-default-directory))
+                            (with-current-buffer "image-local-dir"
+                              (file-name-nondirectory (directory-file-name default-directory)))))"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        Fixture::ok(output),
+        r#"("new directory" ("target" "work") "target" "work")"#
+    );
+}
+
+#[test]
+fn lisp_fingerprint_starts_with_executable_identity_and_restores_lisp_overrides() {
+    let fixture = Fixture::new();
+    let image = fixture.image();
+    let digest = Fixture::ok(
+        Command::new(fixture.binary())
+            .arg("--fingerprint")
+            .output()
+            .unwrap(),
+    );
+    let default_value = format!("({:?} nil t)", digest.trim_end());
+    let producer = format!(
+        r#"(progn
+          (prin1 (list pdumper-fingerprint (multibyte-string-p pdumper-fingerprint)
+                       (special-variable-p 'pdumper-fingerprint)))
+          (setq pdumper-fingerprint "user override")
+          (add-hook 'after-pdump-load-hook
+                    (lambda () (setq qa-startup-fingerprint pdumper-fingerprint)))
+          (dump-emacs-portable {}))"#,
+        literal(&image)
+    );
+    assert_eq!(
+        Fixture::ok(fixture.eval("producer-cache", &[], &producer)),
+        default_value
+    );
+    let restored = Fixture::ok(fixture.eval(
+        "consumer-cache",
+        &["--dump-file", image.to_str().unwrap()],
+        "(prin1 (list pdumper-fingerprint qa-startup-fingerprint))",
+    ));
+    assert_eq!(restored, r#"("user override" "user override")"#);
+}
+
 #[test]
 fn invalid_images_fail_before_command_execution() {
     let fixture = Fixture::new();
     let code = format!("(dump-emacs-portable {})", literal(&fixture.image()));
     Fixture::ok(fixture.eval("producer-cache", &[], &code));
     let bytes = std::fs::read(fixture.image()).unwrap();
+    let fingerprint = Fixture::ok(
+        Command::new(fixture.binary())
+            .arg("--fingerprint")
+            .output()
+            .unwrap(),
+    );
+    let magic = b"REMACS-PDMP\0V1\n";
+    let header_hex: String = bytes[magic.len()..magic.len() + 32]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(fingerprint, format!("{header_hex}\n"));
     for case in ["magic", "fingerprint", "checksum", "truncated"] {
         let path = fixture.0.join(format!("{case}.pdmp"));
         let mut data = bytes.clone();

@@ -703,15 +703,22 @@ impl SharedText {
     pub(super) fn byte_offset(&self, position: usize) -> usize {
         let buffer = self.inner.borrow();
         let position = position.min(buffer.len());
-        if !buffer.multibyte {
+        if position == buffer.len() {
+            return buffer.text_bytes;
+        }
+        if buffer.text_bytes == buffer.len() {
             return position;
         }
         (0..position).map(|index| storage_bytes(buffer.char_at(index), true)).sum()
     }
 
+    pub(super) fn byte_len(&self) -> usize {
+        self.inner.borrow().text_bytes
+    }
+
     pub(super) fn char_at_byte(&self, mut byte: usize) -> Option<(usize, EmacsChar, usize)> {
         let buffer = self.inner.borrow();
-        if !buffer.multibyte {
+        if buffer.text_bytes == buffer.len() {
             return (byte < buffer.len()).then(|| (byte, buffer.char_at(byte), 0));
         }
         for index in 0..buffer.len() {

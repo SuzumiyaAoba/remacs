@@ -1460,7 +1460,7 @@ Windows 9X systems.  For Windows 9X, see also `w32-set-console-codepage'."
             (or saved-meta-mode
                 (set-terminal-parameter terminal
                                         'keyboard-coding-saved-meta-mode
-                                        (cons (nth 2 (current-input-mode))
+                                        (cons (internal-terminal-input-meta-mode terminal)
                                               nil)))
             (set-input-meta-mode 8 terminal))
         (when saved-meta-mode

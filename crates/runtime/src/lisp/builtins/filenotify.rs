@@ -3,13 +3,18 @@
 //! dispatch GNU's keyboard loop performs).
 //!
 //! Events from the kernel kqueue fd are collected on a reader thread
-//! into `PENDING'; the Lisp thread drains them in the
+//! into `KERNEL_EVENTS'; the Lisp thread drains them in the
 //! `sleep-firing-timers' wait loop (the remacs equivalent of GNU's
 //! `kbd_buffer_store_event' + command-loop dispatch).
 
-use crate::lisp::text::{EmacsStr, EmacsText, TextSource};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI32, Ordering};
+use crate::lisp::text::{EmacsStr, EmacsText};
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::{S, want_list, want_string};
@@ -53,9 +58,33 @@ const HAVE_KQUEUE: bool = false;
 /// Keep it alive with the once-started reader, even without active watches.
 /// Closing it at the last watch would stop the reader permanently.
 static KQ_FD: AtomicI32 = AtomicI32::new(-1);
-/// Raw `(fd, fflags)' events read off the kqueue fd by the reader thread.
-static PENDING: Mutex<Vec<(i32, u32)>> = Mutex::new(Vec::new());
+/// Kernel registrations outlive individual reads but not their Lisp
+/// watches. Use the registration ID in kernel events and Lisp callbacks
+/// because the OS can reuse the file descriptor while notifications wait.
+static NEXT_REGISTRATION: AtomicUsize = AtomicUsize::new(1);
+static KERNEL_EVENTS: Mutex<KernelEvents> = Mutex::new(KernelEvents {
+    active: HashSet::with_hasher(std::hash::BuildHasherDefault::new()),
+    pending: Vec::new(),
+});
 static KQ_THREAD_ONCE: OnceLock<()> = OnceLock::new();
+
+struct KernelEvents {
+    active: HashSet<usize, std::hash::BuildHasherDefault<rustc_hash::FxHasher>>,
+    pending: Vec<(usize, u32)>,
+}
+
+struct Registration {
+    id: usize,
+    _file: OwnedFd,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut events = KERNEL_EVENTS.lock().unwrap();
+        events.active.remove(&self.id);
+        events.pending.retain(|(id, _)| *id != self.id);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct DirEnt {
@@ -71,9 +100,11 @@ pub(crate) struct DirEnt {
 /// A `kqueue' watch (GNU's watch_object: (descriptor file flags
 /// callback [dir-list])).
 pub(crate) struct KqWatch {
-    /// Descriptor returned to Lisp — the vnode fd, like GNU.
-    desc: i64,
+    registration: Registration,
+    cancelled: Rc<Cell<bool>>,
     file: EmacsText,
+    native_path: PathBuf,
+    file_coding: Option<SymId>,
     callback: Value,
     /// `Some' for directory watches: last directory listing.
     dir_list: Option<Vec<DirEnt>>,
@@ -82,7 +113,12 @@ pub(crate) struct KqWatch {
 /// Interp-side watch table (GNU's `watch_list').
 pub struct FnState {
     watches: Vec<KqWatch>,
-    pending_notifications: VecDeque<Value>,
+    pending_notifications: VecDeque<PendingNotification>,
+}
+
+struct PendingNotification {
+    cancelled: Rc<Cell<bool>>,
+    event: Value,
 }
 
 impl FnState {
@@ -124,6 +160,10 @@ fn ensure_kqueue() -> i32 {
     }
     let fd = unsafe { libc::kqueue() };
     if fd < 0 {
+        return -1;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        unsafe { libc::close(fd) };
         return -1;
     }
     if KQ_FD
@@ -171,43 +211,40 @@ fn kq_reader_loop() {
             }
             continue;
         }
-        let mut pend = PENDING.lock().unwrap();
+        let mut events = KERNEL_EVENTS.lock().unwrap();
         for ev in &evs[..n as usize] {
-            if ev.filter == libc::EVFILT_VNODE as i16 {
-                pend.push((ev.ident as i32, ev.fflags));
+            let id = ev.udata as usize;
+            if ev.filter == libc::EVFILT_VNODE as i16 && events.active.contains(&id) {
+                events.pending.push((id, ev.fflags));
             }
         }
     }
 }
 
-fn register_watch_fd(kq: i32, fd: i32, fflags: u32) -> i32 {
+fn register_watch_fd(kq: i32, fd: i32, fflags: u32, id: usize) -> i32 {
     let kev = libc::kevent {
         ident: fd as usize,
         filter: libc::EVFILT_VNODE as i16,
         flags: (libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR) as u16,
         fflags,
         data: 0,
-        udata: std::ptr::null_mut(),
+        udata: id as *mut libc::c_void,
     };
     unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) }
 }
 
-fn directory_listing(dir: &EmacsStr) -> Vec<DirEnt> {
+fn directory_listing(
+    dir: &Path,
+    mut decode: impl FnMut(&std::ffi::OsStr) -> Result<EmacsText, Flow>,
+) -> Result<Vec<DirEnt>, Flow> {
     use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(match dir.to_os_string() {
-        Ok(path) => path,
-        Err(_) => return Vec::new(),
-    }) {
-        for e in rd.flatten() {
-            let name = EmacsText::from_os_str(&e.file_name());
-            if name == "." || name == ".." {
-                continue;
-            }
-            if let Ok(md) = std::fs::symlink_metadata(e.path()) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(md) = std::fs::symlink_metadata(entry.path()) {
                 out.push(DirEnt {
                     ino: md.ino(),
-                    name,
+                    name: decode(&entry.file_name())?,
                     mtime_ns: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
                     ctime_ns: md.ctime() * 1_000_000_000 + md.ctime_nsec(),
                     size: md.len(),
@@ -215,14 +252,19 @@ fn directory_listing(dir: &EmacsStr) -> Vec<DirEnt> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn is_dir(p: &EmacsStr) -> bool {
-    p.to_os_string()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .is_some_and(|m| m.is_dir())
+fn watch_directory_listing(
+    i: &mut crate::lisp::eval::Interp,
+    dir: &Path,
+    coding: Option<SymId>,
+) -> Result<Vec<DirEnt>, Flow> {
+    directory_listing(dir, |name| {
+        let decoded =
+            super::misc::decode_file_name_bytes_using(i, name.as_bytes(), coding.map(Value::Sym))?;
+        want_string(i, &decoded)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -311,24 +353,13 @@ fn flag_sym(i: &mut crate::lisp::eval::Interp, name: &str) -> Value {
 }
 
 /// `directory-file-name' equivalent (trim trailing /, keep all-/').
-fn directory_file_name<T: TextSource + ?Sized>(name: &T) -> EmacsText {
-    name.with_text(|name| {
-        if name.chars().all(|c| c == '/') {
-            name.to_string()
-        } else {
-            name.trim_end_matches('/').to_string()
-        }
-    })
-}
-
 fn f_kqueue_add_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_string(i, &a[0])?;
-    // GNU kqueue.c: FILE expands and must exist BEFORE the flag list
-    // and callback are validated (file-missing beats listp).
-    let file = crate::editor::expand_file_name_str(i, &file);
-    let file = directory_file_name(&file);
-
-    if !crate::editor::native_path(i, &file)?.exists() {
+    // GNU normalizes the file through the filename handlers before it
+    // checks existence, and reports a missing file before invalid flags.
+    let expanded = crate::editor::f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let filename = crate::editor::f_directory_file_name(i, vec![expanded].into())?;
+    let file = want_string(i, &filename)?;
+    if crate::editor::f_file_exists_p(i, vec![filename.clone()].into())?.is_nil() {
         // GNU reports through `report_file_error': the file-missing
         // condition carries (MESSAGE STRERROR FILENAME).
         let fm = intern(i, "file-missing");
@@ -342,6 +373,8 @@ fn f_kqueue_add_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -
         ));
     }
 
+    let native_path = crate::editor::coded_native_path(i, &filename)?;
+    let file_coding = super::misc::file_name_coding_system(i).and_then(|value| i.sym_id(&value));
     let flags = want_list(i, &a[1])?;
     let callback = a[2].clone();
     let fp = call_lisp(i, "functionp", vec![callback.clone()])?;
@@ -389,9 +422,9 @@ fn f_kqueue_add_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -
     }
 
     // Open the file the way GNU does (O_EVTONLY|O_SYMLINK preferred).
-    let cpath = std::ffi::CString::new(file.to_external_bytes())
+    let cpath = std::ffi::CString::new(native_path.as_os_str().as_bytes())
         .map_err(|_| i.error("File name contains NUL"))?;
-    let mut oflags = libc::O_NONBLOCK | sys::O_EVTONLY;
+    let mut oflags = libc::O_NONBLOCK | libc::O_CLOEXEC | sys::O_EVTONLY;
     if sys::O_SYMLINK != 0 {
         oflags |= sys::O_SYMLINK;
     } else {
@@ -402,50 +435,54 @@ fn f_kqueue_add_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -
     }
     let fd = unsafe { libc::open(cpath.as_ptr(), oflags) };
     if fd < 0 {
-        return Err(file_notify_error(
+        return Err(crate::editor::report_file_errno(
             i,
-            vec![
-                Value::string("File cannot be opened"),
-                Value::string(file.clone()),
-            ]
-            .into(),
+            "File cannot be opened",
+            vec![filename],
+            &std::io::Error::last_os_error(),
         ));
     }
 
-    if register_watch_fd(kq, fd, fflags) < 0 {
-        unsafe { libc::close(fd) };
-        return Err(file_notify_error(
+    let registration = Registration {
+        id: NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed),
+        _file: unsafe { OwnedFd::from_raw_fd(fd) },
+    };
+    KERNEL_EVENTS.lock().unwrap().active.insert(registration.id);
+    if register_watch_fd(kq, fd, fflags, registration.id) < 0 {
+        return Err(crate::editor::report_file_errno(
             i,
-            vec![
-                Value::string("Cannot watch file"),
-                Value::string(file.clone()),
-            ]
-            .into(),
+            "Cannot watch file",
+            vec![filename],
+            &std::io::Error::last_os_error(),
         ));
     }
 
-    let dir_watch = is_dir(&file);
+    let dir_list = if crate::editor::f_file_directory_p(i, vec![filename].into())?.truthy() {
+        Some(watch_directory_listing(i, &native_path, file_coding)?)
+    } else {
+        None
+    };
     let watch = KqWatch {
-        desc: fd as i64,
+        registration,
+        cancelled: Rc::default(),
         file: file.clone(),
         callback: callback.clone(),
-        dir_list: if dir_watch {
-            Some(directory_listing(&file))
-        } else {
-            None
-        },
+        native_path,
+        file_coding,
+        dir_list,
     };
+    let descriptor = watch.desc();
     i.filenotify.watches.push(watch);
-    Ok(Value::Int(fd as i64 as i128))
+    Ok(Value::Int(descriptor))
 }
 
-fn find_watch_pos(state: &FnState, desc: i64) -> Option<usize> {
-    state.watches.iter().position(|w| w.desc == desc)
+fn find_watch_pos(state: &FnState, desc: i128) -> Option<usize> {
+    state.watches.iter().position(|w| w.desc() == desc)
 }
 
 fn f_kqueue_rm_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -> EvalResult {
     let desc = match &a[0] {
-        Value::Int(n) => *n as i64,
+        Value::Int(n) => *n,
         _ => {
             return Err(file_notify_error(
                 i,
@@ -459,14 +496,16 @@ fn f_kqueue_rm_watch(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) ->
             vec![Value::string("Not a watch descriptor"), a[0].clone()].into(),
         ));
     };
-    i.filenotify.watches.remove(pos);
-    unsafe { libc::close(desc as i32) };
+    i.filenotify.watches.remove(pos).cancelled.set(true);
+    i.filenotify
+        .pending_notifications
+        .retain(|notification| !notification.cancelled.get());
 
     Ok(Value::t())
 }
 
 fn f_kqueue_valid_p(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -> EvalResult {
-    let ok = matches!(&a[0], Value::Int(n) if find_watch_pos(&i.filenotify, *n as i64).is_some());
+    let ok = matches!(&a[0], Value::Int(n) if find_watch_pos(&i.filenotify, *n).is_some());
     if ok { Ok(Value::t()) } else { Ok(Value::Nil) }
 }
 
@@ -478,14 +517,14 @@ fn f_kqueue_valid_p(i: &mut crate::lisp::eval::Interp, a: crate::lisp::Argv) -> 
 /// `(Qfile_notify . arg)' event, i.e. the `file-notify' cl-defstruct.
 fn make_event(
     i: &mut crate::lisp::eval::Interp,
-    desc: i64,
+    desc: i128,
     actions: Vec<Value>,
     file: &EmacsStr,
     file1: Option<&EmacsStr>,
     callback: &Value,
 ) -> Value {
     let mut ev = vec![
-        Value::Int(desc as i128),
+        Value::Int(desc),
         Value::list(actions),
         Value::string(file),
     ];
@@ -502,137 +541,171 @@ fn make_event(
 /// Port of GNU `kqueue_generate_event' + queueing.
 fn emit(
     i: &mut crate::lisp::eval::Interp,
-    w: &KqWatch,
+    w: &WatchCallback,
     actions: &[&str],
     file: &EmacsStr,
     file1: Option<&EmacsStr>,
-    notifications: &mut Vec<Value>,
+    notifications: &mut Vec<PendingNotification>,
 ) -> EvalResult {
     if actions.is_empty() {
         return Ok(Value::Nil);
     }
     let acts: Vec<Value> = actions.iter().map(|n| flag_sym(i, n)).collect();
-    let ev = make_event(i, w.desc, acts, file, file1, &w.callback);
-    notifications.push(ev);
+    notifications.push(PendingNotification {
+        cancelled: w.cancelled.clone(),
+        event: make_event(i, w.desc, acts, file, file1, &w.callback),
+    });
     Ok(Value::Nil)
+}
+
+fn take_unmatched(
+    entries: Option<&mut VecDeque<usize>>,
+    matched: &mut [bool],
+) -> Option<usize> {
+    let entries = entries?;
+    while let Some(index) = entries.pop_front() {
+        if !std::mem::replace(&mut matched[index], true) {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// Port of GNU `kqueue_compare_dir_list'.
 fn compare_dir_list(
     i: &mut crate::lisp::eval::Interp,
     idx: usize,
-    notifications: &mut Vec<Value>,
+    notifications: &mut Vec<PendingNotification>,
 ) -> EvalResult {
-    let (dir, old) = {
+    let (id, dir, native_path, file_coding) = {
         let w = &i.filenotify.watches[idx];
-        (w.file.clone(), w.dir_list.clone().unwrap_or_default())
+        (
+            w.registration.id,
+            w.file.clone(),
+            w.native_path.clone(),
+            w.file_coding,
+        )
     };
 
-    if !is_dir(&dir) {
-        let w = i.filenotify.watches[idx].clone_watch();
-        return emit(i, &w, &["delete"], &dir, None, notifications);
+    if !native_path.is_dir() {
+        let watch = i.filenotify.watches[idx].clone_watch();
+        return emit(i, &watch, &["delete"], &dir, None, notifications);
     }
-    let current = directory_listing(&dir);
-    let mut new_dl = current.clone();
-    let mut pending: Vec<DirEnt> = Vec::new();
-    let mut deleted: Vec<DirEnt> = Vec::new();
-
-    for old_e in &old {
-        // Same inode?
-        if let Some(np) = new_dl.iter().position(|n| n.ino == old_e.ino) {
-            let ne = new_dl[np].clone();
-            if ne.name == old_e.name
-                && ne.mtime_ns == old_e.mtime_ns
-                && ne.ctime_ns == old_e.ctime_ns
-                && ne.size == old_e.size
-            {
-                new_dl.remove(np);
-                continue;
+    let current = watch_directory_listing(i, &native_path, file_coding)?;
+    // File name decoding can run Lisp that removes or replaces the watch.
+    let Some(idx) = find_registration_pos(&i.filenotify, id) else {
+        return Ok(Value::Nil);
+    };
+    let watch = i.filenotify.watches[idx].clone_watch();
+    let old = i.filenotify.watches[idx].dir_list.clone().unwrap_or_default();
+    let mut unmatched = Vec::new();
+    // Reserve every surviving name before pairing renames. Index the
+    // snapshot once: removing entries from the front of a Vec shifts all
+    // remaining entries, even when only one file in the directory changed.
+    let mut by_name_and_inode = rustc_hash::FxHashMap::<(&EmacsStr, u64), VecDeque<usize>>::default();
+    by_name_and_inode.reserve(current.len());
+    for (index, entry) in current.iter().enumerate() {
+        by_name_and_inode
+            .entry((&entry.name, entry.ino))
+            .or_default()
+            .push_back(index);
+    }
+    let mut matched = vec![false; current.len()];
+    for previous in &old {
+        let position = by_name_and_inode
+            .get_mut(&(&*previous.name, previous.ino))
+            .and_then(VecDeque::pop_front);
+        if let Some(index) = position {
+            matched[index] = true;
+            let entry = &current[index];
+            if entry.mtime_ns != previous.mtime_ns {
+                emit(i, &watch, &["write"], &previous.name, None, notifications)?;
             }
-            if ne.name == old_e.name {
-                if ne.mtime_ns != old_e.mtime_ns {
-                    let w = i.filenotify.watches[idx].clone_watch();
-                    emit(i, &w, &["write"], &old_e.name, None, notifications)?;
-                }
-                if ne.ctime_ns != old_e.ctime_ns {
-                    let w = i.filenotify.watches[idx].clone_watch();
-                    emit(i, &w, &["attrib"], &old_e.name, None, notifications)?;
-                }
-            } else {
-                let w = i.filenotify.watches[idx].clone_watch();
-                emit(
-                    i,
-                    &w,
-                    &["rename"],
-                    &old_e.name,
-                    Some(&ne.name),
-                    notifications,
-                )?;
-                deleted.push(ne.clone());
+            if entry.ctime_ns != previous.ctime_ns {
+                emit(i, &watch, &["attrib"], &previous.name, None, notifications)?;
             }
-            new_dl.remove(np);
-            continue;
-        }
-
-        // Same name, different inode → park into pending.
-        if let Some(np) = new_dl.iter().position(|n| n.name == old_e.name) {
-            pending.push(new_dl.remove(np));
-            continue;
-        }
-
-        // Pending rename target (same inode).
-        if let Some(pp) = pending.iter().position(|n| n.ino == old_e.ino) {
-            let ne = pending.remove(pp);
-            let w = i.filenotify.watches[idx].clone_watch();
-            emit(
-                i,
-                &w,
-                &["rename"],
-                &old_e.name,
-                Some(&ne.name),
-                notifications,
-            )?;
-            continue;
-        }
-
-        // Renamed-away (name claimed by an earlier rename target).
-        if let Some(dp) = deleted.iter().position(|n| n.name == old_e.name) {
-            deleted.remove(dp);
-            continue;
-        }
-
-        // Deleted.
-        let w = i.filenotify.watches[idx].clone_watch();
-        emit(i, &w, &["delete"], &old_e.name, None, notifications)?;
-    }
-
-    // New files.
-    for ne in &new_dl {
-        let w = i.filenotify.watches[idx].clone_watch();
-        emit(i, &w, &["create"], &ne.name, None, notifications)?;
-        if ne.size > 0 {
-            let w = i.filenotify.watches[idx].clone_watch();
-            emit(i, &w, &["write"], &ne.name, None, notifications)?;
+        } else {
+            unmatched.push(previous);
         }
     }
-    // Still-pending files: assume write.
-    for pe in &pending {
-        let w = i.filenotify.watches[idx].clone_watch();
-        emit(i, &w, &["write"], &pe.name, None, notifications)?;
+    // Keep both lookup orders stable when multiple names share an inode
+    // or filename decoding maps more than one entry to the same name.
+    let mut by_inode = rustc_hash::FxHashMap::<u64, VecDeque<usize>>::default();
+    let mut by_name = rustc_hash::FxHashMap::<&EmacsStr, VecDeque<usize>>::default();
+    for (index, entry) in current.iter().enumerate() {
+        if !matched[index] {
+            by_inode.entry(entry.ino).or_default().push_back(index);
+            by_name.entry(&entry.name).or_default().push_back(index);
+        }
+    }
+    let mut pending = Vec::<Option<&DirEnt>>::new();
+    let mut pending_by_inode = rustc_hash::FxHashMap::<u64, VecDeque<usize>>::default();
+    let mut renamed_targets = rustc_hash::FxHashMap::<&EmacsStr, usize>::default();
+
+    for old_entry in unmatched {
+        if let Some(index) = take_unmatched(by_inode.get_mut(&old_entry.ino), &mut matched) {
+            let entry = &current[index];
+            emit(i, &watch, &["rename"], &old_entry.name, Some(&entry.name), notifications)?;
+            *renamed_targets.entry(&entry.name).or_default() += 1;
+            continue;
+        }
+
+        // Same name, different inode. Defer the write notification in
+        // case the entry is the new name of a later old entry.
+        if let Some(index) = take_unmatched(by_name.get_mut(&*old_entry.name), &mut matched) {
+            let entry = &current[index];
+            pending_by_inode.entry(entry.ino).or_default().push_back(pending.len());
+            pending.push(Some(entry));
+            continue;
+        }
+
+        if let Some(index) = pending_by_inode
+            .get_mut(&old_entry.ino)
+            .and_then(VecDeque::pop_front)
+        {
+            let entry = pending[index].take().expect("indexed pending entry");
+            emit(i, &watch, &["rename"], &old_entry.name, Some(&entry.name), notifications)?;
+            continue;
+        }
+
+        if let Some(count) = renamed_targets.get_mut(&*old_entry.name)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+
+        emit(i, &watch, &["delete"], &old_entry.name, None, notifications)?;
+    }
+
+    for (entry, matched) in current.iter().zip(matched) {
+        if !matched {
+            emit(i, &watch, &["create"], &entry.name, None, notifications)?;
+            if entry.size > 0 {
+                emit(i, &watch, &["write"], &entry.name, None, notifications)?;
+            }
+        }
+    }
+    for entry in pending.into_iter().flatten() {
+        emit(i, &watch, &["write"], &entry.name, None, notifications)?;
     }
 
     i.filenotify.watches[idx].dir_list = Some(current);
     Ok(Value::Nil)
 }
 
+fn find_registration_pos(state: &FnState, id: usize) -> Option<usize> {
+    state.watches.iter().position(|watch| watch.registration.id == id)
+}
+
 /// Port of GNU `kqueue_callback' for one kernel event.
 fn dispatch_kevent(
     i: &mut crate::lisp::eval::Interp,
-    fd: i32,
+    id: usize,
     fflags: u32,
-    notifications: &mut Vec<Value>,
+    notifications: &mut Vec<PendingNotification>,
 ) -> EvalResult {
-    let Some(idx) = find_watch_pos(&i.filenotify, fd as i64) else {
+    let Some(mut idx) = find_registration_pos(&i.filenotify, id) else {
         return Ok(Value::Nil);
     };
 
@@ -645,6 +718,10 @@ fn dispatch_kevent(
             actions.push("write");
         } else {
             compare_dir_list(i, idx, notifications)?;
+            let Some(pos) = find_registration_pos(&i.filenotify, id) else {
+                return Ok(Value::Nil);
+            };
+            idx = pos;
         }
     }
     if fflags & NOTE_EXTEND != 0 {
@@ -674,10 +751,7 @@ fn dispatch_kevent(
 
     // GNU removes the watch on delete/rename/revoke.
     if fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) != 0 {
-        if let Some(pos) = find_watch_pos(&i.filenotify, fd as i64) {
-            i.filenotify.watches.remove(pos);
-        }
-        unsafe { libc::close(fd) };
+        i.filenotify.watches.remove(idx);
     }
     Ok(Value::Nil)
 }
@@ -686,21 +760,47 @@ fn dispatch_kevent(
 // nested read can deliver the older notifications still waiting in this queue.
 fn dispatch_pending(i: &mut crate::lisp::eval::Interp) -> Result<bool, Flow> {
     let mut did_work = false;
-    while let Some(event) = i.filenotify.pending_notifications.pop_front() {
-        dispatch_special_event(i, &event)?;
-        did_work = true;
+    while let Some(notification) = i.filenotify.pending_notifications.pop_front() {
+        // Explicit removal cancels staged notifications too. Kernel removal
+        // leaves the token alone so the terminal event can still be delivered.
+        if !notification.cancelled.get() {
+            dispatch_special_event(i, &notification.event)?;
+            did_work = true;
+        }
     }
     Ok(did_work)
+}
+
+fn take_kernel_events(state: &FnState) -> Vec<(usize, u32)> {
+    let mut events = KERNEL_EVENTS.lock().unwrap();
+    let mut raw = Vec::new();
+    if !events.pending.is_empty() && !state.watches.is_empty() {
+        let owned: rustc_hash::FxHashMap<_, _> = state
+            .watches
+            .iter()
+            .map(|watch| (watch.registration.id, watch.dir_list.is_some()))
+            .collect();
+        events.pending.retain(|event| {
+            let Some(&directory) = owned.get(&event.0) else {
+                return true;
+            };
+            // The reader may collect many writes before Lisp takes its
+            // next snapshot. A run of plain writes can use that snapshot
+            // once; keep file events and lifecycle flags in their order.
+            if !(directory && event.1 == NOTE_WRITE && raw.last() == Some(event)) {
+                raw.push(*event);
+            }
+            false
+        });
+    }
+    raw
 }
 
 /// Drain kernel events into Lisp callbacks — called from the
 /// `sleep_firing_timers' wait pump (and `accept-process-output').
 pub fn drain(i: &mut crate::lisp::eval::Interp) -> Result<bool, Flow> {
     let mut did_work = dispatch_pending(i)?;
-    let raw: Vec<(i32, u32)> = {
-        let mut p = PENDING.lock().unwrap();
-        std::mem::take(&mut *p)
-    };
+    let raw = take_kernel_events(&i.filenotify);
     if std::env::var_os("FN_DEBUG").is_some() && !raw.is_empty() {
         eprintln!("[fndbg] raw events: {:?}", raw);
     }
@@ -709,8 +809,18 @@ pub fn drain(i: &mut crate::lisp::eval::Interp) -> Result<bool, Flow> {
     // may remove or replace any watch, or create another directory entry.
     let mut notifications = Vec::new();
     did_work |= !raw.is_empty();
-    for (fd, fflags) in raw {
-        dispatch_kevent(i, fd, fflags, &mut notifications)?;
+    let mut raw = raw.into_iter();
+    while let Some((id, fflags)) = raw.next() {
+        if let Err(flow) = dispatch_kevent(i, id, fflags, &mut notifications) {
+            // A filename decoder can exit through Lisp. Preserve translated
+            // notifications and put unprocessed events ahead of newer ones.
+            i.filenotify.pending_notifications.extend(notifications);
+            let mut events = KERNEL_EVENTS.lock().unwrap();
+            let mut remaining: Vec<_> = raw.filter(|(id, _)| events.active.contains(id)).collect();
+            remaining.append(&mut events.pending);
+            events.pending = remaining;
+            return Err(flow);
+        }
     }
     i.filenotify.pending_notifications.extend(notifications);
     did_work |= dispatch_pending(i)?;
@@ -719,15 +829,23 @@ pub fn drain(i: &mut crate::lisp::eval::Interp) -> Result<bool, Flow> {
 
 // ---------------------------------------------------------------------------
 
+struct WatchCallback {
+    desc: i128,
+    callback: Value,
+    cancelled: Rc<Cell<bool>>,
+}
+
 impl KqWatch {
-    /// Cheap clone of the pieces `emit' needs — keeps `self.callback'
-    /// alive by clone, like GNU's reference into watch_object.
-    fn clone_watch(&self) -> KqWatch {
-        KqWatch {
-            desc: self.desc,
-            file: self.file.clone(),
+    fn desc(&self) -> i128 {
+        self.registration.id as i128
+    }
+
+    /// Snapshot event data without retaining the kernel registration.
+    fn clone_watch(&self) -> WatchCallback {
+        WatchCallback {
+            desc: self.desc(),
             callback: self.callback.clone(),
-            dir_list: None,
+            cancelled: self.cancelled.clone(),
         }
     }
 }
@@ -774,13 +892,59 @@ pub(crate) fn install(i: &mut crate::lisp::eval::Interp) {
     }
 }
 
-// silence unused warnings for helpers used by later modules
-#[allow(dead_code)]
-fn _unused(_: HashMap<i32, i32>, _: Mutex<()>) {}
-
 #[cfg(test)]
 mod wide_watch_path_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn draining_one_watch_table_keeps_events_for_other_tables() {
+        fn state(directory: bool) -> FnState {
+            let id = NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed);
+            let registration = Registration {
+                id,
+                _file: std::fs::File::open("/dev/null").unwrap().into(),
+            };
+            let mut events = KERNEL_EVENTS.lock().unwrap();
+            events.active.insert(id);
+            events.pending.push((id, NOTE_WRITE));
+            let mut state = FnState::new();
+            state.watches.push(KqWatch {
+                registration,
+                cancelled: Rc::default(),
+                file: EmacsText::from("/dev/null"),
+                native_path: PathBuf::from("/dev/null"),
+                file_coding: None,
+                callback: Value::Nil,
+                dir_list: directory.then(Vec::new),
+            });
+            state
+        }
+
+        let first = state(true);
+        let second = state(false);
+        let first_id = first.watches[0].registration.id;
+        let second_id = second.watches[0].registration.id;
+        KERNEL_EVENTS.lock().unwrap().pending.extend([
+            (first_id, NOTE_WRITE),
+            (first_id, NOTE_WRITE | NOTE_RENAME),
+            (first_id, NOTE_WRITE),
+            (first_id, NOTE_WRITE),
+            (second_id, NOTE_WRITE),
+        ]);
+        assert_eq!(
+            take_kernel_events(&first),
+            [(first_id, NOTE_WRITE), (first_id, NOTE_WRITE | NOTE_RENAME), (first_id, NOTE_WRITE)]
+        );
+        assert_eq!(take_kernel_events(&second), [(second_id, NOTE_WRITE), (second_id, NOTE_WRITE)]);
+
+        let removed = state(false);
+        let removed_id = removed.watches[0].registration.id;
+        drop(removed);
+        let events = KERNEL_EVENTS.lock().unwrap();
+        assert!(!events.active.contains(&removed_id));
+        assert!(!events.pending.iter().any(|(id, _)| *id == removed_id));
+    }
 
     #[test]
     fn file_notify_error_keeps_its_original_condition_after_unintern() {
@@ -798,11 +962,18 @@ mod wide_watch_path_tests {
 
     #[test]
     fn directory_spelling_keeps_root_and_extended_components() {
-        assert_eq!(directory_file_name("//"), "//");
+        let mut interp = crate::lisp::Interp::vacant();
+        interp.obarray = crate::lisp::obarray::Obarray::new();
+        let normalize = |interp: &mut crate::lisp::Interp, name| {
+            let result = crate::editor::f_directory_file_name(interp, vec![Value::string(name)].into())
+                .unwrap();
+            want_string(interp, &result).unwrap()
+        };
+        assert_eq!(normalize(&mut interp, EmacsText::from("//")), "//");
         let mut text = EmacsText::from_codes([47, 0xf0080, 0x3fff80]).unwrap();
         text.push_str("//");
         assert_eq!(
-            directory_file_name(&text).codes().collect::<Vec<_>>(),
+            normalize(&mut interp, text).codes().collect::<Vec<_>>(),
             [47, 0xf0080, 0x3fff80]
         );
     }
@@ -825,9 +996,7 @@ mod wide_watch_path_tests {
         let _cleanup = Cleanup(path.clone());
         let name = EmacsText::from_codes([0xf0080, 0xf0c80]).unwrap();
         std::fs::write(path.join(name.to_os_string().unwrap()), b"event").unwrap();
-        let directory = EmacsText::from_os_str(path.as_os_str());
-        assert!(is_dir(&directory));
-        let entries = directory_listing(&directory);
+        let entries = directory_listing(&path, |name| Ok(EmacsText::from_os_str(name))).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, name);
         assert_eq!(entries[0].size, 5);

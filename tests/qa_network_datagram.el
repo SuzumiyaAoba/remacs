@@ -40,6 +40,15 @@
 (unwind-protect
     (progn
       (qa (featurep 'make-network-process '(:type datagram)) t)
+      ;; The TCP-only option must fail on the UDP server's actual socket.
+      (qa (condition-case err
+              (progn (qa177-server :nodelay t) nil)
+            (file-error (list (nth 1 err) (nth 3 err) (nth 4 err))))
+          '("Cannot set network option" :nodelay t))
+      (let* ((s (qa177-server :reuseaddr nil :broadcast t))
+             (c (qa177-client s :nodelay t)))
+        (qa (process-contact s :broadcast) t)
+        (qa (process-status c) 'open))
       (let* ((s (qa177-server)) (c (qa177-client s)) (d (qa177-client s)))
         (qa (process-type s) 'network)
         (qa (process-status s) 'open)
@@ -236,4 +245,43 @@
       (qa (condition-case e (qa177-server :nowait t) (error e))
           '(error "`:server' is incompatible with `:nowait'")))
   (dolist (p qa177-owned) (set-process-sentinel p #'ignore) (delete-process p)))
+(when (eq system-type 'darwin)
+  (qa-lex
+   (let* ((dir (make-temp-file "/tmp/qa177-local-" t))
+          (prefix (concat dir "/"))
+          (path (concat prefix (make-string (- 104 (length prefix)) ?x)))
+          server client received)
+     (unwind-protect
+         (progn
+           (setq server
+                 (make-network-process
+                  :name "qa177-local-server" :type 'datagram :server t :local path
+                  :noquery t :sentinel #'ignore
+                  :filter (lambda (process packet)
+                            (setq received (list packet (process-datagram-address process)
+                                                 (process-contact process :remote))))))
+           (setq client (make-network-process :name "qa177-local-client" :type 'datagram
+                                              :remote path :noquery t :sentinel #'ignore))
+           (set-process-datagram-address client (concat path "-ignored"))
+           (process-send-string client "local packet")
+           (let ((deadline (+ (float-time) 2)))
+             (while (and (not received) (< (float-time) deadline))
+               (accept-process-output nil 0.02)))
+           (delete-process server)
+           (let ((blank (make-string 0 0))
+                 (long (make-string 120 ?x)))
+             (list (car received)
+                   (equal (cadr received) (make-string 104 0))
+                   (equal (cadr received) (nth 2 received))
+                   (equal (process-contact client :local) (make-string 14 0))
+                   (file-exists-p path)
+                   (eq (set-process-datagram-address client blank) blank)
+                   (equal (process-datagram-address client) (make-string 104 0))
+                   (eq (set-process-datagram-address client long) long)
+                   (equal (process-datagram-address client) (make-string 104 ?x)))))
+       (when client (delete-process client))
+       (when server (delete-process server))
+       (when (file-exists-p path) (delete-file path))
+       (delete-directory dir)))
+   '("local packet" t t t t t t t t)))
 (princ (qa--done)) (terpri)

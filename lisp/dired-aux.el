@@ -509,17 +509,8 @@ has no effect on MS-Windows."
   (let* ((files (dired-get-marked-files t arg nil nil t))
 	 ;; The source of default file attributes is the file at point.
 	 (default-file (dired-get-filename t t))
-	 (modestr (when default-file
-		    (file-attribute-modes (file-attributes default-file))))
-	 (default
-	   (and (stringp modestr)
-		(string-match "^.\\(...\\)\\(...\\)\\(...\\)$" modestr)
-		(string-replace
-		 "-" ""
-		 (format "u=%s,g=%s,o=%s"
-			 (match-string 1 modestr)
-			 (match-string 2 modestr)
-			 (match-string 3 modestr)))))
+	 (default-mode (and default-file (file-modes default-file 'nofollow)))
+	 (default (and default-mode (file-modes--prompt-default default-mode)))
 	 (modes (dired-mark-read-string
 		 "Change mode of %s to: "
 		 nil 'chmod arg files default))

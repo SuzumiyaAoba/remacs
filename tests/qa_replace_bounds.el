@@ -47,4 +47,22 @@
       (condition-case nil (replace-match "x\\,y") (args-out-of-range nil))
       (list (buffer-string) (match-data))) '("abc" (0 2)))
 
+(qa (progn (set-match-data '(3 1))
+            (replace-match "X" nil nil "abcde"))
+    "abcXbcde")
+(qa (with-temp-buffer
+      (insert "abcde")
+      (set-match-data (list 3 1 (current-buffer)))
+      (list (condition-case err (replace-match "X")
+              (args-out-of-range (cdr err)))
+            (buffer-string)))
+    '((3 1) "abcde"))
+
+(let ((regexp (apply #'concat (make-list 35 "\\(a?\\)"))))
+  (string-match regexp "a")
+  (qa (replace-match "X" t t "a" 35) "aX")
+  (set-match-data '(0 1))
+  (qa-err-data (replace-match "X" t t "a" 36) 'args-out-of-range '(36 0 35))
+  (qa (match-data t) '(0 1)))
+
 (princ (qa--done)) (terpri)

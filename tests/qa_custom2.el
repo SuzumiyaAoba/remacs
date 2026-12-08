@@ -131,4 +131,11 @@
 (qa (boundp 'myvar10) t)
 (qa (documentation-property 'myvar10 'variable-documentation) "v10")
 
+;; Built-in theme variants are discoverable before loading either theme.
+(qa (list (theme-list-variants 'leuven)
+          (theme-list-variants 'tango-dark)
+          (theme-list-variants 'tsdh-light)
+          (custom-theme-p 'leuven))
+    '((leuven-dark) (tango) (tsdh-dark) nil))
+
 (princ (qa--done))

@@ -1301,6 +1301,35 @@ fn arbitrary_precision_arithmetic_survives_native_calls() {
 }
 
 #[test]
+fn compiling_an_instantiated_closure_keeps_its_lexical_value() {
+    if !avail() {
+        return;
+    }
+    // The Lisp compiler frontend starts a batch instance of the executable.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_remacs"))
+        .current_dir(DIRECTORY.with(|dir| dir.0.clone()))
+        .args([
+            "-Q",
+            "--batch",
+            "--init-directory",
+            ".",
+            "--eval",
+            r#"(let* ((native-comp-eln-load-path (list default-directory))
+                         (closure (eval '(let ((captured 7)) (lambda () captured)) t))
+                         (native (native-compile closure (expand-file-name "captured.eln"))))
+                    (prin1 (list (native-comp-function-p native) (funcall native))))"#,
+        ])
+        .output()
+        .expect("compile the captured function");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"(t 7)");
+}
+
+#[test]
 fn positioned_symbol_views_follow_native_state_changes() {
     if !avail() { return; }
     assert_eq!(ev(r#"(let ((directory (make-temp-file "remacs-native-position-" t))

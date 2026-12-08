@@ -56,23 +56,25 @@ def check(binary, emacsclient):
             frame = "(car (delq terminal-frame (frame-list)))"
 
             def suspend():
-                start = len(client.capture)
+                client.drain()
+                client.capture.clear()
                 os.write(client.master, b"\x1a")
                 wait_with_output(stopped, "emacsclient to suspend")
                 wait_with_output(
                     lambda: termios.tcgetattr(client.slave)[3] & cooked == cooked
-                    and b"\x1b[?1049l" in client.capture[start:],
+                    and b"\x1b[?1049l" in client.capture,
                     "restored terminal while suspended",
                 )
                 assert query(f"(and (frame-live-p {frame}) "
                              f"(null (frame-visible-p {frame})))") == "t"
 
             def resume():
-                start = len(client.capture)
+                client.drain()
+                client.capture.clear()
                 os.kill(client.proc.pid, signal.SIGCONT)
                 wait_with_output(
                     lambda: not termios.tcgetattr(client.slave)[3] & cooked
-                    and b"terminal-1" in client.capture[start:],
+                    and b"terminal-1" in client.capture,
                     "resumed editor grid",
                 )
                 assert query(f"(eq t (frame-visible-p {frame}))") == "t"
@@ -85,6 +87,12 @@ def check(binary, emacsclient):
                     assert query(f'(string-prefix-p "{architecture}-" system-configuration)') == "t"
                 client = Client(cleanup, [emacsclient, "-s", address], root, env, 1, 24, 80)
                 wait_with_output(client.ready, "file in terminal", 20)
+                assert query(
+                    f"(let ((tty (frame-terminal {frame}))) "
+                    f"(list (tty--output-buffer-size tty) (tty--set-output-buffer-size 2048 {frame}) "
+                    f"(tty--output-buffer-size tty) (tty--set-output-buffer-size 0 tty) "
+                    f"(tty--output-buffer-size {frame})))"
+                ) == "(0 nil 2048 nil 0)"
                 suspend()
                 settings = termios.tcgetattr(client.slave)
                 erase = settings[6][termios.VERASE]

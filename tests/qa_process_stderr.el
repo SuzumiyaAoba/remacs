@@ -107,4 +107,76 @@
                   (with-current-buffer buffer (buffer-string))))
         (delete-process process) (kill-buffer buffer))) '(7 "O1\nE1\nO2\nE2\n"))
 
+(defvar qa-process-output-expand-log nil)
+(defun qa-process-output-expand (_operation path directory)
+  (push (list path (equal directory default-directory)) qa-process-output-expand-log)
+  (let ((file-name-handler-alist nil))
+    (expand-file-name (substring path (length "qa-process-output:")) directory)))
+(put 'qa-process-output-expand 'operations '(expand-file-name))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-process-output-" t))
+        (default-directory (file-name-as-directory root))
+        (file-name-handler-alist '(("^qa-process-output:" . qa-process-output-expand)))
+        (qa-process-output-expand-log nil))
+   (unwind-protect
+       (let ((status (call-process "/bin/sh" nil
+                                  '((:file "qa-process-output:out") "qa-process-output:err")
+                                  nil "-c" "printf stdout; printf stderr >&2")))
+         (list status
+               (mapcar (lambda (name)
+                         (with-temp-buffer
+                           (insert-file-contents-literally name)
+                           (buffer-string)))
+                       '("out" "err"))
+               (nreverse qa-process-output-expand-log)))
+     (delete-directory root t)))
+ '(0 ("stdout" "stderr") (("qa-process-output:err" nil) ("qa-process-output:out" t))))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-quoted-process-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (progn
+         (write-region "input" nil "in" nil 'silent)
+         (let* ((input (concat "/:" (expand-file-name "in")))
+                (out (concat "/:" (expand-file-name "out")))
+                (err (concat "/:" (expand-file-name "err")))
+                (missing (expand-file-name "missing/output"))
+                (status (call-process "/bin/sh" input (list (list :file out) err)
+                                      nil "-c" "cat; printf stderr >&2")))
+           (list status
+                 (mapcar (lambda (name)
+                           (with-temp-buffer
+                             (insert-file-contents-literally name)
+                             (buffer-string)))
+                         '("out" "err"))
+                 (condition-case error
+                     (call-process "/bin/echo" nil (list :file (concat "/:" missing)))
+                   (file-missing (list (nth 1 error) (equal (nth 3 error) missing))))
+                 (condition-case error
+                     (call-process "/bin/echo" nil (list nil (concat "/:" missing)))
+                   (file-missing (list (nth 1 error) (equal (nth 3 error) missing)))))))
+     (delete-directory root t)))
+ '(0 ("input" "stderr") ("Opening process output file" t) ("Cannot redirect stderr" t)))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-process-dotted-" t))
+        (default-directory (file-name-as-directory root)))
+   (unwind-protect
+       (list (call-process "/bin/sh" nil '((:file . "out") nil)
+                           nil "-c" "printf stdout; printf stderr >&2")
+             (condition-case err (call-process "/bin/true" nil '((:file 7) nil))
+               (wrong-type-argument err))
+             (condition-case err (call-process "/bin/true" nil '((:file 7) invalid))
+               (wrong-type-argument err))
+             (condition-case err (call-process "/bin/true" nil '((:file "out") invalid))
+               (wrong-type-argument err))
+             (with-temp-buffer
+               (insert-file-contents-literally "out")
+               (buffer-string)))
+     (delete-directory root t)))
+ '(0 (wrong-type-argument stringp 7) (wrong-type-argument stringp invalid)
+     (wrong-type-argument stringp invalid) "stdout"))
+
 (princ (qa--done)) (terpri)

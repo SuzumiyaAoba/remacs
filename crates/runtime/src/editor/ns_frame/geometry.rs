@@ -13,7 +13,7 @@ use std::rc::Rc;
 pub(crate) struct Layout {
     viewport_request: Option<ViewportRequest>,
     viewport_generation: u64,
-    report_pending_size: bool,
+    report_pending_size: (bool, bool),
     window_rounding: WindowRounding,
     tab_bar: TabBarSize,
     last_tab_measurement: Option<TabBarSize>,
@@ -163,7 +163,7 @@ pub fn mark_viewport_realized(
             return;
         }
         layout.viewport_request = None;
-        layout.report_pending_size = false;
+        layout.report_pending_size = (false, false);
         if let Some(window_rounding) = window_rounding {
             layout.window_rounding = window_rounding;
         }
@@ -276,7 +276,7 @@ fn configure_viewport(
     frame.ns_layout = Some(Layout {
         viewport_request: Some(ViewportRequest { generation, size: viewport }),
         viewport_generation: generation,
-        report_pending_size,
+        report_pending_size: (report_pending_size, report_pending_size),
         tab_bar,
         last_tab_measurement: frame.ns_layout.as_ref().and_then(|layout| layout.last_tab_measurement),
         window_rounding: frame.ns_layout.as_ref().map_or_else(
@@ -306,7 +306,10 @@ pub(crate) fn dimensions(i: &Interp, frame: &FrameRef) -> Option<Dimensions> {
 
 pub(crate) fn reported_size(i: &Interp, frame: &FrameRef) -> Option<(usize, usize)> {
     let pending = frame.borrow().ns_layout.as_ref()?.report_pending_size;
-    dimensions(i, frame).map(|size| if pending { size.total } else { size.text_cells })
+    dimensions(i, frame).map(|size| (
+        if pending.0 { size.total.0 } else { size.text_cells.0 },
+        if pending.1 { size.total.1 } else { size.text_cells.1 },
+    ))
 }
 
 pub(crate) fn decoration_changed(
@@ -533,6 +536,9 @@ pub(crate) fn resize(
         return Ok(true);
     }
     resize_text_area(i, frame, text, true);
+    if let Some(layout) = frame.borrow_mut().ns_layout.as_mut() {
+        layout.report_pending_size = (text_width.is_some(), text_height.is_some());
+    }
     Ok(true)
 }
 

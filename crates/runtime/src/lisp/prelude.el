@@ -1529,9 +1529,114 @@ If NOERROR, don't signal an error if we can't move that many lines."
 		  nil)))))
 
 (defun line-move-partial (arg noerror &optional _to-end)
-  "Fallback for pixel scrolling on graphical frames."
-  (when (display-graphic-p)
-    (line-move-1 arg noerror)))
+  (if (< arg 0)
+      ;; Move backward (up).
+      ;; If already vscrolled, reduce vscroll
+      (let ((vs (window-vscroll nil t))
+	    (dlh (default-line-height)))
+	(when (> vs dlh)
+	  (set-window-vscroll nil (- vs dlh) t)))
+
+    ;; Move forward (down).
+    (let* ((lh (window-line-height -1))
+	   (rowh (car lh))
+	   (vpos (nth 1 lh))
+	   (ypos (nth 2 lh))
+	   (rbot (nth 3 lh))
+	   (this-lh (window-line-height))
+	   (this-height (car this-lh))
+	   (this-ypos (nth 2 this-lh))
+	   (dlh (default-line-height))
+	   (wslines (window-screen-lines))
+	   (edges (window-inside-pixel-edges))
+	   (winh (- (nth 3 edges) (nth 1 edges) 1))
+	   py vs last-line)
+      (if (> (mod wslines 1.0) 0.0)
+	  (setq wslines (round (+ wslines 0.5))))
+      (when (or (null lh)
+		(>= rbot dlh)
+		(<= ypos (- dlh))
+		(null this-lh)
+		(<= this-ypos (- dlh)))
+	(unless lh
+	  (let ((wend (pos-visible-in-window-p t nil t)))
+	    (setq rbot (nth 3 wend)
+		  rowh  (nth 4 wend)
+		  vpos (nth 5 wend))))
+	(unless this-lh
+	  (let ((wstart (pos-visible-in-window-p nil nil t)))
+	    (setq this-ypos (nth 2 wstart)
+		  this-height (nth 4 wstart))))
+	(setq py
+	      (or (nth 1 this-lh)
+		  (let ((ppos (posn-at-point))
+			col-row)
+		    (setq col-row (posn-actual-col-row ppos))
+		    (if col-row
+			(- (cdr col-row) (window-vscroll))
+		      (cdr (posn-col-row ppos))))))
+	;; VPOS > 0 means the last line is only partially visible.
+	;; But if the part that is visible is at least as tall as the
+	;; default font, that means the line is actually fully
+	;; readable, and something like line-spacing is hidden.  So in
+	;; that case we accept the last line in the window as still
+	;; visible, and consider the margin as starting one line
+	;; later.
+	(if (and vpos (> vpos 0))
+	    (if (and rowh
+		     (>= rowh (default-font-height))
+		     (< rowh dlh))
+		(setq last-line (min (- wslines scroll-margin) vpos))
+	      (setq last-line (min (- wslines scroll-margin 1) (1- vpos)))))
+	(cond
+	 ;; If last line of window is fully visible, and vscrolling
+	 ;; more would make this line invisible, move forward.
+	 ((and (or (< (setq vs (window-vscroll nil t)) dlh)
+		   (null this-height)
+		   (<= this-height dlh))
+	       (or (null rbot) (= rbot 0)))
+	  nil)
+	 ;; If cursor is not in the bottom scroll margin, and the
+	 ;; current line is not too tall, or if there's a continuation
+	 ;; line below this one, move forward.
+	 ((and (or (null this-height) (<= this-height winh))
+	       vpos
+	       (> vpos 0)
+	       (or (< py last-line)
+                   (display--line-is-continued-p)))
+	  nil)
+	 ;; When already vscrolled, we vscroll some more if we can,
+	 ;; or clear vscroll and move forward at end of tall image.
+	 ((> vs 0)
+	  (when (or (and rbot (> rbot 0))
+		    (and this-height (> this-height dlh)))
+	    (set-window-vscroll nil (+ vs dlh) t)))
+	 ;; If cursor just entered the bottom scroll margin, move forward,
+	 ;; but also optionally vscroll one line so redisplay won't recenter.
+	 ((and vpos
+	       (> vpos 0)
+	       (= py last-line))
+	  ;; Don't vscroll if the partially-visible line at window
+	  ;; bottom is not too tall (a.k.a. "just one more text
+	  ;; line"): in that case, we do want redisplay to behave
+	  ;; normally, i.e. recenter or whatever.
+	  ;;
+	  ;; Note: ROWH + RBOT from the value returned by
+	  ;; pos-visible-in-window-p give the total height of the
+	  ;; partially-visible glyph row at the end of the window.  As
+	  ;; we are dealing with floats, we disregard sub-pixel
+	  ;; discrepancies between that and DLH.
+	  (if (and rowh rbot (>= (- (+ rowh rbot) winh) 1))
+	      (set-window-vscroll nil dlh t))
+	  (line-move-1 arg noerror)
+	  t)
+	 ;; If there are lines above the last line, scroll-up one line.
+	 ((and vpos (> vpos 0))
+	  (scroll-up 1)
+	  t)
+	 ;; Finally, start vscroll.
+	 (t
+	  (set-window-vscroll nil dlh t)))))))
 
 (defun line-move (arg &optional noerror _to-end try-vscroll)
   "Move forward ARG lines.
@@ -1834,7 +1939,18 @@ Display `Mark set' unless the optional second arg NOMSG is non-nil."
 (defun keyboard-quit ()
   "Signal a `quit' condition (C-g)."
   (interactive)
-  (signal 'quit nil))
+  (setq saved-region-selection nil)
+  (let (select-active-regions)
+    (deactivate-mark))
+  (when (fboundp 'kmacro-keyboard-quit)
+    (kmacro-keyboard-quit))
+  (when completion-in-region-mode
+    (completion-in-region-mode -1))
+  (when defining-kbd-macro
+    (force-mode-line-update t))
+  (setq defining-kbd-macro nil)
+  (let ((debug-on-quit nil))
+    (signal 'quit nil)))
 
 (defun keyboard-escape-quit ()
   "Exit the current \"mode\" (in a generalized sense of the word)."
@@ -2042,6 +2158,100 @@ prefix argument is ignored."
             (when (and (not (zerop indentation-change))
                        (< (point) end-marker))
               (indent-rigidly (point) end-marker indentation-change))))))))))
+
+(defun newline (&optional arg interactive)
+   "Insert a newline, and move to left margin of the new line.
+With prefix argument ARG, insert that many newlines.
+
+If `electric-indent-mode' is enabled, this indents the final new line
+that it adds, and reindents the preceding line.  To just insert
+a newline, use \\[electric-indent-just-newline].
+
+If `auto-fill-mode' is enabled, this may cause automatic line
+breaking of the preceding line.  A non-nil ARG inhibits this.
+
+If `use-hard-newlines' is enabled, the newline is marked with the
+text-property `hard'.
+
+A non-nil INTERACTIVE argument means to run the `post-self-insert-hook'."
+  (interactive "*P\np")
+  (barf-if-buffer-read-only)
+  (when (and arg
+             (< (prefix-numeric-value arg) 0))
+    (error "Repetition argument has to be non-negative"))
+  ;; Call self-insert so that auto-fill, abbrev expansion etc. happen.
+  ;; Set last-command-event to tell self-insert what to insert.
+  (let* ((was-page-start (and (bolp) (looking-at page-delimiter)))
+         (beforepos (point))
+         (last-command-event ?\n)
+         ;; Don't auto-fill if we have a prefix argument.
+         (inhibit-auto-fill (or inhibit-auto-fill arg))
+         (arg (prefix-numeric-value arg))
+         (procsym (make-symbol "newline-postproc")) ;(bug#46326)
+         (postproc
+          ;; Do the rest in post-self-insert-hook, because we want to do it
+          ;; *before* other functions on that hook.
+          (lambda ()
+            (remove-hook 'post-self-insert-hook procsym t)
+            ;; Mark the newline(s) `hard'.
+            (if use-hard-newlines
+                (set-hard-newline-properties
+                 (- (point) arg) (point)))
+            ;; If the newline leaves the previous line blank, and we
+            ;; have a left margin, delete that from the blank line.
+            (save-excursion
+              (goto-char beforepos)
+              (beginning-of-line)
+              (and (looking-at "[ \t]+$")
+                   (> (current-left-margin) 0)
+                   (delete-region (point)
+                                  (line-end-position))))
+            ;; Indent the line after the newline, except in one case:
+            ;; when we added the newline at the beginning of a line that
+            ;; starts a page.
+            (or was-page-start
+                (move-to-left-margin nil t)))))
+    (fset procsym postproc)
+    (if (not interactive)
+	;; FIXME: For non-interactive uses, many calls actually
+	;; just want (insert "\n"), so maybe we should do just
+	;; that, so as to avoid the risk of filling or running
+	;; abbrevs unexpectedly.
+	(let ((post-self-insert-hook (list postproc)))
+	  (self-insert-command arg))
+      (unwind-protect
+	  (progn
+	    (add-hook 'post-self-insert-hook procsym nil t)
+	    (self-insert-command arg))
+	;; We first used let-binding to protect the hook, but that
+	;; was naive since add-hook affects the symbol-default
+	;; value of the variable, whereas the let-binding might
+	;; protect only the buffer-local value.
+	(remove-hook 'post-self-insert-hook procsym t))))
+  nil)
+
+(defun open-line (n)
+  "Insert a newline and leave point before it.
+If there is a fill prefix and/or a `left-margin', insert them on
+the new line if the line would have been blank.
+With arg N, insert N newlines."
+  (interactive "*p")
+  (let* ((do-fill-prefix (and fill-prefix (bolp)))
+	 (do-left-margin (and (bolp) (> (current-left-margin) 0)))
+	 (loc (point-marker))
+         ;; Don't expand an abbrev before point.
+	 (abbrev-mode nil))
+    (newline n)
+    (goto-char loc)
+    (while (> n 0)
+      (cond ((bolp)
+	     (if do-left-margin (indent-to (current-left-margin)))
+	     (if do-fill-prefix (insert-and-inherit fill-prefix))))
+      (forward-line 1)
+      (setq n (1- n)))
+    (goto-char loc)
+    ;; Necessary in case a margin or prefix was inserted.
+    (end-of-line)))
 
 (defun newline-and-indent (&optional arg)
   "Insert a newline, then indent according to major mode.
@@ -3226,13 +3436,12 @@ The variable `tab-width' controls the spacing of tab stops."
               (delete-region (match-beginning 0) (point))
               (indent-to end-col))))))))
 
-(defvar revert-buffer-restore-functions nil
+(defvar revert-buffer-restore-functions '(revert-buffer-restore-read-only)
   "Functions to restore buffer state after `revert-buffer'.
 Each function is called by `run-hook-wrapped' with no arguments and
 should return a function (or nil) that is called after the revert
 completes.")
-(defvar revert-buffer-preserve-modes nil
-  "Non-nil means `revert-buffer' should not alter the buffer's modes.")
+(defvar revert-buffer-preserve-modes)
 (defvar revert-without-query nil
   "Specify files to revert without queries.
 The value is a list of regexps matched against `buffer-file-name'.")
@@ -3304,10 +3513,7 @@ Revert from auto-save file? ")))
                ;; have changed the truename.
                (setq buffer-file-truename
                      (abbreviate-file-name (file-truename buffer-file-name)))
-               ;; `after-find-file' is not ported yet; the VISIT=t
-               ;; reread above already refreshes the file state.
-               (unless revert-buffer-preserve-modes
-                 (normal-mode))
+               (after-find-file nil nil t nil revert-buffer-preserve-modes)
                ;; Run after-revert-hook as it was before we reverted.
                (setq-default revert-buffer-internal-hook global-hook)
                (if local-hook
@@ -3339,10 +3545,21 @@ an auto-save file."
            file-name))
    (t
     (widen)
-    (kill-local-variable 'buffer-file-coding-system)
-    ;; Note that this preserves point in an intelligent way.
-    (insert-file-contents file-name (not auto-save-p)
-                          nil nil 'if-regular))))
+    (let ((coding-system-for-read
+           (if auto-save-p
+               'auto-save-coding
+             (or coding-system-for-read
+                 (car buffer-file-coding-system-explicit)))))
+      (when (and (not enable-multibyte-characters)
+                 coding-system-for-read
+                 (not (memq (coding-system-base coding-system-for-read)
+                            '(no-conversion raw-text))))
+        (set-buffer-multibyte t))
+      (kill-local-variable 'buffer-file-coding-system)
+      (if revert-buffer-preserve-modes
+          (let ((buffer-file-format buffer-file-format))
+            (insert-file-contents file-name (not auto-save-p) nil nil 'if-regular))
+        (insert-file-contents file-name (not auto-save-p) nil nil 'if-regular))))))
 
 (defun insert-file-1 (filename insert-func)
   ;; GNU files.el verbatim: a directory signals `file-error' before
@@ -3372,16 +3589,35 @@ Set mark after the inserted text."
   (interactive "*fInsert file literally: ")
   (insert-file-1 filename #'insert-file-contents-literally))
 
-(defun read-only-mode (&optional arg)
-  "Toggle whether the buffer is read-only."
-  (interactive "P")
-  (setq buffer-read-only (if arg (> (prefix-numeric-value arg) 0)
-                           (not buffer-read-only))))
+(defun make-temp-file (prefix &optional dir-flag suffix text)
+  "Create a temporary file.
+The returned file name (created by appending some random characters at the end
+of PREFIX, and expanding against `temporary-file-directory' if necessary),
+is guaranteed to point to a newly created file.
+You can then use `write-region' to write new data into the file.
+
+If DIR-FLAG is non-nil, create a new empty directory instead of a file.
+
+If SUFFIX is non-nil, add that at the end of the file name.
+
+If TEXT is a string, insert it into the new file; DIR-FLAG should be nil.
+Otherwise the file will be empty.
+
+On Posix systems, the file/directory is created with access mode bits
+that limit access to the current user."
+  (let ((absolute-prefix
+	 (if (or (zerop (length prefix)) (member prefix '("." "..")))
+	     (concat (file-name-as-directory temporary-file-directory) prefix)
+	   (expand-file-name prefix temporary-file-directory))))
+    (if (find-file-name-handler absolute-prefix 'write-region)
+        (files--make-magic-temp-file absolute-prefix dir-flag suffix text)
+      (make-temp-file-internal absolute-prefix
+			       (if dir-flag t) (or suffix "") text))))
 
 (defun toggle-read-only (&optional arg)
   "Change whether this buffer is read-only."
   (interactive "P")
-  (read-only-mode arg))
+  (read-only-mode (or arg 'toggle)))
 
 (defun kill-sexp (&optional arg interactive)
   "Kill the sexp (balanced expression) following point.
@@ -4576,7 +4812,40 @@ The line number is relative to the start of the page."
   (interactive "P")
   nlines)
 
-;; `move-to-window-line' is a real subr now (see builtins/misc.rs).
+(defvar recenter-last-op nil)
+
+(defun move-to-window-line-top-bottom (&optional arg)
+  "Position point relative to window.
+
+With a prefix argument ARG, acts like `move-to-window-line'.
+
+With no argument, positions point at center of window.
+Successive calls position point at positions defined
+by `recenter-positions'."
+  (interactive "P")
+  (cond
+   (arg (move-to-window-line arg))	; Always respect ARG.
+   (t
+    (setq recenter-last-op
+	  (if (eq this-command last-command)
+	      (car (or (cdr (member recenter-last-op recenter-positions))
+		       recenter-positions))
+	    (car recenter-positions)))
+    (let ((this-scroll-margin
+	   (min (max 0 scroll-margin)
+		(truncate (/ (window-body-height) 4.0)))))
+      (cond ((eq recenter-last-op 'middle)
+	     (call-interactively 'move-to-window-line))
+	    ((eq recenter-last-op 'top)
+	     (move-to-window-line this-scroll-margin))
+	    ((eq recenter-last-op 'bottom)
+	     (move-to-window-line (- -1 this-scroll-margin)))
+	    ((integerp recenter-last-op)
+	     (move-to-window-line recenter-last-op))
+	    ((floatp recenter-last-op)
+	     (move-to-window-line (round (* recenter-last-op (window-height))))))))))
+
+(define-key global-map [?\M-r] 'move-to-window-line-top-bottom)
 
 ;; ---------- help commands ----------
 
@@ -4584,26 +4853,200 @@ The line number is relative to the start of the page."
   "Return the *Help* buffer."
   (get-buffer-create "*Help*"))
 
-;Remacs: `window-normalize-buffer-to-switch-to' gives GNU's exact arg
-;semantics — nil → other-buffer, buffer → itself, else
-;`get-buffer-create' (stringp on non-strings).
-(defun pop-to-buffer (buffer &optional _action norecord)
-  "Select BUFFER in some window, preferring the current one."
-  (interactive "bPop to buffer: ")
-  (let ((b (window-normalize-buffer-to-switch-to buffer)))
-    (set-window-buffer (selected-window) b)
-    (select-window (selected-window) norecord)
-    (set-buffer b)
-    b))
+(defun pop-to-buffer (buffer-or-name &optional action norecord)
+  "Display buffer specified by BUFFER-OR-NAME and select its window.
+BUFFER-OR-NAME may be a buffer, a string (a buffer name), or nil.
+If it is a string not naming an existent buffer, create a buffer
+with that name.  If BUFFER-OR-NAME is nil, choose some other
+buffer.  In either case, make that buffer current and return it.
+
+This uses `display-buffer' as a subroutine.  The optional ACTION
+argument is passed to `display-buffer' as its ACTION argument.
+See `display-buffer' for more information.  ACTION is t if called
+interactively with a prefix argument, which means to pop to a
+window other than the selected one even if the buffer is already
+displayed in the selected window.
+
+If a suitable window is found, select that window.  If it is not
+on the selected frame, raise that window's frame and give it
+input focus.
+
+Optional third arg NORECORD non-nil means do not put this buffer
+at the front of the list of recently selected ones."
+  (interactive (list (read-buffer "Pop to buffer: " (other-buffer))
+		     (if current-prefix-arg t)))
+  (let* ((buffer (window-normalize-buffer-to-switch-to buffer-or-name))
+         (old-frame (selected-frame))
+	 (window (display-buffer buffer action)))
+    ;; Don't assume that `display-buffer' has supplied us with a window
+    ;; (Bug#24332).
+    (if window
+        (let ((frame (window-frame window)))
+          ;; If we chose another frame, make sure it gets input focus.
+          (unless (eq frame old-frame)
+            (select-frame-set-input-focus frame norecord))
+          ;; Make sure the window is selected (Bug#8615), (Bug#6954)
+          (select-window window norecord))
+      ;; If `display-buffer' failed to supply a window, just make the
+      ;; buffer current.
+      (set-buffer buffer))
+    ;; Return BUFFER even when we got no window.
+    buffer))
 
 (defun switch-to-buffer (buffer-or-name &optional norecord force-same-window)
-  "Select BUFFER-OR-NAME in the current window."
-  (interactive "BSwitch to buffer: ")
-  (let ((b (window-normalize-buffer-to-switch-to buffer-or-name)))
-    (set-window-buffer (selected-window) b)
-    (unless norecord (select-window (selected-window)))
-    (set-buffer b)
-    b))
+  "Display buffer BUFFER-OR-NAME in the selected window.
+
+WARNING: This is NOT the way to work on another buffer temporarily
+within a Lisp program!  Use `set-buffer' instead.  That avoids
+messing with the `window-buffer' correspondences.
+
+If the selected window cannot display the specified buffer
+because it is a minibuffer window or strongly dedicated to
+another buffer, call `pop-to-buffer' to select the buffer in
+another window.  In interactive use, if the selected window is
+strongly dedicated to its buffer, the value of the option
+`switch-to-buffer-in-dedicated-window' specifies how to proceed.
+
+If called interactively, read the buffer name using `read-buffer'.
+The variable `confirm-nonexistent-file-or-buffer' determines
+whether to request confirmation before creating a new buffer.
+See `read-buffer' for features related to input and completion
+of buffer names.
+
+BUFFER-OR-NAME may be a buffer, a string (a buffer name), or nil.
+If BUFFER-OR-NAME is a string that does not identify an existing
+buffer, create a buffer with that name.  If BUFFER-OR-NAME is
+nil, switch to the buffer returned by `other-buffer'.
+
+If optional argument NORECORD is non-nil, do not put the buffer
+at the front of the buffer list, and do not make the window
+displaying it the most recently selected one.
+
+If optional argument FORCE-SAME-WINDOW is non-nil, the buffer
+must be displayed in the selected window when called
+non-interactively; if that is impossible, signal an error rather
+than calling `pop-to-buffer'.  It has no effect when the option
+`switch-to-buffer-obey-display-actions' is non-nil.
+
+The option `switch-to-buffer-preserve-window-point' can be used
+to make the buffer appear at its last position in the selected
+window.
+
+If the option `switch-to-buffer-obey-display-actions' is non-nil,
+run the function `pop-to-buffer-same-window' instead.
+This may display the buffer in another window as specified by
+`display-buffer-overriding-action', `display-buffer-alist' and
+other display related variables.  If this results in displaying
+the buffer in the selected window, window start and point are adjusted
+as prescribed by the option `switch-to-buffer-preserve-window-point'.
+Otherwise, these are left alone.
+
+In either case, call `display-buffer-record-window' to avoid disrupting
+a sequence of `display-buffer' operations using this window.
+
+Return the buffer switched to."
+  (interactive
+   (let ((force-same-window
+          (unless switch-to-buffer-obey-display-actions
+            (cond
+             ((window-minibuffer-p) nil)
+             ((not (eq (window-dedicated-p) t)) 'force-same-window)
+             ((pcase switch-to-buffer-in-dedicated-window
+                ('nil (user-error
+                       "Cannot switch buffers in a dedicated window"))
+                ('prompt
+                 (if (y-or-n-p
+                      (format "Window is dedicated to %s; undedicate it?"
+                              (window-buffer)))
+                     (progn
+                       (set-window-dedicated-p nil nil)
+                       'force-same-window)
+                   (user-error
+                    "Cannot switch buffers in a dedicated window")))
+                ('pop nil)
+                (_ (set-window-dedicated-p nil nil) 'force-same-window)))))))
+     (list (read-buffer-to-switch "Switch to buffer: ") nil force-same-window)))
+  (let ((buffer (window-normalize-buffer-to-switch-to buffer-or-name))
+        (set-window-start-and-point (not switch-to-buffer-obey-display-actions)))
+    (cond
+     ;; Don't call set-window-buffer if it's not needed since it
+     ;; might signal an error (e.g. if the window is dedicated).
+     ((and (eq buffer (window-buffer))
+           ;; pop-to-buffer-same-window might decide to display
+           ;; the same buffer in another window
+           (not switch-to-buffer-obey-display-actions)))
+     ((and (window-minibuffer-p)
+           (not switch-to-buffer-obey-display-actions))
+      (if force-same-window
+          (user-error "Cannot switch buffers in minibuffer window")
+        (pop-to-buffer buffer norecord)))
+     ((and (eq (window-dedicated-p) t)
+           (not switch-to-buffer-obey-display-actions))
+      (if force-same-window
+          (user-error "Cannot switch buffers in a dedicated window")
+        (pop-to-buffer buffer norecord)))
+     (t
+      (when switch-to-buffer-obey-display-actions
+        (let* ((selected-window (selected-window))
+	       (old-window-buffer (window-buffer selected-window)))
+          (pop-to-buffer-same-window buffer norecord)
+	  ;; Do not ask for setting start and point when showing the
+	  ;; same buffer in the old selected window (Bug#71616).
+          (when (and (eq (selected-window) selected-window)
+		     (not (eq (window-buffer selected-window)
+			      old-window-buffer)))
+            (setq set-window-start-and-point t))))
+
+      (when set-window-start-and-point
+        (let* ((entry (assq buffer (window-prev-buffers)))
+               (preserve-win-point
+                (buffer-local-value 'switch-to-buffer-preserve-window-point
+                                    buffer))
+	       (displayed (and (eq preserve-win-point 'already-displayed)
+			       (get-buffer-window buffer 0))))
+
+	  ;; Make sure quitting the window works.
+	  (unless switch-to-buffer-obey-display-actions
+	    (display-buffer-record-window 'reuse (selected-window) buffer))
+
+	  (set-window-buffer nil buffer)
+	  (when (and entry (or (eq preserve-win-point t) displayed))
+	    ;; Try to restore start and point of buffer in the selected
+	    ;; window (Bug#4041).
+	    (set-window-start (selected-window) (nth 1 entry) t)
+	    (set-window-point nil (nth 2 entry)))))))
+
+    (unless norecord
+      (select-window (selected-window)))
+    (set-buffer buffer)))
+
+(autoload 'process-menu-mode "remacs-process-menu" nil t)
+
+(defun list-processes (&optional query-only buffer)
+  "Display a list of all processes that are Emacs sub-processes.
+If optional argument QUERY-ONLY is non-nil, only processes with
+the query-on-exit flag set are listed.
+Any process listed as exited or signaled is actually eliminated
+after the listing is made.
+Optional argument BUFFER specifies a buffer to use, instead of
+\"*Process List*\".
+The return value is always nil.
+
+This function lists only processes that were launched by Emacs.  To
+see other processes running on the system, use `list-system-processes'."
+  (interactive)
+  (require 'remacs-process-menu)
+  (or (fboundp 'process-list)
+      (error "Asynchronous subprocesses are not supported on this system"))
+  (unless (bufferp buffer)
+    (setq buffer (get-buffer-create "*Process List*")))
+  (with-current-buffer buffer
+    (process-menu-mode)
+    (setq process-menu-query-only query-only)
+    (list-processes--refresh)
+    (tabulated-list-print))
+  (display-buffer buffer)
+  nil)
 
 ;; GNU buff-menu.el autoload cookies (loaddefs.el): C-x C-b and the
 ;; buffer-menu entry points load the real tabulated-list-based
@@ -5122,7 +5565,62 @@ after saving the buffers."
         not-regexp)
     (isearch-mode nil (null not-regexp) nil (not no-recursive-edit))))
 
-(defvar isearch-mode-map (make-sparse-keymap)
+(defvar isearch-help-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (key '("\C-h" [help] [f1] "?"))
+      (define-key map key 'isearch-help-for-help))
+    (define-key map "b" 'isearch-describe-bindings)
+    (define-key map "k" 'isearch-describe-key)
+    (define-key map "m" 'isearch-describe-mode)
+    (define-key map "q" 'help-quit)
+    map)
+  "Keymap for characters following the Help key for Isearch mode.")
+
+(defvar isearch-mode-map
+  (let ((map (make-keymap)))
+    (set-char-table-range (nth 1 map) (cons ?\s (max-char))
+                          'isearch-printing-char)
+    (dolist (key '(?\n ?\t ?\S-\ ))
+      (define-key map (vector key) 'isearch-printing-char))
+    (define-key map "\C-s" 'isearch-repeat-forward)
+    (define-key map "\C-r" 'isearch-repeat-backward)
+    (define-key map "\M-\C-s" 'isearch-repeat-forward)
+    (define-key map "\M-\C-r" 'isearch-repeat-backward)
+    (define-key map "\r" 'isearch-exit)
+    (define-key map [return] 'isearch-exit)
+    (define-key map "\C-g" 'isearch-abort)
+    (dolist (key '("\C-h" [help] [f1]))
+      (define-key map key isearch-help-map))
+    (define-key map "\C-q" 'isearch-quote-char)
+    (define-key map "\C-w" 'isearch-yank-word-or-char)
+    (define-key map "\C-y" 'isearch-yank-kill)
+    (define-key map "\M-\C-w" 'isearch-yank-symbol-or-char)
+    (define-key map "\M-\C-y" 'isearch-yank-char)
+    (define-key map "\M-\C-z" 'isearch-yank-until-char)
+    (define-key map "\M-y" 'isearch-yank-pop-only)
+    (define-key map "\M-n" 'isearch-ring-advance)
+    (define-key map "\M-p" 'isearch-ring-retreat)
+    (define-key map "\C-\\" 'isearch-toggle-input-method)
+    (define-key map "\C-^" 'isearch-toggle-specified-input-method)
+    (define-key map "\C-x\\" 'isearch-transient-input-method)
+    (define-key map "\C-x8\r" 'isearch-char-by-name)
+    (define-key map "\C-x8e\r" 'isearch-emoji-by-name)
+    (define-key map [?\M-%] 'isearch-query-replace)
+    (define-key map [?\C-\M-%] 'isearch-query-replace-regexp)
+    (define-key map "\M-so" 'isearch-occur)
+    (define-key map "\M-shr" 'isearch-highlight-regexp)
+    (define-key map "\M-shl" 'isearch-highlight-lines-matching-regexp)
+    (define-key map "\M-si" 'isearch-toggle-invisible)
+    (define-key map "\M-sr" 'isearch-toggle-regexp)
+    (define-key map "\M-sw" 'isearch-toggle-word)
+    (define-key map "\M-s_" 'isearch-toggle-symbol)
+    (define-key map "\M-s'" 'isearch-toggle-char-fold)
+    (define-key map "\M-s " 'isearch-toggle-lax-whitespace)
+    (define-key map "\M-s\C-e" 'isearch-yank-line)
+    (define-key map "\M-s\M-<" 'isearch-beginning-of-buffer)
+    (define-key map "\M-s\M->" 'isearch-end-of-buffer)
+    (define-key map "\177" 'isearch-delete-char)
+    map)
   "Keymap for `isearch-mode'.")
 
 (defmacro isearch-define-mode-toggle (mode key function &optional docstring &rest body)
@@ -6810,31 +7308,102 @@ The normal global definition of the character ESC indirects to this keymap.")
 
 ;; ---------- interactive commands ----------
 
-;; GNU files.el signature: (FILENAME &optional WILDCARDS) — the
-;; prelude's 1-arg shim predates the real file's load and is now
-;; stale; match the arity and the kill-buffer-query check.
+(defvar find-alternate-file-dont-kill-client nil
+  "If non-nil, `server-buffer-done' should not delete the client.")
 (defun find-alternate-file (filename &optional wildcards)
-  "Visit FILENAME, replacing the current buffer's contents (C-x C-v)."
-  (interactive "fFind alternate file: ")
+  "Find file FILENAME, select its buffer, kill previous buffer.
+If the current buffer now contains an empty file that you just visited
+\(presumably by mistake), use this command to visit the file you really want.
+
+See \\[find-file] for the possible forms of the FILENAME argument.
+
+Interactively, or if WILDCARDS is non-nil in a call from Lisp,
+expand wildcards (if any) and replace the file with multiple files.
+
+If the current buffer is an indirect buffer, or the base buffer
+for one or more indirect buffers, the other buffer(s) are not
+killed."
+  (interactive
+   (let ((file buffer-file-name)
+	 (file-name nil)
+	 (file-dir nil))
+     (and file
+	  (setq file-name (file-name-nondirectory file)
+		file-dir (file-name-directory file)))
+     (list (read-file-name
+	    "Find alternate file: " file-dir nil
+            (confirm-nonexistent-file-or-buffer) file-name)
+	   t)))
   (unless (run-hook-with-args-until-failure 'kill-buffer-query-functions)
     (user-error "Aborted"))
-  (when (and (buffer-modified-p) buffer-file-name
-             (not (yes-or-no-p
-                   (format "Kill and replace buffer `%s' without saving it? "
-                           (buffer-name)))))
-    (user-error "Aborted"))
-  ;; GNU renames to " **lose**" and visits via `find-file-noselect'
-  ;; (with WILDCARDS passed through) before killing the old buffer.
-  (let ((obuf (current-buffer)))
+  (and (buffer-modified-p) buffer-file-name
+       (not (yes-or-no-p
+             (format-message "Kill and replace buffer `%s' without saving it? "
+                             (buffer-name))))
+       (user-error "Aborted"))
+  (let ((obuf (current-buffer))
+	(ofile buffer-file-name)
+	(onum buffer-file-number)
+	(odir dired-directory)
+	(otrue buffer-file-truename)
+	(oname (buffer-name)))
+    ;; Run `kill-buffer-hook' here.  It needs to happen before
+    ;; variables like `buffer-file-name' etc are set to nil below,
+    ;; because some of the hooks that could be invoked
+    ;; (e.g., `save-place-to-alist') depend on those variables.
+    ;;
+    ;; Note that `kill-buffer-hook' is not what queries whether to
+    ;; save a modified buffer visiting a file.  Rather, `kill-buffer'
+    ;; asks that itself.  Thus, there's no need to temporarily do
+    ;; `(set-buffer-modified-p nil)' before running this hook.
+    (let ((find-alternate-file-dont-kill-client 'dont-kill-client))
+      (run-hooks 'kill-buffer-hook))
+    ;; Okay, now we can end-of-life the old buffer.
+    (if (get-buffer " **lose**")
+	(kill-buffer " **lose**"))
     (rename-buffer " **lose**")
     (unwind-protect
-        (let ((newbuf (find-file-noselect filename nil nil wildcards)))
-          (switch-to-buffer (if (consp newbuf) (car newbuf) newbuf)))
+	(progn
+	  (unlock-buffer)
+	  ;; This prevents us from finding the same buffer
+	  ;; if we specified the same file again.
+	  (setq buffer-file-name nil)
+	  (setq buffer-file-number nil)
+	  (setq buffer-file-truename nil)
+	  ;; Likewise for dired buffers.
+	  (setq dired-directory nil)
+          ;; Don't use `find-file' because it may end up using another window
+          ;; in some corner cases, e.g. when the selected window is
+          ;; softly-dedicated.
+	  (let ((newbuf (find-file-noselect filename nil nil wildcards)))
+            (switch-to-buffer (if (consp newbuf) (car newbuf) newbuf))))
       (when (eq obuf (current-buffer))
-        (rename-buffer (buffer-name obuf))))
+	;; This executes if find-file gets an error
+	;; and does not really find anything.
+	;; We put things back as they were.
+	;; If find-file actually finds something, we kill obuf below.
+	(setq buffer-file-name ofile)
+	(setq buffer-file-number onum)
+	(setq buffer-file-truename otrue)
+	(setq dired-directory odir)
+	(lock-buffer)
+        (if (get-buffer oname)
+            (kill-buffer oname))
+	(rename-buffer oname)))
     (unless (eq (current-buffer) obuf)
-      (kill-buffer obuf))))
-
+      (with-current-buffer obuf
+	;; Restore original buffer's file names so they can be still
+	;; used when referencing the now defunct buffer (Bug#68235).
+	(setq buffer-file-name ofile)
+	(setq buffer-file-number onum)
+	(setq buffer-file-truename otrue)
+	(unless (get-buffer oname)
+	  ;; Restore original's buffer name so 'kill-buffer' can use it
+	  ;; to assign its last name (Bug#68235).
+	  (rename-buffer oname))
+	;; We already ran these; don't run them again.
+	(let (kill-buffer-query-functions kill-buffer-hook)
+	  (kill-buffer obuf))))))
 
 ;; ---------- misc.el / subr.el / simple.el ports ----------
 
@@ -7003,6 +7572,335 @@ this function prepends a \"|\" to the final result if necessary."
   "Add FILE to `file-name-history'."
   (add-to-history 'file-name-history (abbreviate-file-name file)))
 
+(defun find-file (filename &optional wildcards)
+  "Edit file FILENAME.
+\\<minibuffer-local-map>Switch to a buffer visiting file FILENAME, creating one if none
+already exists.
+Interactively, the default if you just type RET is the current directory,
+but the visited file name is available through the minibuffer history:
+type \\[next-history-element] to pull it into the minibuffer.
+
+The first time \\[next-history-element] is used after Emacs prompts for the file name,
+the result is affected by `file-name-at-point-functions', which by
+default try to guess the file name by looking at point in the current
+buffer.  Customize the value of `file-name-at-point-functions' or set
+it to nil, if you want only the visited file name and the current
+directory to be available on first \\[next-history-element] request.
+
+You can visit files on remote machines by specifying something
+like /ssh:SOME_REMOTE_MACHINE:FILE for the file name.  You can
+also visit local files as a different user by specifying
+/sudo::FILE for the file name.
+See the Info node `(tramp)File name Syntax' in the Tramp Info
+manual, for more about this.
+
+Interactively, or if WILDCARDS is non-nil in a call from Lisp,
+expand wildcards (if any) and visit multiple files.  You can
+suppress wildcard expansion by setting `find-file-wildcards' to nil.
+
+\\<global-map>To visit a file without any kind of conversion and without
+automatically choosing a major mode, use \\[find-file-literally]."
+  ;; The preloaded command exposes the byte-compiled interactive spec.
+  (interactive (byte-code "\300\301\302 \"\207"
+                          [find-file-read-args "Find file: " confirm-nonexistent-file-or-buffer] 3))
+  (let ((value (find-file-noselect filename nil nil wildcards)))
+    (if (listp value)
+	(mapcar 'pop-to-buffer-same-window (nreverse value))
+      (pop-to-buffer-same-window value))))
+
+(defun find-file-noselect (filename &optional nowarn rawfile wildcards)
+  "Read file FILENAME into a buffer and return the buffer.
+If a buffer exists visiting FILENAME, return that one, but
+verify that the file has not changed since visited or saved.
+The buffer is not selected, just returned to the caller.
+Optional second arg NOWARN non-nil means suppress any warning messages,
+and also don't verify that the file has not been changed since
+last visited or saved.
+Optional third arg RAWFILE non-nil means the file is read literally.
+Optional fourth arg WILDCARDS non-nil means do wildcard processing
+and visit all the matching files.  When wildcards are actually
+used and expanded, return a list of buffers that are visiting
+the various files."
+  (setq filename
+	(abbreviate-file-name
+	 (expand-file-name filename)))
+  (if (file-directory-p filename)
+      (or (and find-file-run-dired
+	       (run-hook-with-args-until-success
+		'find-directory-functions
+		(if find-file-visit-truename
+		    (abbreviate-file-name (file-truename filename))
+		  filename)))
+	  (error "%s is a directory" filename))
+    (if (and wildcards
+	     find-file-wildcards
+	     (not (file-name-quoted-p filename))
+	     (string-match "[[*?]" filename))
+	(let ((files (condition-case nil
+			 (file-expand-wildcards filename t)
+		       (error (list filename))))
+	      (find-file-wildcards nil))
+	  (if (null files)
+	      (find-file-noselect filename)
+	    (mapcar #'find-file-noselect files)))
+      (let* ((buf (get-file-buffer filename))
+	     (truename (abbreviate-file-name (file-truename filename)))
+	     (attributes (file-attributes truename))
+	     (number (file-attribute-file-identifier attributes))
+	     ;; Find any buffer for a file that has same truename.
+	     (other (and (not buf)
+                         (find-buffer-visiting
+                          filename
+                          ;; We want to filter out buffers that we've
+                          ;; visited via symlinks and the like, where
+                          ;; the symlink no longer exists.
+                          (lambda (buffer)
+                            (let ((file (buffer-local-value
+                                         'buffer-file-name buffer)))
+                              (and file (file-exists-p file))))))))
+	;; Let user know if there is a buffer with the same truename.
+        (when other
+          (or nowarn
+              find-file-suppress-same-file-warnings
+              (string-equal filename (buffer-file-name other))
+              (files--message "%s and %s are the same file"
+                         filename (buffer-file-name other)))
+          ;; Optionally also find that buffer.
+          (if (or find-file-existing-other-name find-file-visit-truename)
+              (setq buf other)))
+	;; Check to see if the file looks uncommonly large.
+	(when (not (or buf nowarn))
+          (when (eq (abort-if-file-too-large
+                     (file-attribute-size attributes) "open" filename
+                     (not rawfile))
+                    'raw)
+            (setf rawfile t))
+	  (warn-maybe-out-of-memory (file-attribute-size attributes)))
+	(if buf
+	    ;; We are using an existing buffer.
+	    (let (nonexistent)
+	      (or nowarn
+		  (verify-visited-file-modtime buf)
+		  (cond ((not (file-exists-p filename))
+			 (setq nonexistent t)
+			 (message "File %s no longer exists!" filename))
+			;; Certain files should be reverted automatically
+			;; if they have changed on disk and not in the buffer.
+			((and (not (buffer-modified-p buf))
+			      (let ((patterns revert-without-query) found)
+                                ;; mapc detects a circular user-supplied list.
+                                (unless (listp patterns)
+                                  (signal 'wrong-type-argument (list 'listp patterns)))
+                                (mapc (lambda (regexp)
+                                        (when (string-match regexp filename)
+                                          (setq found t)))
+                                      patterns)
+                                found))
+			 (with-current-buffer buf
+			   (message "Reverting file %s..." filename)
+			   (revert-buffer t t)
+			   (message "Reverting file %s...done" filename)))
+                        ((not query-about-changed-file)
+                         (message
+                          (substitute-command-keys
+                           "File %s changed on disk.  \\[revert-buffer-quick] to load new contents%s")
+                          (file-name-nondirectory filename)
+                          (if (buffer-modified-p buf)
+                              " and discard your edits"
+                            "")))
+			((yes-or-no-p
+			  (if (string= (file-name-nondirectory filename)
+				       (buffer-name buf))
+			      (format
+			       (if (buffer-modified-p buf)
+				   "File %s changed on disk.  Discard your edits? "
+				 "File %s changed on disk.  Reread from disk? ")
+			       (file-name-nondirectory filename))
+			    (format
+			     (if (buffer-modified-p buf)
+				 "File %s changed on disk.  Discard your edits in %s? "
+			       "File %s changed on disk.  Reread from disk into %s? ")
+			     (file-name-nondirectory filename)
+			     (buffer-name buf))))
+			 (with-current-buffer buf
+			   (revert-buffer t t)))))
+	      (with-current-buffer buf
+
+		;; Check if a formerly read-only file has become
+		;; writable and vice versa, but if the buffer agrees
+		;; with the new state of the file, that is ok too.
+		(let ((read-only (not (file-writable-p buffer-file-name))))
+		  (unless (or nonexistent
+			      (eq read-only buffer-file-read-only)
+			      (eq read-only buffer-read-only))
+		    (when (or nowarn
+			      (let* ((new-status
+				      (if read-only "read-only" "writable"))
+				     (question
+				      (format "File %s is %s on disk.  Make buffer %s, too? "
+					      buffer-file-name
+					      new-status new-status)))
+				(y-or-n-p question)))
+		      (setq buffer-read-only read-only)))
+		  (setq buffer-file-read-only read-only))
+
+		(unless (or (eq (null rawfile) (null find-file-literally))
+			    nonexistent
+			    ;; It is confusing to ask whether to visit
+			    ;; non-literally if they have the file in
+			    ;; hexl-mode or image-mode.
+			    (memq major-mode '(hexl-mode image-mode)))
+		  (if (buffer-modified-p)
+		      (if (let ((help-form
+				 (format-message
+				  (if rawfile "\
+The file %s is already visited normally,
+and you have edited the buffer.  Now you have asked to visit it literally,
+meaning no coding system handling, format conversion, or local variables.
+Emacs can visit a file in only one way at a time."
+				    "\
+The file %s is already visited literally,
+meaning no coding system handling, format conversion, or local variables.
+You have edited the buffer.  Now you have asked to visit the file normally,
+but Emacs can visit a file in only one way at a time.")
+				  (file-name-nondirectory filename))))
+			    (y-or-n-p
+			     (if rawfile "\
+Do you want to save the file, and visit it literally instead? " "\
+Do you want to save the file, and visit it normally instead? ")))
+			  (progn
+			    (save-buffer)
+			    (find-file-noselect-1 buf filename nowarn
+						  rawfile truename number))
+			(if (y-or-n-p
+			     (if rawfile "\
+Do you want to discard your changes, and visit the file literally now? " "\
+Do you want to discard your changes, and visit the file normally now? "))
+			    (find-file-noselect-1 buf filename nowarn
+						  rawfile truename number)
+			  (error (if rawfile "File already visited non-literally"
+				   "File already visited literally"))))
+		    (if (let ((help-form
+			       (format-message
+				(if rawfile "\
+The file %s is already visited normally.
+You have asked to visit it literally,
+meaning no coding system decoding, format conversion, or local variables.
+But Emacs can visit a file in only one way at a time."
+				  "\
+The file %s is already visited literally,
+meaning no coding system decoding, format conversion, or local variables.
+You have asked to visit it normally,
+but Emacs can visit a file in only one way at a time.")
+				(file-name-nondirectory filename))))
+			  (y-or-n-p
+			   (if rawfile "\
+Do you want to revisit the file literally now? " "\
+Do you want to revisit the file normally now? ")))
+			(find-file-noselect-1 buf filename nowarn
+					      rawfile truename number)
+		      (error (if rawfile "File already visited non-literally"
+			       "File already visited literally"))))))
+	      ;; Return the buffer we are using.
+	      buf)
+	  ;; Create a new buffer.
+	  (setq buf (create-file-buffer filename))
+	  ;; find-file-noselect-1 may use a different buffer.
+	  (find-file-noselect-1 buf filename nowarn
+				rawfile truename number))))))
+
+(defun find-file-noselect-1 (buf filename nowarn rawfile truename number)
+  (let (error)
+    (with-current-buffer buf
+      (kill-local-variable 'find-file-literally)
+      ;; Needed in case we are re-visiting the file with a different
+      ;; text representation.
+      (kill-local-variable 'buffer-file-coding-system)
+      (kill-local-variable 'cursor-type)
+      (let ((inhibit-read-only t))
+	(erase-buffer))
+      (and (not rawfile)
+	   (set-buffer-multibyte t))
+      (if rawfile
+	  (condition-case err
+	      (let ((inhibit-read-only t)
+                    (enable-local-variables nil))
+		(insert-file-contents-literally filename t))
+	    (file-error
+	     (when (file-exists-p filename)
+	       (kill-buffer buf)
+	       (signal 'file-error
+		       (if (file-readable-p filename)
+			   (cdr err)
+			 (list "File is not readable" filename))))
+	     ;; Unconditionally set error
+	     (setq error t)))
+	(condition-case err
+	    (let ((inhibit-read-only t))
+	      (insert-file-contents filename t))
+	  (file-error
+	   (when (file-exists-p filename)
+	     (kill-buffer buf)
+	     (signal 'file-error
+		     (if (file-readable-p filename)
+			 (cdr err)
+		       (list "File is not readable" filename))))
+	   ;; Run find-file-not-found-functions until one returns non-nil.
+	   (or (run-hook-with-args-until-success 'find-file-not-found-functions)
+	       ;; If they fail too, set error.
+	       (setq error t)))))
+      ;; Record the file's truename, and maybe use that as visited name.
+      (setq buffer-file-truename
+            (if (equal filename buffer-file-name)
+                truename
+	      (abbreviate-file-name (file-truename buffer-file-name))))
+      (setq buffer-file-number number)
+      (if find-file-visit-truename
+	  (setq buffer-file-name (expand-file-name buffer-file-truename)))
+      ;; Set buffer's default directory to that of the file.
+      (setq default-directory (file-name-directory buffer-file-name))
+      ;; Turn off backup files for certain file names.  Since
+      ;; this is a permanent local, the major mode won't eliminate it.
+      (and backup-enable-predicate
+	   (not (funcall backup-enable-predicate buffer-file-name))
+           (setq-local backup-inhibited t))
+      (if rawfile
+	  (let ((enable-local-variables nil))
+	    (set-buffer-multibyte nil)
+	    (setq buffer-file-coding-system 'no-conversion)
+	    (set-buffer-major-mode buf)
+	    (setq-local find-file-literally t))
+	(after-find-file error (not nowarn)))
+      (current-buffer))))
+
+(defun find-file-literally (filename)
+  "Visit file FILENAME with no conversion of any kind.
+Format conversion and character code conversion are both disabled,
+and multibyte characters are disabled in the resulting buffer.
+The major mode used is Fundamental mode regardless of the file name,
+and local variable specifications in the file are ignored.
+Automatic uncompression and adding a newline at the end of the
+file due to `require-final-newline' is also disabled.
+
+If Emacs already has a buffer that is visiting the file,
+this command asks you whether to visit it literally instead.
+
+In non-interactive use, the value is the buffer where the file is
+visited literally.  If the file was visited in a buffer before
+this command was invoked, it will reuse the existing buffer,
+regardless of whether it was created literally or not; however,
+the contents of that buffer will be the literal text of the file
+without any conversions.
+
+In a Lisp program, if you want to be sure of accessing a file's
+contents literally, you should create a temporary buffer and then read
+the file contents into it using `insert-file-contents-literally'."
+  (interactive
+   (list (read-file-name
+          "Find file literally: " nil default-directory
+          (confirm-nonexistent-file-or-buffer))))
+  (switch-to-buffer (find-file-noselect filename nil t)))
+
 (defun find-file-other-window (filename &optional wildcards)
   "Edit file FILENAME, in another window."
   (interactive
@@ -7076,6 +7974,22 @@ If CHAR is not a character, return nil."
       (if char-string
           (format " (#o%o, #x%x, %s)" value value char-string)
         (format " (#o%o, #x%x)" value value)))))
+
+(defun read--expression (prompt &optional initial-contents)
+  "Read an Emacs Lisp expression from the minibuffer.
+
+PROMPT and optional argument INITIAL-CONTENTS do the same as in
+function `read-from-minibuffer'."
+  (minibuffer-with-setup-hook
+      (lambda ()
+        (set-syntax-table emacs-lisp-mode-syntax-table)
+        (add-hook 'completion-at-point-functions
+                  #'elisp-completion-at-point nil t)
+        (setq-local trusted-content :all)
+        (run-hooks 'eval-expression-minibuffer-setup-hook))
+    (read-from-minibuffer prompt initial-contents
+                          read--expression-map t
+                          'read-expression-history)))
 
 ;; ---------- elisp-mode.el eval machinery ----------
 
@@ -7263,7 +8177,131 @@ Return WINDOW if BUFFER and WINDOW are live."
       (set-window-buffer window buffer))
     (when (memq type '(window frame tab))
       (set-window-prev-buffers window nil))
-    window))
+    (remacs--window-apply-display-options window type alist)))
+
+(defun remacs--window-apply-display-options (window type alist)
+  (when (functionp (cdr (assq 'body-function alist)))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (funcall (cdr (assq 'body-function alist)) window)))
+
+  (let* ((frame (window-frame window))
+         (quit-restore (window-parameter window 'quit-restore))
+	   (window-height (assq 'window-height alist))
+         (height (cdr window-height))
+	   (window-width (assq 'window-width alist))
+         (width (cdr window-width))
+         (window-size (assq 'window-size alist))
+         (size (cdr window-size))
+	   (preserve-size (cdr (assq 'preserve-size alist))))
+    (cond
+     ((or (eq type 'frame)
+	    (and (eq (car quit-restore) 'same)
+		 (eq (nth 1 quit-restore) 'frame)))
+	;; A window that never showed another buffer but BUFFER ever
+      ;; since it was created on a new frame.
+      ;;
+      ;; Adjust size of frame if asked for.  We probably should do
+      ;; that only for a single window frame.
+	(cond
+	 ((not size)
+        (when window-size
+          (setq resize-temp-buffer-window-inhibit t)))
+	 ((consp size)
+        ;; Modifying the parameters of a newly created frame might
+        ;; not work everywhere, but then `temp-buffer-resize-mode'
+        ;; will certainly fail in a similar fashion.
+        (if (eq (car size) 'body-chars)
+	      (let ((width (+ (frame-text-width frame)
+                            (* (frame-char-width frame) (cadr size))
+                            (- (window-body-width window t))))
+                  (height (+ (frame-text-height frame)
+                             (* (frame-char-height frame) (cddr size))
+                             (- (window-body-height window t)))))
+	        (modify-frame-parameters
+	         frame `((height . (text-pixels . ,height))
+                       (width . (text-pixels . ,width)))))
+	    (let ((width (- (+ (frame-width frame) (car size))
+                          (window-total-width window)))
+                (height (- (+ (frame-height frame) (cdr size))
+                           (window-total-height window))))
+	      (modify-frame-parameters
+	       frame `((height . ,height) (width . ,width)))))
+        (setq resize-temp-buffer-window-inhibit t))
+       ((functionp size)
+	  (ignore-errors (funcall size window))
+        (setq resize-temp-buffer-window-inhibit t))))
+     ((or (eq type 'window)
+	    (and (eq (car quit-restore) 'same)
+		 (eq (nth 1 quit-restore) 'window)))
+	;; A window that never showed another buffer but BUFFER ever
+      ;; since it was created on an existing frame.  Adjust its width
+      ;; and/or height if asked for.
+	(cond
+       ((not height)
+	  (when window-height
+          (setq resize-temp-buffer-window-inhibit 'vertical)))
+	 ((numberp height)
+	  (let* ((new-height
+		  (if (integerp height)
+		      height
+		    (round
+		     (* (window-total-height (frame-root-window window))
+			height))))
+		 (delta (- new-height (window-total-height window))))
+	    (when (and (window--resizable-p window delta nil 'safe)
+		       (window-combined-p window))
+	      (window-resize window delta nil 'safe)))
+        (setq resize-temp-buffer-window-inhibit 'vertical))
+       ((and (consp height) (eq (car height) 'body-lines))
+	  (let* ((delta (- (* (frame-char-height frame) (cdr height))
+                         (window-body-height window t))))
+	    (and (window--resizable-p window delta nil 'safe nil nil nil t)
+		 (window-combined-p window)
+	         (window-resize window delta nil 'safe t)))
+        (setq resize-temp-buffer-window-inhibit 'vertical))
+       ((functionp height)
+	  (ignore-errors (funcall height window))
+        (setq resize-temp-buffer-window-inhibit 'vertical)))
+	;; Adjust width of window if asked for.
+	(cond
+	 ((not width)
+        (when window-width
+          (setq resize-temp-buffer-window-inhibit 'horizontal)))
+	 ((numberp width)
+	  (let* ((new-width
+		  (if (integerp width)
+		      width
+		    (round
+		     (* (window-total-width (frame-root-window window))
+			width))))
+		 (delta (- new-width (window-total-width window))))
+	    (when (and (window--resizable-p window delta t 'safe)
+		       (window-combined-p window t))
+	      (window-resize window delta t 'safe)))
+        (setq resize-temp-buffer-window-inhibit 'horizontal))
+       ((and (consp width) (eq (car width) 'body-columns))
+	  (let* ((delta (- (* (frame-char-width frame) (cdr width))
+                         (window-body-width window t))))
+	    (and (window--resizable-p window delta t 'safe nil nil nil t)
+		 (window-combined-p window t)
+	         (window-resize window delta t 'safe t)))
+        (setq resize-temp-buffer-window-inhibit 'horizontal))
+	 ((functionp width)
+	  (ignore-errors (funcall width window))
+        (setq resize-temp-buffer-window-inhibit 'horizontal)))
+
+	;; Preserve window size if asked for.
+	(when (consp preserve-size)
+	  (window-preserve-size window t (car preserve-size))
+	  (window-preserve-size window nil (cdr preserve-size)))))
+
+    ;; Assign any window parameters specified.
+    (let ((parameters (cdr (assq 'window-parameters alist))))
+      (dolist (parameter parameters)
+        (set-window-parameter
+         window (car parameter) (cdr parameter)))))
+  window)
 
 ;; GNU window.el: window size predicates over the frame root window.
 (defun window-full-height-p (&optional window)
@@ -7287,19 +8325,22 @@ WINDOW must be a valid window and defaults to the selected one."
   (= (window-pixel-width window)
      (window-pixel-width (frame-root-window window))))
 
-;; Flat-model stubs for the frame/evening helpers GNU calls from
-;; `display-buffer-use-some-window'.
+;; Frame helpers used by `display-buffer-use-some-window'.
 (defun window--frame-usable-p (frame)
   "Return FRAME if it can be used to display a buffer."
-  (and (frame-live-p frame) frame))
+  (when (frame-live-p frame)
+    (let ((root (frame-root-window frame)))
+      (unless (and (window-live-p root) (window-minibuffer-p root))
+        frame))))
 
 (defun window--maybe-raise-frame (frame)
-  "Raise FRAME if needed.  No-op on the single-frame tty model.
-GNU window.el calls `make-frame-visible' — CHECK_LIVE_FRAME →
-`wrong-type-argument frame-live-p' on non-frames."
-  (if (or (null frame) (and (framep frame) (frame-live-p frame)))
-      frame
-    (signal 'wrong-type-argument (list 'frame-live-p frame))))
+  (make-frame-visible frame)
+  (unless (or (frame-parameter frame 'no-focus-on-map)
+              (frame-parameter frame 'no-accept-focus)
+              (eq frame (selected-frame))
+              (and (minibuffer-window-active-p (selected-window))
+                   (eq frame (window-frame (minibuffer-selected-window)))))
+    (raise-frame frame)))
 
 ;; GNU window.el `window--even-window-sizes', verbatim.
 (defun window--even-window-sizes (window)
@@ -7385,8 +8426,7 @@ return the selected window."
 	      (setq best-window window))))))
     (or best-window second-best-window)))
 
-;; GNU window.el `display-buffer-use-some-window', flat model: the
-;; cross-frame fallbacks collapse onto the selected frame.
+;; GNU window.el `display-buffer-use-some-window'.
 (defun display-buffer-use-some-window (buffer alist)
   "Display BUFFER in an existing window.
 Search for a usable window, set that window to the buffer, and
@@ -7436,13 +8476,34 @@ indirectly called by the latter."
 		(unless (and not-this-window
 			     (eq window (selected-window)))
 		  window))
-	      (get-largest-window 0 nil not-this-window))))
+	      (get-largest-window 0 nil not-this-window)))
+         (quit-restore (and (window-live-p window)
+                            (window-parameter window 'quit-restore)))
+         (quad (nth 1 quit-restore)))
     (when (window-live-p window)
+      ;; Give a reused preview window back its previous height when possible.
+      (when (and (listp quad)
+                 (integerp (nth 3 quad))
+                 (> (nth 3 quad) (window-total-height window)))
+        (ignore-errors
+          (window-resize window (- (nth 3 quad) (window-total-height window)))))
       (prog1
 	  (window--display-buffer buffer window 'reuse alist)
 	(window--even-window-sizes window)
 	(unless (cdr (assq 'inhibit-switch-frame alist))
 	  (window--maybe-raise-frame (window-frame window)))))))
+
+(defvar display-buffer-alist nil
+  "Alist of buffer conditions and actions for `display-buffer'.")
+(defvar display-buffer-base-action '(nil . nil)
+  "Action to try before the default window selection in `display-buffer'.")
+
+(defun display-buffer-assq-regexp (buffer-name alist action)
+  "Return the first action in ALIST that matches BUFFER-NAME and ACTION."
+  (catch 'match
+    (dolist (entry alist)
+      (when (buffer-match-p (car entry) buffer-name action)
+        (throw 'match (cdr entry))))))
 
 (defun display-buffer (buffer-or-name &optional action frame)
   "Make BUFFER visible in a window without selecting it.
@@ -7457,44 +8518,46 @@ Return the window used to display BUFFER, like GNU's
                    ;; (NOT create) on a name — nil then trips
                    ;; `display-buffer-assq-regexp'/'Invalid buffer'.
                    (get-buffer buffer-or-name)))
+         (split-window-keep-point t)
          (window nil))
-    ;; GNU tries `display-buffer-overriding-action' (then the user
-    ;; action lists) before the fallback actions.  Each entry is
-    ;; (FUNCTIONS . ALIST); FUNCTIONS is a function or list of
-    ;; functions called with (BUFFER ALIST) until one returns a window.
-    (catch 'done
-      (dolist (act (list display-buffer-overriding-action action))
-        (when (consp act)
-          (let ((functions (car act))
-                (alist (cdr act)))
-            (unless (listp functions)
-              (setq functions (list functions)))
-            (dolist (fun functions)
-              (when (and fun (functionp fun)
-                         (setq window (funcall fun buffer alist)))
-                (throw 'done window)))))))
-    ;; GNU window.el: dead/missing buffer names signal "Invalid buffer".
     (unless (buffer-live-p buffer)
       (error "Invalid buffer"))
-    (unless window
-      ;; `display-buffer-reuse-window': a window already showing
-      ;; BUFFER (selected window first, then any frame window).
-      (setq window (get-buffer-window buffer)))
-    (unless window
-      ;; `display-buffer-in-previous-window': a window that showed
-      ;; BUFFER before.
-      (catch 'prev
-	(dolist (w (window-list nil 'no-mini))
-	  (when (assq buffer (window-prev-buffers w))
-	    (setq window w)
-	    (throw 'prev nil)))))
-    (if window
-	(window--display-buffer buffer window 'reuse)
-      ;; Remacs: Use GNU's split policy (largest/LRU candidates and
-      ;; caught split errors), then reuse an existing window (#294).
-      (or (and pop-up-windows
-               (display-buffer-pop-up-window buffer nil))
-          (display-buffer-use-some-window buffer nil)))))
+    (let* ((inhibit-same-window (and action (not (listp action))))
+           (action (and (listp action) action))
+           (user-action
+            (display-buffer-assq-regexp (buffer-name buffer)
+                                        display-buffer-alist action))
+           (special-action (display-buffer--special-action buffer))
+           (extra-action
+            (cons nil (append (when inhibit-same-window
+                                '((inhibit-same-window . t)))
+                              (when frame (list (cons 'reusable-frames frame))))))
+           (actions (list display-buffer-overriding-action user-action special-action
+                          action extra-action display-buffer-base-action
+                          display-buffer-fallback-action))
+           (alist (apply #'append (mapcar #'cdr actions))))
+      (setq window
+            (catch 'done
+              (dolist (act actions)
+                (when (consp act)
+                  (let ((functions (car act)))
+                    (when (functionp functions)
+                      (setq functions (list functions)))
+                    (dolist (fun functions)
+                      (when (and fun (functionp fun)
+                                 (setq window (funcall fun buffer alist)))
+                        (throw 'done window))))))))
+      (let ((select (assq 'post-command-select-window alist)))
+        (when select
+          (let* ((target (if (cdr select) window (selected-window)))
+                 postfun)
+            (setq postfun
+                  (lambda ()
+                    (remove-hook 'post-command-hook postfun)
+                    (when (window-live-p target)
+                      (select-window target))))
+            (add-hook 'post-command-hook postfun))))
+      (and (windowp window) window))))
 
 ;; ---------- subr.el-level utilities ----------
 (defalias 'cl-subseq #'seq-subseq)
@@ -7523,6 +8586,19 @@ Return the window used to display BUFFER, like GNU's
   (list 'let (list (list 'match-data '(match-data)))
         (list 'unwind-protect (cons 'progn body)
               '(set-match-data match-data))))
+
+(defun match-substitute-replacement (replacement
+				     &optional fixedcase literal string subexp)
+  "Return REPLACEMENT as it will be inserted by `replace-match'.
+In other words, all back-references in the form `\\&' and `\\N'
+are substituted with actual strings matched by the last search.
+Optional FIXEDCASE, LITERAL, STRING and SUBEXP have the same
+meaning as for `replace-match'."
+  (declare (side-effect-free t))
+  (let ((match (match-string 0 string)))
+    (save-match-data
+      (match-data--translate (- (match-beginning 0)))
+      (replace-match replacement fixedcase literal match subexp))))
 
 (defmacro with-local-quit (&rest body)
   "Execute BODY with quits allowed."
@@ -11377,13 +12453,14 @@ do that, use `get-text-property' and `get-char-property'."
 ;; ---------- window excursions (window.el / subr.el) ----------
 
 (defmacro save-selected-window (&rest body)
-  "Execute BODY, then restore the previously selected window."
+  "Execute BODY, then restore the current buffer and window selection."
   (declare (indent 0))
-  (let ((win (make-symbol "save-selected-window--window")))
-    `(let ((,win (selected-window)))
-       (unwind-protect
-           (progn ,@body)
-         (select-window ,win)))))
+  (let ((state (make-symbol "save-selected-window--state")))
+    `(let ((,state (internal--before-save-selected-window)))
+       (save-current-buffer
+         (unwind-protect
+             (progn ,@body)
+           (internal--after-save-selected-window ,state))))))
 
 (defmacro save-window-excursion (&rest body)
   "Execute BODY, preserving window sizes and contents."
@@ -13207,8 +14284,18 @@ In GNU Emacs the result is the printed representation STRING."
 
 (defun undefined ()
   "Beep to tell the user this binding is undefined."
+  (declare (completion ignore))
   (interactive)
-  (ding))
+  (ding)
+  (if defining-kbd-macro
+      (error "%s is undefined" (key-description (this-single-command-keys)))
+    (message "%s is undefined" (key-description (this-single-command-keys))))
+  (force-mode-line-update)
+  ;; If this is a down-mouse event, don't reset prefix-arg;
+  ;; pass it to the command run by the up event.
+  (setq prefix-arg
+        (when (memq 'down (event-modifiers last-command-event))
+          current-prefix-arg)))
 
 (defvar small-temporary-file-directory nil
   "The directory for writing small temporary files.
@@ -13219,8 +14306,16 @@ If nil, use `temporary-file-directory'.")
   "The directory for writing temporary files.")
 
 (defun temporary-file-directory ()
-  "The directory for writing temporary files."
-  temporary-file-directory)
+  "Return the temporary directory appropriate for `default-directory'."
+  (let ((handler (find-file-name-handler
+                  default-directory 'temporary-file-directory)))
+    (cond
+     (handler (funcall handler 'temporary-file-directory))
+     ;; This function can be used before files.el installs the option.
+     ((and (boundp 'mounted-file-systems)
+           (string-match mounted-file-systems default-directory))
+      default-directory)
+     (t temporary-file-directory))))
 
 (defvar minibuffer-completion-table nil
   "Completion table used for completion in the minibuffer.")
@@ -15482,6 +16577,92 @@ Slots are specified by position, and slot 0 is the error symbol.
 
 ;; Device classes + on-screen keyboard (GNU frame.el).
 
+(defun frame-monitor-attributes (&optional frame)
+  "Return the attributes of the physical monitor dominating FRAME.
+If FRAME is omitted or nil, describe the currently selected frame.
+
+A frame is dominated by a physical monitor when either the
+largest area of the frame resides in the monitor, or the monitor
+is the closest to the frame if the frame does not intersect any
+physical monitors.
+
+See `display-monitor-attributes-list' for the list of attribute
+keys and their meanings."
+  (or frame (setq frame (selected-frame)))
+  (cl-loop for attributes in (display-monitor-attributes-list frame)
+	   for frames = (cdr (assq 'frames attributes))
+	   if (memq frame frames) return attributes
+	   ;; On broken frames monitor attributes,
+	   ;; fall back to the last monitor.
+	   finally return attributes))
+
+(defun display-monitor-attributes-list (&optional display)
+  "Return a list of physical monitor attributes on DISPLAY.
+DISPLAY can be a display name, a terminal name, or a frame.
+If DISPLAY is omitted or nil, it defaults to the selected frame's display.
+Each element of the list represents the attributes of a physical
+monitor.  The first element corresponds to the primary monitor.
+
+The attributes for a physical monitor are represented as an alist
+of attribute keys and values as follows:
+
+ geometry -- Position and size in pixels in the form of (X Y WIDTH HEIGHT)
+ workarea -- Position and size of the work area in pixels in the
+	     form of (X Y WIDTH HEIGHT)
+ mm-size  -- Width and height in millimeters in the form of
+             (WIDTH HEIGHT)
+ frames   -- List of frames dominated by the physical monitor
+ scale-factor (*) -- Scale factor (float)
+ name (*) -- Name of the physical monitor as a string
+ source (*) -- Source of multi-monitor information as a string
+
+where X, Y, WIDTH, and HEIGHT are integers.  X and Y are coordinates
+of the top-left corner, and might be negative for monitors other than
+the primary one.  Keys labeled with (*) are optional.
+
+The \"work area\" is a measure of the \"usable\" display space.
+It may be less than the total screen size, owing to space taken up
+by window manager features (docks, taskbars, etc.).  The precise
+details depend on the platform and environment.
+
+The `source' attribute describes the source from which the
+information was obtained.  On X, this may be one of: \"Gdk\",
+\"XRandR 1.5\", \"XRandr\", \"Xinerama\", or \"fallback\".
+If it is \"fallback\", it means Emacs was built without GTK
+and without XrandR or Xinerama extensions, in which case the
+information about multiple physical monitors will be provided
+as if they all as a whole formed a single monitor.
+
+A frame is dominated by a physical monitor when either the
+largest area of the frame resides in the monitor, or the monitor
+is the closest to the frame if the frame does not intersect any
+physical monitors.  Every (non-tooltip) frame (including invisible ones)
+in a graphical display is dominated by exactly one physical
+monitor at a time, though it can span multiple (or no) physical
+monitors."
+  (let ((frame-type (framep-on-display display)))
+    (cond
+     ((eq frame-type 'x)
+      (x-display-monitor-attributes-list display))
+     ((eq frame-type 'w32)
+      (w32-display-monitor-attributes-list display))
+     ((eq frame-type 'ns)
+      (ns-display-monitor-attributes-list display))
+     ((eq frame-type 'pgtk)
+      (pgtk-display-monitor-attributes-list display))
+     ((eq frame-type 'haiku)
+      (haiku-display-monitor-attributes-list display))
+     ((eq frame-type 'android)
+      (android-display-monitor-attributes-list display))
+     (t
+      (let ((geometry (list 0 0 (display-pixel-width display)
+			    (display-pixel-height display))))
+	`(((geometry . ,geometry)
+	   (workarea . ,geometry)
+	   (mm-size . (,(display-mm-width display)
+		       ,(display-mm-height display)))
+	   (frames . ,(frames-on-display-list display)))))))))
+
 (defun framep-on-display (&optional terminal)
   "Return the type of frames on TERMINAL.
 TERMINAL may be a terminal id, a display name or a frame.  If it
@@ -16954,6 +18135,131 @@ ARGS, list the commands in the *Command History* buffer."
   "Alist of filename patterns and backup directory names.")
 (defvar backup-enable-predicate 'normal-backup-enable-predicate
   "Predicate that looks at a file name to decide backup worthiness.")
+
+(defun save-buffer (&optional arg)
+  "Save current buffer in visited file if modified.
+Variations are described below.
+
+By default, makes the previous version into a backup file
+ if previously requested or if this is the first save.
+Prefixed with one \\[universal-argument], marks this version
+ to become a backup when the next save is done.
+Prefixed with two \\[universal-argument]'s,
+ makes the previous version into a backup file.
+Prefixed with three \\[universal-argument]'s, marks this version
+ to become a backup when the next save is done,
+ and makes the previous version into a backup file.
+
+With a numeric prefix argument of 0, never make the previous version
+into a backup file.
+
+Note that the various variables that control backups, such
+as `version-control', `backup-enable-predicate', `vc-make-backup-files',
+and `backup-inhibited', to name just the more popular ones, still
+control whether a backup will actually be produced, even when you
+invoke this command prefixed with two or three \\[universal-argument]'s.
+
+If a file's name is FOO, the names of its numbered backup versions are
+ FOO.~i~ for various integers i.  A non-numbered backup file is called FOO~.
+Numeric backups (rather than FOO~) will be made if value of
+ `version-control' is not the atom `never' and either there are already
+ numeric versions of the file being backed up, or `version-control' is
+ non-nil.
+We don't want excessive versions piling up, so there are variables
+ `kept-old-versions', which tells Emacs how many oldest versions to keep,
+ and `kept-new-versions', which tells how many newest versions to keep.
+ Defaults are 2 old versions and 2 new.
+`dired-kept-versions' controls Dired's clean-directory (.) command.
+If `delete-old-versions' is nil, system will query user
+ before trimming versions.  Otherwise it does it silently.
+
+If `vc-make-backup-files' is nil, which is the default,
+ no backup files are made for files managed by version control.
+ (This is because the version control system itself records previous versions.)
+
+See the subroutine `basic-save-buffer' for more information."
+  (interactive "p")
+  (let ((modp (buffer-modified-p))
+	(make-backup-files (or (and make-backup-files (not (eq arg 0)))
+			       (memq arg '(16 64)))))
+    (and modp (memq arg '(16 64)) (setq buffer-backed-up nil))
+    ;; We used to display the message below only for files > 50KB, but
+    ;; then Rmail-mbox never displays it due to buffer swapping.  If
+    ;; the test is ever re-introduced, be sure to handle saving of
+    ;; Rmail files.
+    (if (and modp
+             (buffer-file-name)
+             (not noninteractive)
+             (not save-silently))
+	(message "Saving file %s..." (buffer-file-name)))
+    (basic-save-buffer (called-interactively-p 'any))
+    (and modp (memq arg '(4 64)) (setq buffer-backed-up nil))))
+
+(defun write-file (filename &optional confirm)
+  "Write current buffer into file FILENAME.
+This makes the buffer visit that file, and marks it as not modified.
+
+Interactively, prompt for FILENAME.
+If you specify just a directory name as FILENAME, that means to write
+to a file in that directory.  In this case, the base name of the file
+is the same as that of the file visited in the buffer, or the buffer
+name sans leading directories, if any, if the buffer is not already
+visiting a file.
+
+You can also yank the file name into the minibuffer to edit it,
+using \\<minibuffer-local-map>\\[next-history-element].
+
+If optional second arg CONFIRM is non-nil, this function
+asks for confirmation before overwriting an existing file.
+Interactively, confirmation is required unless you supply a prefix argument."
+  (interactive
+   (list (if buffer-file-name
+	     (read-file-name "Write file: "
+			     nil nil nil nil)
+	   (read-file-name "Write file: " default-directory
+			   (expand-file-name
+			    (file-name-nondirectory (buffer-name))
+			    default-directory)
+			   nil nil))
+	 (not current-prefix-arg)))
+  (let ((old-modes
+         (and buffer-file-name
+              ;; File may have gone away; ignore errors in that case.
+              (ignore-errors (file-modes buffer-file-name)))))
+    (or (null filename) (string-equal filename "")
+        (progn
+	  ;; If arg is a directory name,
+	  ;; use the default file name, but in that directory.
+	  (if (directory-name-p filename)
+	      (setq filename (concat filename
+				     (file-name-nondirectory
+				      (or buffer-file-name (buffer-name))))))
+	  (and confirm
+	       (file-exists-p filename)
+	       ;; NS does its own confirm dialog.
+	       (not (and (eq (framep-on-display) 'ns)
+		         (listp last-nonmenu-event)
+		         use-dialog-box))
+	       (or (y-or-n-p (format-message
+                              "File `%s' exists; overwrite? " filename))
+		   (user-error "Canceled")))
+	  (set-visited-file-name filename (not confirm))))
+    (set-buffer-modified-p t)
+    ;; Make buffer writable if file is writable.
+    (and buffer-file-name
+         (file-writable-p buffer-file-name)
+         (setq buffer-read-only nil))
+    (save-buffer)
+    ;; If the old file was executable, then make the new file
+    ;; executable, too.
+    (when (and old-modes
+               (not (zerop (logand #o111 old-modes))))
+      (set-file-modes buffer-file-name
+                      (logior (logand #o111 old-modes)
+                              (file-modes buffer-file-name))))
+    ;; It's likely that the VC status at the new location is different from
+    ;; the one at the old location.
+    (vc-refresh-state)))
 
 (defun backup-file-name-p (file)
   "Return non-nil if FILE is a backup file name (numeric or not).
@@ -19993,6 +21299,38 @@ is inserted before adjusting the number of empty lines."
 ;; `define-globalized-minor-mode' expand through easy-mmode's
 ;; pcase keyword dispatch, which needs the cl machinery above
 ;; (same reason `rectangle-mark-mode' sits here).
+(define-minor-mode read-only-mode
+  "Change whether the current buffer is read-only.
+
+If buffer is read-only and `view-read-only' is non-nil, enter
+view mode.
+
+Do not call this from a Lisp program unless you really intend to
+do the same thing as the \\[read-only-mode] command, including
+possibly enabling or disabling View mode.  Also, note that this
+command works by setting the variable `buffer-read-only', which
+does not affect read-only regions caused by text properties.  To
+ignore read-only status in a Lisp program (whether due to text
+properties or buffer state), bind `inhibit-read-only' temporarily
+to a non-nil value.
+
+Reverting a buffer will keep the read-only status set by using
+this command."
+  :variable buffer-read-only
+  ;; We're saving this value here so that we can restore the
+  ;; readedness state after reverting the buffer to the value that's
+  ;; been explicitly set by the user.
+  (setq-local read-only-mode--state buffer-read-only)
+  (cond
+   ((and (not buffer-read-only) view-mode)
+    (View-exit-and-edit)
+    (setq-local view-read-only t))		; Must leave view mode.
+   ((and buffer-read-only view-read-only
+         ;; If view-mode is already active, `view-mode-enter' is a nop.
+         (not view-mode)
+         (not (eq (get major-mode 'mode-class) 'special)))
+    (view-mode-enter))))
+
 (define-minor-mode file-name-shadow-mode
   "Toggle file-name shadowing in minibuffers (File-Name Shadow mode).
 
@@ -22453,6 +23791,128 @@ subr.el: `assq' when TESTFN is nil, `assoc' TESTFN otherwise)."
          (t (push x res)))))
     (nreverse res)))
 
+(defun clone-buffer (&optional newname display-flag)
+  "Create and return a twin copy of the current buffer.
+Unlike an indirect buffer, the new buffer can be edited
+independently of the old one (if it is not read-only).
+NEWNAME is the name of the new buffer.  It may be modified by
+adding or incrementing <N> at the end as necessary to create a
+unique buffer name.  If nil, it defaults to the name of the
+current buffer, with the proper suffix.  If DISPLAY-FLAG is
+non-nil, the new buffer is shown with `pop-to-buffer'.  Trying to
+clone a file-visiting buffer, or a buffer whose major mode symbol
+has a non-nil `no-clone' property, results in an error.
+
+Interactively, DISPLAY-FLAG is t and NEWNAME is the name of the
+current buffer with appropriate suffix.  However, if a prefix
+argument is given, then the command prompts for NEWNAME in the
+minibuffer.
+
+This runs the normal hook `clone-buffer-hook' in the new buffer
+after it has been set up properly in other respects."
+  (interactive
+   (progn
+     (if buffer-file-name
+	 (error "Cannot clone a file-visiting buffer"))
+     (if (get major-mode 'no-clone)
+	 (error "Cannot clone a buffer in %s mode" mode-name))
+     (list (if current-prefix-arg
+	       (read-buffer "Name of new cloned buffer: " (current-buffer)))
+	   t)))
+  (if buffer-file-name
+      (error "Cannot clone a file-visiting buffer"))
+  (if (get major-mode 'no-clone)
+      (error "Cannot clone a buffer in %s mode" mode-name))
+  (setq newname (or newname (buffer-name)))
+  (if (string-match "<[0-9]+>\\'" newname)
+      (setq newname (substring newname 0 (match-beginning 0))))
+  (let ((buf (current-buffer))
+	(ptmin (point-min))
+	(ptmax (point-max))
+	(pt (point))
+	(mk (if mark-active (mark t)))
+	(modified (buffer-modified-p))
+	(mode major-mode)
+	(lvars (buffer-local-variables))
+	(process (get-buffer-process (current-buffer)))
+	(new (generate-new-buffer (or newname (buffer-name)))))
+    (save-restriction
+      (widen)
+      (with-current-buffer new
+	(insert-buffer-substring buf)))
+    (with-current-buffer new
+      (narrow-to-region ptmin ptmax)
+      (goto-char pt)
+      (if mk (set-mark mk))
+      (set-buffer-modified-p modified)
+
+      ;; Clone the old buffer's process, if any.
+      (when process (clone-process process))
+
+      ;; Now set up the major mode.
+      (funcall mode)
+
+      ;; Set up other local variables.
+      (mapc (lambda (v)
+	      (condition-case ()
+		  (if (symbolp v)
+		      (makunbound (make-local-variable v))
+		    (set (make-local-variable (car v)) (cdr v)))
+		(setting-constant nil))) ;E.g. for enable-multibyte-characters.
+	    lvars)
+
+      (setq mark-ring (mapcar (lambda (mk) (copy-marker (marker-position mk)))
+                              mark-ring))
+
+      ;; Run any hooks (typically set up by the major mode
+      ;; for cloning to work properly).
+      (run-hooks 'clone-buffer-hook))
+    (if display-flag
+        ;; Presumably the current buffer is shown in the selected frame, so
+        ;; we want to display the clone elsewhere.
+        (let ((same-window-regexps nil)
+              (same-window-buffer-names))
+          (pop-to-buffer new)))
+    new))
+
+
+(defun clone-indirect-buffer (newname display-flag &optional norecord)
+  "Create an indirect buffer that is a twin copy of the current buffer.
+
+Give the indirect buffer name NEWNAME.  Interactively, read NEWNAME
+from the minibuffer when invoked with a prefix arg.  If NEWNAME is nil
+or if not called with a prefix arg, NEWNAME defaults to the current
+buffer's name.  The name is modified by adding a `<N>' suffix to it
+or by incrementing the N in an existing suffix.  Trying to clone a
+buffer whose major mode symbol has a non-nil `no-clone-indirect'
+property results in an error.
+
+DISPLAY-FLAG non-nil means show the new buffer with `pop-to-buffer'.
+This is always done when called interactively.
+
+Optional third arg NORECORD non-nil means do not put this buffer at the
+front of the list of recently selected ones.
+
+Returns the newly created indirect buffer."
+  (interactive
+   (progn
+     (if (get major-mode 'no-clone-indirect)
+	 (error "Cannot indirectly clone a buffer in %s mode" mode-name))
+     (list (if current-prefix-arg
+	       (read-buffer "Name of indirect buffer: " (current-buffer)))
+	   t)))
+  (if (get major-mode 'no-clone-indirect)
+      (error "Cannot indirectly clone a buffer in %s mode" mode-name))
+  (setq newname (or newname (buffer-name)))
+  (if (string-match "<[0-9]+>\\'" newname)
+      (setq newname (substring newname 0 (match-beginning 0))))
+  (let* ((name (generate-new-buffer-name newname))
+	 (buffer (make-indirect-buffer (current-buffer) name t)))
+    (when display-flag
+      (pop-to-buffer buffer nil norecord))
+    buffer))
+
+
 (defun buffer-narrowed-p (&optional buffer)
   "Return t if BUFFER is narrowed."
   (with-current-buffer (or buffer (current-buffer))
@@ -22530,8 +23990,8 @@ duration of the call (GNU: setlocale LC_TIME).")
     (and (symbolp d) (list d))))
 
 (defun pop-to-buffer-same-window (buffer &optional norecord)
-  "Display BUFFER in the selected window."
-  (pop-to-buffer buffer nil norecord))
+  "Display BUFFER, preferring the selected window, and select it."
+  (pop-to-buffer buffer display-buffer--same-window-action norecord))
 
 (defun field-at-pos (pos)
   "Return the `field' property at POS."
@@ -27727,11 +29187,10 @@ Port of GNU's lisp-mode.el indentation dispatch."
 STATE is updated by side effect, the first state should be
 created by `lisp-indent-initial-state'.  This function may move
 by more than one line to cross a string literal.
-Port of GNU lisp-mode.el; `lisp-indent-state' accessors come from
-subr-x, so slots are fetched directly instead of via `pcase'."
-  (let* ((indent-stack (lisp-indent-state-stack state))
-         (ppss (lisp-indent-state-ppss state))
-         (ppss-point (lisp-indent-state-ppss-point state))
+The slots are destructured in the same order as in lisp-mode.el."
+  (let* ((indent-stack (aref state 1))
+         (ppss (aref state 2))
+         (ppss-point (aref state 3))
          (indent-depth (car ppss)) ; Corresponding to indent-stack.
          (depth indent-depth))
     ;; Parse this line so we can learn the state to indent the
@@ -28044,14 +29503,7 @@ all RULES in total." (declare (debug (&rest &or symbolp (def-form &rest (numberp
           (goto-char finish)))
        (t (forward-char 1)))))))
 
-(define-derived-mode special-mode nil "Special"
-  "Parent major mode from which special major modes should inherit.
-
-A special major mode is intended to view specially formatted data
-rather than files.  These modes usually use read-only buffers."
-  (setq buffer-read-only t))
-
-;; GNU simple.el's `special-mode-map' (defvar-keymap), verbatim.
+;; Set up bindings before define-derived-mode can create an empty map.
 (defvar-keymap special-mode-map
   :suppress t
   "q" #'quit-window
@@ -28064,6 +29516,13 @@ rather than files.  These modes usually use read-only buffers."
   "<" #'beginning-of-buffer
   "g" #'revert-buffer)
 
+(put 'special-mode 'mode-class 'special)
+(define-derived-mode special-mode nil "Special"
+  "Parent major mode from which special major modes should inherit.
+
+A special major mode is intended to view specially formatted data
+rather than files.  These modes usually use read-only buffers."
+  (setq buffer-read-only t))
 
 (define-derived-mode messages-buffer-mode special-mode "Messages"
   "Major mode for the *Messages* buffer.")
@@ -30812,6 +32271,166 @@ instead."
      (t
       (error "Cannot resize window %s" window)))))
 
+(defun fit-window-to-buffer (&optional window max-height min-height max-width min-width preserve-size)
+  "Adjust size of WINDOW to display its buffer's contents exactly.
+WINDOW must be a live window and defaults to the selected one.
+
+If WINDOW is part of a vertical combination, adjust WINDOW's
+height.  The new height is calculated from the actual height of
+the accessible portion of its buffer.  The optional argument
+MAX-HEIGHT specifies a maximum height and defaults to the height
+of WINDOW's frame.  The optional argument MIN-HEIGHT specifies a
+minimum height and defaults to `window-min-height'.  Both
+MAX-HEIGHT and MIN-HEIGHT are specified in lines and include mode
+and header line and a bottom divider, if any.
+
+If WINDOW is part of a horizontal combination and the value of
+the option `fit-window-to-buffer-horizontally' is non-nil, adjust
+WINDOW's width.  The new width of WINDOW is calculated from the
+maximum length of its buffer's lines that follow the current
+start position of WINDOW.  The optional argument MAX-WIDTH
+specifies a maximum width and defaults to the width of WINDOW's
+frame.  The optional argument MIN-WIDTH specifies a minimum width
+and defaults to `window-min-width'.  Both MAX-WIDTH and MIN-WIDTH
+are specified in columns and include fringes, margins, a
+scrollbar and a vertical divider, if any.
+
+Optional argument PRESERVE-SIZE non-nil means to preserve the
+size of WINDOW (see `window-preserve-size').
+
+Fit pixelwise if the option `window-resize-pixelwise' is non-nil.
+If WINDOW is its frame's root window and the option
+`fit-frame-to-buffer' is non-nil, call `fit-frame-to-buffer' to
+adjust the frame's size.
+
+Note that even if this function makes WINDOW large enough to show
+_all_ parts of its buffer you might not see the first part when
+WINDOW was scrolled.  If WINDOW is resized horizontally, you will
+not see the top of its buffer unless WINDOW starts at its minimum
+accessible position."
+  (interactive)
+  (setq window (window-normalize-window window t))
+  (if (eq window (frame-root-window window))
+      (when fit-frame-to-buffer
+	;; Fit WINDOW's frame to buffer.
+	(fit-frame-to-buffer
+	 (window-frame window)
+	 max-height min-height max-width min-width
+	 (and (memq fit-frame-to-buffer '(vertically horizontally))
+	      fit-frame-to-buffer)))
+    (let* ((pixelwise window-resize-pixelwise)
+           (frame (window-frame window))
+           (char-height (frame-char-height frame)))
+      (cond
+       ;; If WINDOW is vertically combined, try to resize it
+       ;; vertically.
+       ((and (not (eq fit-window-to-buffer-horizontally 'only))
+	     (not (window-size-fixed-p window 'preserved))
+	     (window-combined-p window))
+        (let* ((line-height (window-default-line-height window))
+	       (total-height (window-size window nil pixelwise))
+               (min-height
+	        ;; Sanitize MIN-HEIGHT.
+	        (if (numberp min-height)
+	            ;; Can't get smaller than `window-safe-min-height'.
+	            (max (if pixelwise
+			     (* line-height min-height)
+		           min-height)
+		         (if pixelwise
+			     (window-safe-min-pixel-height window)
+		           window-safe-min-height))
+	          ;; Preserve header and mode line if present.
+	          (max (if pixelwise
+		           (* line-height window-min-height)
+		         window-min-height)
+		       (window-min-size window nil window pixelwise))))
+	       (max-height
+	        ;; Sanitize MAX-HEIGHT.
+	        (if (numberp max-height)
+	            (min
+		     (+ total-height
+		        (window-max-delta
+		         window nil window nil t nil pixelwise))
+		     (if pixelwise
+		         (* line-height max-height)
+		       (/ (* line-height max-height) line-height)))
+	          (+ total-height (window-max-delta
+			           window nil window nil t nil pixelwise))))
+	       (height (+ (cdr (window-text-pixel-size
+			        window nil t nil (frame-pixel-height frame) t))
+		          (window-scroll-bar-height window)
+		          (window-bottom-divider-width window))))
+	  ;; Vertically we always want to fit the entire buffer.
+	  ;; WINDOW'S height can't get larger than its frame's pixel
+	  ;; height.  Its width remains fixed.
+	  ;; Round height.
+	  (unless pixelwise
+	    (setq height (/ (+ height char-height -1) char-height)))
+          (setq height (max min-height (min max-height height)))
+	  (unless (= height total-height)
+	    (window-preserve-size window)
+	    (window-resize-no-error
+	     window (- height total-height) nil window pixelwise)
+	    (when preserve-size
+	      (window-preserve-size window nil t)))))
+       ;; If WINDOW is horizontally combined, try to resize it
+       ;; horizontally.
+       ((and fit-window-to-buffer-horizontally
+	     (not (window-size-fixed-p window t 'preserved))
+	     (window-combined-p window t))
+	(let* ((char-width (frame-char-width frame))
+               (total-width (window-size window t pixelwise))
+	       (min-width
+		;; Sanitize MIN-WIDTH.
+		(if (numberp min-width)
+		    ;; Can't get smaller than `window-safe-min-width'.
+		    (max (if pixelwise
+			     (* char-width min-width)
+			   min-width)
+			 (if pixelwise
+			     (window-safe-min-pixel-width window)
+			   window-safe-min-width))
+		  ;; Preserve fringes, margins, scrollbars if present.
+		  (max (if pixelwise
+			   (* char-width window-min-width)
+			 window-min-width)
+		       (window-min-size window nil window pixelwise))))
+	       (max-width
+		;; Sanitize MAX-WIDTH.
+		(if (numberp max-width)
+		    (min (+ total-width
+			    (window-max-delta
+			     window t window nil t nil pixelwise))
+			 (if pixelwise
+			     (* char-width max-width)
+			   max-width))
+		  (+ total-width (window-max-delta
+				  window t window nil t nil pixelwise))))
+	       ;; When fitting horizontally, assume that WINDOW's
+	       ;; start position remains unaltered.  WINDOW can't get
+	       ;; wider than its frame's pixel width, its height
+	       ;; remains unaltered.
+	       (width (+ (car (window-text-pixel-size
+			       window (window-start window) nil
+			       (frame-pixel-width (window-frame window))
+			       ;; Add one line-height to assure that
+			       ;; we're on the safe side.  This
+			       ;; overshoots when the first line below
+			       ;; the bottom is wider than the window.
+			       (* (window-body-height window pixelwise)
+				  (if pixelwise 1 char-height))))
+                         (- (* total-width (if pixelwise 1 char-width))
+                            (window-body-width window t)))))
+	  (unless pixelwise
+	    (setq width (/ (+ width char-width -1) char-width)))
+          (setq width (max min-width (min max-width width)))
+	  (unless (= width total-width)
+	    (window-preserve-size window t)
+	    (window-resize-no-error
+             window (- width total-width) t window pixelwise)
+	    (when preserve-size
+	      (window-preserve-size window t t)))))))))
+
 (defun window-resize-no-error (window delta &optional horizontal ignore pixelwise)
   "Resize WINDOW vertically if it is resizable by DELTA lines.
 This function is like `window-resize' but does not signal an
@@ -31921,10 +33540,12 @@ normally equivalent short `-D' option is just passed on to
       (declare-function ls-lisp--insert-directory "ls-lisp")
       (ls-lisp--insert-directory file switches wildcard full-directory-p))
      (t
-      (let (result (beg (point)))
+      (let ((beg (point))
+            (errfile (make-temp-file "lserr")))
 
 	;; Read the actual directory using `insert-directory-program'.
-	;; RESULT gets the status code.
+        (unwind-protect
+            (progn
 	(let* (;; We at first read by no-conversion, then after
 	       ;; putting text property `dired-filename, decode one
 	       ;; bunch by one to preserve that property.
@@ -31934,130 +33555,90 @@ normally equivalent short `-D' option is just passed on to
 		(and enable-multibyte-characters
 		     (or file-name-coding-system
 			 default-file-name-coding-system))))
-	  (setq result
-		(if wildcard
-		    ;; If the wildcard is just in the file part, then run ls in
-                    ;; the directory part of the file pattern using the last
-                    ;; component as argument.  Otherwise, run ls in the longest
-                    ;; subdirectory of the directory part free of wildcards; use
-                    ;; the remaining of the file pattern as argument.
-		    (let* ((dir-wildcard (insert-directory-wildcard-in-dir-p file))
-                           (default-directory
-                            (cond (dir-wildcard (car dir-wildcard))
-                                  (t
-			           (if (file-name-absolute-p file)
-				       (file-name-directory file)
-				     (file-name-directory (expand-file-name file))))))
-			   (pattern (if dir-wildcard (cdr dir-wildcard) (file-name-nondirectory file))))
-		      ;; NB since switches is passed to the shell, be
-		      ;; careful of malicious values, eg "-l;reboot".
-		      ;; See eg dired-safe-switches-p.
-		      (call-process
-		       shell-file-name nil t nil
-		       shell-command-switch
-		       (concat (if (memq system-type '(ms-dos windows-nt))
-				   ""
-				 "\\") ; Disregard Unix shell aliases!
-			       insert-directory-program
-			       " -d "
-			       ;; Quote switches that require quoting
-			       ;; such as "--block-size='1".  But don't
-			       ;; quote switches that use patterns
-			       ;; such as "--ignore=PATTERN" (bug#71935).
-			       (mapconcat #'shell-quote-wildcard-pattern
-					  (if (stringp switches)
-					      (split-string-and-unquote switches)
-					    switches)
-					  " ")
-			       " -- "
-			       ;; Quote some characters that have
-			       ;; special meanings in shells; but
-			       ;; don't quote the wildcards--we want
-			       ;; them to be special.  We also
-			       ;; currently don't quote the quoting
-			       ;; characters in case people want to
-			       ;; use them explicitly to quote
-			       ;; wildcard characters.
-			       (shell-quote-wildcard-pattern pattern))))
-		  ;; SunOS 4.1.3, SVr4 and others need the "." to list the
-		  ;; directory if FILE is a symbolic link.
-		  (unless full-directory-p
-		    (setq switches
-			  (cond
-                           ((stringp switches) (concat switches " -d"))
-                           ((member "-d" switches) switches)
-                           (t (append switches '("-d"))))))
-		  (if (string-match "\\`~" file)
-		      (setq file (expand-file-name file)))
-		  (apply #'call-process
-			 insert-directory-program nil t nil
-			 (append
-			  (if (listp switches) switches
-			    (unless (equal switches "")
-			      ;; Split the switches at any spaces so we can
-			      ;; pass separate options as separate args.
-			      (split-string-and-unquote switches)))
-			  ;; Avoid lossage if FILE starts with `-'.
-			  '("--")
-			  (list file))))))
+	  (if wildcard
+	      ;; If the wildcard is just in the file part, then run ls in
+              ;; the directory part of the file pattern using the last
+              ;; component as argument.  Otherwise, run ls in the longest
+              ;; subdirectory of the directory part free of wildcards; use
+              ;; the remaining of the file pattern as argument.
+	      (let* ((dir-wildcard
+                      (insert-directory-wildcard-in-dir-p file))
+                     (default-directory
+                      (cond (dir-wildcard (car dir-wildcard))
+                            (t
+			     (if (file-name-absolute-p file)
+				 (file-name-directory file)
+			       (file-name-directory
+                                (expand-file-name file))))))
+		     (pattern (if dir-wildcard
+                                  (cdr dir-wildcard)
+                                (file-name-nondirectory file))))
+		;; NB since switches is passed to the shell, be
+		;; careful of malicious values, eg "-l;reboot".
+		;; See eg dired-safe-switches-p.
+		(call-process
+		 shell-file-name nil (list t errfile) nil
+		 shell-command-switch
+		 (concat (if (memq system-type '(ms-dos windows-nt))
+			     ""
+			   "\\") ; Disregard Unix shell aliases!
+			 insert-directory-program
+			 " -d "
+			 ;; Quote switches that require quoting
+			 ;; such as "--block-size='1".  But don't
+			 ;; quote switches that use patterns
+			 ;; such as "--ignore=PATTERN" (bug#71935).
+			 (mapconcat #'shell-quote-wildcard-pattern
+				    (if (stringp switches)
+					(split-string-and-unquote switches)
+				      switches)
+				    " ")
+			 " -- "
+			 ;; Quote some characters that have
+			 ;; special meanings in shells; but
+			 ;; don't quote the wildcards--we want
+			 ;; them to be special.  We also
+			 ;; currently don't quote the quoting
+			 ;; characters in case people want to
+			 ;; use them explicitly to quote
+			 ;; wildcard characters.
+			 (shell-quote-wildcard-pattern pattern))))
+	    ;; SunOS 4.1.3, SVr4 and others need the "." to list the
+	    ;; directory if FILE is a symbolic link.
+	    (unless full-directory-p
+	      (setq switches
+		    (cond
+                     ((stringp switches) (concat switches " -d"))
+                     ((member "-d" switches) switches)
+                     (t (append switches '("-d"))))))
+	    (if (string-match "\\`~" file)
+		(setq file (expand-file-name file)))
+	    (apply #'call-process
+		   insert-directory-program nil (list t errfile) nil
+		   (append
+		    (if (listp switches) switches
+		      (unless (equal switches "")
+			;; Split the switches at any spaces so we can
+			;; pass separate options as separate args.
+			(split-string-and-unquote switches)))
+		    ;; Avoid lossage if FILE starts with `-'.
+		    '("--")
+		    (list file)))))
 
-	;; If we got "//DIRED//" in the output, it means we got a real
-	;; directory listing, even if `ls' returned nonzero.
-	;; So ignore any errors.
-	(when (if (stringp switches)
-		  (string-match "--dired\\>" switches)
-		(member "--dired" switches))
-	  (save-excursion
-            (let ((case-fold-search nil))
-	      (forward-line -2)
-	      (when (looking-at "//SUBDIRED//")
-	        (forward-line -1))
-	      (if (looking-at "//DIRED//")
-		  (setq result 0)))))
+        ;; If `ls' emits an error message, copy it to a buffer that will
+        ;; be displayed when a Dired invocation results in the `ls'
+        ;; error.
+        (when (> (file-attribute-size (file-attributes errfile)) 0)
+          (defvar dired--ls-error-buffer) ; Pacify byte-compiler.
+          (let ((errbuf (get-buffer-create "*ls error*")))
+            (with-current-buffer errbuf
+              (erase-buffer)
+              (insert-file-contents errfile))
+            (setq dired--ls-error-buffer errbuf)))
+        (defvar dired--ls-error-file) ; Pacify byte-compiler.
+        (setq dired--ls-error-file errfile))
+          (delete-file errfile))
 
-	(when (and (not (eq 0 result))
-		   (eq insert-directory-ls-version 'unknown))
-	  ;; The first time ls returns an error,
-	  ;; find the version numbers of ls,
-	  ;; and set insert-directory-ls-version
-	  ;; to > if it is more than 5.2.1, < if it is less, nil if it
-	  ;; is equal or if the info cannot be obtained.
-	  ;; (That can mean it isn't GNU ls.)
-	  (let ((version-out
-		 (with-temp-buffer
-		   (call-process "ls" nil t nil "--version")
-		   (buffer-string))))
-	    (setq insert-directory-ls-version
-		  (if (string-match "ls (.*utils) \\([0-9.]*\\)$" version-out)
-		      (let* ((version (match-string 1 version-out))
-		             (split (split-string version "[.]"))
-		             (numbers (mapcar #'string-to-number split))
-		             (min '(5 2 1))
-		             comparison)
-		        (while (and (not comparison) (or numbers min))
-			  (cond ((null min)
-			         (setq comparison #'>))
-			        ((null numbers)
-			         (setq comparison #'<))
-			        ((> (car numbers) (car min))
-			         (setq comparison #'>))
-			        ((< (car numbers) (car min))
-			         (setq comparison #'<))
-			        (t
-				 (setq numbers (cdr numbers)
-				       min (cdr min)))))
-			(or comparison #'=))
-		    nil))))
-
-	;; For GNU ls versions 5.2.2 and up, ignore minor errors.
-	(when (and (eq 1 result) (eq insert-directory-ls-version #'>))
-	  (setq result 0))
-
-	;; If `insert-directory-program' failed, delete the error output and
-	;; return nil — matching the reference build's C-level
-	;; `insert-directory', which does not signal on ls failure.
-	(unless (eq 0 result)
-	  (delete-region beg (point)))
         (insert-directory-clean beg switches)
 	;; Now decode what read if necessary.
 	(let ((coding (or coding-system-for-read
@@ -38167,10 +39748,8 @@ for the selected window."
    (t
     (error "%s is not a valid window" window))))
 
-;; GNU's defun runs `window-normalize-window window t' first (plain
-;; "N is not a live window" on bad args) then reads the
-;; `window-preserved-size' parameter; our windows don't track
-;; preserved sizes, so the parameter lookup always yields nil.
+;; Preserved dimensions apply only to the buffer that was displayed
+;; when they were recorded.
 (defun window-preserved-size (&optional window horizontal)
   "Return preserved size of WINDOW."
   (setq window (window-normalize-window window t))
@@ -51772,17 +53351,51 @@ included; callers should bind `case-fold-search' to t."
   "Mnemonic indicating DOS-like end-of-line format.")
 (defvar eol-mnemonic-mac "(Mac)"
   "Mnemonic indicating Mac-like end-of-line format.")
-(defun use-hard-newlines (&optional arg _insert)
-  "Toggle between hard and soft newlines in the current buffer."
-  (interactive (list (or current-prefix-arg 'toggle) nil))
-  (setq use-hard-newlines
-        (if (eq arg 'toggle)
-            (not use-hard-newlines)
-          (> (prefix-numeric-value arg) 0)))
-  (run-hooks 'use-hard-newlines-hook)
-  ;; GNU `define-minor-mode' bodies end with the mode variable —
-  ;; callers see the new state, not run-hooks' nil.
-  use-hard-newlines)
+(define-minor-mode use-hard-newlines
+  "Toggle between hard and soft newlines in the current buffer.
+
+When enabled, the functions `newline' and `open-line' add the
+text-property `hard' to newlines that they insert, and a line is
+only considered as a candidate to match `paragraph-start' or
+`paragraph-separate' if it follows a hard newline.
+
+When enabling, if there are newlines in the buffer but no hard
+newlines, ask the user whether to mark as hard any newlines
+preceding a `paragraph-start' line.  From a program, second arg
+INSERT specifies whether to do this; it can be `never' to change
+nothing, t or `always' to force marking, `guess' to try to do the
+right thing with no questions, nil or anything else to ask the
+user.
+
+Newlines not marked hard are called \"soft\", and are always internal
+to paragraphs.  The fill functions insert and delete only soft newlines."
+  :group 'paragraphs
+  :extra-args (insert)
+  (when use-hard-newlines
+    ;; Turn mode on
+    ;; Intuit hard newlines --
+    ;;   mark as hard any newlines preceding a paragraph-start line.
+    (if (or (eq insert t) (eq insert 'always)
+	    (and (not (eq 'never insert))
+		 (not (text-property-any (point-min) (point-max) 'hard t))
+		 (save-excursion
+		   (goto-char (point-min))
+		   (search-forward "\n" nil t))
+		 (or (eq insert 'guess)
+		     (y-or-n-p "Make newlines between paragraphs hard? "))))
+	(save-excursion
+	  (goto-char (point-min))
+	  (while (search-forward "\n" nil t)
+	    (let ((pos (point)))
+	      (move-to-left-margin)
+	      (when (looking-at paragraph-start)
+		(set-hard-newline-properties (1- pos) pos))
+	      ;; If paragraph-separate, newline after it is hard too.
+	      (when (looking-at paragraph-separate)
+		(set-hard-newline-properties (1- pos) pos)
+		(end-of-line)
+		(unless (eobp)
+		  (set-hard-newline-properties (point) (1+ (point)))))))))))
 
 ;; loadup.el in GNU.  Without native compilation the fixup is a
 ;; no-op; the vars are bound nil as in GNU -Q.
@@ -51801,14 +53414,30 @@ included; callers should bind `case-fold-search' to t."
   "Insert the tail of the fancy startup screen (no-op in batch)."
   ;; Not interactive in GNU's startup.el.
   nil)
-(defun fit-frame-to-buffer (&optional frame _max-height _min-height _max-width _min-width _only)
+(defun fit-frame-to-buffer (&optional frame max-height min-height max-width min-width only)
   "Adjust size of FRAME to display the contents of its buffer exactly.
-GNU window.el normalizes FRAME via `window-normalize-frame' first —
-a non-live frame is a plain \"N is not a live frame\" error."
+FRAME can be any live frame and defaults to the selected one.
+Fit only if FRAME's root window is live.
+
+MAX-HEIGHT, MIN-HEIGHT, MAX-WIDTH and MIN-WIDTH specify bounds on
+the new total size of FRAME's root window.  MIN-HEIGHT and
+MIN-WIDTH default to the values of `window-min-height' and
+`window-min-width' respectively.  These arguments are specified
+in the canonical character width and height of FRAME.
+
+If the optional argument ONLY is `vertically', resize the frame
+vertically only.  If ONLY is `horizontally', resize the frame
+horizontally only.
+
+The new position and size of FRAME can be additionally determined
+by customizing the options `fit-frame-to-buffer-sizes' and
+`fit-frame-to-buffer-margins' or setting the corresponding
+parameters of FRAME.
+
+Any leading or trailing empty lines of the buffer content are not
+considered."
   (interactive)
-  (if (or (null frame) (and (framep frame) (frame-live-p frame)))
-      nil
-    (error "%s is not a live frame" frame)))
+  (fit-frame-to-buffer-1 frame max-height min-height max-width min-width only t t))
 
 ;; isearch.el is in the boot set, but the prelude's folded definition
 ;; must match GNU's defun body exactly — the restore pass re-installs
@@ -52074,6 +53703,603 @@ abbreviating it with ellipses to fit within a size limit."
                  (list 'aset object ,index value)) t)))))
 
 ;; Buffer history commands from GNU window.el.
+(defvar-local window--sides-shown nil
+  "Non-nil if this buffer was shown in a side window once.
+If this variable is non-nil in a buffer, `switch-to-prev-buffer'
+and `switch-to-next-buffer' will refrain from showing this buffer
+within the main window area.  `display-buffer-in-side-window'
+sets this variable automatically.
+
+Killing buffer local variables after showing the buffer in a side
+window annihilates any effect provided by this variable.")
+
+(defun unrecord-window-buffer (&optional window buffer all)
+  "Unrecord BUFFER in WINDOW.
+WINDOW must be a live window and defaults to the selected one.  BUFFER
+must be a live buffer and defaults to the buffer of WINDOW (although
+that default hardly makes any sense).
+
+Make BUFFER disappear from most components specified by the object of
+WINDOW.  This includes the buffers previously shown in WINDOW as well as
+any buffers mentioned by WINDOW's `quit-restore' and `quit-restore-prev'
+parameters.
+
+This function is called by `replace-buffer-in-windows' which is mainly
+concerned with finding another buffer for all windows showing a buffer
+about to be killed.  It's also called by `delete-windows-on' and
+`quit-windows-on' and should be called wherever the traces of a buffer
+should be erased from the window handling subsystem."
+  (let* ((window (window-normalize-window window t))
+	 (buffer (or buffer (window-buffer window))))
+    (when (buffer-live-p buffer)
+      (window-discard-buffer-from-window buffer window all))))
+
+(defun set-window-buffer-start-and-point (window buffer &optional start point)
+  "Set WINDOW's buffer to BUFFER.
+WINDOW must be a live window and defaults to the selected one.
+Optional argument START non-nil means set WINDOW's start position
+to START.  Optional argument POINT non-nil means set WINDOW's
+point to POINT.  If WINDOW is selected this also sets BUFFER's
+`point' to POINT.  If WINDOW is selected and the buffer it showed
+before was current this also makes BUFFER the current buffer."
+  (setq window (window-normalize-window window t))
+  (let ((selected (eq window (selected-window)))
+	(current (eq (window-buffer window) (current-buffer)))
+        (dedicated-side (eq (window-dedicated-p window) 'side)))
+    (set-window-buffer window buffer)
+    (and dedicated-side (set-window-dedicated-p window 'side))
+    (when (and selected current)
+      (set-buffer buffer))
+    (when start
+      ;; Don't force window-start here (even if POINT is nil).
+      (set-window-start window start t))
+    (when point
+      (set-window-point window point))))
+
+(defcustom switch-to-visible-buffer t
+  "If non-nil, allow switching to an already visible buffer.
+If this variable is non-nil, `switch-to-prev-buffer' and
+`switch-to-next-buffer' may switch to an already visible buffer.
+If this variable is nil, `switch-to-prev-buffer' and
+`switch-to-next-buffer' always try to avoid switching to a buffer
+that is already visible in another window on the same frame."
+  :type 'boolean
+  :version "24.1"
+  :group 'windows)
+
+(make-obsolete-variable 'switch-to-visible-buffer
+                        'switch-to-prev-buffer-skip "27.1")
+
+(defcustom switch-to-prev-buffer-skip nil
+  "Buffers `switch-to-prev-buffer' should skip.
+If this variable is nil, `switch-to-prev-buffer' may switch to
+any buffer, including those already shown in other windows.
+
+If this variable is non-nil, `switch-to-prev-buffer' will refrain
+from switching to certain buffers according to the value of this
+variable:
+
+- `this' means do not switch to a buffer shown on the frame that
+  hosts the window `switch-to-prev-buffer' is acting upon.
+
+- `visible' means do not switch to a buffer shown on any visible
+  frame.
+
+- 0 (the number zero) means do not switch to a buffer shown on
+  any visible or iconified frame.
+
+- t means do not switch to a buffer shown on any live frame.
+
+If this option specifies a function, that function is called with
+three arguments - the WINDOW argument of `switch-to-prev-buffer',
+a buffer `switch-to-prev-buffer' intends to switch to and the
+BURY-OR-KILL argument of `switch-to-prev-buffer'.  If that
+function returns non-nil, `switch-to-prev-buffer' will not switch
+to that buffer.
+
+Since `switch-to-prev-buffer' is called by `bury-buffer',
+`replace-buffer-in-windows' and `quit-restore-window' among
+others, customizing this option may also affect the behavior of
+Emacs when a window is quit or a buffer gets buried or killed.
+
+The value of this option is consulted by `switch-to-next-buffer'
+as well.  In that case, if this option specifies a function, it
+will be called with the third argument nil.
+
+Under certain circumstances `switch-to-prev-buffer' may ignore
+this option, for example, when there is only one buffer left.
+
+Also see `switch-to-prev-buffer-skip-regexp'."
+  :type
+  '(choice (const :tag "Never" nil)
+           (const :tag "This frame" this)
+	   (const :tag "Visible frames" visible)
+	   (const :tag "Visible and iconified frames" 0)
+	   (const :tag "Any frame" t)
+           (function :tag "Function"))
+  :version "27.1"
+  :group 'windows)
+
+(defcustom switch-to-prev-buffer-skip-regexp nil
+  "Buffers that `switch-to-prev-buffer' and `switch-to-next-buffer' should skip.
+The value can either be a regexp or a list of regexps.  Buffers whose
+names match these regexps are skipped by `switch-to-prev-buffer'
+and `switch-to-next-buffer', unless there's no other buffer to
+switch to.
+
+Also see `switch-to-prev-buffer-skip'."
+  :type '(choice regexp
+                 (repeat regexp))
+  :version "29.1"
+  :group 'windows)
+
+(defun switch-to-prev-buffer-skip-p (skip window buffer &optional bury-or-kill)
+  "Return non-nil if `switch-to-prev-buffer' should skip BUFFER.
+SKIP is a value derived from `switch-to-prev-buffer-skip', WINDOW
+the window `switch-to-prev-buffer' acts upon.  Optional argument
+BURY-OR-KILL is passed unchanged by `switch-to-prev-buffer' and
+omitted in calls from `switch-to-next-buffer'."
+  (or (and skip
+           (if (functionp skip)
+               (funcall skip window buffer bury-or-kill)
+             (get-buffer-window buffer skip)))
+      (and switch-to-prev-buffer-skip-regexp
+           (or (and (stringp switch-to-prev-buffer-skip-regexp)
+                    (string-match-p switch-to-prev-buffer-skip-regexp
+                                    (buffer-name buffer)))
+               (and (consp switch-to-prev-buffer-skip-regexp)
+                    (catch 'found
+                      (dolist (regexp switch-to-prev-buffer-skip-regexp)
+                        (when (string-match-p regexp (buffer-name buffer))
+                          (throw 'found t)))))))))
+
+(defun switch-to-prev-buffer (&optional window bury-or-kill)
+  "In WINDOW switch to previous buffer.
+WINDOW must be a live window and defaults to the selected one.
+Return the buffer switched to, nil if no suitable buffer could be
+found.
+
+Optional argument BURY-OR-KILL non-nil means the buffer currently
+shown in WINDOW is about to be buried or killed and consequently
+shall not be switched to in future invocations of this command.
+
+As a special case, if BURY-OR-KILL equals `append', this means to
+move the buffer to the end of WINDOW's previous buffers list so a
+future invocation of `switch-to-prev-buffer' less likely switches
+to it.
+
+The option `switch-to-prev-buffer-skip' can be used to not switch
+to certain buffers, for example, to those already shown in
+another window.  Also, if WINDOW's frame has a `buffer-predicate'
+parameter, that predicate may inhibit switching to certain
+buffers.
+
+This function is called by `previous-buffer'."
+  (interactive)
+  (let* ((window (window-normalize-window window t))
+	 (frame (window-frame window))
+         (window-side (window-parameter window 'window-side))
+	 (old-buffer (window-buffer window))
+	 ;; Save this since it's destroyed by `set-window-buffer'.
+	 (next-buffers (window-next-buffers window))
+         (pred (frame-parameter frame 'buffer-predicate))
+         (skip
+          (cond
+           ((or (functionp switch-to-prev-buffer-skip)
+                (memq switch-to-prev-buffer-skip '(t visible 0)))
+            switch-to-prev-buffer-skip)
+           ((or switch-to-prev-buffer-skip
+                (not switch-to-visible-buffer))
+            frame)))
+         entry new-buffer skipped)
+    (when (window-minibuffer-p window)
+      ;; Don't switch in minibuffer window.
+      (unless (setq window (minibuffer-selected-window))
+	(error "Window %s is a minibuffer window" window)))
+
+    (unless (memq (window-dedicated-p window) '(nil side))
+      ;; Don't switch in dedicated window.
+      (error "Window %s is dedicated to buffer %s" window old-buffer))
+
+    (catch 'found
+      ;; Scan WINDOW's previous buffers first, skipping entries of next
+      ;; buffers.
+      (dolist (entry (window-prev-buffers window))
+	(when (and (not (eq (car entry) old-buffer))
+                   (setq new-buffer (car entry))
+		   ;; Beware: new-buffer might have been killed by
+		   ;; a function on 'buffer-predicate'.
+		   (buffer-live-p new-buffer)
+		   (or (null pred) (funcall pred new-buffer))
+		   ;; When BURY-OR-KILL is nil, avoid switching to a
+		   ;; buffer in WINDOW's next buffers list.
+		   (or bury-or-kill (not (memq new-buffer next-buffers))))
+	  (if (switch-to-prev-buffer-skip-p skip window new-buffer bury-or-kill)
+	      (setq skipped new-buffer)
+	    (set-window-buffer-start-and-point
+	     window new-buffer (nth 1 entry) (nth 2 entry))
+	    (throw 'found t))))
+      ;; Scan reverted buffer list of WINDOW's frame next, skipping
+      ;; entries of next buffers.  Note that when we bury or kill a
+      ;; buffer we don't reverse the global buffer list to avoid showing
+      ;; a buried buffer instead.  Otherwise, we must reverse the global
+      ;; buffer list in order to make sure that switching to the
+      ;; previous/next buffer traverse it in opposite directions.  Skip
+      ;; this step for side windows.
+      (unless window-side
+        (dolist (buffer (if bury-or-kill
+                            (buffer-list frame)
+                          (nreverse (buffer-list frame))))
+          (when (and (buffer-live-p buffer)
+                     (not (eq buffer old-buffer))
+                     (or (null pred) (funcall pred buffer))
+                     ;; Skip buffers whose names start with a space.
+                     (not (eq (aref (buffer-name buffer) 0) ?\s))
+                     ;; Skip buffers shown in a side window before.
+                     (not (buffer-local-value 'window--sides-shown buffer))
+                     (or bury-or-kill (not (memq buffer next-buffers))))
+            (if (switch-to-prev-buffer-skip-p skip window buffer bury-or-kill)
+	        (setq skipped (or skipped buffer))
+              (setq new-buffer buffer)
+              (set-window-buffer-start-and-point window new-buffer)
+              (throw 'found t)))))
+
+      (unless bury-or-kill
+	;; Scan reverted next buffers last (must not use nreverse
+	;; here!).
+	(dolist (buffer (reverse next-buffers))
+	  (when (and (buffer-live-p buffer)
+		     (not (eq buffer old-buffer))
+                     (or (null pred) (funcall pred buffer))
+		     (setq entry (assq buffer (window-prev-buffers window))))
+            (if (switch-to-prev-buffer-skip-p skip window buffer bury-or-kill)
+	        (setq skipped (or skipped buffer))
+	      (setq new-buffer buffer)
+	      (set-window-buffer-start-and-point
+	       window new-buffer (nth 1 entry) (nth 2 entry))
+	      (throw 'found t)))))
+
+      (when (and skipped (not (functionp switch-to-prev-buffer-skip)))
+        ;; Show first skipped buffer, unless skip was a function.
+	(setq new-buffer skipped)
+	(set-window-buffer-start-and-point window new-buffer)))
+
+    (if bury-or-kill
+	(let ((entry (and (eq bury-or-kill 'append)
+			  (assq old-buffer (window-prev-buffers window)))))
+	  ;; Remove `old-buffer' from WINDOW's previous and (restored
+	  ;; list of) next buffers and also from its 'quit-restore' and
+	  ;; 'quit-restore-prev' parameters.
+	  (unrecord-window-buffer window old-buffer t)
+	  (when entry
+	    ;; Append old-buffer's entry to list of WINDOW's previous
+	    ;; buffers so it's less likely to get switched to soon but
+	    ;; `display-buffer-in-previous-window' can nevertheless find
+	    ;; it.
+	    (set-window-prev-buffers
+	     window (append (window-prev-buffers window) (list entry)))))
+      ;; Move `old-buffer' to head of WINDOW's restored list of next
+      ;; buffers.
+      (set-window-next-buffers
+       window (cons old-buffer (delq old-buffer next-buffers))))
+
+    ;; Return new-buffer.
+    new-buffer))
+
+(defcustom frame-auto-hide-function #'iconify-frame
+  "Function called to automatically hide frames.
+The function is called with one argument - a frame.
+
+Functions affected by this option are those that bury a buffer
+shown in a separate frame like `quit-window' and `bury-buffer'."
+  :type '(choice (const :tag "Iconify" iconify-frame)
+                 (const :tag "Make invisible" make-frame-invisible)
+                 (const :tag "Delete" delete-frame)
+                 (const :tag "Do nothing" ignore)
+                 function)
+  :group 'windows
+  :group 'frames
+  :version "26.1")
+
+(defun window--delete (&optional window dedicated-only kill)
+  "Delete WINDOW if possible.
+WINDOW must be a live window and defaults to the selected one.
+Optional argument DEDICATED-ONLY non-nil means to delete WINDOW
+only if it's dedicated to its buffer.  Optional argument KILL
+means the buffer shown in window will be killed.  Return non-nil
+if WINDOW gets deleted or its frame is auto-hidden."
+  (setq window (window-normalize-window window t))
+  (unless (and dedicated-only (not (window-dedicated-p window)))
+    (let ((deletable (window-deletable-p window)))
+      (cond
+       ((eq deletable 'tab)
+        (tab-bar-close-tab)
+        (message "Tab closed after deleting the last window")
+        'tab)
+       ((eq deletable 'frame)
+	(let ((frame (window-frame window)))
+	  (cond
+	   (kill
+	    (delete-frame frame))
+           ((functionp (frame-parameter frame 'auto-hide-function))
+            (funcall (frame-parameter frame 'auto-hide-function)))
+           ((functionp frame-auto-hide-function)
+	    (funcall frame-auto-hide-function frame))))
+	'frame)
+       (deletable
+	(delete-window window)
+	t)))))
+
+(defcustom quit-window-hook nil
+  "Hook run before performing any other actions in the `quit-window' command."
+  :type 'hook
+  :version "27.1"
+  :group 'windows)
+
+(defcustom quit-restore-window-no-switch nil
+  "Non-nil means `quit-restore-window' preferably won't switch buffers.
+If this is nil, `quit-restore-window' unconditionally calls
+`switch-to-prev-buffer' unless the window is dedicated or has been made
+by `display-buffer'.  If this is t, `quit-restore-window' will try to
+delete the window unless a live buffer exists that was previously shown
+in that window.  If this is the symbol `skip-first', it will switch to a
+previous buffer only if there are at least two of them.
+
+The net effect of making this non-nil is that if `quit-restore-window'
+doesn't find a suitable buffer previously shown in the window, it will
+rather try to delete the window (and maybe its frame) than show a buffer
+the window has never shown before."
+  :type '(choice (const :tag "Switch to previous buffer" nil)
+                 (const :tag "Skip previous buffer" skip-first)
+                 (const :tag "Try to delete window" t))
+  :version "31.1"
+  :group 'windows)
+
+(defun window--quit-restore-select-window (window &optional frame)
+  "Select WINDOW after having quit another one.
+Do not select an inactive minibuffer window."
+  (when (and (window-live-p window)
+             (or (not (window-minibuffer-p window))
+                 (minibuffer-window-active-p window)))
+    ;; If WINDOW is not on the selected frame, don't switch to
+    ;; another frame.
+    (unless (and (eq frame (selected-frame))
+		 (not (eq frame (window-frame window))))
+      (setq frame (window-frame window))
+      (set-frame-selected-window frame window)
+      (select-frame frame))))
+
+(defun quit-restore-window (&optional window bury-or-kill)
+  "Quit WINDOW and deal with its buffer.
+WINDOW must be a live window and defaults to the selected one.
+
+According to information stored in WINDOW's `quit-restore' and
+`quit-restore-prev' parameters either (1) delete WINDOW and its
+frame, (2) delete WINDOW but leave its frame alone, (3) restore the
+buffer previously shown in WINDOW, or (4) make WINDOW display some other
+buffer.  In case (3) set any of these parameters to nil if it has been
+used to restore the previously shown buffer.  See Info node `(elisp)
+Quitting Windows' for more details.
+
+If WINDOW's dedicated flag is t, try to delete WINDOW.  If it equals the
+value `side', restore that value when WINDOW is not deleted.  Whether
+WINDOW or its frame get deleted can be further controlled via the option
+`quit-restore-window-no-switch'.
+
+If running the abnormal hook `window-deletable-functions' returns nil,
+do not delete WINDOW but show some other buffer in it.
+
+Optional second argument BURY-OR-KILL tells how to proceed with
+the buffer of WINDOW.  The following values are handled:
+
+nil means to not handle the buffer in a particular way.  This
+  means that if WINDOW is not deleted by this function, invoking
+  `switch-to-prev-buffer' will usually show the buffer again.
+
+`append' means that if WINDOW is not deleted, move its buffer to
+  the end of WINDOW's previous buffers so it's less likely that a
+  future invocation of `switch-to-prev-buffer' will switch to it.
+  Also, move the buffer to the end of the frame's buffer list.
+
+`bury' means that if WINDOW is not deleted, remove its buffer
+  from WINDOW'S list of previous buffers.  Also, move the buffer
+  to the end of the frame's buffer list.  This value provides the
+  most reliable remedy to not have `switch-to-prev-buffer' switch
+  to this buffer again without killing the buffer.
+
+`kill' means to kill WINDOW's buffer.
+
+`killing' is like `kill' but means that WINDOW's buffer will get killed
+elsewhere.  This value is used by `replace-buffer-in-windows' and
+`quit-windows-on'.
+
+`burying' is like `bury' but means that WINDOW's buffer will get buried
+elsewhere.  This value is used by `quit-windows-on'."
+  (setq window (window-normalize-window window t))
+  (let* ((buffer (window-buffer window))
+	 (quit-restore (window-parameter window 'quit-restore))
+	 (quit-restore-prev (window-parameter window 'quit-restore-prev))
+	 (quit-restore-2 (nth 2 quit-restore))
+	 (quit-restore-prev-2 (nth 2 quit-restore-prev))
+         (prev-buffer (catch 'prev-buffer
+                        (dolist (buf (window-prev-buffers window))
+                          (when (and (not (eq (car buf) buffer))
+                                     (buffer-live-p (car buf)))
+                            (throw 'prev-buffer (car buf))))))
+         (dedicated (window-dedicated-p window))
+	 (frame (window-frame window))
+	 quad entry reset-prev)
+    (cond
+     ;; First try to delete dedicated windows that are not side windows.
+     ((and dedicated (not (eq dedicated 'side))
+           (window--delete
+	    window 'dedicated (memq bury-or-kill '(kill killing))))
+      ;; If the previously selected window is still alive, select it.
+      (window--quit-restore-select-window quit-restore-2 frame))
+     ((and (not prev-buffer)
+	   (or (memq (nth 1 quit-restore) '(frame tab))
+	       (and (eq (nth 1 quit-restore) 'window)
+		    ;; If the window has been created on an existing
+		    ;; frame and ended up as the sole window on that
+		    ;; frame, do not delete it (Bug#12764).
+		    (not (eq window (frame-root-window window)))))
+	   (eq (nth 3 quit-restore) buffer)
+	   ;; Delete WINDOW if possible.
+	   (window--delete window nil (eq bury-or-kill 'kill)))
+      ;; If the previously selected window is still alive, select it.
+      (window--quit-restore-select-window quit-restore-2 frame))
+     ((and (or (and quit-restore-window-no-switch (not prev-buffer))
+	       ;; Ignore first of the previous buffers if
+	       ;; 'quit-restore-window-no-switch' says so.
+	       (and (eq quit-restore-window-no-switch 'skip-first)
+		    (not (cdr (window-prev-buffers window)))))
+	   ;; Delete WINDOW if possible.
+	   (window--delete
+	    window nil (memq bury-or-kill '(kill killing))))
+      ;; If the previously selected window is still alive, select it.
+      (window--quit-restore-select-window quit-restore-2 frame))
+     ((or (and (listp (setq quad (nth 1 quit-restore-prev)))
+	       (buffer-live-p (car quad))
+	       (eq (nth 3 quit-restore-prev) buffer)
+	       ;; Use selected window from quit-restore-prev.
+	       (setq quit-restore-2 quit-restore-prev-2)
+	       ;; We want to reset quit-restore-prev only.
+	       (setq reset-prev t))
+	  (and (listp (setq quad (nth 1 quit-restore)))
+	       (buffer-live-p (car quad))
+	       (eq (nth 3 quit-restore) buffer)))
+      ;; Show another buffer stored in quit-restore(-prev) parameter.
+      (when (and (integerp (nth 3 quad))
+		 (if (window-combined-p window)
+                     (/= (nth 3 quad) (window-total-height window))
+                   (/= (nth 3 quad) (window-total-width window))))
+	;; Try to resize WINDOW to its old height but don't signal an
+	;; error.
+	(condition-case nil
+	    (window-resize
+             window
+             (- (nth 3 quad) (if (window-combined-p window)
+                                 (window-total-height window)
+                               (window-total-width window)))
+             (window-combined-p window t))
+	  (error nil)))
+      (set-window-dedicated-p window nil)
+      ;; Restore WINDOW's previous buffer, start and point position.
+      (set-window-buffer-start-and-point
+       window (nth 0 quad) (nth 1 quad) (nth 2 quad))
+      ;; Restore the 'side' dedicated flag as well.
+      (when (eq dedicated 'side)
+        (set-window-dedicated-p window 'side))
+      ;; Deal with the buffer we just removed from WINDOW.
+      (setq entry (and (eq bury-or-kill 'append)
+		       (assq buffer (window-prev-buffers window))))
+      (when (memq bury-or-kill '(bury burying kill killing))
+	;; Remove buffer from WINDOW's previous and next buffers.
+	(unrecord-window-buffer window buffer))
+      (when entry
+	;; Append old buffer's entry to list of WINDOW's previous
+	;; buffers so it's less likely to get switched to soon but
+	;; `display-buffer-in-previous-window' can nevertheless find it.
+	(set-window-prev-buffers
+	 window (append (window-prev-buffers window) (list entry))))
+      ;; Reset the quit-restore(-prev) parameter.
+      (set-window-parameter window 'quit-restore-prev nil)
+      (unless reset-prev
+	;; If quit-restore-prev was not used, reset the quit-restore
+	;; parameter
+	(set-window-parameter window 'quit-restore nil))
+      ;; If WINDOW is the selected window and the previously selected
+      ;; window is still alive, try to select that window.  But do that
+      ;; only if WINDOW is either the selected window or we are neither
+      ;; "burying" nor "killing".
+      (unless (and (not (eq window (selected-window)))
+                   (memq bury-or-kill '(killing burying)))
+        (window--quit-restore-select-window quit-restore-2)))
+     (t
+      ;; Show some other buffer in WINDOW and leave the
+      ;; quit-restore(-prev) parameters alone (Juri's idea).
+      ;; Make sure that WINDOW is no more dedicated.
+      (set-window-dedicated-p window nil)
+      ;; Try to switch to a previous buffer.  Delete the window only if
+      ;; that is not possible (Bug#48367).
+      (if (switch-to-prev-buffer window bury-or-kill)
+          (when (eq dedicated 'side)
+            (set-window-dedicated-p window 'side))
+        (window--delete
+	 window nil (memq bury-or-kill '(kill killing))))))
+    ;; Deal with the buffer.
+    (cond
+     ((not (buffer-live-p buffer)))
+     ((eq bury-or-kill 'kill)
+      (kill-buffer buffer))
+     ((eq bury-or-kill 'bury)
+      (bury-buffer-internal buffer)))))
+
+(defcustom quit-window-kill-buffer nil
+  "Non-nil means `quit-window' will try to kill buffer of WINDOW it quits.
+If this variable is nil (the default), `quit-window' will bury WINDOW's
+buffer if the KILL argument is nil and kill it otherwise.
+If this is t, `quit-window' will try to kill WINDOW's buffer regardless
+of the value of KILL.
+If this is a list of major modes, `quit-window' will kill the WINDOW's
+buffer regardless of the value of KILL if that buffer's major mode is
+either a member of this list or is derived from a member of this list.
+For any other value, `quit-window' will kill the buffer only if KILL is
+non-nil and bury it otherwise."
+  :type '(choice (boolean :tag "All major modes")
+		 (repeat (symbol :tag "Major mode")))
+  :version "31.1"
+  :group 'windows)
+
+(defun quit-window (&optional kill window)
+  "Quit WINDOW and bury its buffer.
+WINDOW must be a live window and defaults to the selected one.
+With prefix argument KILL non-nil, kill the buffer instead of
+burying it.  If `quit-window-kill-buffer' is non-nil, perhaps
+kill the buffer even if KILL is nil; see the doc string of
+that variable for the details.
+
+This calls the function `quit-restore-window' to delete WINDOW or
+show some other buffer in it.  See Info node `(elisp) Quitting
+Windows' for more details.
+
+The functions in `quit-window-hook' will be run before doing
+anything else."
+  (interactive "P")
+  (let (kill-from-mode)
+    (with-current-buffer (window-buffer (window-normalize-window window))
+      ;; Run the hook from the buffer implied to get any buffer-local
+      ;; values.
+      (run-hooks 'quit-window-hook)
+
+      (setq kill-from-mode
+	    (or (eq quit-window-kill-buffer t)
+                (and (consp quit-window-kill-buffer)
+		     (derived-mode-p quit-window-kill-buffer)))))
+
+    (quit-restore-window
+     window (if (or kill kill-from-mode) 'kill 'bury))))
+
+(defun kill-buffer-and-window ()
+  "Kill the current buffer and delete the selected window."
+  (interactive)
+  (let ((window-to-delete (selected-window))
+	(buffer-to-kill (current-buffer))
+	(delete-window-hook (lambda () (ignore-errors (delete-window)))))
+    (unwind-protect
+	(progn
+	  (add-hook 'kill-buffer-hook delete-window-hook t t)
+	  (if (kill-buffer (current-buffer))
+	      ;; If `delete-window' failed before, we rerun it to regenerate
+	      ;; the error so it can be seen in the echo area.
+	      (when (eq (selected-window) window-to-delete)
+		(delete-window))))
+      ;; If the buffer is not dead for some reason (probably because
+      ;; of a `quit' signal), remove the hook again.
+      (ignore-errors
+       (with-current-buffer buffer-to-kill
+	 (remove-hook 'kill-buffer-hook delete-window-hook t))))))
+
 (defun last-buffer (&optional buffer visible-ok frame)
   "Return the last buffer in FRAME's buffer list.
 If BUFFER is the last buffer, return the preceding buffer
@@ -52125,6 +54351,102 @@ displayed there."
   "Switch to the last buffer in the buffer list."
   (interactive)
   (switch-to-buffer (last-buffer)))
+
+(defun delete-windows-on (&optional buffer-or-name frame)
+  "Delete all windows showing BUFFER-OR-NAME.
+BUFFER-OR-NAME may be a buffer or the name of an existing buffer
+and defaults to the current buffer.
+
+Interactively, this command will prompt for the buffer name.  A
+prefix argument of 0 (zero) means that only windows in the
+current terminal's frames will be deleted.  Any other prefix
+argument means that only windows in the current frame will be
+deleted.
+
+The following non-nil values of the optional argument FRAME
+have special meanings:
+
+- t means consider all windows on the selected frame only.
+
+- `visible' means consider all windows on all visible frames on
+  the current terminal.
+
+- 0 (the number zero) means consider all windows on all visible
+  and iconified frames on the current terminal.
+
+- A frame means consider all windows on that frame only.
+
+Any other value of FRAME means consider all windows on all
+frames.
+
+Interactively, FRAME is the prefix argument, so you can
+use \\[universal-argument] 0 to specify all windows only on
+the current terminal's frames.
+
+If a frame's root window shows the buffer specified by BUFFER-OR-NAME,
+is dedicated to that buffer, that frame does not host the active
+minibuffer window and there is at least one other frame on that frame's
+terminal, delete that frame.  Otherwise, do not delete a frame's root
+window if it shows the buffer specified by BUFFER-OR-NAME and do not
+delete any frame's main window showing that buffer either.  Rather, in
+any such case, call either `quit-restore-window' (provided
+`kill-buffer-quit-windows' is non-nil) or `switch-to-prev-buffer' to
+show another buffer in that window and make sure the window is no more
+dedicated to its buffer.
+
+If the buffer specified by BUFFER-OR-NAME is shown in a minibuffer
+window, do nothing for that window.  For any window that does not show
+that buffer, remove the buffer from that window's lists of previous and
+next buffers and remove any `quit-restore' and `quit-restore-prev'
+parameters naming it."
+  (interactive
+   (let ((frame (cond
+                 ((and (numberp current-prefix-arg)
+                       (zerop current-prefix-arg))
+                  0)
+                 (current-prefix-arg t))))
+     (list (read-buffer "Delete windows on (buffer): "
+                        nil nil
+                        (lambda (buf)
+                          (get-buffer-window
+                           (if (consp buf) (car buf) buf)
+                           (cond
+                            ((null frame) t)
+                            ((numberp frame) frame)))))
+           frame)))
+  (let ((buffer (window-normalize-buffer buffer-or-name))
+	;; Handle the "inverted" meaning of the FRAME argument wrt other
+	;; `window-list-1' based functions.
+	(frames (cond ((not frame) t) ((eq frame t) nil) (t frame))))
+    (dolist (window (window-list-1 nil 'nomini frames))
+      (if (eq (window-buffer window) buffer)
+	  ;; Don't run 'window-deletable-functions'.
+	  (let ((deletable (window-deletable-p window t))
+                (dedicated (window-dedicated-p window)))
+	    (cond
+	     ((and (eq deletable 'frame) dedicated)
+	      ;; Delete frame if and only if window is dedicated.
+	      (delete-frame (window-frame window)))
+	     ((eq deletable t)
+	      ;; Delete window.
+	      (delete-window window))
+	     (kill-buffer-quit-windows
+	      (quit-restore-window window 'bury)
+	      (when (window-live-p window)
+		;; Unrecord BUFFER in this window.
+		(unrecord-window-buffer window buffer t)))
+	     (t
+	      ;; In window switch to previous buffer.
+	      (set-window-dedicated-p window nil)
+	      (switch-to-prev-buffer window 'bury)
+	      ;; Restore the dedicated 'side' flag.
+	      (when (eq dedicated 'side)
+                (set-window-dedicated-p window 'side))
+	      (when (window-live-p window)
+		;; Unrecord BUFFER in this window.
+		(unrecord-window-buffer window buffer t)))))
+	;; If a window doesn't show BUFFER, unrecord BUFFER in it.
+	(unrecord-window-buffer window buffer t)))))
 
 (defun replace-buffer-in-windows (&optional buffer-or-name)
   "Replace BUFFER-OR-NAME with some other buffer in all windows showing it.
@@ -52192,3 +54514,55 @@ buffer by itself."
         ;; possibly show BUFFER instead; so this parameter becomes
         ;; useless too.
         (unrecord-window-buffer window buffer t)))))
+(defun remacs--write-region-annotations (start end)
+  (save-current-buffer
+    (let* ((original (current-buffer))
+           (buffers (list original))
+           (hooks write-region-annotate-functions)
+           (global-used nil)
+           annotations)
+      (while (consp hooks)
+        (let ((hook (pop hooks))
+              (before (current-buffer)))
+          (if (and (eq hook t) (not global-used))
+              (setq hooks (append (default-value 'write-region-annotate-functions)
+                                  hooks)
+                    global-used t)
+            (setq write-region-annotations-so-far annotations)
+            (let ((added (funcall hook start end)))
+              (unless (eq before (current-buffer))
+                (push (current-buffer) buffers)
+                (setq start (point-min) end (point-max) annotations nil))
+              (length added)
+              (setq annotations
+                    (sort (append added annotations nil) #'car-less-than-car))))))
+      (when (consp buffer-file-format)
+        (require 'format)
+        (let ((index 0)
+              (formats buffer-file-format))
+          (while (consp formats)
+            (let ((before (current-buffer))
+                  (format (pop formats)))
+              (setq write-region-annotations-so-far annotations)
+              (let ((added (format-annotate-function format start end original index)))
+                (unless (eq before (current-buffer))
+                  (push (current-buffer) buffers)
+                  (setq start (point-min) end (point-max) annotations nil))
+                (when (consp added)
+                  (setq annotations
+                        (sort (append added annotations nil) #'car-less-than-car)))))
+            (setq index (1+ index)))))
+      (unless start
+        (setq start (point-min) end (point-max)))
+      (let ((position start)
+            (pieces nil))
+        (while (and annotations
+                    (integerp (caar annotations))
+                    (<= position (caar annotations) end))
+          (let* ((entry (pop annotations))
+                 (next (car entry)))
+            (push (buffer-substring position next) pieces)
+            (when (stringp (cdr entry)) (push (cdr entry) pieces))
+            (setq position next)))
+        (push (buffer-substring position end) pieces)
+        (list (apply #'concat (nreverse pieces)) start end (current-buffer) buffers)))))

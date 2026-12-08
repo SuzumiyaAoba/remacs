@@ -794,6 +794,7 @@ pub(crate) fn native_tab_bar_height(
     } else {
         i.preparing_native_menus = true;
         let bar = prepare_native_frame_tab_bar(i, frame);
+        i.menu_shortcut_index = None;
         i.preparing_native_menus = false;
         let bar = bar?;
         let truncate = tab_bar_truncate(i);
@@ -857,6 +858,7 @@ pub fn prepare_native_menus(i: &mut Interp) -> Result<(), Flow> {
         i.native_menu_commands.set_tool_bars(tool_bars);
         i.native_menu_commands.set_tab_bars(tab_bars);
     });
+    i.menu_shortcut_index = None;
     i.preparing_native_menus = false;
     i.native_menu_commands.prune();
     result

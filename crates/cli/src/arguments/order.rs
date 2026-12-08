@@ -121,6 +121,32 @@ pub(super) fn shape(raw: &str) -> Option<Shape> {
     classify(raw).ok().flatten()
 }
 
+/// Resolve an unambiguous spelling using the same table as argv sorting.
+fn long_option(name: &str) -> Result<Option<&'static (&'static str, &'static str, i16, bool)>, ()> {
+    let mut matches = STANDARD.iter().filter(|(_, long, ..)| long.starts_with(name));
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(first))
+}
+
+pub(super) fn startup_long_name(name: &str) -> Option<&'static str> {
+    if !name.starts_with("--") || name.len() < 3 {
+        return None;
+    }
+    let (_, long, ..) = long_option(name).ok().flatten()?;
+    match *long {
+        "--batch" if name.len() >= 5 => Some(long),
+        "--terminal" | "--fingerprint" if name.len() >= 4 => Some(long),
+        "--no-window-system" | "--no-windows" if name.len() >= 6 => Some(long),
+        "--script" | "--help" | "--version" => Some(long),
+        _ => None,
+    }
+}
+
 fn classify(raw: &str) -> Result<Option<Shape>, ()> {
     let exact = STANDARD.iter().find(|(short, ..)| *short == raw);
     let (spec, inline) = if let Some(spec) = exact {
@@ -132,16 +158,10 @@ fn classify(raw: &str) -> Result<Option<Shape>, ()> {
         let (name, inline) = raw
             .split_once('=')
             .map_or((raw, false), |(name, _)| (name, true));
-        let mut matches = STANDARD
-            .iter()
-            .filter(|(_, long, ..)| long.starts_with(name));
-        let Some(first) = matches.next() else {
+        let Some(spec) = long_option(name)? else {
             return Ok(None);
         };
-        if matches.next().is_some() {
-            return Err(());
-        }
-        (first, inline)
+        (spec, inline)
     };
     Ok(Some(Shape {
         priority: spec.2,

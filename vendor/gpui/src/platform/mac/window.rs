@@ -1576,6 +1576,13 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn outer_window_id(&self) -> Option<u32> {
+        let window = self.0.lock().native_window;
+        let number: NSInteger = unsafe { msg_send![window, windowNumber] };
+        // AppKit returns a nonpositive number until the window is registered.
+        u32::try_from(number).ok().filter(|number| *number > 0)
+    }
+
     fn is_minimized(&self) -> Option<bool> {
         let window = self.0.lock().native_window;
         unsafe {

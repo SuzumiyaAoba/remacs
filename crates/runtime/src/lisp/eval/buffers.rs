@@ -108,6 +108,9 @@ impl Interp {
                 base.borrow_mut().set_undo_list(list);
             }
         }
+        if id != self.current_buffer {
+            self.last_column = None;
+        }
         self.current_buffer = id;
         if let Some(new) = self.buffers.get(id) {
             let base = new.borrow().base_buffer.clone();

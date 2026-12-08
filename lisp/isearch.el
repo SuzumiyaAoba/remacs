@@ -3512,9 +3512,10 @@ the word mode."
           ;; 2. Use the `isearch-message-prefix' set for
           ;;    `regexp-function' if available.
           (regexp-function
-           (and (symbolp regexp-function)
-                (or (get regexp-function 'isearch-message-prefix)
-                    "")))
+           ;; Remacs: Anonymous functions have no symbol properties.
+           (if (symbolp regexp-function)
+               (or (get regexp-function 'isearch-message-prefix) "")
+             (when (functionp regexp-function) "")))
           ;; 3. Else if `isearch-regexp' is non-nil, set description
           ;;    to "regexp ".
           (isearch-regexp "regexp ")

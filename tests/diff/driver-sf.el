@@ -21,6 +21,9 @@
 
 (load (expand-file-name "common.el" (or (getenv "DIFF_DIR") ".")))
 
+(defvar dif--sandbox-directory default-directory
+  "The initial working directory containing the differential test fixtures.")
+
 ;;; ---- generic-sweep exclusions ------------------------------------------
 ;; `while' loops forever on any truthy TEST — semantic rows only.
 ;; `throw' is a subr, not swept here.
@@ -124,14 +127,15 @@
 (defun dif--sf-eval (name seq form &optional buf)
   "Eval FORM under condition-case; emit a DIF row."
   (message "DMARK %s %s" name seq)
-  (let ((res (condition-case e
-                 (if buf
-                     (with-temp-buffer
-                       (insert "Alpha beta gamma.\nDelta epsilon zeta.\nEta theta.\n")
-                       (goto-char 9)
-                       (cons 'ok (eval form)))
-                   (cons 'ok (eval form)))
-               (error (cons 'err e)))))
+  (let* ((default-directory dif--sandbox-directory)
+         (res (condition-case e
+                  (if buf
+                      (with-temp-buffer
+                        (insert "Alpha beta gamma.\nDelta epsilon zeta.\nEta theta.\n")
+                        (goto-char 9)
+                        (cons 'ok (eval form)))
+                    (cons 'ok (eval form)))
+                (error (cons 'err e)))))
     (dif--restore-vars)
     (if (eq (car res) 'ok)
         (dif--emit name seq 'ok (dif--norm (cdr res)))

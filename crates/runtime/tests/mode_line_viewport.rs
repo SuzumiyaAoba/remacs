@@ -35,7 +35,7 @@ fn check_single(interp: &Interp, expected: &str, start: usize, end: usize) {
     assert_eq!(mode_line(&grid, None), expected);
     let frame = interp.selected_frame.as_ref().unwrap().borrow();
     let window = frame.selected.borrow();
-    assert_eq!(window.start, start);
+    assert_eq!(window.start(), start);
     assert_eq!(window.redisplay_end.unwrap().3, end);
 }
 

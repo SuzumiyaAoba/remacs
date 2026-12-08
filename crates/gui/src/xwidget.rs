@@ -107,7 +107,13 @@ extern "C" fn failed(delegate: &Object, _: Sel, _: id, _: id, _: id) {
 extern "C" fn open_target(_: &Object, _: Sel, view: id, _: id, action: id, _: id) -> id {
     unsafe {
         let frame: id = msg_send![action, targetFrame];
-        let main_frame: BOOL = msg_send![frame, isMainFrame];
+        // A link targeting a new window has no targetFrame. objc's
+        // msg_send! constructs a Rust reference to its receiver.
+        let main_frame: BOOL = if frame == nil {
+            BOOL::from(false)
+        } else {
+            msg_send![frame, isMainFrame]
+        };
         if main_frame != YES {
             let request: id = msg_send![action, request];
             let _: id = msg_send![view, loadRequest: request];
@@ -156,6 +162,9 @@ extern "C" fn choose_upload(_: &Object, _: Sel, view: id, parameters: id, _: id,
 unsafe fn response_header(response: id, name: &str) -> String {
     unsafe {
         let header_fields: id = msg_send![response, allHeaderFields];
+        if header_fields == nil {
+            return String::new();
+        }
         let keys: id = msg_send![header_fields, keyEnumerator];
         loop {
             let key: id = msg_send![keys, nextObject];
@@ -301,7 +310,11 @@ unsafe fn utf8(text: id) -> String {
 }
 
 unsafe fn uri(url: id) -> String {
-    unsafe { utf8(msg_send![url, absoluteString]) }
+    if url == nil {
+        String::new()
+    } else {
+        unsafe { utf8(msg_send![url, absoluteString]) }
+    }
 }
 
 unsafe fn document_url(url: id) -> String {
@@ -521,7 +534,11 @@ fn send_key(view: id, key: XwidgetKey, flags: i128) -> Result<(), String> {
     };
     unsafe {
         let window: id = msg_send![view, window];
-        let window_number: isize = msg_send![window, windowNumber];
+        let window_number: isize = if window == nil {
+            0
+        } else {
+            msg_send![window, windowNumber]
+        };
         let characters = NSString::alloc(nil).init_str(&character.to_string());
         let unmodified = NSString::alloc(nil).init_str(&base.to_string());
         for kind in [NSEventType::NSKeyDown, NSEventType::NSKeyUp] {

@@ -1,6 +1,6 @@
 ;;; -*- lexical-binding: t; -*-
-;; Issue #222: GNU truncates an existing output before checking whether
-;; it is the input inode, then reports file-error. Use owned temp files.
+;; Keep the self-copy error while preserving the input in Remacs.
+;; GNU 31.1 truncates the input before reporting this error.
 (defvar qa222-root)
 (defvar qa222-source)
 (defvar qa222-target)
@@ -48,7 +48,7 @@
                     (list 'file-error "Input and output files are the same" t
                           (expand-file-name qa222-source) qa222-expected-target 5)))
               (qa (with-temp-buffer (insert-file-contents-literally qa222-source) (buffer-string))
-                  (if (eq qa222-kind 'directory) "original" ""))
+                  (if (or qa--remacs (eq qa222-kind 'directory)) "original" ""))
               (qa (file-modes qa222-source) #o600)))
           (delete-file qa222-source)
           (when (file-exists-p (expand-file-name "source")) (delete-file (expand-file-name "source")))

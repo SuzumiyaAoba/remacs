@@ -12,24 +12,18 @@ enum Pad {
     None,
 }
 
-fn padded(mut value: String, width: usize, pad: Pad, numeric: bool) -> Result<String, ()> {
+fn padded(mut value: Vec<u8>, width: usize, pad: Pad, numeric: bool) -> Result<Vec<u8>, ()> {
     if pad == Pad::None || width <= value.len() {
         return Ok(value);
     }
-    let count = width - value.len();
+    let len = value.len();
+    let count = width - len;
     value.try_reserve(count).map_err(|_| ())?;
     let zero = matches!(pad, Pad::Zero | Pad::Sign) || (numeric && pad == Pad::Default);
-    let at = if numeric && zero && value.starts_with(['-', '+']) {
-        1
-    } else {
-        0
-    };
-    // Reserve before constructing padding, so impossible widths return a Lisp
-    // error instead of overflowing a size calculation or a Rust allocation.
-    let mut padding = String::new();
-    padding.try_reserve(count).map_err(|_| ())?;
-    padding.extend(std::iter::repeat_n(if zero { '0' } else { ' ' }, count));
-    value.insert_str(at, &padding);
+    let at = usize::from(numeric && zero && matches!(value.first(), Some(b'-' | b'+')));
+    value.resize(width, 0);
+    value.copy_within(at..len, at + count);
+    value[at..at + count].fill(if zero { b'0' } else { b' ' });
     Ok(value)
 }
 
@@ -39,7 +33,7 @@ fn number(
     width: Option<usize>,
     pad: Pad,
     year: bool,
-) -> Result<String, ()> {
+) -> Result<Vec<u8>, ()> {
     let width = width.unwrap_or(digits);
     let sign = year
         && pad == Pad::Sign
@@ -50,7 +44,8 @@ fn number(
             format!("+{value}")
         } else {
             value.to_string()
-        },
+        }
+        .into_bytes(),
         width,
         pad,
         true,
@@ -58,21 +53,20 @@ fn number(
 }
 
 pub(super) fn format_time(
-    fmt: &str,
+    fmt: &[u8],
     tm: &Tm,
     seconds: i64,
     nanos: u32,
     zone: &str,
-    native: &mut impl FnMut(&str) -> Option<String>,
-) -> Result<String, ()> {
-    let mut out = String::new();
+    native: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
     let mut k = 0;
-    let bytes = fmt.as_bytes();
+    let bytes = fmt;
     while k < bytes.len() {
         if bytes[k] != b'%' {
-            let c = fmt[k..].chars().next().unwrap();
-            out.push(c);
-            k += c.len_utf8();
+            out.push(bytes[k]);
+            k += 1;
             continue;
         }
         let start = k;
@@ -113,7 +107,7 @@ pub(super) fn format_time(
             }
             _ => 0,
         };
-        let mut spec = fmt[k..].chars().next();
+        let mut spec = bytes.get(k).copied().map(char::from);
         let mut colons = 0;
         if spec == Some(':') {
             let mut j = k;
@@ -126,8 +120,8 @@ pub(super) fn format_time(
                 spec = Some('z');
             }
         }
-        if let Some(c) = spec {
-            k += c.len_utf8();
+        if spec.is_some() {
+            k += 1;
         }
         // A modified % is invalid and its final % starts another conversion.
         let percent = spec == Some('%');
@@ -137,12 +131,6 @@ pub(super) fn format_time(
         if spec == Some('\0') {
             spec = None;
         }
-        // nstrftime consumes one byte for an invalid conversion, even when
-        // that byte begins UTF-8. Keep Rust text intact while excluding the
-        // continuation bytes from the directive's padding calculation.
-        let literal_suffix = spec
-            .filter(|c| !c.is_ascii())
-            .map_or(0, |c| c.len_utf8() - 1);
         let raw = &fmt[start..k];
         let valid_modifier = match modifier {
             b'E' => spec.is_some_and(|c| "cnpqrstuxyzCPRTXYZ".contains(c)),
@@ -168,7 +156,7 @@ pub(super) fn format_time(
             }
             Some('C') if year < 0 => {
                 text = Some(padded(
-                    format!("-{}", year.unsigned_abs() / 100),
+                    format!("-{}", year.unsigned_abs() / 100).into_bytes(),
                     width.unwrap_or(2),
                     pad,
                     true,
@@ -224,28 +212,23 @@ pub(super) fn format_time(
                 } else {
                     (pad, width.unwrap_or(0).saturating_sub(6))
                 };
-                text = Some(format!(
-                    "{}-{:02}-{:02}",
-                    number(year, 4, Some(yw), yp, true)?,
-                    tm.tm_mon + 1,
-                    tm.tm_mday
-                ));
+                let mut date = number(year, 4, Some(yw), yp, true)?;
+                date.extend_from_slice(
+                    format!("-{:02}-{:02}", tm.tm_mon + 1, tm.tm_mday).as_bytes(),
+                );
+                text = Some(date);
                 already_padded = true;
             }
             Some('D') => {
-                text = Some(format!(
-                    "{:02}/{:02}/{}",
-                    tm.tm_mon + 1,
-                    tm.tm_mday,
-                    number(year.abs() % 100, 2, None, pad, true)?
-                ))
+                let mut date = format!("{:02}/{:02}/", tm.tm_mon + 1, tm.tm_mday).into_bytes();
+                date.extend(number(year.abs() % 100, 2, None, pad, true)?);
+                text = Some(date);
             }
-            Some('R') => text = Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)),
+            Some('R') => text = Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min).into_bytes()),
             Some('T') => {
-                text = Some(format!(
-                    "{:02}:{:02}:{:02}",
-                    tm.tm_hour, tm.tm_min, tm.tm_sec
-                ))
+                text = Some(
+                    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec).into_bytes(),
+                )
             }
             Some('N') => {
                 let w = width.filter(|w| *w > 0).unwrap_or(9);
@@ -263,7 +246,7 @@ pub(super) fn format_time(
                         count,
                     ));
                 }
-                text = Some(s);
+                text = Some(s.into_bytes());
                 already_padded = true;
             }
             Some('z') => {
@@ -293,27 +276,25 @@ pub(super) fn format_time(
                     '+'
                 };
                 text = Some(padded(
-                    format!("{sign}{body}"),
+                    format!("{sign}{body}").into_bytes(),
                     width.unwrap_or(digits),
                     pad,
                     true,
                 )?);
                 already_padded = true;
             }
-            Some('Z') => text = Some(zone.to_owned()),
+            Some('Z') => text = Some(zone.as_bytes().to_vec()),
             Some('n') => text = Some("\n".into()),
             Some('t') => text = Some("\t".into()),
-            Some('%') if raw == "%%" => text = Some("%".into()),
+            Some('%') if raw == b"%%" => text = Some("%".into()),
             // Darwin strftime can return an empty %r. GNU expands the
             // portable twelve-hour clock there while retaining locale %p.
             #[cfg(target_os = "macos")]
             Some('r') => {
-                text = Some(format!(
-                    "{hour12:02}:{:02}:{:02} {}",
-                    tm.tm_min,
-                    tm.tm_sec,
-                    native("%p").unwrap_or_default()
-                ));
+                let mut time =
+                    format!("{hour12:02}:{:02}:{:02} ", tm.tm_min, tm.tm_sec).into_bytes();
+                time.extend(native("%p").unwrap_or_default());
+                text = Some(time);
             }
             #[cfg(not(target_os = "macos"))]
             Some('r') => {
@@ -362,14 +343,10 @@ pub(super) fn format_time(
             value.make_ascii_uppercase();
         }
         if !already_padded {
-            let width = width
-                .map(|w| w.checked_add(literal_suffix).ok_or(()))
-                .transpose()?
-                .unwrap_or(0);
-            value = padded(value, width, pad, false)?;
+            value = padded(value, width.unwrap_or(0), pad, false)?;
         }
         out.try_reserve(value.len()).map_err(|_| ())?;
-        out.push_str(&value);
+        out.extend_from_slice(&value);
     }
     Ok(out)
 }
@@ -393,8 +370,8 @@ mod tests {
             tm_zone: std::ptr::null(),
         };
         let mut native = |spec: &str| match spec {
-            "%B" => Some("January".to_owned()),
-            "%p" => Some("AM".to_owned()),
+            "%B" => Some(b"January".to_vec()),
+            "%p" => Some(b"AM".to_vec()),
             _ => panic!("nonportable conversion reached libc: {spec}"),
         };
         for (fmt, expected) in [
@@ -416,32 +393,28 @@ mod tests {
             ("%5\0Y", "   %5\0Y"),
         ] {
             assert_eq!(
-                format_time(fmt, &tm, 0, 0, "UTC", &mut native).unwrap(),
-                expected,
+                format_time(fmt.as_bytes(), &tm, 0, 0, "UTC", &mut native).unwrap(),
+                expected.as_bytes(),
                 "{fmt}"
             );
         }
         let mut native_status = |spec: &str| {
-            if spec == "%c" {
-                None
-            } else {
-                Some(String::new())
-            }
+            if spec == "%c" { None } else { Some(Vec::new()) }
         };
         assert_eq!(
-            format_time("%010c", &tm, 0, 0, "UTC", &mut native_status).unwrap(),
-            ""
+            format_time(b"%010c", &tm, 0, 0, "UTC", &mut native_status).unwrap(),
+            b""
         );
         assert_eq!(
-            format_time("%010p", &tm, 0, 0, "UTC", &mut native_status).unwrap(),
-            "0000000000"
+            format_time(b"%010p", &tm, 0, 0, "UTC", &mut native_status).unwrap(),
+            b"0000000000"
         );
         assert_eq!(
-            format_time("%1024B", &tm, 0, 0, "UTC", &mut native)
+            format_time(b"%1024B", &tm, 0, 0, "UTC", &mut native)
                 .unwrap()
                 .len(),
             1024
         );
-        assert!(format_time("%999999999999999999999Y", &tm, 0, 0, "UTC", &mut native).is_err());
+        assert!(format_time(b"%999999999999999999999Y", &tm, 0, 0, "UTC", &mut native).is_err());
     }
 }

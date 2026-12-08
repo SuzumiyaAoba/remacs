@@ -3,7 +3,7 @@
 ;; GNU truths pinned:
 ;;   - (/ 1.0 0) => 1.0e+INF; (/ 1.0 0.0) => 1.0e+INF;
 ;;     (/ 1 0) => arith-error; (/ 1 0.0) => 1.0e+INF.
-;;   - (sqrt -1) => 0.0e+NaN, (log 0) => -1.0e+INF, (log -1) => 0.0e+NaN.
+;;   - (sqrt -1) and (log -1) return NaN; (log 0) returns -1.0e+INF.
 ;;   - (% 5.0 2) => wrong-type-argument (integers only).
 ;;   - round is banker's rounding: (round 2.5)=>2, (round 3.5)=>4.
 ;;   - (expt 0 0) => 1; (expt 2 -2) => 0.25.
@@ -142,12 +142,13 @@
 (qa (expt 4 0.5) 2.0)
 (qa (sqrt 16) 4.0)
 (qa (sqrt 2) 1.4142135623730951)
-(qa (sqrt -1) 0.0e+NaN)
+;; GNU uses the platform math results, whose NaN signs can vary by CPU.
+(qa (isnan (sqrt -1)) t)
 (qa (exp 0) 1.0)
 (qa (exp 1) 2.718281828459045)
 (qa (log 1) 0.0)
 (qa (log 0) -1.0e+INF)
-(qa (log -1) 0.0e+NaN)
+(qa (isnan (log -1)) t)
 (qa (log 100 10) 2.0)
 (qa (expt 2 62) 4611686018427387904)
 

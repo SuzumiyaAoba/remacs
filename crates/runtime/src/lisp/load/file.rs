@@ -92,13 +92,16 @@ pub(crate) fn compiled_dynamic_string_bytes(
             return Ok(None);
         }
     }
-    let end = bytes[offset..]
+    decode_doc_string_bytes(i, &bytes[offset..]).map(Some)
+}
+
+pub(crate) fn decode_doc_string_bytes(i: &mut Interp, bytes: &[u8]) -> Result<Vec<u8>, crate::lisp::Flow> {
+    let end = bytes
         .iter()
         .position(|b| *b == 31)
-        .map(|n| offset + n)
         .unwrap_or(bytes.len());
     let mut decoded = Vec::new();
-    let mut at = offset;
+    let mut at = 0;
     while at < end {
         let byte = bytes[at];
         at += 1;
@@ -120,7 +123,7 @@ pub(crate) fn compiled_dynamic_string_bytes(
             }
         });
     }
-    Ok(Some(decoded))
+    Ok(decoded)
 }
 
 /// Evaluate bytecode stored in a native unit using the enclosing load's
@@ -193,26 +196,20 @@ fn eval_file_lex<P: crate::lisp::text::TextSource + ?Sized>(
 fn announce_bytecode(
     i: &mut Interp,
     file: &crate::lisp::text::EmacsStr,
+    native: &std::path::Path,
     requested: &crate::lisp::text::EmacsStr,
     quiet: bool,
 ) -> Option<crate::lisp::text::EmacsText> {
     let source = &file[..file.len() - 1];
-    let modified = |path| {
-        crate::editor::native_path(i, path)
-            .ok()?
-            .metadata()
-            .ok()?
-            .modified()
-            .ok()
-    };
+    let modified = |path: &std::path::Path| path.metadata().ok()?.modified().ok();
     let prefer_newer = i
         .q_soft("load-prefer-newer")
         .is_some_and(|id| i.symbol_value(id).truthy());
     let stale = if prefer_newer {
         None
     } else {
-        modified(file)
-            .zip(modified(source))
+        modified(native)
+            .zip(modified(&native.with_extension("el")))
             .filter(|(bytecode, source)| bytecode < source)
     };
     if quiet {
@@ -245,6 +242,17 @@ pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
 ) -> EvalResult {
     let path = path.with_text(|text| text.to_owned());
     let native = crate::editor::native_path(i, &path)?;
+    eval_located_file(i, &path, &native, force_lex, dumped_like, notice)
+}
+
+pub(super) fn eval_located_file(
+    i: &mut Interp,
+    path: &crate::lisp::text::EmacsText,
+    native: &std::path::Path,
+    force_lex: bool,
+    dumped_like: bool,
+    notice: Option<(&crate::lisp::text::EmacsStr, bool)>,
+) -> EvalResult {
     // Compressed files follow jka-compr's source path: only an actual
     // .elc suffix forces rejection when the compiler header is absent.
     let elc = path.ends_with(".elc");
@@ -255,7 +263,7 @@ pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
     {
         return Err(i.error_q_text("File `%s' was not compiled in Emacs", &[path.clone()]));
     }
-    let bytes = std::fs::read(&native).map_err(|error| {
+    let bytes = std::fs::read(native).map_err(|error| {
         let symbol = if error.kind() == std::io::ErrorKind::NotFound {
             i.q("file-missing")
         } else {
@@ -297,7 +305,7 @@ pub(super) fn eval_file_lex_dumped<P: crate::lisp::text::TextSource + ?Sized>(
     let compiled = !force_lex && (elc || version > 1);
     let message = notice
         .filter(|_| elc && !i.boot_loading)
-        .and_then(|(requested, quiet)| announce_bytecode(i, &path, requested, quiet));
+        .and_then(|(requested, quiet)| announce_bytecode(i, path, native, requested, quiet));
     let src = decode_load_bytes(bytes, compiled);
     // Track load-file-name / load-in-progress like Emacs does.  GNU
     // binds `load-file-name' to the filename `openp' located — the

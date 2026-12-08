@@ -1296,7 +1296,16 @@ impl Interp {
     /// Convert a proper Lisp list to a Vec without panicking when a Rust
     /// caller still holds a mutable borrow of one of its cons cells.
     pub(crate) fn proper_list_to_vec(&mut self, list: &Value) -> Result<Vec<Value>, Flow> {
-        let length = self.proper_list_length(list)?;
+        self.proper_list_to_vec_with_error_datum(list, None)
+    }
+
+    pub(crate) fn proper_list_to_vec_with_error_datum(
+        &mut self, list: &Value, dotted_datum: Option<&Value>,
+    ) -> Result<Vec<Value>, Flow> {
+        let (length, tail) = self.list_spine_end(list)?;
+        if !tail.is_nil() {
+            return Err(self.wrong_type_mut("listp", dotted_datum.unwrap_or(&tail)));
+        }
         let capacity = usize::try_from(length).map_err(|_| self.error("List is too large"))?;
         let mut out = Vec::with_capacity(capacity);
         let mut cur = list.clone();
@@ -2480,12 +2489,10 @@ mod macro_cache_eval_tests {
 #[cfg(test)]
 mod progn_cycle_tests {
     use super::*;
-    use crate::lisp::obarray::Obarray;
 
     #[test]
     fn circular_progn_body_evaluates_prefix_before_later_error() {
-        let mut interp = Interp::vacant();
-        interp.obarray = Obarray::new();
+        let mut interp = Interp::new();
         let side_effect = interp.intern("qa-circular-progn-side-effect");
         let form = Value::list(vec![
             Value::Sym(sym::SETQ),
@@ -2516,7 +2523,7 @@ mod progn_cycle_tests {
 #[derive(Clone)]
 pub struct MatchData {
     /// Group start/end pairs (0-based char offsets in the searched text).
-    pub regs: Vec<Option<usize>>,
+    pub regs: Vec<Option<i64>>,
     /// True if the match was against a buffer (positions are 1-based
     /// Emacs positions); false for strings (0-based indices).
     pub in_buffer: bool,
@@ -2526,6 +2533,16 @@ pub struct MatchData {
     /// as in GNU's last_thing_searched.  Markers then detach, but integer
     /// match data still includes this dead buffer and retains raw positions.
     pub buffer: Option<crate::lisp::value::BufferRef>,
+}
+
+impl MatchData {
+    pub(crate) fn from_search_offsets(regs: Vec<Option<usize>>) -> Vec<Option<i64>> {
+        regs.into_iter().map(|reg| reg.map(|pos| pos as i64)).collect()
+    }
+
+    pub(crate) fn position(&self, offset: i64) -> i128 {
+        i128::from(offset) + self.base as i128 + i128::from(self.in_buffer)
+    }
 }
 
 #[cfg(test)]

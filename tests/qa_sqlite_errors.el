@@ -235,6 +235,12 @@
             (sqlite-select db "select 1")))
     '(nil nil nil nil (sqlite-error "not authorized") ((1))))
 (qa (get 'sqlite-error 'error-conditions) '(sqlite-error error))
+(qa (q165-db
+      (sqlite-select db "select ?, ?, ?, ?, ?"
+                     [9223372036854775807 -9223372036854775808
+                      9223372036854775808 -9223372036854775809
+                      340282366920938463463374607431768211456]))
+    '((9223372036854775807 -9223372036854775808 0 0 0)))
 (qa (get 'sqlite-locked-error 'error-conditions)
     '(sqlite-locked-error sqlite-error error))
 

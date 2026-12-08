@@ -172,7 +172,7 @@ fn file_access(path: &Path, _mode: libc::c_int) -> bool {
 }
 
 #[cfg(unix)]
-fn default_path() -> Option<OsString> {
+pub(crate) fn default_path() -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
     let length = unsafe { libc::confstr(libc::_CS_PATH, std::ptr::null_mut(), 0) };
     if length == 0 {

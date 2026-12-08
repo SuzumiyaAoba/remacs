@@ -132,4 +132,61 @@
    isearch-mode)
  nil)
 
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (let ((map (make-sparse-keymap)) events)
+       (define-key map [1]
+         (lambda () (interactive)
+           (let ((before executing-kbd-macro-index)
+                 (event (read-event)))
+             (push (list 'inner before event executing-kbd-macro-index) events))))
+       (define-key map [2]
+         (lambda () (interactive)
+           (execute-kbd-macro [1 97])
+           (let ((before executing-kbd-macro-index)
+                 (event (read-event)))
+             (push (list 'outer before event executing-kbd-macro-index) events))))
+       (define-key map [3]
+         (lambda () (interactive) (push executing-kbd-macro-index events)))
+       (use-local-map map)
+       (execute-kbd-macro [2 98 3])
+       (nreverse events))))
+ '((inner 1 97 2) (outer 1 98 2) 3))
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (let ((map (make-sparse-keymap)) events)
+       (define-key map [1] (lambda () (interactive) (error "child failure")))
+       (define-key map [2]
+         (lambda () (interactive)
+           (condition-case err (execute-kbd-macro [1 ?x])
+             (error (push err events)))))
+       (define-key map [?z] (lambda () (interactive) (push 'tail events)))
+       (use-local-map map)
+       (execute-kbd-macro [2 ?z])
+       (list (nreverse events) (buffer-string)))))
+ '(((error "child failure") tail) ""))
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (let* ((map (make-sparse-keymap))
+            (window (selected-window))
+            (position (list window 1 (cons 7 4) 22))
+            observed)
+       (define-key map [mouse-1]
+         (lambda (event)
+           (interactive "e")
+           (setq observed (list (posn-x-y (event-start event))
+                                (eq (posn-window (event-start event)) window)))))
+       (use-local-map map)
+       (execute-kbd-macro (vector (list 'mouse-1 position 1)))
+       observed)))
+ '((7 . 4) t))
+
 (princ (qa--done))

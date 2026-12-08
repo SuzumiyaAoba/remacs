@@ -88,11 +88,30 @@ impl Interp {
         self.attached_terminal_backend = Some(backend);
     }
 
+    pub fn input_interrupt_mode(&self) -> bool {
+        self.input_interrupt_mode
+    }
+
     pub fn set_local_terminal(
         &mut self,
-        terminal: crate::frontend::LocalTerminal,
+        mut terminal: crate::frontend::LocalTerminal,
         erase_char: Option<u8>,
     ) {
+        if let Some(set_mode) = &terminal.set_meta_mode {
+            use crate::frontend::TerminalMetaMode;
+            let saved = self.q("keyboard-coding-saved-meta-mode");
+            // Locale initialization saves the initial Meta setting only
+            // when the keyboard decoder needs the full eight bits.
+            let needs_eight_bits = self.terminal_params.iter().any(|(key, value)| {
+                matches!(key, Value::Sym(symbol) if *symbol == saved) && value.truthy()
+            });
+            terminal.meta_mode = if needs_eight_bits {
+                TerminalMetaMode::EightBit
+            } else {
+                TerminalMetaMode::Meta
+            };
+            set_mode(terminal.meta_mode);
+        }
         if let Some(set) = &terminal.set_coding {
             use crate::{frontend::TerminalCoding, lisp::builtins::coding_legacy::terminal_coding};
             let keyboard = self.keyboard_coding.clone();
@@ -108,10 +127,10 @@ impl Interp {
         // open. Let the real terminal compute its own Backspace mode.
         let erase_mode = self.q("normal-erase-is-backspace");
         self.terminal_params.retain(|(key, _)| !matches!(key, Value::Sym(id) if *id == erase_mode));
-        self.local_terminal = Some(terminal);
         if let Some(Value::Record(record)) = &self.terminal {
-            record.borrow_mut()[2] = Value::string("/dev/tty");
+            record.borrow_mut()[2] = Value::string(&terminal.name);
         }
+        self.local_terminal = Some(terminal);
         self.set_tty_erase_char(erase_char);
     }
 
@@ -238,7 +257,13 @@ impl Interp {
         self.minibuf_pending_flow = None;
         self.minibuf_exit_fn = None;
         self.macro_replay.clear();
+        self.macro_replay_position = 0;
+        self.macro_replay_source = None;
+        self.macro_replay_generation = 0;
+        self.macro_array_mutation_generation = 0;
+        self.macro_replay_floor = 0;
         self.macro_replaying = false;
+        self.macro_reading_input_method = false;
         self.macro_pending_flow = None;
         self.macro_strict = false;
         self.handler_bindings.clear();
@@ -270,6 +295,71 @@ impl Interp {
         if self.running_asynch_code && self.saved_async_match_data.is_none() {
             self.saved_async_match_data = Some(self.match_data.take());
         }
+    }
+
+    pub(crate) fn pop_macro_replay_key(&mut self) -> Option<(i128, Option<Value>)> {
+        let index = self.q("executing-kbd-macro-index");
+        let position = self.symbol_value(index).int().unwrap_or(0).max(0);
+        if self.macro_replay_source.is_some() {
+            let executing = self.q("executing-kbd-macro");
+            let active = self.symbol_value(executing);
+            let source_changed = self.macro_replay_source.as_ref()
+                .is_some_and(|source| !crate::lisp::eq_values(source, &active));
+            if source_changed
+                || position != self.macro_replay_position
+                || self.macro_replay_generation != self.macro_array_mutation_generation
+            {
+                // Replace only this macro's pending events. Nested
+                // replays must leave the caller's tail untouched.
+                self.discard_active_macro_keys();
+                self.macro_replay_position = position;
+                self.macro_replay_source = Some(active.clone());
+                self.macro_replay_generation = self.macro_array_mutation_generation;
+                if !matches!(active, Value::Str(_) | Value::Vec(_)) {
+                    return None;
+                }
+                let events = match crate::editor::macro_event_codes(self, &active) {
+                    Ok(events) => events,
+                    Err(flow) => {
+                        self.macro_pending_flow = Some(flow);
+                        return None;
+                    }
+                };
+                let offset = usize::try_from(position).unwrap_or(usize::MAX);
+                for event in events.into_iter().skip(offset).rev() {
+                    self.macro_replay.push_front(event);
+                }
+            }
+        }
+        if self.macro_replay.len() <= self.macro_replay_floor {
+            return None;
+        }
+        let key = self.macro_replay.pop_front()?;
+        self.macro_replay_position = position.saturating_add(1);
+        self.store_internal_value(index, Value::Int(self.macro_replay_position));
+        Some(key)
+    }
+
+    pub(crate) fn discard_active_macro_keys(&mut self) {
+        self.macro_replay
+            .drain(..self.macro_replay.len().saturating_sub(self.macro_replay_floor));
+    }
+
+    pub(crate) fn note_macro_array_mutation(&mut self) {
+        if self.macro_replay_source.is_some() {
+            // A nested macro can also edit the caller's array. The
+            // mutation counter is shared across all playback depths.
+            self.macro_array_mutation_generation =
+                self.macro_array_mutation_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn record_match_data(&mut self, mut data: super::MatchData) {
+        // GNU retains its allocated registers after a smaller search or an
+        // explicit reset. Unused groups still read as nil.
+        let previous = self.match_data.as_ref().map_or(0, |old| old.regs.len());
+        data.regs.resize(data.regs.len().max(previous).max(14), None);
+        self.match_data = Some(data);
     }
 
     pub(crate) fn restore_async_match_data(&mut self) {
@@ -454,10 +544,12 @@ impl Interp {
     }
 
     pub fn restore_restriction_state(&mut self, s: RestrictionState) {
+        self.last_column = None;
         if let Some(b) = self.buffers.get(s.buffer) {
             let mut bb = b.borrow_mut();
             bb.begv = s.begv.borrow().position.min(bb.text.len());
             bb.zv = s.zv.borrow().position.max(bb.begv).min(bb.text.len());
+            bb.point = bb.point.clamp(bb.begv, bb.zv);
         }
     }
 }

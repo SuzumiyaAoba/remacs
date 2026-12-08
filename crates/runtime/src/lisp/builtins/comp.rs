@@ -2837,9 +2837,38 @@ fn f_comp_embedded_lisp_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
 
 pub(crate) const LISP_NATIVE_COMPILER: &str = "comp--remacs-lisp-native-compile";
 
+// The direct emitter resolves free symbols through their dynamic cells.
+// An instantiated lexical closure needs the byte compiler's captured slots.
+fn has_captured_bindings(i: &mut Interp, input: &Value) -> Result<bool, Flow> {
+    let function = match input {
+        Value::Sym(id) => i.symbol_function(*id),
+        function => function.clone(),
+    };
+    let Value::Lambda(function) = function else {
+        return Ok(false);
+    };
+    if function.env.is_none()
+        || function
+            .try_is_bytecode()
+            .map_err(|_| i.error("Cannot inspect a mutably borrowed byte-code object"))?
+    {
+        return Ok(false);
+    }
+    let environment = crate::lisp::eval::lexenv_as_value_checked(&function.env)
+        .map_err(|error| error.into_flow(i))?;
+    // Bare symbols in the environment are special declarations. Only
+    // binding pairs supply values to a compiled closure.
+    Ok(i.proper_list_to_vec(&environment)?
+        .iter()
+        .any(|entry| matches!(entry, Value::Cons(_))))
+}
+
 fn f_native_compile(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let dry_run = i.q("comp-dry-run");
-    if (i.bound_p(dry_run) && i.symbol_value(dry_run).truthy()) || frontend::requested(i) {
+    if (i.bound_p(dry_run) && i.symbol_value(dry_run).truthy())
+        || frontend::requested(i)
+        || has_captured_bindings(i, &a[0])?
+    {
         let frontend = i.q(LISP_NATIVE_COMPILER);
         if !i.fbound_p(frontend) {
             let comp = i.q("comp");

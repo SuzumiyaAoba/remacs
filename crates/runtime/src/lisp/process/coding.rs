@@ -40,6 +40,34 @@ pub(super) fn constructor(
     args: &Value,
     pipe: bool,
 ) -> Result<(String, String), Flow> {
+    constructor_with_rule(i, args, pipe, Value::Nil)
+}
+
+pub(super) fn child(i: &mut Interp, args: &Value, command: &[Value]) -> Result<(String, String), Flow> {
+    let explicit = kw(i, args, ":coding");
+    let (read, write) = pair(explicit);
+    let needs_rule = (read.is_nil() && variable(i, "coding-system-for-read").is_nil())
+        || (write.is_nil() && variable(i, "coding-system-for-write").is_nil());
+    let rule = if command.is_empty() || !needs_rule {
+        Value::Nil
+    } else {
+        let mut parameters = vec![
+            Value::Sym(i.q("start-process")),
+            kw(i, args, ":name"),
+            kw(i, args, ":buffer"),
+        ];
+        parameters.extend_from_slice(command);
+        super::super::builtins::call_canonical_builtin(i, "find-operation-coding-system", parameters)?
+    };
+    constructor_with_rule(i, args, false, rule)
+}
+
+fn constructor_with_rule(
+    i: &mut Interp,
+    args: &Value,
+    pipe: bool,
+    rule: Value,
+) -> Result<(String, String), Flow> {
     let explicit = kw(i, args, ":coding");
     let mut defaults = || -> Result<(Value, Value), Flow> {
         let value = variable(i, "default-process-coding-system");
@@ -47,16 +75,17 @@ pub(super) fn constructor(
             return Err(i.wrong_type_mut("listp", &value));
         }
         let (read, write) = pair(value);
+        let (rule_read, rule_write) = pair(rule.clone());
         let override_read = variable(i, "coding-system-for-read");
         let override_write = variable(i, "coding-system-for-write");
         Ok((
             if override_read.is_nil() {
-                read
+                if rule_read.is_nil() { read } else { rule_read }
             } else {
                 override_read
             },
             if override_write.is_nil() {
-                write
+                if rule_write.is_nil() { write } else { rule_write }
             } else {
                 override_write
             },

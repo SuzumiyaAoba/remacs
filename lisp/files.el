@@ -1550,6 +1550,7 @@ FILE."
 	unquoted
       (let (file-name-handler-alist) (file-name-quote unquoted)))))
 
+(autoload 'remacs--file-truename-with-state "remacs-file-truename")
 (defun file-truename (filename &optional counter prev-dirs)
   "Return the truename of FILENAME.
 If FILENAME is not absolute, first expands it against `default-directory'.
@@ -1557,105 +1558,8 @@ The truename of a file name is found by chasing symbolic links
 both at the level of the file and at the level of the directories
 containing it, until no links are left at any level.
 
-\(fn FILENAME)"  ;; Don't document the optional arguments.
-  ;; COUNTER and PREV-DIRS are used only in recursive calls.
-  ;; COUNTER can be a cons cell whose car is the count of how many
-  ;; more links to chase before getting an error.
-  ;; PREV-DIRS can be a cons cell whose car is an alist
-  ;; of truenames we've just recently computed.
-  (cond ((or (string= filename "") (string= filename "~"))
-	 (setq filename (expand-file-name filename))
-	 (if (string= filename "")
-	     (setq filename "/")))
-	((and (string= (substring filename 0 1) "~")
-	      (string-match "~[^/]*/?" filename))
-	 (let ((first-part
-		(substring filename 0 (match-end 0)))
-	       (rest (substring filename (match-end 0))))
-	   (setq filename (concat (expand-file-name first-part) rest)))))
-
-  (or counter (setq counter (list 100)))
-  (let (done
-	;; For speed, remove the ange-ftp completion handler from the list.
-	;; We know it's not needed here.
-	;; For even more speed, do this only on the outermost call.
-	(file-name-handler-alist
-	 (if prev-dirs file-name-handler-alist
-	   (let ((tem (copy-sequence file-name-handler-alist)))
-	     (delq (rassq 'ange-ftp-completion-hook-function tem) tem)))))
-    (or prev-dirs (setq prev-dirs (list nil)))
-
-    ;; andrewi@harlequin.co.uk - on Windows, there is an issue with
-    ;; case differences being ignored by the OS, and short "8.3 DOS"
-    ;; name aliases existing for all files.  (The short names are not
-    ;; reported by directory-files, but can be used to refer to files.)
-    ;; It seems appropriate for file-truename to resolve these issues in
-    ;; the most natural way, which on Windows is to call the function
-    ;; `w32-long-file-name' - this returns the exact name of a file as
-    ;; it is stored on disk (expanding short name aliases with the full
-    ;; name in the process).
-    (if (eq system-type 'windows-nt)
-	(unless (string-match "[[*?]" filename)
-	  ;; If filename exists, use its long name.  If it doesn't
-	  ;; exist, the recursion below on the directory of filename
-	  ;; will drill down until we find a directory that exists,
-	  ;; and use the long name of that, with the extra
-	  ;; non-existent path components concatenated.
-	  (let ((longname (w32-long-file-name filename)))
-	    (if longname
-		(setq filename longname)))))
-
-    ;; If this file directly leads to a link, process that iteratively
-    ;; so that we don't use lots of stack.
-    (while (not done)
-      (setcar counter (1- (car counter)))
-      (if (< (car counter) 0)
-	  (error "Apparent cycle of symbolic links for %s" filename))
-      (let ((handler (find-file-name-handler filename 'file-truename)))
-	;; For file name that has a special handler, call handler.
-	;; This is so that ange-ftp can save time by doing a no-op.
-	(if handler
-	    (setq filename (funcall handler 'file-truename filename)
-		  done t)
-	  (let ((dir (or (file-name-directory filename) default-directory))
-		target dirfile)
-	    ;; Get the truename of the directory.
-	    (setq dirfile (directory-file-name dir))
-	    ;; If these are equal, we have the (or a) root directory.
-	    (or (string= dir dirfile)
-		(and (file-name-case-insensitive-p dir)
-		     (string-equal-ignore-case dir dirfile))
-		;; If this is the same dir we last got the truename for,
-		;; save time--don't recalculate.
-		(if (assoc dir (car prev-dirs))
-		    (setq dir (cdr (assoc dir (car prev-dirs))))
-		  (let ((old dir)
-			(new (file-name-as-directory (file-truename dirfile counter prev-dirs))))
-		    (setcar prev-dirs (cons (cons old new) (car prev-dirs)))
-		    (setq dir new))))
-            (let ((filename-no-dir (file-name-nondirectory filename)))
-	      (if (equal ".." filename-no-dir)
-		  (setq filename
-		        (directory-file-name (file-name-directory (directory-file-name dir)))
-		        done t)
-	        (if (equal "." filename-no-dir)
-		    (setq filename (directory-file-name dir)
-			  done t)
-		  ;; Put it back on the file name.
-		  (setq filename (concat dir filename-no-dir))
-		  ;; Is the file name the name of a link?
-		  (setq target (file-symlink-p filename))
-		  (if target
-		      ;; Yes => chase that link, then start all over
-		      ;; since the link may point to a directory name that uses links.
-		      ;; We can't safely use expand-file-name here
-		      ;; since target might look like foo/../bar where foo
-		      ;; is itself a link.  Instead, we handle . and .. above.
-		      (setq filename (files--splice-dirname-file dir target)
-			    done nil)
-		    ;; No, we are done!
-		    (setq done t)))))))))
-    filename))
+\(fn FILENAME)"
+  (remacs--file-truename-with-state filename counter prev-dirs))
 
 (defun file-chase-links (filename &optional limit)
   "Chase links in FILENAME until a name that is not a link.
@@ -2628,13 +2532,15 @@ the various files."
 			;; Certain files should be reverted automatically
 			;; if they have changed on disk and not in the buffer.
 			((and (not (buffer-modified-p buf))
-			      (let ((tail revert-without-query)
-				    (found nil))
-				(while tail
-				  (if (string-match (car tail) filename)
-				      (setq found t))
-				  (setq tail (cdr tail)))
-				found))
+			      (let ((patterns revert-without-query) found)
+                                ;; mapc detects a circular user-supplied list.
+                                (unless (listp patterns)
+                                  (signal 'wrong-type-argument (list 'listp patterns)))
+                                (mapc (lambda (regexp)
+                                        (when (string-match regexp filename)
+                                          (setq found t)))
+                                      patterns)
+                                found))
 			 (with-current-buffer buf
 			   (message "Reverting file %s..." filename)
 			   (revert-buffer t t)
@@ -7165,7 +7071,8 @@ buffer is reverted will determine the buffer's state after reverting.")
 
 (defun revert-buffer-restore-read-only ()
   "Preserve read-only state for `revert-buffer'."
-  (when-let* ((state (and (boundp 'read-only-mode--state)
+  (when-let* ((state (and (local-variable-p 'read-only-mode--state)
+                          (boundp 'read-only-mode--state)
                           (list read-only-mode--state))))
     (lambda ()
       (setq buffer-read-only (car state))
@@ -7463,6 +7370,8 @@ auto-save file, if that is more recent than the visited file."
       (user-error "This buffer is not visiting a file"))
   (recover-file buffer-file-name))
 
+(defvar remacs--recovery-auto-save-file nil)
+
 (defun recover-file (file)
   "Visit file FILE, but get contents from its last auto-save file."
   ;; Actually putting the file name in the minibuffer should be used
@@ -7472,8 +7381,9 @@ auto-save file, if that is more recent than the visited file."
   (setq file (expand-file-name file))
   (if (auto-save-file-name-p (file-name-nondirectory file))
       (user-error "%s is an auto-save file" (abbreviate-file-name file)))
-  (let ((file-name (let ((buffer-file-name file))
-		     (make-auto-save-file-name))))
+  (let ((file-name (or remacs--recovery-auto-save-file
+                       (let ((buffer-file-name file))
+                         (make-auto-save-file-name)))))
     (cond ((and (file-exists-p file)
                 (not (file-exists-p file-name)))
            (error "Auto save file %s does not exist"
@@ -7618,24 +7528,23 @@ This command is used in the special Dired buffer created by
 			 (point) (progn (end-of-line) (point))))
 		  (forward-line 1)))
 	      ;; Ignore a file if its auto-save file does not exist now.
-	      (if (and autofile (file-exists-p autofile))
-		  (setq files (cons thisfile files)))))
+	      (when (and autofile (file-exists-p autofile))
+	  (push (cons thisfile autofile) files))))
 	  (setq files (nreverse files))
 	  ;; The file contains a pair of line for each auto-saved buffer.
 	  ;; The first line of the pair contains the visited file name
 	  ;; or is empty if the buffer was not visiting a file.
 	  ;; The second line is the auto-save file name.
 	  (if files
-	      (map-y-or-n-p  "Recover %s? "
-			     (lambda (file)
-			       (condition-case nil
-				   (save-excursion (recover-file file))
-				 (error
-				  (message
-				   "Failed to recover `%s'" file))))
-			     files
-			     '("file" "files" "recover"))
-	    (message "No files can be recovered from this session now")))
+	      (map-y-or-n-p
+               (lambda (entry) (format "Recover %s? " (car entry)))
+               (lambda (entry)
+                 (condition-case nil
+                     (let ((remacs--recovery-auto-save-file (cdr entry)))
+                       (save-excursion (recover-file (car entry))))
+                   (error (message "Failed to recover `%s'" (car entry)))))
+               files '("file" "files" "recover"))
+            (message "No files can be recovered from this session now")))
       (kill-buffer buffer))))
 
 
@@ -9507,7 +9416,7 @@ DIRECTORY is non-nil if FROM describes a directory."
 		        (+ uright (/ uright #o10) (/ uright #o100))))
 	((eq char ?g) (let ((gright (logand #o0070 from)))
 		        (+ gright (/ gright #o10) (* gright #o10))))
-	((eq char ?o) (let ((oright (logand #o1007 from)))
+	((eq char ?o) (let ((oright (logand #o0007 from)))
 		        (+ oright (* oright #o10) (* oright #o100))))
         (t (error "%c: Bad right character" char))))
 
@@ -9609,6 +9518,21 @@ as in \"og+rX-w\".  DIRECTORY is non-nil if FROM describes a directory."
 	  (error "Parse error in modes near `%s'" (substring modes 0))))
       num-modes)))
 
+(defun file-modes--prompt-default (modes)
+  "Return a chmod input string preserving the permission bits of MODES."
+  (if (/= (logand modes #o7000) 0)
+      ;; Octal preserves both the special bits and the execute bits.
+      (format "%o" modes)
+    (save-match-data
+      (let ((symbolic (file-modes-number-to-symbolic modes)))
+        (when (string-match "^.\\(...\\)\\(...\\)\\(...\\)$" symbolic)
+          (string-replace
+           "-" ""
+           (format "u=%s,g=%s,o=%s"
+                   (match-string 1 symbolic)
+                   (match-string 2 symbolic)
+                   (match-string 3 symbolic))))))))
+
 (defun read-file-modes (&optional prompt orig-file)
   "Read file modes in octal or symbolic notation and return its numeric value.
 PROMPT is used as the prompt, default to \"File modes (octal or symbolic): \".
@@ -9617,17 +9541,7 @@ permissions if what user types requests to add, remove, or set permissions
 based on existing mode bits, as in \"og+rX-w\"."
   (let* ((modes (or (if orig-file (file-modes orig-file) 0)
 		    (error "File not found")))
-	 (modestr (and (stringp orig-file)
-		       (file-attribute-modes (file-attributes orig-file))))
-	 (default
-	   (and (stringp modestr)
-		(string-match "^.\\(...\\)\\(...\\)\\(...\\)$" modestr)
-		(string-replace
-		 "-" ""
-		 (format "u=%s,g=%s,o=%s"
-			 (match-string 1 modestr)
-			 (match-string 2 modestr)
-			 (match-string 3 modestr)))))
+	 (default (when (stringp orig-file) (file-modes--prompt-default modes)))
 	 (value (read-string (or prompt "File modes (octal or symbolic): ")
 			     nil nil default)))
     (save-match-data

@@ -3095,8 +3095,8 @@ of each directory."
 		   (goto-char (point-max))
 		   (message "Some part of \"%s\" is broken: %s in %s"
                             (car pkg-list) err form))))))
-	  (setq pkg-list (cdr pkg-list)))
-	(setq quail-dirs (cdr quail-dirs) dirnames (cdr dirnames))))
+	  (setq pkg-list (cdr pkg-list))))
+      (setq quail-dirs (cdr quail-dirs) dirnames (cdr dirnames)))
 
     ;; At last, write out LEIM list file.
     (with-current-buffer list-buf

@@ -1133,4 +1133,364 @@
    (list (vertical-motion '(999999999999999999999999 . 1)) (point)))
  '(1 3))
 
+(qa
+ (save-window-excursion
+   (delete-other-windows)
+   (let ((first (selected-window))
+         (second (split-window-below)))
+     (set-window-hscroll first 7)
+     (set-window-margins first nil 3)
+     (set-window-hscroll second 11)
+     (set-window-margins second 2 4)
+     (let* ((leaf (window-state-get second t))
+            (tree (window-state-get nil t))
+            (saved (cddr (assq 'buffer leaf))))
+       (set-window-hscroll second 0)
+       (set-window-margins second nil nil)
+       (window-state-put leaf second)
+       (let ((restored-leaf (list (window-hscroll second) (window-margins second))))
+         (window-state-put tree (frame-root-window) t)
+         (list (cdr (assq 'hscroll saved))
+               (cdr (assq 'margins saved))
+               restored-leaf
+               (mapcar (lambda (window)
+                         (list (window-hscroll window) (window-margins window)))
+                       (window-list nil 'nomini)))))))
+ '(11 (2 . 4) (11 (2 . 4)) ((7 (nil . 3)) (11 (2 . 4)))))
+
+(qa
+ (let ((buffer (generate-new-buffer "qa-winstate-markers")))
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let ((window (split-window-below)))
+           (with-current-buffer buffer
+             (setq-local window-point-insertion-type t)
+             (dotimes (_ 30) (insert "abc\n")))
+           (set-window-buffer window buffer)
+           (set-window-start window 9)
+           (set-window-point window 14)
+           (let ((leaf (window-state-get window))
+                 (tree (window-state-get)))
+             (with-current-buffer buffer
+               (goto-char (point-min))
+               (insert "新規行\n")
+               (goto-char 18)
+               (insert "追加"))
+             (set-window-start window 1)
+             (set-window-point window 1)
+             (window-state-put leaf window)
+             (let ((leaf-position (list (window-start window) (window-point window))))
+               (window-state-put tree (frame-root-window) t)
+               (let ((restored (get-buffer-window buffer)))
+                 (list leaf-position (window-start restored) (window-point restored)))))))
+     (kill-buffer buffer)))
+ '((13 20) 13 20))
+
+(qa
+ (let ((shown (generate-new-buffer "qa-winstate-history-shown"))
+       (past (generate-new-buffer "qa-winstate-history-past"))
+       (future (generate-new-buffer "qa-winstate-history-future"))
+       (removed (generate-new-buffer "qa-winstate-history-removed")))
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let* ((window (split-window-below))
+                (entry (with-current-buffer past
+                         (insert "first\nsecond\nthird\n")
+                         (list past (copy-marker 7) (copy-marker 10))))
+                (removed-entry (with-current-buffer removed
+                                 (list removed (copy-marker 1) (copy-marker 1)))))
+           (set-window-buffer window shown)
+           (set-window-prev-buffers window (list entry removed-entry))
+           (set-window-next-buffers window (list future removed))
+           (let ((state (window-state-get window t))
+                 (tree (window-state-get)))
+             (kill-buffer removed)
+             (with-current-buffer past
+               (goto-char (point-min))
+               (insert "追記"))
+             (set-window-prev-buffers window nil)
+             (set-window-next-buffers window nil)
+             (window-state-put state window)
+             (let* ((history (window-prev-buffers window))
+                    (leaf (list (length history)
+                                (eq (caar history) past)
+                                (marker-position (nth 1 (car history)))
+                                (marker-position (nth 2 (car history)))
+                                (equal (window-next-buffers window) (list future)))))
+               (window-state-put tree (frame-root-window) t)
+               (let* ((restored (get-buffer-window shown))
+                      (history (window-prev-buffers restored)))
+                 (list leaf
+                       (length history)
+                       (eq (nth 1 (car history)) (nth 1 entry))
+                       (marker-position (nth 1 (car history)))
+                       (marker-position (nth 2 (car history)))
+                       (equal (window-next-buffers restored) (list future))))))))
+     (dolist (buffer (list removed shown past future))
+       (when (buffer-live-p buffer) (kill-buffer buffer)))))
+ '((1 t 7 10 t) 1 t 9 12 t))
+
+(qa
+ (mapcar
+  (lambda (mode)
+    (let* ((buffer (generate-new-buffer "qa-winstate-killed"))
+           (name (buffer-name buffer))
+           callbacks
+           (window-restore-killed-buffer-windows
+            (cond
+             ((eq mode 'keep) t)
+             ((eq mode 'callback)
+              (lambda (frame entries reason)
+                (let ((entry (car entries)))
+                  (setq callbacks
+                        (list (eq frame (selected-frame))
+                              (window-live-p (car entry))
+                              (equal (nth 1 entry) name)
+                              (nth 2 entry) (nth 3 entry) reason)))))
+             ((eq mode 'dedicated) 'dedicated))))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (let ((window (split-window-below)))
+              (with-current-buffer buffer
+                (dotimes (_ 30) (insert "abc\n")))
+              (set-window-buffer window buffer)
+              (set-window-start window 9)
+              (set-window-point window 14)
+              (when (eq mode 'dedicated)
+                (set-window-dedicated-p window 'side))
+              (let* ((leaf (eq mode 'leaf))
+                     (state (window-state-get (and leaf window) t)))
+                (kill-buffer buffer)
+                (window-state-put state (if leaf window (frame-root-window)) t)
+                (list (length (window-list nil 'nomini))
+                      (get-buffer name)
+                      (seq-every-p (lambda (win) (buffer-live-p (window-buffer win)))
+                                   (window-list nil 'nomini))
+                      callbacks))))
+        (when (buffer-live-p buffer) (kill-buffer buffer)))))
+  '(default leaf keep dedicated callback))
+ '((1 nil t nil) (1 nil t nil) (2 nil t nil) (1 nil t nil) (2 nil t (t t t 9 14 state))))
+
+(qa
+ (mapcar
+  (lambda (scenario)
+    (save-window-excursion
+      (delete-other-windows)
+      (let* ((horizontal (not (eq scenario 'height)))
+             (first (selected-window))
+             (target (split-window first (if horizontal -12 -5)
+                                   (if horizontal 'right 'below)))
+             (window-combination-limit t)
+             (donor (split-window first nil (if horizontal 'right 'below)))
+             (target-buffer (window-buffer target))
+             (count (length (window-list nil 'nomini))))
+        (when (eq scenario 'safe)
+          (set-window-margins first 3 3)
+          (set-window-margins donor 3 3))
+        (let* ((state (window-state-get (window-parent donor) t))
+               (failed (condition-case err
+                           (progn (window-state-put state target (eq scenario 'safe)) nil)
+                         (error (string-match-p "too small to accommodate state"
+                                                (error-message-string err)))))
+               (unchanged (and (= count (length (window-list nil 'nomini)))
+                               (window-live-p target)
+                               (eq (window-buffer target) target-buffer))))
+          (window-state-put state target (if (eq scenario 'safe) 'safe t))
+          (list (and failed t) unchanged (length (window-list nil 'nomini)))))))
+  '(width height safe))
+ '((t t 4) (t t 4) (t t 4)))
+
+(qa
+ (save-window-excursion
+   (delete-other-windows)
+   (let ((first (selected-window))
+         (window-combination-limit nil))
+     (split-window first 23 'right)
+     (split-window first nil 'right)
+     (let ((before (mapcar #'window-total-width (window-list nil 'nomini)))
+           (state (window-state-get nil t)))
+       (window-state-put state (frame-root-window))
+       (list before (mapcar #'window-total-width (window-list nil 'nomini))))))
+ '((12 11 57) (12 11 57)))
+
+(qa
+ (save-window-excursion
+   (delete-other-windows)
+   (let* ((first (selected-window))
+          (target (split-window first 23 'right))
+          (window-combination-limit t)
+          (donor (split-window first nil 'right))
+          (state (window-state-get (window-parent donor) t)))
+     (window-state-put state target)
+     (mapcar #'window-total-width (window-list nil 'nomini first))))
+ '(12 11 28 29))
+
+(qa
+ (let ((root (make-temp-file "qa-winstate-uniquify-" t))
+       (uniquify-buffer-name-style 'forward)
+       (window-state-normalize-buffer-name t)
+       first second)
+   (unwind-protect
+       (save-window-excursion
+         (require 'uniquify)
+         (dolist (directory '("first" "second"))
+           (make-directory (expand-file-name directory root)))
+         (setq first (find-file-noselect (expand-file-name "first/report.txt" root))
+               second (find-file-noselect (expand-file-name "second/report.txt" root)))
+         (let ((window (selected-window)))
+           (set-window-buffer window first)
+           (set-window-next-buffers window (list second))
+           (set-window-prev-buffers window
+                                    (list (with-current-buffer second
+                                            (list second (copy-marker 1) (copy-marker 1)))))
+           (let ((state (window-state-get window t))
+                 (memory (window-state-get window))
+                 (actual (let ((window-state-normalize-buffer-name nil))
+                           (window-state-get window t))))
+             (list (not (equal (buffer-name first) (buffer-name second)))
+                   (cadr (assq 'buffer state))
+                   (cdr (assq 'next-buffers state))
+                   (cdr (assq 'prev-buffers state))
+                   (eq (cadr (assq 'buffer memory)) first)
+                   (equal (cadr (assq 'buffer actual)) (buffer-name first))))))
+     (dolist (buffer (list first second)) (when (buffer-live-p buffer) (kill-buffer buffer)))
+     (delete-directory root t)))
+ '(t "report.txt" ("report.txt") (("report.txt" 1 1)) t t))
+
+(qa
+ (let ((original (generate-new-buffer "qa-state-original"))
+       (target (generate-new-buffer "qa-state-target")))
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let ((main (selected-window))
+               (other (split-window-below)))
+           (switch-to-buffer original)
+           (with-current-buffer target (insert "abcdef"))
+           (set-window-buffer other target)
+           (set-window-point other 4)
+           (window-state-put (window-state-get other) main)
+           (let ((unselected-state (list (eq (selected-window) main)
+                                         (eq (current-buffer) original)
+                                         (window-point main))))
+             (switch-to-buffer target)
+             (goto-char 4)
+             (let ((state (window-state-get main)))
+               (switch-to-buffer original)
+               (window-state-put state main)
+               (let ((same (list (eq (current-buffer) target) (point))))
+                 (window-state-put state other)
+                 (list unselected-state same
+                       (eq (selected-window) other)
+                       (eq (current-buffer) target) (point)))))))
+     (kill-buffer target)
+     (kill-buffer original)))
+ '((t t 4) (t 4) t t 4))
+
+(qa
+ (let ((buffer (generate-new-buffer "qa-state-tree-selection")))
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let ((other (split-window-below)))
+           (select-window other)
+           (switch-to-buffer buffer)
+           (insert "abcdef")
+           (goto-char 4)
+           (let ((state (window-state-get))
+                 (before (window-use-time)))
+             (window-state-put state (frame-root-window))
+             (list (> (window-use-time) before)
+                   (eq (window-buffer) buffer)
+                   (eq (current-buffer) buffer)
+                   (point)))))
+     (kill-buffer buffer)))
+ '(t t t 4))
+
+(qa
+ (let ((shown (generate-new-buffer "qa-state-hook-shown"))
+       (other (generate-new-buffer "qa-state-hook-other"))
+       events)
+   (unwind-protect
+       (save-window-excursion
+         (switch-to-buffer shown)
+         (let ((state (window-state-get (selected-window))))
+           (switch-to-buffer other)
+           (with-current-buffer shown
+             (add-hook 'window-scroll-functions
+                       (lambda (window start)
+                         (push (list (eq (window-buffer window) shown)
+                                     (eq (current-buffer) shown)
+                                     start)
+                               events))
+                       nil t))
+           (window-state-put state (selected-window))
+           events))
+     (kill-buffer other)
+     (kill-buffer shown)))
+ '((t t 1)))
+
+(qa
+ (save-window-excursion
+   (delete-other-windows)
+   (let* ((left (selected-window))
+          (right (split-window-right 31))
+          (first (generate-new-buffer "qa-window-swap-first"))
+          (second (generate-new-buffer "qa-window-swap-second")))
+     (unwind-protect
+         (progn
+           (dolist (buffer (list first second))
+             (with-current-buffer buffer (dotimes (_ 30) (insert "abc\n"))))
+           (switch-to-buffer first)
+           (set-window-buffer right second)
+           (set-window-point left 10)
+           (set-window-point right 12)
+           (set-window-start left 5)
+           (set-window-start right 9)
+           (let ((widths (mapcar (lambda (window)
+                                    (list (window-body-width window)
+                                          (window-text-width window t)))
+                                  (list left right))))
+             (window-swap-states left right t)
+             (list widths
+                   (mapcar #'window-total-width (list left right))
+                   (mapcar #'window-point (list left right))
+                   (mapcar #'window-start (list left right))
+                   (eq (window-buffer left) second)
+                   (eq (window-buffer right) first)
+                   (eq (selected-window) right)
+                   (eq (current-buffer) first))))
+       (kill-buffer first)
+       (kill-buffer second))))
+ '(((30 31) (49 49)) (49 31) (12 10) (9 5) t t t t))
+
+(qa
+ (let* ((window (selected-window))
+        (height (window-total-height window))
+        (mode-line-format '("mode"))
+        (header-line-format '("header"))
+        (tab-line-format '("tabs"))
+        (old-mode (window-parameter window 'mode-line-format))
+        (old-header (window-parameter window 'header-line-format)))
+   (unwind-protect
+       (let ((all (list (- height (window-body-height window))
+                        (- height (window-text-height window))
+                        (window-mode-line-height window)
+                        (window-header-line-height window)
+                        (window-tab-line-height window))))
+         (set-window-parameter window 'mode-line-format 'none)
+         (set-window-parameter window 'header-line-format 'none)
+         (list all
+               (- height (window-body-height window))
+               (- height (window-text-height window))
+               (window-mode-line-height window)
+               (window-header-line-height window)
+               (window-tab-line-height window)))
+     (set-window-parameter window 'mode-line-format old-mode)
+     (set-window-parameter window 'header-line-format old-header)))
+ '((3 3 1 1 1) 1 1 0 0 1))
+
 (princ (qa--done))

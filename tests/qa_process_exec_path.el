@@ -1,5 +1,5 @@
 ;;; -*- lexical-binding: t; -*-
-(defvar qa205-directory)
+(defvar qa205-directory nil)
 (defvar qa205-other)
 (defvar qa205-method)
 
@@ -125,8 +125,125 @@
               '(file-error "Searching for program" "Too many levels of symbolic links" t))))
     (delete-directory qa205-directory t)
     (delete-directory qa205-other t)))
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa-process-coded-path-" t))
+          (physical (expand-file-name "dirÿ" root)))
+     (unwind-protect
+         (progn
+           (let ((file-name-coding-system 'utf-8-unix))
+             (make-directory physical)
+             (qa205-write-tool (expand-file-name "leafÿ" physical) "coded"))
+           (let* ((file-name-coding-system 'iso-latin-1)
+                  (dir (expand-file-name "dirÃ¿" root))
+                  (qa205-directory (file-name-as-directory dir))
+                  (call (qa205-lookup (list dir) 'call '("leafÃ¿")))
+                  (pipe (qa205-lookup '(nil) 'pipe '("leafÃ¿")))
+                  (cwd (qa205-lookup '(nil) 'call '("/bin/pwd"))))
+             (let ((file-name-coding-system 'utf-8-unix))
+               (list call pipe (file-equal-p cwd physical)))))
+       (let ((file-name-coding-system 'utf-8-unix))
+         (delete-directory root t))))
+   '("coded" "coded" t)))
+
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa-process-mixed-exec-" t))
+          (dir (expand-file-name "diré" root))
+          (qa205-directory (file-name-as-directory root))
+          (command (list (concat "leaf" (unibyte-string 195 169)))))
+     (unwind-protect
+         (progn
+           (let ((file-name-coding-system 'utf-8-unix))
+             (make-directory dir)
+             (qa205-write-tool (expand-file-name "leafé" dir) "mixed"))
+           (let ((file-name-coding-system 'iso-latin-1))
+             (list (qa205-lookup (list dir) 'call command)
+                   (qa205-lookup (list dir) 'pipe command))))
+       (let ((file-name-coding-system 'utf-8-unix))
+         (delete-directory root t))))
+   '("mixed" "mixed")))
+
 ;; The native openp path uses the original C variable cell after its name
 ;; is removed from the public obarray.
+(defvar qa-exec-handler-program nil)
+(defvar qa-exec-handler-log nil)
+(defun qa-exec-expand-handler (_operation name directory)
+  (push (list name directory) qa-exec-handler-log)
+  qa-exec-handler-program)
+(put 'qa-exec-expand-handler 'operations '(expand-file-name))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-exec-handler-" t))
+        (default-directory (file-name-as-directory root))
+        (qa-exec-handler-program (expand-file-name "qa-exec-handler-script" root))
+        (qa-exec-handler-log nil)
+        (file-name-handler-alist '(("^qa-exec:" . qa-exec-expand-handler))))
+   (unwind-protect
+       (progn
+         (write-region "#!/bin/sh\nprintf handler" nil qa-exec-handler-program nil 'silent)
+         (set-file-modes qa-exec-handler-program #o700)
+         (list (with-temp-buffer
+                 (let ((exec-path '("qa-exec:path")))
+                   (list (call-process "qa-exec-handler-script" nil t) (buffer-string))))
+               (with-temp-buffer
+                 (let ((exec-path '(nil)))
+                   (list (call-process "qa-exec:program" nil t) (buffer-string))))
+               (nreverse qa-exec-handler-log)))
+     (delete-directory root t)))
+ '((0 "handler") (0 "handler") (("qa-exec-handler-script" "qa-exec:path") ("qa-exec:program" nil))))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-exec-suffix-" t))
+        (default-directory (file-name-as-directory root))
+        (exec-path (list root))
+        (qa205-directory default-directory))
+   (unwind-protect
+       (progn
+         (dolist (pair '(("qa-suffix" . "plain") ("qa-suffix.alt" . "alternate")))
+           (write-region (concat "#!/bin/sh\nprintf " (cdr pair)) nil (car pair) nil 'silent)
+           (set-file-modes (car pair) #o700))
+         (list
+          (mapcar (lambda (suffixes)
+                    (let ((exec-suffixes suffixes))
+                      (with-temp-buffer
+                        (call-process "qa-suffix" nil t)
+                        (buffer-string))))
+                  '((".alt" "") ("" ".alt") nil))
+          (let ((exec-suffixes '(".alt")))
+            (with-temp-buffer
+              (call-process-region "" nil (expand-file-name "qa-suffix") nil t)
+              (buffer-string)))
+          (let ((exec-suffixes '(".alt")))
+            (list (qa205-lookup exec-path 'pipe '("qa-suffix"))
+                  (qa205-lookup exec-path 'pipe (list (expand-file-name "qa-suffix")))))
+          (let ((exec-suffixes '("" 42)))
+            (condition-case err (call-process "qa-suffix" nil nil)
+              (wrong-type-argument err)))
+          (let ((exec-suffixes '(".alt")))
+            (condition-case err (call-process "qa-suffix.alt" nil nil)
+              (file-missing (car err))))))
+     (delete-directory root t)))
+ '(("alternate" "plain" "plain") "alternate" ("alternate" "plain")
+   (wrong-type-argument stringp 42) file-missing))
+
+(qa-lex
+ (let ((program (concat "/bin/true" (string 0) "ignored"))
+       (exec-path '(nil)))
+   (mapcar
+    (lambda (start)
+      (condition-case err
+          (funcall start program)
+        (wrong-type-argument
+         (list (car err) (nth 1 err) (equal (nth 2 err) program)))))
+    (list (lambda (program) (call-process program nil nil))
+          (lambda (program) (call-process-region "" nil program nil nil))
+          (lambda (program) (make-process :name "qa-process-nul" :command (list program)
+                                          :connection-type 'pipe :sentinel #'ignore)))))
+ '((wrong-type-argument filenamep t)
+   (wrong-type-argument filenamep t)
+   (wrong-type-argument filenamep t)))
+
 (let* ((qa205-directory (make-temp-file "qa205-unintern-cwd-" t))
        (qa205-other (make-temp-file "qa205-unintern-path-" t)))
   (unwind-protect

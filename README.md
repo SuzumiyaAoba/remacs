@@ -164,6 +164,8 @@ For a Universal app on Apple Silicon, also build
 same checkout. Pass `--universal-with target/x86_64-apple-darwin/release/remacs`
 to the packaging command. Both architectures use the same Lisp resources
 and keep separate native compilation caches.
+Optional shared libraries must match the running architecture. To use a
+GnuTLS library at a custom path, set `REMACS_GNUTLS_LIBRARY` to its dylib.
 
 ## Development
 

@@ -270,7 +270,7 @@
 (qa (expt -2 3) -8)
 (qa (expt -2.0 3) -8.0)
 (qa (expt 2.0 3) 8.0)
-(qa (expt -2 0.5) 0.0e+NaN)
+(qa (isnan (expt -2 0.5)) t)
 (qa (expt 10 18) 1000000000000000000)
 (qa-err (expt 2) 'wrong-number-of-arguments)
 (qa-err-data (expt 'a 2) 'wrong-type-argument '(numberp a))
@@ -279,7 +279,7 @@
 (qa (sqrt 4) 2.0)
 (qa (sqrt 2) 1.4142135623730951)
 ;; GNU has no complex numbers: negative real -> NaN float
-(qa (sqrt -1) 0.0e+NaN)
+(qa (isnan (sqrt -1)) t)
 (qa (isnan (sqrt -1)) t)
 (qa (isnan (sqrt -1.0)) t)
 (qa (isnan 0.0) nil)

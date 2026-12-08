@@ -491,7 +491,7 @@ fn f_error_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 pub(crate) fn f_eval(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // (eval FORM &optional LEXICAL) — GNU binds
     // `internal-interpreter-environment' to LEXICAL when nil (dynamic)
-    // or a cons (an actual env), else to `(t)' (fresh lexical env).
+    // or a cons (an actual env), else to the interpreter's shared `(t)'.
     let lex = arg(&args, 1);
     // GNU `Feval': nil LEXICAL means dynamic evaluation — the dynamic
     // `lexical-binding' value is NOT consulted (verified on 31.1:
@@ -501,7 +501,7 @@ pub(crate) fn f_eval(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let lexenv = if matches!(lex, Value::Cons(_)) {
         crate::lisp::eval::lexenv_from_value(&lex)
     } else if lex.truthy() {
-        crate::lisp::eval::lexenv_root()
+        crate::lisp::eval::lexenv_from_value(&i.eval_lexical_root)
     } else {
         None
     };
@@ -2970,6 +2970,8 @@ fn f_require(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         }
         Ok(crate::lisp::load::LoadOutcome::Missing) if noerror => Ok(Value::Nil),
         Ok(crate::lisp::load::LoadOutcome::Dir(_)) if noerror => Ok(Value::Nil),
+        Ok(crate::lisp::load::LoadOutcome::Denied) if noerror => Ok(Value::Nil),
+        Ok(crate::lisp::load::LoadOutcome::Denied) => Err(denied_load_error(i, Value::string(name))),
         Ok(crate::lisp::load::LoadOutcome::Missing) => {
             let fm = i.q("file-missing");
             Err(i.signal_data(
@@ -4148,7 +4150,16 @@ fn f_eval_expression(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     i.set_symbol(vals, Value::cons(v.clone(), cur))?;
     Ok(v)
 }
-fn f_load(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+fn denied_load_error(i: &mut Interp, filename: Value) -> Flow {
+    let condition = i.q("permission-denied");
+    i.signal_data(condition, vec![
+        Value::string("Cannot open load file"),
+        Value::string("Permission denied"),
+        filename,
+    ])
+}
+
+pub(crate) fn f_load(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // (load FILE &optional NOERROR NOMESSAGE NOSUFFIX MUST-SUFFIX)
     let name = filename_text_arg(i, &args[0])?;
     let noerror = arg(&args, 1).truthy();
@@ -4160,6 +4171,7 @@ fn f_load(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     match outcome {
         crate::lisp::load::LoadOutcome::Loaded(_) => Ok(Value::t()),
         crate::lisp::load::LoadOutcome::Missing | crate::lisp::load::LoadOutcome::Dir(_)
+        | crate::lisp::load::LoadOutcome::Denied
             if noerror =>
         {
             Ok(Value::Nil)
@@ -4176,6 +4188,7 @@ fn f_load(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
                 ],
             ))
         }
+        crate::lisp::load::LoadOutcome::Denied => Err(denied_load_error(i, args[0].clone())),
         // GNU reports the original FILE argument verbatim — openp
         // successfully found the (possibly `~`-expanded) name.
         crate::lisp::load::LoadOutcome::Dir(_) => Err(i.signal_data(
@@ -4201,6 +4214,7 @@ fn f_load_file(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let outcome = crate::lisp::load::load_library_opts(i, &name, true, false, true)?;
     match outcome {
         crate::lisp::load::LoadOutcome::Loaded(_) => Ok(Value::t()),
+        crate::lisp::load::LoadOutcome::Denied => Err(denied_load_error(i, Value::string(name))),
         crate::lisp::load::LoadOutcome::Dir(d) => Err(i.signal_data(
             crate::lisp::sym::FILE_ERROR,
             vec![
@@ -4478,8 +4492,9 @@ pub(crate) fn autoload_do_load(i: &mut Interp, fundef: Value, macro_only: bool) 
     // the target to the same key space (`load_key' normalizes
     // bundled-dir hits to their `builtin:<stem>').
     let resolved_key = match crate::lisp::load::locate_full(i, &name, false, false)? {
-        Some(crate::lisp::load::Found::File(p)) => crate::lisp::load::load_key(&p),
+        Some(crate::lisp::load::Found::File(p, _)) => crate::lisp::load::load_key(&p),
         Some(crate::lisp::load::Found::Dir(_)) => crate::lisp::text::EmacsText::new(),
+        Some(crate::lisp::load::Found::Denied) => crate::lisp::load::load_key(&name),
         None => {
             let mut key = crate::lisp::text::EmacsText::from("builtin:");
             key.push_str(&name);
@@ -4570,6 +4585,9 @@ pub(crate) fn autoload_do_load(i: &mut Interp, fundef: Value, macro_only: bool) 
     // nomessage=t to Fload: autoload-triggered loads don't echo
     // "Loading ..." (stderr or *Messages*).
     match crate::lisp::load::load_library_opts_msg(i, &name, false, false, true, true)? {
+        crate::lisp::load::LoadOutcome::Denied => {
+            return Err(denied_load_error(i, Value::string(&name)));
+        }
         crate::lisp::load::LoadOutcome::Missing => {
             return Err(i.signal_data(
                 crate::lisp::sym::FILE_MISSING,
@@ -4662,49 +4680,40 @@ fn f_handler_bind_1(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_access_file(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    // (access-file FILENAME ERROR-FORMAT) — signal `file-missing' with
-    // (ERROR-FORMAT ERRNO-STRING FILENAME) when FILENAME can't be read.
-    let name = match &args[0] {
-        Value::Str(s) => s
-            .try_borrow()
-            .map(|text| text.clone())
-            .map_err(|_| i.error("Cannot inspect a mutably borrowed filename string"))?,
-        other => return Err(i.wrong_type_mut("stringp", other)),
-    };
-    let expanded = crate::editor::expand_file_name_str(i, &name);
-    let fmt = args.get(1).cloned().unwrap_or(Value::Nil);
-    if !matches!(&fmt, Value::Str(_)) {
-        return Err(i.wrong_type_mut("stringp", &fmt));
-    }
+    let filename = crate::editor::f_expand_file_name(i, vec![args[0].clone()].into())?;
+    let expanded = super::want_string(i, &filename)?;
+    let fmt = arg(&args, 1);
+    super::want_string(i, &fmt)?;
     if let Some((handler, op)) = crate::editor::file_handler(i, "access-file", &[&expanded]) {
-        return i.apply(
-            &handler,
-            vec![
-                op,
-                crate::editor::file_name_argument(&args[0], &expanded),
-                fmt,
-            ],
-        );
+        return i.apply(&handler, vec![op, filename, fmt]);
     }
-    match std::fs::File::open(crate::editor::native_path(i, &expanded)?) {
-        Ok(_) => Ok(Value::Nil),
-        Err(e) => {
-            let estr = e.to_string();
-            let estr = estr.split(" (os error").next().unwrap_or(&estr).to_string();
-            Err(i.signal_data(
-                sym::FILE_MISSING,
-                vec![fmt, Value::string(estr), args[0].clone()],
-            ))
+    let path = crate::editor::coded_native_path(i, &filename)?;
+    #[cfg(unix)]
+    let result = (|| {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::R_OK, libc::AT_EACCESS) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-    }
+    })();
+    #[cfg(not(unix))]
+    let result = std::fs::File::open(path).map(|_| ());
+    result.map(|()| Value::Nil).map_err(|error| {
+        crate::editor::report_file_errno_with_message(i, fmt, vec![args[0].clone()], &error)
+    })
 }
 
 fn f_current_message(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
     if i.echo_message.is_empty() {
-        Ok(Value::Nil)
-    } else {
-        Ok(Value::string(i.echo_message.clone()))
+        return Ok(Value::Nil);
     }
+    let message = Value::string(i.echo_message.clone());
+    if let Value::Str(string) = &message {
+        i.set_str_props(string, i.echo_message_props.clone());
+    }
+    Ok(message)
 }
 fn f_eval_buffer(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // (eval-buffer &optional BUFFER ...) — GNU lread.c:
@@ -5093,34 +5102,16 @@ fn f_command_execute(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // `command-execute': unless SPECIAL, the pending `prefix-arg' first
     // becomes `current-prefix-arg' and is cleared (the terminal command
     // loop does this itself before its direct `Interp::command_execute').
-    if !args.get(3).is_some_and(|v| v.truthy()) {
-        let pa = i.q("prefix-arg");
-        let prefix = i.symbol_value(pa);
-        let cpa = i.q("current-prefix-arg");
-        i.set_symbol(cpa, prefix.clone())?;
-        i.set_symbol(pa, Value::Nil)?;
-        let upd = i.q("prefix-command-update");
-        if prefix.truthy() && i.fbound_p(upd) {
-            i.apply(&Value::Sym(upd), vec![])?;
-        }
-    }
-    // GNU `command-execute' (simple.el defun): an arrayp CMD — a
-    // keyboard-macro string or vector — goes to `execute-kbd-macro'
-    // and never reaches `call-interactively', so KEYS is unchecked
-    // and `commandp' never consulted for these.
-    if matches!(args[0], Value::Str(_) | Value::Vec(_)) {
-        return crate::editor::f_execute_kbd_macro_pub(i, vec![args[0].clone()].into());
-    }
-    // GNU `command-execute' falls into `call-interactively'
-    // (callint.c), which runs CHECK_VECTOR on a given KEYS argument
-    // before the `commandp' error — the check order is observable
-    // in the error datum.
-    if let Some(keys) = args.get(2) {
-        if !matches!(keys, Value::Vec(_) | Value::Nil) {
-            return Err(i.wrong_type_mut("vectorp", keys));
-        }
-    }
-    i.command_execute(&args[0])
+    let prefix = if args.get(3).is_some_and(|v| v.truthy()) {
+        Value::Nil
+    } else {
+        let pending = i.q("prefix-arg");
+        let prefix = i.symbol_value(pending);
+        i.consume_command_prefix(true)?;
+        prefix
+    };
+    let keys = arg(&args, 2);
+    i.command_execute_with_record(&args[0], &keys, arg(&args, 1).truthy(), prefix)
 }
 fn f_called_interactively_p(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     if i.interactive_call_depth == 0 {
@@ -5249,58 +5240,27 @@ pub(crate) fn f_message(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         }
     }
     let v = super::strfn::f_format_message(i, args)?;
-    let (msg, properties) = match &v {
-        Value::Str(s) => {
-            let message = s
-                .try_borrow()
-                .map(|text| text.clone())
-                .map_err(|_| i.error("Cannot inspect a mutably borrowed message string"))?;
-            (message, i.str_props(s).to_vec())
-        }
-        other => (i.princ_to_string(other), Vec::new()),
-    };
-
-    // GNU calls `set-message-function' before displaying a Lisp `message'.
-    // The handler can display it elsewhere (for example, as an overlay in
-    // the active minibuffer), replace its text, or suppress the echo-area
-    // display by returning a non-string non-nil value.  Rust-originated
-    // messages keep using `Interp::message' directly.
-    let mut display_message = msg.clone();
-    let mut display_properties = properties;
-    let mut display = true;
-    if !i.boot_loading && !i.message_inhibited() {
-        let handler = i
-            .q_soft("set-message-function")
-            .filter(|symbol| i.bound_p(*symbol))
-            .map(|symbol| i.symbol_value(symbol));
-        if let Some(handler) =
-            handler.filter(|value| crate::lisp::builtins::data::functionp_val(i, value))
-        {
-            match i.apply(&handler, vec![v.clone()])? {
-                Value::Nil => {}
-                Value::Str(s) => {
-                    display_message = s
-                        .try_borrow()
-                        .map(|text| text.clone())
-                        .map_err(|_| i.error("Cannot inspect a mutably borrowed message string"))?;
-                    display_properties = i.str_props(&s).to_vec();
-                }
-                _ => display = false,
-            }
-        }
-    }
-
-    if display {
-        i.message_with_properties(&display_message, display_properties);
-    } else {
-        // A handled message is still recorded in *Messages*.
-        i.message_log(&msg);
-    }
+    i.message_value(v.clone());
     Ok(v)
 }
-pub(crate) fn f_ding(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
-    // GNU gives a user-provided ring-bell-function precedence over both
-    // visible-bell and the host's audible bell.
+pub(crate) fn f_ding(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    // GNU writes BEL to stdout in batch even when ring-bell-function is set.
+    if i.noninteractive {
+        crate::stdio::write(b"\x07");
+        return Ok(Value::Nil);
+    }
+
+    if arg(&args, 0).is_nil()
+        && i.q_soft("executing-kbd-macro")
+            .is_some_and(|symbol| i.symbol_value(symbol).truthy())
+    {
+        return Err(i.signal_data(
+            sym::USER_ERROR,
+            vec![Value::string("Keyboard macro terminated by a command ringing the bell")],
+        ));
+    }
+
+    // A custom bell handles the remaining interactive calls.
     let ring_bell_function = i
         .q_soft("ring-bell-function")
         .filter(|symbol| i.bound_p(*symbol))
@@ -5311,18 +5271,13 @@ pub(crate) fn f_ding(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
         return Ok(Value::Nil);
     }
 
-    // GNU's Fding: noninteractive sessions write \a to stdout.  It
-    // stays in stdio's block buffer, so a piped reader sees it merged
-    // with the next stdout write.
-    if i.noninteractive {
-        crate::stdio::write(b"\x07");
-        return Ok(Value::Nil);
-    }
-
     let visible = i
         .q_soft("visible-bell")
         .filter(|symbol| i.bound_p(*symbol))
         .is_some_and(|symbol| i.symbol_value(symbol).truthy());
+    if crate::editor::attached_tty::ring_bell(i, visible) {
+        return Ok(Value::Nil);
+    }
     if let Some(backend) = i.bell_backend.clone() {
         let frame_id = i.selected_frame.as_ref().map(|frame| frame.borrow().id);
         backend.ring_bell(frame_id, visible);
@@ -5464,6 +5419,7 @@ fn sleep_firing_timers(i: &mut Interp, secs: f64) -> EvalResult {
     if crate::lisp::eval::threads::sleep_worker(i, deadline)? {
         return Ok(Value::Nil);
     }
+    crate::editor::sync_batch_terminal_frames(i)?;
     loop {
         crate::lisp::eval::threads::yield_now(i)?;
         timer_check(i)?;
@@ -5547,10 +5503,8 @@ fn f_current_time(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
     Ok(super::misc::us_to_lisp_time(us))
 }
 
-fn f_get_internal_run_time(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
-    let elapsed = i.runtime_started.elapsed();
-    let micros = (elapsed.as_secs() as i128) * 1_000_000 + elapsed.subsec_micros() as i128;
-    Ok(super::misc::us_to_lisp_time(micros))
+fn f_get_internal_run_time(_i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
+    Ok(super::misc::us_to_lisp_time(super::misc::process_cpu_time_us()))
 }
 fn f_current_time_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let secs = super::misc::lisp_time_seconds(i, &arg(&args, 0))?;
@@ -5569,7 +5523,7 @@ fn f_current_time_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult 
         tm.tm_hour,
         tm.tm_min,
         tm.tm_sec,
-        tm.tm_year + 1900
+        i64::from(tm.tm_year) + 1900
     )))
 }
 /// `current-time-zone' — (OFFSET NAME) for TIME under ZONE.  GNU's
@@ -5579,90 +5533,19 @@ fn f_current_time_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult 
 /// its car as the fixed offset (cadr as the name when a string).
 /// Anything else signals "Invalid time zone specification".
 fn f_current_time_zone(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
-    /// GNU's name for an integer zone: sign plus HH, then MM/SS only
-    /// when non-zero ("+01", "+0130", "+010101").
-    fn offset_name(off: i128) -> String {
-        let sign = if off < 0 { '-' } else { '+' };
-        let a = off.abs();
-        let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
-        if s != 0 {
-            format!("{}{:02}{:02}{:02}", sign, h, m, s)
-        } else if m != 0 {
-            format!("{}{:02}{:02}", sign, h, m)
-        } else {
-            format!("{}{:02}", sign, h)
-        }
-    }
     let secs = super::misc::lisp_time_seconds(i, &arg(&args, 0))?;
-    let t_sym = i.q("t");
-    let wall_sym = i.q("wall");
-    let (off, name) = match args.get(1) {
-        // GNU tzlookup treats numeric zero like t, not a named +00 offset.
-        Some(Value::Int(0)) => (0, "UTC".to_string()),
-        Some(Value::Int(off)) if super::misc::valid_fixed_zone_offset(*off) => {
-            (*off as i64, offset_name(*off))
-        }
-        Some(Value::Int(_)) => (0, "UTC".to_string()),
-        Some(Value::Sym(s)) if *s == t_sym => (0, "UTC".to_string()),
-        Some(Value::Sym(s)) if *s == wall_sym => {
-            // `wall' = startup wall clock, unaffected by
-            // `set-time-zone-rule' (GNU's `wall_tz').
-            let tm = super::misc::local_tm(secs);
-            (tm.tm_gmtoff, tm_zone_name(&tm))
-        }
-        Some(Value::Str(z)) => {
-            let z = z
-                .try_borrow()
-                .map(|zone| zone.clone())
-                .map_err(|_| i.error("Cannot inspect a mutably borrowed time-zone string"))?;
-            if z == "UTC" || z == "t" {
-                (0, "UTC".to_string())
-            } else {
-                let (tm, name) = super::misc::tz_local_tm(secs, &(z).to_unicode_lossy());
-                (tm.tm_gmtoff, name)
-            }
-        }
-        Some(zone @ Value::Cons(_)) => {
-            let (off, name) = super::misc::checked_time_zone_cons(i, zone)?;
-            let off = off as i64;
-            (
-                off,
-                if name.is_empty() {
-                    offset_name(off as i128)
-                } else {
-                    name
-                },
-            )
-        }
-        Some(Value::Nil) | None => {
-            // Under a tz_rule the Tm's tm_zone pointer dangles after
-            // tz_local_tm's restore tzset — use the captured name.
-            let (tm, name) = super::misc::interp_local_tm_named(i, secs);
-            (tm.tm_gmtoff, name)
-        }
-        Some(v) => {
-            return Err(i.signal_data(
-                crate::lisp::obarray::sym::ERROR,
-                vec![Value::string("Invalid time zone specification"), v.clone()],
-            ));
-        }
+    let (tm, name) = super::misc::time_tm_named(i, secs, &arg(&args, 1))?;
+    let name = if name.is_empty() {
+        super::misc::time_zone_offset_name(tm.tm_gmtoff)
+    } else {
+        name
     };
     Ok(Value::list(vec![
-        Value::Int(off as i128),
+        Value::Int(i128::from(tm.tm_gmtoff)),
         Value::string(name),
     ]))
 }
 
-/// `tm_zone' as an owned string (empty when the field is null).
-fn tm_zone_name(tm: &super::misc::Tm) -> String {
-    if tm.tm_zone.is_null() {
-        String::new()
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone as *const i8) }
-            .to_string_lossy()
-            .into_owned()
-    }
-}
 fn f_float_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let value = args.get(0).unwrap_or(&Value::Nil);
     if let Value::Float(n) = value {
@@ -5682,17 +5565,6 @@ fn f_float_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     Ok(Value::float(value))
 }
 
-/// How `format-time-string' renders %Z for a given ZONE argument.
-enum ZoneLabel {
-    /// Fixed numeric offset — GNU prints a sign plus two-digit hour
-    /// count (plus minutes when non-multiple of an hour).
-    Offset(i64),
-    /// Literal name ("UTC" for t, the TZ name for a named zone).
-    Named(String),
-    /// Use tm_zone from the C library breakdown.
-    Libc,
-}
-
 fn f_format_time_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // GNU decodes TIME first (lisp_time_argument before
     // CHECK_STRING): (format-time-string 42 'bad) reports "Invalid
@@ -5702,165 +5574,34 @@ fn f_format_time_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
         Some(v) => super::misc::lisp_time_to_ps(i, v)?,
         None => super::misc::lisp_time_to_ps(i, &Value::Nil)?,
     };
-    let fmt = match &args[0] {
-        Value::Str(s) => s
+    if let Value::Str(format) = &args[0] {
+        format
             .try_borrow()
-            .map(|format| format.clone())
-            .map_err(|_| i.error("Cannot inspect a mutably borrowed time-format string"))?,
-        other => return Err(i.wrong_type_mut("stringp", other)),
-    };
+            .map_err(|_| i.error("Cannot inspect a mutably borrowed time-format string"))?;
+    } else {
+        return Err(i.wrong_type_mut("stringp", &args[0]));
+    }
+    let fmt = super::misc::encode_locale_bytes(i, &args[0])?;
     let secs = i64::try_from(t.div_euclid(1_000_000_000_000))
         .map_err(|_| i.error("Specified time is not representable"))?;
     // sub-second digits as a 12-digit picosecond fraction.
     let frac12 = t.rem_euclid(1_000_000_000_000);
-    // GNU (format-time-string FORMAT TIME ZONE): nil/`wall' = local,
-    // integer = fixed offset, string = TZ spec, `t' is UTC; anything
-    // else signals "Invalid time zone specification".
-    let t_sym = i.q("t");
-    let wall_sym = i.q("wall");
-    let (tm, zlabel) = match args.get(2) {
-        Some(Value::Int(0)) => (
-            super::misc::gmt_tm(secs),
-            ZoneLabel::Named("UTC".to_string()),
-        ),
-        Some(Value::Int(off)) if super::misc::valid_fixed_zone_offset(*off) => {
-            let offset = *off as i64;
-            let Some(local_seconds) = secs.checked_add(offset) else {
-                return Err(i.error("Specified time is not representable"));
-            };
-            let mut tm = super::misc::gmt_tm(local_seconds);
-            tm.tm_gmtoff = offset;
-            (tm, ZoneLabel::Offset(offset))
-        }
-        Some(Value::Int(_)) => (
-            super::misc::gmt_tm(secs),
-            ZoneLabel::Named("UTC".to_string()),
-        ),
-        Some(Value::Sym(s)) if *s == t_sym => (
-            super::misc::gmt_tm(secs),
-            ZoneLabel::Named("UTC".to_string()),
-        ),
-        Some(Value::Sym(s)) if *s == wall_sym => (
-            // `wall' = startup wall clock; the interp's tz_rule is the
-            // nil/default zone, not `wall'.
-            super::misc::local_tm(secs),
-            ZoneLabel::Libc,
-        ),
-        Some(Value::Str(z)) => {
-            let z = z
-                .try_borrow()
-                .map(|zone| zone.clone())
-                .map_err(|_| i.error("Cannot inspect a mutably borrowed time-zone string"))?;
-            if z == "UTC" || z == "t" {
-                let mut tm = super::misc::gmt_tm(secs);
-                tm.tm_gmtoff = 0;
-                (tm, ZoneLabel::Named("UTC".to_string()))
-            } else {
-                // GNU decode_time_zone: the TZ spec sets the zone and
-                // %Z prints the resolved tm_zone abbreviation (e.g.
-                // "UTC0" → "UTC"), not the spec text.  The name is
-                // copied by tz_local_tm before TZ is restored.
-                let (tm, name) = super::misc::tz_local_tm(secs, &(z).to_unicode_lossy());
-                (tm, ZoneLabel::Named(name))
-            }
-        }
-        // GNU's decode_time_zone accepts `current-time-zone' output —
-        // a (OFFSET NAME) cons — and uses the car as the fixed offset.
-        Some(zone @ Value::Cons(_)) => {
-            let (off, name) = super::misc::checked_time_zone_cons(i, zone)?;
-            let off = off as i64;
-            let Some(local_seconds) = secs.checked_add(off) else {
-                return Err(i.error("Specified time is not representable"));
-            };
-            let mut tm = super::misc::gmt_tm(local_seconds);
-            tm.tm_gmtoff = off;
-            (
-                tm,
-                if name.is_empty() {
-                    ZoneLabel::Offset(off)
-                } else {
-                    ZoneLabel::Named(name)
-                },
-            )
-        }
-        Some(Value::Nil) | None => {
-            let (tm, name) = super::misc::interp_local_tm_named(i, secs);
-            // Under a tz_rule tm.tm_zone dangles (restore tzset), so
-            // %Z must use the name captured before the restore.
-            let label = if i.tz_rule.is_some() {
-                ZoneLabel::Named(name)
-            } else {
-                ZoneLabel::Libc
-            };
-            (tm, label)
-        }
-        Some(v) => {
-            return Err(i.signal_data(
-                crate::lisp::obarray::sym::ERROR,
-                vec![Value::string("Invalid time zone specification"), v.clone()],
-            ));
-        }
-    };
-    // gmtime/localtime return null when the platform cannot represent a
-    // time_t as `struct tm`; the zeroed result has tm_mday == 0.
-    if tm.tm_mday == 0 {
-        return Err(i.error("Specified time is not representable"));
-    }
-    // `system-time-locale' overrides LC_TIME for this call, falling
-    // back to "C" for names the C library rejects (like GNU).
-    let locale: Option<String> = match i
-        .q_soft("system-time-locale")
-        .filter(|id| i.bound_p(*id))
-        .map(|id| i.symbol_value(id))
-    {
-        Some(Value::Str(s)) => Some(
-            s.try_borrow()
-                .map(|locale| locale.to_unicode_lossy())
-                .map_err(|_| i.error("Cannot inspect a mutably borrowed system-time-locale"))?,
-        ),
-        _ => None,
-    };
-    // Own the zone name before any locale/TZ operation can invalidate libc's
-    // tm_zone. All GNU modifiers are rendered in Rust, independently of libc.
-    let zone = match zlabel {
-        ZoneLabel::Named(name) => name,
-        ZoneLabel::Offset(off) => {
-            let sign = if off < 0 { '-' } else { '+' };
-            let a = off.unsigned_abs();
-            let (h, m, s) = (a / 3600, a / 60 % 60, a % 60);
-            if s != 0 {
-                format!("{sign}{h:02}{m:02}{s:02}")
-            } else if m != 0 {
-                format!("{sign}{h:02}{m:02}")
-            } else {
-                format!("{sign}{h:02}")
-            }
-        }
-        ZoneLabel::Libc => {
-            if tm.tm_zone.is_null() {
-                String::new()
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(tm.tm_zone as *const i8) }
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        }
-    };
-    // tz_local_tm restores TZ before returning; its tm_zone can therefore
-    // dangle. Native locale composites must see the same owned name as %Z.
+    let (tm, zone) = super::misc::time_tm_named(i, secs, &arg(&args, 2))?;
+    // Native locale composites must see the same owned name as %Z.
     let czone = std::ffi::CString::new(zone.split('\0').next().unwrap_or("")).unwrap();
     let mut tm = tm;
     tm.tm_zone = czone.as_ptr().cast();
+    let locale = super::misc::system_time_locale(i)?;
     let out = super::timefmt::format_time(
-        &(fmt).to_unicode_lossy(),
+        &fmt,
         &tm,
         secs,
         (frac12 / 1000) as u32,
         &zone,
-        &mut |spec| super::misc::strftime_spec(spec, &tm, locale.as_deref()),
+        &mut |spec| locale.strftime(spec, &tm),
     )
     .map_err(|()| i.error("Invalid time specification"))?;
-    Ok(Value::string(out))
+    super::misc::decode_locale_bytes(i, &out)
 }
 
 fn f_garbage_collect(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
@@ -5903,6 +5644,9 @@ pub(crate) fn f_kill_emacs(i: &mut Interp, args: crate::lisp::Argv) -> EvalResul
         }
     }
     crate::lisp::process::terminate_child_processes(i);
+    if let Some(path) = i.auto_save_session_list.take() {
+        let _ = std::fs::remove_file(path);
+    }
     i.quit_editor = true;
     // Both front ends stop evaluating Lisp once shutdown has been accepted.
     let code = match args.first() {

@@ -236,8 +236,11 @@ pub(crate) fn ensure_terminal(i: &mut Interp, name: Option<Value>) -> EvalResult
         let system_name = Value::Sym(i.q("system-name"));
         i.apply(&system_name, vec![])?
     };
-    let tag = Value::Sym(i.q("terminal"));
-    i.ns_terminal = Some(Value::record(vec![tag, Value::Int(1), name.clone()]));
+    // Match the NS terminal's nominal speed so Lisp does not apply
+    // slow-terminal redisplay behavior to native windows.
+    let baud_rate = i.q("baud-rate");
+    i.set_symbol_default_no_watchers(baud_rate, Value::Int(38400))?;
+    i.ns_terminal = Some(super::terminal_object(i, 1, name.clone()));
     i.x_display_attempted = true;
     if let Some(setup) = i.q_soft("create-default-fontset").filter(|symbol| i.fbound_p(*symbol)) {
         i.apply(&Value::Sym(setup), Vec::new())?;

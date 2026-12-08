@@ -86,7 +86,10 @@ impl Runtime {
     }
     pub fn capture(i: &Interp, e: &mut Encoder<'_>) -> Result<Self> {
         let mut saved = Self(BTreeMap::new());
+        saved.put("subr_doc_offsets", &i.subr_doc_offsets)?;
+        saved.put("recent_key_limit", i.recent_key_limit)?;
         saved.put("current_global_map", e.value(&i.current_global_map)?)?;
+        saved.put("eval_lexical_root", e.value(&i.eval_lexical_root)?)?;
         saved.put(
             "static_compositions",
             i.static_compositions.iter().map(|composition| {
@@ -161,7 +164,6 @@ impl Runtime {
             extra_coding_aliases,
             coding_detection_members,
             kbd_macro_mark,
-            mtwlb_phase,
             ccl_program_count,
             code_conv_map_count,
             color_db_init
@@ -398,12 +400,24 @@ impl Runtime {
     }
 
     pub fn restore(&self, i: &mut Interp, d: &mut Decoder<'_>) -> Result<()> {
+        i.subr_doc_offsets = if self.0.contains_key("subr_doc_offsets") {
+            self.get("subr_doc_offsets")?
+        } else {
+            None
+        };
         if self.0.contains_key("fixed_symbols") {
             let symbols: Vec<(String, Ref)> = self.get("fixed_symbols")?;
             i.fixed_symbols = symbols
                 .into_iter()
                 .map(|(name, reference)| Ok((name, d.symbol(&reference)?)))
                 .collect::<Result<_>>()?;
+        }
+        if self.0.contains_key("eval_lexical_root") {
+            let root = d.value(i, &self.get("eval_lexical_root")?)?;
+            if !matches!(root, Value::Cons(_)) {
+                return Err("Invalid dumped eval lexical root".into());
+            }
+            i.eval_lexical_root = root;
         }
         i.current_global_map = if self.0.contains_key("current_global_map") {
             d.value(i, &self.get("current_global_map")?)?
@@ -497,7 +511,6 @@ impl Runtime {
             extra_coding_aliases,
             coding_detection_members,
             kbd_macro_mark,
-            mtwlb_phase,
             ccl_program_count,
             code_conv_map_count,
             color_db_init
@@ -549,6 +562,17 @@ impl Runtime {
             .map(|r| d.symbol(r))
             .collect::<Result<_>>()?;
         i.kbd_macro_events = d.values(i, &self.get::<Vec<Ref>>("kbd_macro_events")?)?;
+        if self.0.contains_key("recent_key_limit") {
+            let limit = self.get::<usize>("recent_key_limit")?;
+            if !(100..=33_554_431).contains(&limit) {
+                return Err("Invalid keyboard history size in dump".into());
+            }
+            i.recent_key_limit = limit;
+        } else {
+            i.recent_key_limit = 300;
+        }
+        let excess = i.recent_key_events.len().saturating_sub(i.recent_key_limit);
+        i.recent_key_events.drain(..excess);
         macro_rules! optional { ($($field:ident),* $(,)?) => { $(
             i.$field = self.get::<Option<Ref>>(stringify!($field))?.as_ref().map(|r| d.value(i,r)).transpose()?;
         )* }; }
@@ -662,7 +686,7 @@ impl Runtime {
         i.saved_async_match_data = None;
         i.signaling_function = Value::Nil;
         i.match_data = self
-            .get::<Option<(Vec<Option<usize>>, bool, usize, Option<Ref>)>>("match_data")?
+            .get::<Option<(Vec<Option<i64>>, bool, usize, Option<Ref>)>>("match_data")?
             .map(|(regs, in_buffer, base, buffer)| -> Result<MatchData> {
                 Ok(MatchData {
                     regs,

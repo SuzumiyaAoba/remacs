@@ -124,18 +124,7 @@ pub(super) fn f_tab_bar_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
 /// edge; anything else fails GNU's side decode with
 /// `wrong-type-argument integerp nil'.
 pub(super) fn f_window_at_side_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU window.el: WINDOW's SIDE edge equals the same edge of the
-    // frame's root window.  Our flat model has no root window object;
-    // the root extent is (0,0,frame-width,minibuffer-top) — i.e. the
-    // frame minus the echo area.
-    let w = match arg(&a, 0) {
-        Value::Nil => crate::editor::sel_window(i).ok_or_else(|| i.error("no selected window"))?,
-        Value::Window(w) if !w.borrow().dead => w,
-        other => {
-            let shown = i.princ_to_string(&other);
-            return Err(i.error(format!("{shown} is not a valid window")));
-        }
-    };
+    let window = crate::editor::win_err_valid(i, &arg(&a, 0))?;
     let side = match arg(&a, 1) {
         Value::Nil => 3,
         Value::Sym(s) => match i.symbol_name(s).as_str() {
@@ -147,103 +136,111 @@ pub(super) fn f_window_at_side_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
         },
         _ => return Err(i.wrong_type_mut("integerp", &Value::Nil)),
     };
-    let wid = w.borrow().id;
-    let frame = i.frames.iter().find(|f| {
-        f.borrow().windows.iter().any(|w2| w2.borrow().id == wid)
-            || f.borrow()
-                .minibuffer
-                .as_ref()
-                .map(|m| m.borrow().id == wid)
-                .unwrap_or(false)
-    });
-    let Some(frame) = frame.cloned() else {
+    let Some(frame) = crate::editor::frame_of_window(i, &window) else {
         return Ok(Value::Nil);
     };
-    let (root_l, root_t, root_r, root_b) = {
-        let f = frame.borrow();
-        let mini_top = f
-            .minibuffer
-            .as_ref()
-            .map(|m| m.borrow().top as i128)
-            .unwrap_or(f.height as i128);
-        // Root top = topmost content edge (0 unsplit, 1 after GNU's
-        // menu-bar row materializes on the first split).
-        let top = f
-            .windows
-            .iter()
-            .map(|w| w.borrow().top as i128)
-            .min()
-            .unwrap_or(0);
-        (0i128, top, f.width as i128, mini_top)
+    let Some(root) = frame.borrow().root.clone() else {
+        return Ok(Value::Nil);
     };
-    let (wl, wt, wr, wb) = {
-        let b = w.borrow();
-        (
-            b.left as i128,
-            b.top as i128,
-            (b.left + b.width) as i128,
-            (b.top + b.height) as i128,
-        )
+    let pixel_edges = Value::Sym(i.q("window-pixel-edges"));
+    let edge = |i: &mut Interp, window| -> Result<i128, Flow> {
+        let edges = i.apply(&pixel_edges, vec![Value::Window(window)])?;
+        let edges = edges.list_to_vec().unwrap_or_default();
+        want_int(i, edges.get(side).unwrap_or(&Value::Nil))
     };
-    let at = match side {
-        0 => wl == root_l,
-        1 => wt == root_t,
-        2 => wr == root_r,
-        _ => wb == root_b,
-    };
-    Ok(Value::from_bool(at))
+    Ok(Value::from_bool(edge(i, window)? == edge(i, root)?))
 }
 
-/// `window-cursor-info' — nil on tty; a typed window-live-p check.
+/// Report the cursor selected by the frame renderer.
 pub(super) fn f_window_cursor_info(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match arg(&a, 0) {
-        Value::Nil | Value::Window(_) => Ok(Value::Nil),
-        other => Err(i.wrong_type_mut("window-live-p", &other)),
-    }
-}
+    use crate::frontend::{FrameVisibility, GridCursorShape, render_frame_grid_with_input_cached};
 
-/// `fit-window-to-buffer' — GNU window.el: `(window-normalize-window
-/// WINDOW t)' gives `(error "%s is not a live window")' for
-/// non-window args.
-pub(super) fn f_fit_window_to_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match arg(&a, 0) {
-        Value::Nil => Ok(Value::Nil),
-        Value::Window(w) if !w.borrow().dead => Ok(Value::Nil),
-        other => Err(i.error(format!(
-            "{} is not a live window",
-            i.princ_to_string(&other)
-        ))),
+    let window = crate::editor::win_live(i, &arg(&a, 0))?;
+    let Some(frame) = crate::editor::frame_of_window(i, &window) else {
+        return Ok(Value::Nil);
+    };
+    if i.noninteractive || !crate::editor::frame_is_graphical(i, &frame)
+        || crate::editor::frame_visibility(i, &frame) != FrameVisibility::Visible
+    {
+        return Ok(Value::Nil);
     }
-}
-
-/// `delete-windows-on' — resolves BUFFER-OR-NAME (GNU's "No such
-/// buffer" error for the unresolvable); our single window is never
-/// deleted, so nil.
-pub(super) fn f_delete_windows_on(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU
-    // window.el `window-normalize-buffer': a name naming no live
-    // buffer is "No such live buffer %s"; other non-buffer objects
-    // are "No such buffer %s".  Our single window is never deleted.
-    match arg(&a, 0) {
-        Value::Nil => Ok(Value::Nil),
-        Value::Buffer(b) => {
-            if !i.buffer_live(b.borrow().id) {
-                return Err(i.error(format!("No such live buffer {}", i.princ_to_string(&a[0]))));
-            }
-            Ok(Value::Nil)
-        }
-        Value::Str(s) => {
-            let name = s.borrow().clone();
-            match i.buffers.by_name(&name) {
-                Some(_) => Ok(Value::Nil),
-                None => Err(i.error(format!("No such live buffer {name}"))),
-            }
-        }
-        other => {
-            let shown = i.princ_to_string(&other);
-            Err(i.error(format!("No such buffer {shown}")))
-        }
-    }
+    let (width, height) = {
+        let frame = frame.borrow();
+        (frame.width, frame.height)
+    };
+    let grid = render_frame_grid_with_input_cached(i, &frame, width, height, None);
+    let window_id = window.borrow().id;
+    let Some(cursor) = grid.cursors.iter().find(|cursor| cursor.window_id == window_id) else {
+        return Ok(Value::Nil);
+    };
+    let shape = match cursor.shape {
+        GridCursorShape::Block => "box",
+        GridCursorShape::Hollow => "hollow",
+        GridCursorShape::Bar => "bar",
+        GridCursorShape::HBar => "hbar",
+    };
+    let thickness = cursor.thickness.max(1) as i128;
+    let unavailable = -1;
+    let line_height = grid.default_line_height as i128;
+    let y = grid.window_row_heights.iter()
+        .find(|metrics| metrics.window_id == window_id)
+        .and_then(|metrics| {
+            let row = cursor.row.checked_sub(metrics.top)?;
+            let heights = metrics.heights.get(..row)?;
+            let offset = metrics.text_offsets.get(row).copied().unwrap_or(0) as i128;
+            let scroll = grid.vscrolls.iter()
+                .find(|scroll| scroll.window_id == window_id)
+                .map_or(0, |scroll| scroll.pixels) as i128;
+            let y = heights.iter().map(|height| *height as i128).sum::<i128>() + offset - scroll;
+            let bar_offset = if cursor.shape == GridCursorShape::HBar {
+                line_height - thickness
+            } else {
+                0
+            };
+            Some(y + bar_offset)
+        })
+        .unwrap_or(unavailable);
+    let point = crate::lisp::builtins::call_canonical_builtin(
+        i, "window-point", vec![Value::Window(window.clone())],
+    )?;
+    let position = crate::lisp::builtins::call_canonical_builtin(
+        i,
+        "pos-visible-in-window-p",
+        vec![point.clone(), Value::Window(window.clone()), Value::t()],
+    )?;
+    let x = match position {
+        Value::Cons(fields) => fields.borrow().car.int().unwrap_or(unavailable),
+        _ => unavailable,
+    };
+    let width = if cursor.shape == GridCursorShape::Bar {
+        thickness
+    } else if cursor.after_index.is_some() {
+        let point = point.int().and_then(|point| usize::try_from(point - 1).ok());
+        let glyph = point.and_then(|point| {
+            let geometry = crate::frontend::window_text_geometry(i, &window, true)?;
+            let row = grid.window_text_areas.iter().find(|area| area.window_id == window_id)?;
+            let row = cursor.row.checked_sub(row.top)?;
+            geometry.glyph_positions.iter().find(|metrics| metrics.row == row)?
+                .glyph_at_position(point)
+        });
+        glyph.map_or(unavailable, |glyph| glyph.width as i128)
+    } else {
+        crate::editor::frame_char_width(i, &frame) as i128
+    };
+    let ascent = crate::frontend::native_cursor_ascent(i, &frame, line_height)
+        .map_or(unavailable, |ascent| if cursor.shape == GridCursorShape::HBar {
+            (ascent - (line_height - thickness)).max(0)
+        } else {
+            ascent
+        });
+    Ok(Value::vector(vec![
+        Value::Sym(i.q(shape)),
+        Value::Int(x),
+        Value::Int(y),
+        Value::Int(width),
+        Value::Int(if cursor.shape == GridCursorShape::HBar { thickness } else { line_height }),
+        Value::Int(ascent),
+    ]))
 }
 
 /// `window--display-buffer' — GNU's Lisp defun (nativecomp build:
@@ -281,24 +278,14 @@ pub(super) fn f_window_display_buffer(i: &mut Interp, a: crate::lisp::Argv) -> E
             return Ok(Value::Nil);
         }
     }
+    let record = Value::Sym(i.q("display-buffer-record-window"));
+    i.apply(&record, vec![arg(&a, 2), Value::Window(w.clone()), a[0].clone()])?;
     if w.borrow().buffer != bid {
-        // GNU set-window-buffer: swap `buffer'; `old_buffer' is only
-        // written when a buffer leaves a window (unshow_window), so this
-        // path must NOT touch it.
-        let point = i
-            .buffers
-            .get(bid)
-            .map_or(0, |buffer| buffer.borrow().point());
-        let mut wb = w.borrow_mut();
-        wb.dedicated = Value::Nil;
-        wb.buffer = bid;
-        crate::editor::set_window_old_point(i, &mut wb, point);
-        // A brand-new window's `next-buffers' entry.
-        if !wb.next_buffers.is_nil() {
-            wb.next_buffers = Value::Nil;
-        }
-        drop(wb);
-        crate::editor::record_buffer_display(i, bid);
+        w.borrow_mut().dedicated = Value::Nil;
+        crate::editor::f_set_window_buffer(
+            i,
+            vec![Value::Window(w.clone()), a[0].clone()].into(),
+        )?;
     }
     let alist = arg(&a, 3);
     let action_entry = |i: &mut Interp, name: &str| -> Result<Option<Value>, Flow> {
@@ -344,57 +331,12 @@ pub(super) fn f_window_display_buffer(i: &mut Interp, a: crate::lisp::Argv) -> E
         if ty == window_type || ty == frame_type || ty == tab_type {
             w.borrow_mut().prev_buffers = Value::Nil;
         }
-        if ty == window_type {
-            for (horizontal, key) in [(false, "window-height"), (true, "window-width")] {
-                if let Some(size) = action_entry(i, key)? {
-                    resize_display_window(i, &w, horizontal, size)?;
-                }
-            }
-        }
     }
-    if let Some(values) = action_entry(i, "window-parameters")? {
-        let setter = Value::Sym(i.q("set-window-parameter"));
-        for pair in crate::lisp::builtins::want_list(i, &values)? {
-            let (key, value) = match pair {
-                Value::Cons(pair) => {
-                    let pair = pair.borrow();
-                    (pair.car.clone(), pair.cdr.clone())
-                }
-                Value::Nil => (Value::Nil, Value::Nil),
-                other => return Err(i.wrong_type_mut("listp", &other)),
-            };
-            i.apply(&setter, vec![Value::Window(w.clone()), key, value])?;
-        }
+    if alist.is_nil() {
+        return Ok(Value::Window(w));
     }
-    Ok(Value::Window(w))
-}
-
-fn resize_display_window(i: &mut Interp, window: &WindowRef, horizontal: bool, size: Value) -> Result<(), Flow> {
-    let extent = |w: &WindowRef| {
-        let w = w.borrow();
-        if horizontal { w.width } else { w.height }
-    };
-    let requested = match size {
-        Value::Int(size) => size,
-        Value::Float(ratio) => {
-            let Some(frame) = crate::editor::frame_of_window(i, window) else {
-                return Ok(());
-            };
-            let total = frame.borrow().root.as_ref().map_or(0, extent);
-            (*ratio * total as f64).round_ties_even() as i128
-        }
-        _ => return Ok(()),
-    };
-    let Some(parent) = w_parent(window) else {
-        return Ok(());
-    };
-    let delta = requested.saturating_sub(extent(window) as i128);
-    if delta != 0 && parent.borrow().horiz == Some(horizontal) {
-        let resize = Value::Sym(i.q("window-resize-no-error"));
-        let safe = Value::Sym(i.q("safe"));
-        i.apply(&resize, vec![Value::Window(window.clone()), Value::Int(delta), Value::from_bool(horizontal), safe])?;
-    }
-    Ok(())
+    let apply_options = Value::Sym(i.q("remacs--window-apply-display-options"));
+    i.apply(&apply_options, vec![Value::Window(w), arg(&a, 2), alist])
 }
 
 /// `x-display-*'/`x-server-*'/`xw-*' on a non-Nextstep display: GNU
@@ -477,10 +419,9 @@ pub(super) fn f_ns_display_color_cells(i: &mut Interp, a: crate::lisp::Argv) -> 
 }
 
 fn appkit_display_planes(i: &mut Interp) -> Result<usize, Flow> {
-    Ok(appkit_display_metrics(i)?.map_or_else(
-        || crate::lisp::builtins::nsgui::ns_display_bits_per_pixel().unwrap_or(32),
-        |metrics| metrics.planes,
-    ))
+    // Frame face setup can query this before the AppKit thread starts
+    // serving display requests. Use the provisional depth until then.
+    Ok(appkit_display_metrics(i)?.map_or(32, |metrics| metrics.planes))
 }
 
 pub(super) fn f_ns_display_mm_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -541,6 +482,13 @@ fn ns_display_pixel_extent(i: &mut Interp, a: &crate::lisp::Argv, horizontal: bo
 
 /// GPUI's graphical frames expose the usual color display predicate
 /// through their `display-type' frame parameter.
+#[cfg(target_os = "macos")]
+pub(super) fn f_xw_display_color_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    ns_display_frame(i, &a)?;
+    Ok(Value::from_bool(appkit_display_metrics(i)?.is_none_or(|metrics| metrics.color)))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(super) fn f_xw_display_color_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let display = a.first().cloned().unwrap_or(Value::Nil);
     let frame = decode_display(i, &display)?;
@@ -558,48 +506,46 @@ pub(super) fn f_scroll_bar_scale(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
     }
 }
 
-/// `get-display-property' — GNU Fget_display_property checks that
-/// POSITION is inside OBJECT's text (signal `args-out-of-range' with
-/// `(POS POS)') and that OBJECT satisfies `buffer-or-string-p'.
-/// Buffer positions are 1-based [BEGV, ZV]; string positions are
-/// 0-based [0, len].  The lookup always finds no display prop in
-/// batch, so a valid call returns nil.
 pub(super) fn f_get_display_property(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let pos = match &a[0] {
-        Value::Int(n) => *n,
-        // GNU marker_position: 0-based bufpos + 1.
-        Value::Marker(m) => match m.borrow().buffer {
-            Some(_) => m.borrow().position as i128 + 1,
-            None => return Err(i.error("Marker does not point anywhere")),
-        },
-        other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
+    let display = match arg(&a, 3) {
+        Value::Nil => {
+            let key = Value::Sym(i.q("display"));
+            crate::buffer::primitives::f_get_text_property(
+                i, vec![a[0].clone(), key, arg(&a, 2)].into(),
+            )?
+        }
+        list @ Value::Cons(_) => list,
+        other => return Err(i.wrong_type_mut("listp", &other)),
     };
-    // Internal begv/zv are 0-based; add 1 for the Emacs position.
-    let (lo, hi) = match a.get(2) {
-        None | Some(Value::Nil) => match i.current_buffer_ref() {
-            Some(b) => {
-                let bb = b.borrow();
-                (bb.begv as i128 + 1, bb.zv as i128 + 1)
+    let matching = |candidate: &Value| {
+        let Value::Cons(entry) = candidate else { return None };
+        let entry = entry.borrow();
+        let Value::Cons(args) = &entry.cdr else { return None };
+        if !eq_values(&entry.car, &a[1]) {
+            return None;
+        }
+        let args = args.borrow();
+        Some(if args.cdr.is_nil() { args.car.clone() } else { entry.cdr.clone() })
+    };
+    match &display {
+        Value::Vec(specs) => Ok(specs.borrow().iter().find_map(matching).unwrap_or(Value::Nil)),
+        Value::Cons(head) if matches!(head.borrow().car, Value::Cons(_)) => {
+            let mut cycle = crate::lisp::builtins::listfn::ListCycle::new(&display);
+            let mut tail = display;
+            while let Value::Cons(cell) = tail {
+                let cell = cell.borrow();
+                if let Some(value) = matching(&cell.car) {
+                    return Ok(value);
+                }
+                tail = cell.cdr.clone();
+                if cycle.advance(i, &tail)? {
+                    break;
+                }
             }
-            None => return Ok(Value::Nil),
-        },
-        Some(Value::Buffer(b)) => {
-            let bb = b.borrow();
-            (bb.begv as i128 + 1, bb.zv as i128 + 1)
+            Ok(Value::Nil)
         }
-        Some(Value::Str(s)) => {
-            let len = s.borrow().chars().count() as i128;
-            (0, len)
-        }
-        Some(other) => return Err(i.wrong_type_mut("buffer-or-string-p", other)),
-    };
-    if pos < lo || pos > hi {
-        return Err(i.signal(
-            sym::ARGS_OUT_OF_RANGE,
-            Value::list(vec![a[0].clone(), a[0].clone()]),
-        ));
+        _ => Ok(matching(&display).unwrap_or(Value::Nil)),
     }
-    Ok(Value::Nil)
 }
 
 pub(crate) fn mouse_coordinate(i: &mut Interp, value: &Value) -> Result<i128, Flow> {
@@ -635,10 +581,24 @@ pub(crate) fn warp_mouse_absolute(
     backend
         .prepare_frame(i, frame_id)
         .map_err(|message| i.error(message))?;
-    backend
+    i.gui_mouse_absolute_position = backend
         .warp_pointer_absolute(frame_id, x, y)
         .map_err(|message| i.error(message))?;
-    i.gui_mouse_absolute_position = Some((x, y));
+    let frame_order = backend.frame_list_z_order().unwrap_or_else(|_| vec![frame_id]);
+    let target = frame_order.into_iter().find_map(|id| {
+        let candidate = i.frames.iter().find(|frame| {
+            let frame = frame.borrow();
+            frame.id == id && !frame.dead
+        })?;
+        let position = backend.current_mouse_frame_pixel_position(id).ok().flatten()?;
+        pointer_in_frame(i, candidate, position)
+            .then(|| (candidate.clone(), position))
+    });
+    if let Some((target, position)) = target {
+        remember_warped_pointer(i, &target, Some(position));
+    } else {
+        remember_warped_pointer(i, frame, None);
+    }
     Ok(())
 }
 
@@ -659,10 +619,30 @@ fn warp_mouse_in_frame(
         .prepare_frame(i, frame_id)
         .map_err(|message| i.error(message))?;
     let (x, y) = coordinates(i, frame);
-    backend
+    i.gui_mouse_absolute_position = backend
         .warp_pointer_in_frame(frame_id, x, y)
         .map_err(|message| i.error(message))?;
+    remember_warped_pointer(i, frame, Some((x, y)));
     Ok(Value::Nil)
+}
+
+fn pointer_in_frame(i: &Interp, frame: &FrameRef, (x, y): (i128, i128)) -> bool {
+    x >= 0 && y >= 0
+        && x < crate::editor::frame_pixel_width(i, frame) as i128
+        && y < crate::editor::frame_pixel_height(i, frame) as i128
+}
+
+fn remember_warped_pointer(i: &mut Interp, frame: &FrameRef, position: Option<(i128, i128)>) {
+    // A native pointer warp need not generate a mouse-motion event.
+    // Keep Lisp's frame-relative positions current after a successful warp.
+    let frame_id = frame.borrow().id;
+    let position = position.filter(|&position| pointer_in_frame(i, frame, position));
+    i.gui_mouse_frame_pixel_position = position.map(|(x, y)| (frame_id, x, y));
+    i.gui_mouse_frame_position = position.map(|(x, y)| {
+        let width = crate::editor::frame_char_width(i, frame).max(1) as i128;
+        let height = crate::editor::frame_char_height(i, frame).max(1) as i128;
+        (frame_id, x / width, y / height)
+    });
 }
 
 pub(super) fn f_set_mouse_position(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -708,23 +688,36 @@ pub(super) fn f_set_mouse_absolute_pixel_position(
     Ok(Value::Nil)
 }
 
-/// `window-preserve-size' — GNU window.el: `window-normalize-window
-/// window t' gates with the plain "N is not a live window" error,
-/// then reports (BUFFER HSIZE WSIZE) — nil sizes in batch.
+/// Record the preserved body dimensions for the window's current buffer.
 pub(super) fn f_window_preserve_size(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = match arg(&a, 0) {
-        Value::Nil => crate::editor::sel_window(i),
-        Value::Window(w) if !w.borrow().dead => Some(w),
-        other => {
-            let shown = i.princ_to_string(&other);
-            return Err(i.error(format!("{shown} is not a live window")));
-        }
+    let normalize = Value::Sym(i.q("window-normalize-window"));
+    let window = i.apply(&normalize, vec![arg(&a, 0), Value::t()])?;
+    let key = Value::Sym(i.q("window-preserved-size"));
+    let get = Value::Sym(i.q("window-parameter"));
+    let previous = i.apply(&get, vec![window.clone(), key.clone()])?;
+    let nth = Value::Sym(i.q("nth"));
+    let horizontal = arg(&a, 1).truthy();
+    let retained_axis = if horizontal { 2 } else { 1 };
+    let retained = i.apply(&nth, vec![Value::Int(retained_axis), previous])?;
+    let size = if arg(&a, 2).truthy() {
+        let measure = Value::Sym(i.q(if horizontal {
+            "window-body-width"
+        } else {
+            "window-body-height"
+        }));
+        i.apply(&measure, vec![window.clone(), Value::t()])?
+    } else {
+        Value::Nil
     };
-    let buf = match w {
-        Some(w) => i.buffer_value(w.borrow().buffer).unwrap_or(Value::Nil),
-        None => Value::Nil,
+    let (width, height) = if horizontal {
+        (size, retained)
+    } else {
+        (retained, size)
     };
-    Ok(Value::list(vec![buf, Value::Nil, Value::Nil]))
+    let window_buffer = Value::Sym(i.q("window-buffer"));
+    let buffer = i.apply(&window_buffer, vec![window.clone()])?;
+    let set = Value::Sym(i.q("set-window-parameter"));
+    i.apply(&set, vec![window, key, Value::list(vec![buffer, width, height])])
 }
 
 pub(super) fn f_frame_configuration_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -738,19 +731,17 @@ pub(super) fn f_frame_configuration_p(i: &mut Interp, a: crate::lisp::Argv) -> E
 /// `current-frame-configuration' — GNU returns a list headed
 /// `frame-configuration' of (FRAME PARAMS WINDOW-CONFIG) triples.
 pub(super) fn f_current_frame_configuration(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let fr = match sel_frame(i) {
-        Some(f) => Value::Frame(f),
-        None => {
-            return Ok(Value::list(vec![Value::Sym(i.q("frame-configuration"))]));
-        }
-    };
-    let params = crate::editor::f_frame_parameters(i, vec![fr.clone()].into())?;
-    let wc = crate::editor::f_current_window_configuration(i, vec![fr.clone()].into())?;
-    let fc = i.q("frame-configuration");
-    Ok(Value::list(vec![
-        Value::Sym(fc),
-        Value::list(vec![fr, params, wc]),
-    ]))
+    let frame_list = Value::Sym(i.q("frame-list"));
+    let frames = i.apply(&frame_list, Vec::new())?;
+    let frames = i.proper_list_to_vec_with_error_datum(&frames, Some(&frames))?;
+    let mut configuration = Vec::with_capacity(frames.len() + 1);
+    configuration.push(Value::Sym(i.q("frame-configuration")));
+    for frame in frames {
+        let parameters = crate::editor::f_frame_parameters(i, vec![frame.clone()].into())?;
+        let windows = crate::editor::f_current_window_configuration(i, vec![frame.clone()].into())?;
+        configuration.push(Value::list(vec![frame, parameters, windows]));
+    }
+    Ok(Value::list(configuration))
 }
 
 pub(super) fn f_display_pixel_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -812,12 +803,10 @@ pub(crate) fn decode_display(i: &mut Interp, v: &Value) -> Result<crate::editor:
         // live frame → its terminal.
         Value::Nil | Value::Frame(_) => crate::editor::frame_live(i, v),
         Value::Str(s) => Err(i.error(format!("Display {} does not exist", s.borrow()))),
-        // Any other object: "Invalid argument X in ‘get-device-terminal’"
-        // (GNU keeps the curly-quote style even in batch).
-        other => Err(i.error(format!(
-            "Invalid argument {} in ‘get-device-terminal’",
-            i.princ_to_string(other)
-        ))),
+        other => Err(i.error_q(
+            "Invalid argument %s in `get-device-terminal'",
+            &[i.princ_to_string(other).as_str()],
+        )),
     }
 }
 
@@ -879,7 +868,9 @@ pub(super) fn f_display_color_cells(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     if crate::editor::frame_is_nextstep(i, &frame) {
         return f_ns_display_color_cells(i, a);
     }
-    Ok(Value::Int(0))
+    Ok(Value::Int(
+        crate::editor::winxtra::tty_color_cells(i, &Value::Frame(frame)) as i128,
+    ))
 }
 
 pub(crate) fn f_display_grayscale_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -906,14 +897,29 @@ pub(crate) fn window_is_size_fixed(
 }
 
 pub(super) fn f_window_max_chars(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU `window-max-chars-per-line'
-    // is Lisp (window.el): `window-normalize-window window t' raises the
-    // plain "N is not a live window" error on non-live args; a live tty
-    // window reserves the rightmost column for the continuation glyph
-    // (80-col → 79).
     let w = crate::editor::win_err_live(i, &arg(&a, 0))?;
-    let width = w.borrow().width;
-    Ok(Value::Int(width.saturating_sub(1) as i128))
+    let window = Value::Window(w.clone());
+    let body_width = Value::Sym(i.q("window-body-width"));
+    let width = i.apply(&body_width, vec![window.clone(), Value::t()])?;
+    let width = want_int(i, &width)?;
+    let font_width = Value::Sym(i.q("window-font-width"));
+    let metric = i.apply(&font_width, vec![window.clone(), arg(&a, 1)])?;
+    let metric = want_int(i, &metric)?.max(1);
+    let (_, gutter) = reported_line_number_width(i, &w);
+    let columns = width / metric - gutter as i128;
+    let buffer = w.borrow().buffer;
+    let overflow = i.q("overflow-newline-into-fringe");
+    if i.symbol_value_in_buffer(overflow, buffer).truthy()
+        && crate::editor::frame_of_window(i, &w)
+            .is_some_and(|frame| crate::editor::frame_is_graphical(i, &frame))
+    {
+        let fringes = Value::Sym(i.q("window-fringes"));
+        let values = i.apply(&fringes, vec![window])?.list_to_vec().unwrap_or_default();
+        if arg(&values, 0).int() != Some(0) && arg(&values, 1).int() != Some(0) {
+            return Ok(Value::Int(columns));
+        }
+    }
+    Ok(Value::Int(columns - 1))
 }
 
 /// `window-left-column' — GNU decodes a VALID window (returns `left').
@@ -933,7 +939,7 @@ pub(super) fn f_pos_visible(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     };
     // POS omitted/nil → point in WINDOW.
     let pos = match arg(&a, 0) {
-        Value::Nil => w.as_ref().map(|w| w.borrow().point).unwrap_or(1),
+        Value::Nil => w.as_ref().map(|w| w.borrow().point()).unwrap_or(1),
         Value::Int(n) => n as usize,
         Value::Marker(m) => m.borrow().position,
         ref other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
@@ -947,7 +953,7 @@ pub(super) fn f_pos_visible(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
                 false
             } else {
                 let w = w.borrow();
-                pos >= w.start
+                pos >= w.start()
             }
         }
         None => true,
@@ -967,7 +973,7 @@ pub(super) fn f_window_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     };
     let (start, bid) = {
         let b = w.borrow();
-        (b.start, b.buffer)
+        (b.start(), b.buffer)
     };
     let buf = match i.buffers.get(bid) {
         Some(b) => b,
@@ -1006,15 +1012,32 @@ pub(super) fn f_minibuffer_selected_window(i: &mut Interp, _a: crate::lisp::Argv
     }
 }
 
+fn reported_line_number_width(i: &Interp, window: &WindowRef) -> (usize, usize) {
+    let buffer = window.borrow().buffer;
+    if i.noninteractive {
+        let enabled = crate::frontend::buffer_setting(i, "display-line-numbers", buffer);
+        if enabled.is_nil() {
+            return (0, 0);
+        }
+        // With no glyph matrix, GNU reports the configured width, or
+        // two digits by default, plus a space on both sides.
+        let width = crate::frontend::buffer_setting(i, "display-line-numbers-width", buffer);
+        let digits = width.int().and_then(|width| usize::try_from(width).ok()).unwrap_or(2).max(2);
+        return (digits, digits.saturating_add(2));
+    }
+    let numbering = crate::frontend::line_number_display_settings(
+        i, buffer, crate::editor::win_body_width(i, window),
+    );
+    (numbering.digits, numbering.gutter)
+}
+
 pub(super) fn f_line_number_display_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let (digits, gutter, character_width) = sel_window(i).map_or((0, 0, 1), |window| {
-        let numbering = crate::frontend::line_number_display_settings(
-            i, window.borrow().buffer, crate::editor::win_body_width(i, &window),
-        );
+        let (digits, gutter) = reported_line_number_width(i, &window);
         let character_width = crate::editor::frame_of_window(i, &window)
             .or_else(|| sel_frame(i))
             .map_or(1, |frame| crate::editor::frame_char_width(i, &frame));
-        (numbering.digits, numbering.gutter, character_width)
+        (digits, gutter, character_width)
     });
     let columns_symbol = i.q("columns");
     let pixelwise = arg(&a, 0);
@@ -1084,7 +1107,7 @@ pub(super) fn f_window_in_direction(i: &mut Interp, a: crate::lisp::Argv) -> Eva
             w.left as i128,
             w.width as i128,
             w.height as i128,
-            w.point,
+            w.point(),
         )
     };
     let hor = matches!(dir, Dir::Left | Dir::Right);
@@ -1543,39 +1566,6 @@ fn monitor_pixel_size(i: &mut Interp, frame: &FrameRef) -> Option<(i128, i128)> 
     Some((right.saturating_sub(left), bottom.saturating_sub(top)))
 }
 
-pub(super) fn f_frame_monitor_attributes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let v = a.get(0).cloned().unwrap_or(Value::Nil);
-    let frame = crate::editor::frame_live(i, &v)?;
-    if crate::editor::frame_is_nextstep(i, &frame)
-        && let Some(attributes) = appkit_monitor_attributes(i)?
-    {
-        return Ok(monitor_attributes_for_frame(i, &frame, attributes));
-    }
-    Ok(monitor_attributes(i, &frame))
-}
-
-pub(super) fn f_display_monitor_attributes_list(
-    i: &mut Interp,
-    a: crate::lisp::Argv,
-) -> EvalResult {
-    let v = a.get(0).cloned().unwrap_or(Value::Nil);
-    if !matches!(v, Value::Nil | Value::Frame(_)) && !crate::editor::is_terminal(i, &v) {
-        return Err(i.wrong_type_mut("terminal-live-p", &v));
-    }
-    if crate::editor::is_ns_terminal(i, &v)
-        && let Some(attributes) = appkit_monitor_attributes(i)?
-    {
-        return Ok(attributes);
-    }
-    let frame = decode_display(i, &v)?;
-    if crate::editor::frame_is_nextstep(i, &frame)
-        && let Some(attributes) = appkit_monitor_attributes(i)?
-    {
-        return Ok(attributes);
-    }
-    Ok(monitor_attributes_list(i, &frame))
-}
-
 /// `frame-inner-width'/`frame-inner-height' — GNU's decode errors
 /// plainly (`"X is not a live frame"') for non-frames, then the tty
 /// text geometry is the frame's own width/height.
@@ -1695,18 +1685,61 @@ pub(super) fn geometry_offsets(
     Some(result)
 }
 
-/// `move-to-window-line` — with no window system GNU returns 0 without
-/// even type-checking ARG — but only when the selected window shows
-/// the current buffer; a stray buffer context signals "called from
-/// unrelated buffer" (GNU Lisp signal text, isearch.el relies on it).
-pub(super) fn f_move_to_window_line(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let w = sel_window(i);
-    let wb_buf = w.and_then(|w| w.borrow().buffer.into());
-    let cur_id = crate::editor::cur(i).borrow().id;
-    match wb_buf {
-        Some(id) if id == cur_id => Ok(Value::Int(0)),
-        _ => Err(i.error("move-to-window-line called from unrelated buffer")),
+pub(super) fn f_move_to_window_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let Some(window) = sel_window(i).filter(|w| w.borrow().buffer == i.current_buffer) else {
+        return Err(i.error("move-to-window-line called from unrelated buffer"));
+    };
+    let buffer = crate::editor::cur(i);
+    let start = window.borrow().start();
+    let start_accessible = {
+        let buffer = buffer.borrow();
+        (buffer.begv..=buffer.zv).contains(&start)
+    };
+    if start_accessible {
+        crate::buffer::primitives::goto_char_set_point(i, &buffer, start)?;
+    } else {
+        // Narrowing can leave the old window start outside the buffer's
+        // accessible region. Rebuild the viewport around its current point.
+        let height = crate::editor::f_window_body_height(i, vec![].into())?
+            .int()
+            .unwrap_or(0);
+        crate::buffer::extra::f_vertical_motion(
+            i,
+            vec![Value::Int(-(height / 2)), Value::Window(window.clone())].into(),
+        )?;
+        let mut window = window.borrow_mut();
+        window.set_start(buffer.borrow().point());
+        window.start_request = Some(crate::editor::WindowStartRequest::Forced);
+        window.preserve_vscroll = false;
+        window.redisplay_end = None;
     }
+    let argument = &a[0];
+    let line = crate::editor::prefix_numeric_value(i, argument);
+    let target = if argument.is_nil() || line < 0 {
+        let height = match crate::editor::frame_of_window(i, &window) {
+            Some(frame) if crate::editor::ns_frame::has_native_layout(&frame) && !i.noninteractive => {
+                crate::editor::winxtra::native_fully_visible_text_rows(i, &frame, &window)?
+            }
+            _ => crate::editor::f_window_body_height(i, vec![].into())?
+                .int()
+                .unwrap_or(0),
+        };
+        if argument.is_nil() {
+            height / 2
+        } else {
+            height + line
+        }
+    } else {
+        line
+    };
+    let target = target + i128::from(window.borrow().vscroll > 0);
+    if target == 0 {
+        return Ok(Value::Int(0));
+    }
+    crate::buffer::extra::f_vertical_motion(
+        i,
+        vec![Value::Int(target), Value::Window(window)].into(),
+    )
 }
 
 /// `window-child' — first child of an internal window; nil on leaves.

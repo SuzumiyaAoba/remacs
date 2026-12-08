@@ -9,7 +9,7 @@ fn check(i: &Interp, frame: &FrameRef, row: usize, column: usize, start_row: usi
     let current = i.current_buffer;
     let window = frame.borrow().selected.clone();
     let window_id = window.borrow().id;
-    let saved_point = window.borrow().point;
+    let saved_point = window.borrow().point();
     let buffer = i.buffers.get(window.borrow().buffer).unwrap();
     let (expected, expected_start, live_point) = {
         let buffer = buffer.borrow();
@@ -23,7 +23,7 @@ fn check(i: &Interp, frame: &FrameRef, row: usize, column: usize, start_row: usi
     let input = grid.input.as_ref().unwrap();
     assert_eq!(input.cursor, expected, "native input caret");
     assert_eq!(
-        window.borrow().start,
+        window.borrow().start(),
         expected_start,
         "viewport must follow this window's point"
     );
@@ -47,7 +47,7 @@ fn check(i: &Interp, frame: &FrameRef, row: usize, column: usize, start_row: usi
         format!("L{}:C{column}", row + 1)
     );
     assert_eq!(buffer.borrow().point(), live_point);
-    assert_eq!(window.borrow().point, saved_point);
+    assert_eq!(window.borrow().point(), saved_point);
     assert!(std::rc::Rc::ptr_eq(
         i.selected_frame.as_ref().unwrap(),
         &selected

@@ -1,6 +1,16 @@
 ;;; -*- lexical-binding: t; -*-
 ;; NS GUI display capability queries should return values for a live frame.
 
+(when (and (eq system-type 'darwin) (null window-system))
+  (qa (mapcar (lambda (display)
+                (condition-case e (xw-display-color-p display) (error e)))
+              (list nil (selected-frame) 2 (frame-terminal) "no-such-display"))
+      '((error "Nextstep windows are not in use or not initialized")
+        (error "Window system frame should be used")
+        (wrong-type-argument frame-live-p 2)
+        (error "Terminal 0 is not a Nextstep display")
+        (error "Emacs for Nextstep does not yet support multi-display"))))
+
 (qa
  (progn
    (set-frame-parameter nil 'window-system 'ns)
@@ -25,7 +35,7 @@
            (nth 2 wrapped)
            (eq (nth 3 wrapped) 'direct-color)
            (nth 4 wrapped)
-           (> (nth 5 wrapped) 1)
+           (= (nth 5 wrapped) 32)
            (= (nth 6 wrapped)
               (expt 2 (min (nth 5 wrapped) 24))))))
  '(t t t t t t t t))

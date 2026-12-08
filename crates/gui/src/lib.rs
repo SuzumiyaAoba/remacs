@@ -626,6 +626,18 @@ fn launch_document_path(path: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|_| path.to_owned())
 }
 
+#[cfg(target_os = "macos")]
+fn is_duplicate_launch_document(
+    arguments: &HashSet<std::path::PathBuf>,
+    file: &gpui::OpenFileRequest,
+) -> bool {
+    // An explicit line is part of the document request, even if argv
+    // also asks to visit the same file.
+    file.line.is_none()
+        && !arguments.is_empty()
+        && arguments.contains(&launch_document_path(&file.path))
+}
+
 pub fn run_gui_with_dump(
     files: &[String],
     dump_file: Option<&str>,
@@ -707,7 +719,7 @@ pub fn run_gui_with_dump(
         #[cfg(target_os = "macos")]
         let files = files.filter(|file| {
             let arguments = open_launch_paths.borrow();
-            arguments.is_empty() || !arguments.contains(&launch_document_path(&file.path))
+            !is_duplicate_launch_document(&arguments, file)
         });
         let files: Vec<_> = files
             .map(|file| (file.path.to_string_lossy().into_owned(), file.line))
@@ -870,7 +882,14 @@ pub fn run_gui_with_dump(
                     })
                 },
             ) {
-                Ok(window) => Some(window),
+                Ok(window) => {
+                    // Startup Lisp waits for the viewport. An inactive window
+                    // can have valid bounds before AppKit gives it a paint.
+                    let _ = window.update(cx, |view, window, cx| {
+                        view.report_initial_geometry(window, cx);
+                    });
+                    Some(window)
+                }
                 Err(error) => {
                     let message = format!("remacs: cannot open window: {error}");
                     eprintln!("{message}");
@@ -898,9 +917,9 @@ pub fn run_gui_with_dump(
             let mut window_titlebars = HashMap::<usize, (bool, bool)>::new();
             let mut window_appearances = HashMap::<usize, Option<WindowAppearance>>::new();
             let mut window_represented_files = HashMap::<usize, Option<String>>::new();
-            let mut native_visibility = HashMap::<usize, FrameVisibility>::new();
-            let mut window_visibilities = HashMap::<usize, FrameVisibility>::new();
-            let mut pending_frame_visibilities = HashMap::<usize, FrameVisibility>::new();
+            let mut frame_visibilities = HashMap::<usize, FrameVisibility>::new();
+            let mut native_visibility_requests =
+                HashMap::<usize, (FrameVisibility, std::time::Instant)>::new();
             let mut pending_frame_orders = HashMap::<usize, bool>::new();
             let mut primary_window = primary_window;
             let mut first_request = pending_native.gui;
@@ -949,8 +968,7 @@ pub fn run_gui_with_dump(
                         };
                         let live_frames: HashSet<_> =
                             snapshots.iter().map(|snapshot| snapshot.frame_id).collect();
-                        pending_frame_visibilities
-                            .retain(|frame_id, _| live_frames.contains(frame_id));
+                        frame_visibilities.retain(|frame_id, _| live_frames.contains(frame_id));
                         pending_frame_orders.retain(|frame_id, _| live_frames.contains(frame_id));
                         frame_keep_ratios.retain(|frame_id, _| live_frames.contains(frame_id));
                         window_icon_types.retain(|frame_id, _| live_frames.contains(frame_id));
@@ -962,12 +980,9 @@ pub fn run_gui_with_dump(
                             snapshot.visibility = frame_snapshot_visibility(
                                 frame_id,
                                 snapshot.visibility,
-                                &pending_frame_visibilities,
+                                &mut frame_visibilities,
                             );
                             let visibility = snapshot.visibility;
-                            let update_visibility =
-                                window_visibilities.get(&frame_id) != Some(&visibility);
-                            window_visibilities.insert(frame_id, visibility);
                             let grid = snapshot.grid.clone();
                             let icon_position = snapshot.icon_left.zip(snapshot.icon_top).and_then(
                                 |(left, top)| {
@@ -1255,9 +1270,6 @@ pub fn run_gui_with_dump(
                                             requested_behavior.3,
                                         );
                                     }
-                                    if update_visibility {
-                                        apply_frame_visibility(window, visibility, focus_on_map);
-                                    }
                                     window.bounds()
                                 });
                                 if snapshot.keep_ratio {
@@ -1292,10 +1304,6 @@ pub fn run_gui_with_dump(
                                 window_appearances.insert(frame_id, ns_appearance);
                                 window_represented_files.insert(frame_id, represented_file);
                                 frame_parents.insert(frame_id, snapshot.parent_frame);
-                                if update_visibility {
-                                    native_visibility.insert(frame_id, visibility);
-                                }
-                                pending_frame_visibilities.remove(&frame_id);
                                 continue;
                             }
                             if let Some(handle) = primary_window.take() {
@@ -1430,7 +1438,6 @@ pub fn run_gui_with_dump(
                                     &mut pending_frame_orders,
                                     cx,
                                 );
-                                pending_frame_visibilities.remove(&frame_id);
                                 window_modes.insert(frame_id, fullscreen);
                                 frame_behaviors.insert(frame_id, behavior);
                                 window_backgrounds.insert(frame_id, initial_background_appearance);
@@ -1438,7 +1445,6 @@ pub fn run_gui_with_dump(
                                 window_appearances.insert(frame_id, initial_ns_appearance);
                                 window_represented_files
                                     .insert(frame_id, initial_represented_file);
-                                native_visibility.insert(frame_id, visibility);
                                 windows.insert(frame_id, handle);
                                 frame_parents.insert(frame_id, snapshot.parent_frame);
                                 native_window_changed.insert(frame_id);
@@ -1554,14 +1560,29 @@ pub fn run_gui_with_dump(
                                 apply_initial_frame_visibility(window, visibility, focus_on_map);
                                 window.bounds()
                             });
+                            #[cfg(target_os = "macos")]
+                            if daemon
+                                && focus_on_map
+                                && visibility == FrameVisibility::Visible
+                                && snapshot.parent_frame.is_none()
+                                && !windows.keys().any(|id| {
+                                    frame_visibilities.get(id) == Some(&FrameVisibility::Visible)
+                                })
+                            {
+                                // A daemon may have started without becoming the
+                                // active application. Ordering its first frame
+                                // alone does not bring it onto the active Space.
+                                let _ = cx.update(|app| {
+                                    unhide_native_application();
+                                    app.activate(true);
+                                });
+                            }
                             apply_pending_frame_order(
                                 frame_id,
                                 &handle,
                                 &mut pending_frame_orders,
                                 cx,
                             );
-                            pending_frame_visibilities.remove(&frame_id);
-                            native_visibility.insert(frame_id, visibility);
                             windows.insert(frame_id, handle);
                             frame_parents.insert(frame_id, snapshot.parent_frame);
                             if snapshot.keep_ratio
@@ -1613,8 +1634,8 @@ pub fn run_gui_with_dump(
                             window_titlebars.remove(&frame_id);
                             window_appearances.remove(&frame_id);
                             window_represented_files.remove(&frame_id);
-                            native_visibility.remove(&frame_id);
-                            window_visibilities.remove(&frame_id);
+                            frame_visibilities.remove(&frame_id);
+                            native_visibility_requests.remove(&frame_id);
                         }
                         let stack = cx.update(|app| app.window_stack()).ok().flatten();
                         for (frame_id, handle) in &windows {
@@ -1633,10 +1654,23 @@ pub fn run_gui_with_dump(
                                         }
                                     })
                                 });
-                            if let Some(visibility) = visibility
-                                && native_visibility.get(frame_id) != Some(&visibility)
+                            let Some(visibility) = visibility else {
+                                continue;
+                            };
+                            if let Some((requested, deadline)) =
+                                native_visibility_requests.get(frame_id)
                             {
-                                native_visibility.insert(*frame_id, visibility);
+                                // AppKit can report the old state while animating
+                                // a minimize or restore. Keep the explicit
+                                // request authoritative until it settles.
+                                if visibility != *requested && std::time::Instant::now() < *deadline
+                                {
+                                    continue;
+                                }
+                                native_visibility_requests.remove(frame_id);
+                            }
+                            if frame_visibilities.get(frame_id) != Some(&visibility) {
+                                frame_visibilities.insert(*frame_id, visibility);
                                 let _ = event_tx.send(GuiEvent::FrameVisibility {
                                     frame_id: *frame_id,
                                     visibility,
@@ -1655,14 +1689,22 @@ pub fn run_gui_with_dump(
                         });
                         let _ = reply.send(geometry);
                     }
-                    GuiRequest::CurrentMouseAbsolutePosition { frame_id, reply } => {
+                    GuiRequest::CurrentMousePosition { frame_id, relative_to_frame, reply } => {
                         let position = windows
                             .get(&frame_id)
                             .copied()
                             .and_then(|handle| {
                                 handle
                                     .update(cx, |view, window, _cx| {
-                                        view.current_mouse_absolute_pixel_position(window)
+                                        if relative_to_frame {
+                                            let point = window.native_mouse_position();
+                                            Some((
+                                                f32::from(point.x).round() as i128,
+                                                f32::from(point.y).round() as i128,
+                                            ))
+                                        } else {
+                                            view.current_mouse_absolute_pixel_position(window)
+                                        }
                                     })
                                     .ok()
                                     .flatten()
@@ -1697,19 +1739,22 @@ pub fn run_gui_with_dump(
                         let _ = reply.send(result);
                     }
                     GuiRequest::FrameVisibility { frame_id, visibility } => {
-                        window_visibilities.insert(frame_id, visibility);
-                        native_visibility.insert(frame_id, visibility);
+                        frame_visibilities.insert(frame_id, visibility);
                         let focus_on_map = frame_focus_on_map
                             .get(&frame_id)
                             .copied()
                             .unwrap_or(true);
                         if let Some(handle) = windows.get(&frame_id).copied() {
-                            pending_frame_visibilities.remove(&frame_id);
+                            native_visibility_requests.insert(
+                                frame_id,
+                                (
+                                    visibility,
+                                    std::time::Instant::now() + std::time::Duration::from_secs(1),
+                                ),
+                            );
                             let _ = handle.update(cx, |_view, window, _cx| {
                                 apply_frame_visibility(window, visibility, focus_on_map);
                             });
-                        } else {
-                            pending_frame_visibilities.insert(frame_id, visibility);
                         }
                     }
                     GuiRequest::FrameOrder { frame_id, raise } => {
@@ -1963,6 +2008,7 @@ pub fn run_gui_with_dump(
                         let _ = reply.send(result);
                     }
                     GuiRequest::ImageInfo {
+                        max_image_size,
                         frame_id,
                         source,
                         index,
@@ -1970,11 +2016,13 @@ pub fn run_gui_with_dump(
                     } => {
                         let result = if let Some(handle) = windows.get(&frame_id).copied() {
                             handle
-                                .update(cx, move |_view, _window, app| {
-                                    view::inspect_image_source(&source, index, app)
+                                .update(cx, move |_view, window, app| {
+                                    let limit = max_image_size.map(|limit| {
+                                        view::gpui_image_size_limit(limit).resolve(window)
+                                    });
+                                    view::inspect_image_source(&source, index, limit, app)
                                 })
                                 .map_err(|error| error.to_string())
-                                .and_then(|result| result)
                         } else {
                             Err(format!("GUI frame {frame_id} is not open"))
                         };
@@ -3490,12 +3538,12 @@ fn lower_frame_window(window: &Window) {
 fn frame_snapshot_visibility(
     frame_id: usize,
     snapshot_visibility: FrameVisibility,
-    pending: &HashMap<usize, FrameVisibility>,
+    frame_visibilities: &mut HashMap<usize, FrameVisibility>,
 ) -> FrameVisibility {
-    pending
-        .get(&frame_id)
-        .copied()
-        .unwrap_or(snapshot_visibility)
+    // Snapshots initialize visibility. Once a frame has a native state or an
+    // explicit request, later snapshots can only echo it and may be stale
+    // even after a snapshot with the correct state has arrived.
+    *frame_visibilities.entry(frame_id).or_insert(snapshot_visibility)
 }
 
 fn apply_frame_order(window: &Window, raise: bool) {

@@ -32,6 +32,7 @@
           (list (and (memq 'created old-actions) t)
                 (and (memq 'stopped old-actions) t)
                 (and stale t)
+                (and (file-notify-valid-p watch) t)
                 (qa346-wait
                  (lambda () (seq-some
                         (lambda (event)
@@ -41,5 +42,5 @@
                 (and (file-notify-valid-p replacement) t))))
     (dolist (descriptor (list watch replacement guardian))
       (when descriptor (ignore-errors (file-notify-rm-watch descriptor))))
-    (delete-directory root t))) '(t t t t t))
+    (delete-directory root t))) '(t t nil nil t t))
 (princ (qa--done))

@@ -118,37 +118,23 @@ impl MatchContext<'_> {
                         return None;
                     }
                 }
-                Inst::WordB => {
-                    let before = sp > 0 && is_word_char(text[sp - 1], syn, sp - 1);
+                inst @ (Inst::WordB | Inst::NotWordB | Inst::WordStart | Inst::WordEnd) => {
+                    let before =
+                        sp > 0 && sp <= text.len() && is_word_char(text[sp - 1], syn, sp - 1);
                     let after = sp < text.len() && is_word_char(text[sp], syn, sp);
-                    if before != after {
-                        pc += 1;
-                    } else {
-                        return None;
-                    }
-                }
-                Inst::NotWordB => {
-                    let before = sp > 0 && is_word_char(text[sp - 1], syn, sp - 1);
-                    let after = sp < text.len() && is_word_char(text[sp], syn, sp);
-                    if before == after {
-                        pc += 1;
-                    } else {
-                        return None;
-                    }
-                }
-                Inst::WordStart => {
-                    let before = sp > 0 && is_word_char(text[sp - 1], syn, sp - 1);
-                    let after = sp < text.len() && is_word_char(text[sp], syn, sp);
-                    if !before && after {
-                        pc += 1;
-                    } else {
-                        return None;
-                    }
-                }
-                Inst::WordEnd => {
-                    let before = sp > 0 && is_word_char(text[sp - 1], syn, sp - 1);
-                    let after = sp < text.len() && is_word_char(text[sp], syn, sp);
-                    if before && !after {
+                    let separates = before != after
+                        || (before && after && syn.separates_words(text[sp - 1], text[sp]));
+                    // The ends of the accessible text also match \b even
+                    // when the adjacent character is not part of a word.
+                    let boundary = sp == 0 || sp >= text.len() || separates;
+                    let matched = match inst {
+                        Inst::WordB => boundary,
+                        Inst::NotWordB => !boundary,
+                        Inst::WordStart => after && separates,
+                        Inst::WordEnd => before && separates,
+                        _ => unreachable!(),
+                    };
+                    if matched {
                         pc += 1;
                     } else {
                         return None;

@@ -135,6 +135,27 @@
 (qa (file-name-quoted-p "/a") nil)
 (qa (file-name-quoted-p "a/:b") nil)
 (qa (file-name-quoted-p "/:" 'top) t)
+(qa
+ (let* ((name (unibyte-string 47 255))
+        (quoted (file-name-quote name)))
+   (list (multibyte-string-p quoted)
+         (string-to-list quoted)
+         (string-to-list (file-name-unquote quoted))
+         (multibyte-string-p (file-name-quote (string-as-multibyte "abc")))))
+ '(nil (47 58 47 255) (47 255) t))
+(qa
+ (let* ((file-name-handler-alist
+         (list (cons "^/mock:"
+                     (lambda (operation name &optional identification &rest _)
+                       (when (eq operation 'file-remote-p)
+                         (if (eq identification 'localname)
+                             (substring name 8)
+                           (substring name 0 8)))))))
+        (name "/mock:a:/tmp/file")
+        (quoted (file-name-quote name)))
+   (list quoted (file-name-quoted-p quoted)
+         (file-name-unquote quoted) (file-name-quote name t)))
+ '("/mock:a:/:/tmp/file" t "/mock:a:/tmp/file" "/:/mock:a:/tmp/file"))
 (qa (file-remote-p "/a/b") nil)
 (qa (let ((inhibit-file-name-handlers '(tramp-file-name-handler
                                         tramp-autoload-file-name-handler
@@ -419,10 +440,33 @@
     (delete-directory qafs-root t)))
 
 ;; == make-temp-name / make-temp-file ==
+(qa (mapcar (lambda (flag)
+              (condition-case err
+                  (make-temp-file "/dev/null/qa-" flag)
+                (file-error err)))
+            '(nil t))
+    '((file-error "Creating file with prefix" "Not a directory" "/dev/null/qa-")
+      (file-error "Creating directory with prefix" "Not a directory" "/dev/null/qa-")))
+
+(qa (let ((find-handler (symbol-function 'find-file-name-handler))
+          (prefix (expand-file-name "qa-remote-" temporary-file-directory)))
+      (cl-letf (((symbol-function 'find-file-name-handler)
+                 (lambda (name op)
+                   (if (and (eq op 'write-region) (equal name prefix))
+                       'qa-magic-handler
+                     (funcall find-handler name op))))
+                ((symbol-function 'files--make-magic-temp-file)
+                 (lambda (name dir suffix text)
+                   (list (equal name prefix) dir suffix text))))
+        (make-temp-file "qa-remote-" nil ".txt" "data")))
+    '(t nil ".txt" "data"))
+
 (qa (string-prefix-p "qapx" (file-name-nondirectory (make-temp-name "qapx")))
     t)
 (qa (equal (make-temp-name "qapx") (make-temp-name "qapx")) nil)
 (qa (file-exists-p (make-temp-name "qapx")) nil)
+(qa-err-data (make-temp-name "/dev/null/qa-") 'file-error
+             '("Creating file name with prefix" "Not a directory" "/dev/null/qa-"))
 (let ((qafs-tf (make-temp-file "qafs-mtf")))
   (unwind-protect
       (progn
@@ -553,6 +597,29 @@
 (qa (stringp temporary-file-directory) t)
 (qa (file-name-absolute-p temporary-file-directory) t)
 (qa (file-directory-p temporary-file-directory) t)
+
+(qa
+ (let* ((root (make-temp-file "qa-link-collision-" t))
+        (source (expand-file-name "source" root))
+        (destination (expand-file-name "destination" root))
+        (child (expand-file-name "child" destination)))
+   (unwind-protect
+       (progn
+         (write-region "original" nil source nil 'silent)
+         (make-directory destination)
+         (write-region "keep" nil child nil 'silent)
+         (list
+          (mapcar (lambda (operation)
+                    (condition-case err
+                        (funcall operation source destination t)
+                      (file-already-exists
+                       (list (car err)
+                             (equal (cddr err) (list source destination))))))
+                  '(add-name-to-file make-symbolic-link))
+          (with-temp-buffer (insert-file-contents child) (buffer-string))
+          (with-temp-buffer (insert-file-contents source) (buffer-string))))
+     (delete-directory root t)))
+ '(((file-already-exists t) (file-already-exists t)) "keep" "original"))
 
 ;; == copy-directory / dir symlink / visiting-replace under temp tree ==
 (let* ((qafs-cd (make-temp-file "qafs-cd" t))
@@ -698,5 +765,174 @@
      (when (buffer-live-p buffer) (kill-buffer buffer))
      (delete-file file)))
  "new")
+
+(qa (let* ((dir (make-temp-file "qa-list-directory-" t))
+           (program (expand-file-name "listing" dir))
+           (insert-directory-program program)
+           (dired--ls-error-buffer nil)
+           (dired--ls-error-file nil))
+      (unwind-protect
+          (progn
+            (write-region "#!/bin/sh\nprintf 'listing\\n'\nprintf 'diagnostic\\n' >&2\nexit 1\n"
+                          nil program nil 'silent)
+            (set-file-modes program #o700)
+            (with-temp-buffer
+              (insert-directory dir "-l" nil t)
+              (list (buffer-string)
+                    (with-current-buffer dired--ls-error-buffer (buffer-string))
+                    (file-exists-p dired--ls-error-file))))
+        (when (buffer-live-p dired--ls-error-buffer)
+          (kill-buffer dired--ls-error-buffer))
+        (delete-directory dir t)))
+    '("listing\n" "diagnostic\n" nil))
+
+(qa (let* ((file (make-temp-file "qa-alternate-file-"))
+           (old (find-file-noselect file)))
+      (unwind-protect
+          (save-window-excursion
+            (switch-to-buffer old)
+            (let* ((name (buffer-name))
+                   (failure (condition-case err
+                                (find-alternate-file 42)
+                              (wrong-type-argument (car err))))
+                   (restored (and (eq (current-buffer) old)
+                                  (equal (buffer-name) name)
+                                  (equal buffer-file-name file))))
+              (find-alternate-file file)
+              (list failure restored
+                    (not (eq (current-buffer) old))
+                    (not (buffer-live-p old))
+                    (equal buffer-file-name file))))
+        (let ((buffer (get-file-buffer file)))
+          (when buffer (kill-buffer buffer)))
+        (when (buffer-live-p old) (kill-buffer old))
+        (delete-file file)))
+    '(wrong-type-argument t t t t))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (let ((event (list 'mouse-1 (list (selected-window) 'mode-line '(0 . 0) 0))))
+          (read-only-mode 1)
+          (mode-line-toggle-read-only event)
+          (let ((writable (not buffer-read-only)))
+            (mode-line-toggle-read-only event)
+            (list writable buffer-read-only read-only-mode--state)))))
+    '(t t t))
+
+(qa (with-temp-buffer
+      (setq-local view-read-only t)
+      (read-only-mode 1)
+      (let ((viewing (and view-mode buffer-read-only)))
+        (read-only-mode -1)
+        (list viewing view-mode buffer-read-only
+              (local-variable-p 'read-only-mode--state)
+              (default-boundp 'read-only-mode--state))))
+    '(t nil nil t nil))
+
+(qa (let* ((file (make-temp-file "qa-revert-read-only-"))
+           (buffer (find-file-noselect file)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (read-only-mode 1)
+            (revert-buffer t t)
+            (list buffer-read-only read-only-mode--state))
+        (kill-buffer buffer)
+        (delete-file file)))
+    '(t t))
+
+(qa (let* ((file (make-temp-file "qa-revert-file-permissions-"))
+           (buffer (find-file-noselect file)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (set-file-modes file #o444)
+            (revert-buffer t t t)
+            (let ((read-only buffer-read-only))
+              (set-file-modes file #o600)
+              (revert-buffer t t)
+              (list read-only buffer-read-only)))
+        (kill-buffer buffer)
+        (delete-file file)))
+    '(t nil))
+
+(qa-lex
+ (let ((root (make-temp-file "qa-file-completion-" t))
+       (completion-ignored-extensions '(".o" "tmp/"))
+       (completion-ignore-case t)
+       (completion-regexp-list nil))
+   (unwind-protect
+       (progn
+         (dolist (name '("alpha" "alpha.o" "along.o" "bar.o" "baz.o"
+                         "UPPER.TXT" "upper.md"))
+           (write-region "" nil (expand-file-name name root) nil 'silent))
+         (make-directory (expand-file-name "atmp" root))
+         (list (file-name-completion "a" root)
+               (file-name-completion "alpha" root)
+               (file-name-completion "alpha.o" root)
+               (file-name-completion "B" root)
+               (file-name-completion "up" root)
+               (sort (file-name-all-completions "a" root) #'string<)
+               (let ((completion-regexp-list '("[.]o$")))
+                 (list (file-name-completion "a" root)
+                       (sort (file-name-all-completions "a" root) #'string<)))
+               (let ((completion-regexp-list '("^atmp$")))
+                 (file-name-all-completions "a" root))
+               (let (calls)
+                 (list (file-name-completion
+                        "a" root
+                        (lambda (name)
+                          (push name calls)
+                          (string-suffix-p ".o" name)))
+                       (and (member "alpha" calls) t)))))
+     (delete-directory root t)))
+ '("alpha" t t "ba" "upper."
+   ("along.o" "alpha" "alpha.o" "atmp/")
+   (nil ("along.o" "alpha.o")) ("atmp/")
+   (nil t)))
+
+(qa-lex
+ (progn
+   (require 'ucs-normalize)
+   (let* ((root (make-temp-file "qa-completion-hfs-" t))
+          (file-name-coding-system 'utf-8-hfs-unix)
+          (nfc (string #xe9))
+          (nfd (string ?e #x301))
+          (name (concat nfc ".txt")))
+     (unwind-protect
+         (progn
+           (write-region "" nil (expand-file-name (concat nfd ".txt") root) nil 'silent)
+           (list (equal (file-name-all-completions nfc root) (list name))
+                 (equal (file-name-all-completions nfd root) (list name))
+                 (equal (file-name-completion nfd root) name)
+                 (file-name-completion (concat nfd ".txt") root)
+                 (file-name-all-completions "e" root)
+                 (condition-case err (file-name-completion (concat nfd (string 0)) root)
+                   (wrong-type-argument (nth 1 err)))))
+       (delete-directory root t))))
+ '(t t t t nil filenamep))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-completion-bytes-" t))
+        (file-name-coding-system 'utf-8-unix)
+        (completion-ignore-case nil)
+        (prefix (unibyte-string #xc3))
+        (name (concat (string #xe9) ".txt"))
+        (raw-name (concat (unibyte-string #xc3 #xa9) ".txt")))
+   (unwind-protect
+       (progn
+         (write-region "" nil (expand-file-name name root) nil 'silent)
+         (list (equal (file-name-completion prefix root) name)
+               (equal (file-name-all-completions prefix root) (list name))
+               (let ((completion-ignore-case t))
+                 (file-name-completion prefix root))
+               (let ((file-name-coding-system 'no-conversion))
+                 (let ((match (file-name-completion prefix root))
+                       (matches (file-name-all-completions prefix root)))
+                   (list (equal match raw-name)
+                         (equal matches (list raw-name))
+                         (multibyte-string-p match)
+                         (multibyte-string-p (car matches)))))))
+     (delete-directory root t)))
+ '(t t nil (t t nil nil)))
 
 (princ (qa--done))

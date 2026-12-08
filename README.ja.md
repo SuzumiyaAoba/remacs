@@ -129,6 +129,9 @@ Apple Silicon 上で Universal 版を作る場合は、同じチェックアウ�
 パッケージ作成時に `--universal-with target/x86_64-apple-darwin/release/remacs`
 を指定します。両アーキテクチャは同じ Lisp ライブラリを使い、
 ネイティブコンパイルのキャッシュは個別に保存します。
+任意の共有ライブラリは、実行中のアーキテクチャと一致する必要があります。
+別の場所にある GnuTLS を使う場合は、`REMACS_GNUTLS_LIBRARY` に
+dylib のパスを指定します。
 
 ## 実行
 

@@ -139,4 +139,7 @@
         (qa (buffer-string) "abc"))
     (kill-buffer buf)))
 
+(qa-err-data (lisp-indent-calc-next "a") 'args-out-of-range '("a" 1))
+(qa-err-data (line-move-partial "a" nil) 'wrong-type-argument
+             '(number-or-marker-p "a"))
 (princ (qa--done))

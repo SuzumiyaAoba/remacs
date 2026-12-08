@@ -1,6 +1,6 @@
 //! Incremental decoding for an attached terminal's byte stream.
 use remacs_runtime::editor::CHAR_META;
-use remacs_runtime::frontend::{TerminalCharset, TerminalDecoder, TerminalDesignation};
+use remacs_runtime::frontend::{TerminalCharset, TerminalDecoder, TerminalDesignation, TerminalMetaMode};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,8 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 #[derive(Default)]
 pub(super) struct Decoder {
     bytes: VecDeque<u8>,
+    meta_mode: TerminalMetaMode,
+    quit_char: Option<u8>,
     escape_since: Option<Instant>,
     control_string: bool,
     control_escape: bool,
@@ -31,6 +33,22 @@ pub(super) enum Input {
 impl Decoder {
     pub(super) fn extend(&mut self, bytes: &[u8]) {
         self.bytes.extend(bytes);
+    }
+
+    pub(super) fn set_meta_mode(&mut self, mode: TerminalMetaMode) {
+        self.meta_mode = mode;
+    }
+
+    pub(super) fn set_quit_char(&mut self, code: u8) {
+        self.quit_char = Some(code);
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            meta_mode: self.meta_mode,
+            quit_char: self.quit_char,
+            ..Self::default()
+        };
     }
 
     pub(super) fn reset_charset(&mut self) {
@@ -105,16 +123,16 @@ impl Decoder {
                 self.ansi_sequence = Some(AnsiSequence::Prefix);
                 (27, 1)
             } else {
-                escape(bytes, expired, raw_escape_prefixes, keyboard_decoder)?
+                escape(bytes, expired, raw_escape_prefixes, keyboard_decoder, self.meta_mode)?
             }
         } else {
-            character(bytes, keyboard_decoder, self.charset)?
+            key_character(bytes, keyboard_decoder, self.charset, self.meta_mode)?
         };
         self.escape_since = None;
         self.bytes.drain(..count);
         Some(Input::Key {
             code,
-            quit: code == 7 && !in_control_string,
+            quit: code == i128::from(self.quit_char.unwrap_or(7)) && !in_control_string,
         })
     }
 
@@ -164,11 +182,36 @@ fn character(
     }
 }
 
+fn key_character(
+    bytes: &[u8],
+    keyboard_decoder: Option<&TerminalDecoder>,
+    charset: TerminalCharset,
+    meta_mode: TerminalMetaMode,
+) -> Option<(i128, usize)> {
+    let byte = *bytes.first()?;
+    if byte >= 0x80 {
+        let low_bits = i128::from(byte & 0x7f);
+        match meta_mode {
+            TerminalMetaMode::Strip => return Some((low_bits, 1)),
+            TerminalMetaMode::Meta => return Some((low_bits | CHAR_META, 1)),
+            TerminalMetaMode::Encoded | TerminalMetaMode::EightBit => {}
+        }
+    }
+    let (code, count) = character(bytes, keyboard_decoder, charset)?;
+    let code = if meta_mode == TerminalMetaMode::Encoded && (0x80..=0xff).contains(&code) {
+        (code & 0x7f) | CHAR_META
+    } else {
+        code
+    };
+    Some((code, count))
+}
+
 fn escape(
     bytes: &[u8],
     expired: bool,
     raw_escape_prefixes: &[u8],
     keyboard_decoder: Option<&TerminalDecoder>,
+    meta_mode: TerminalMetaMode,
 ) -> Option<(i128, usize)> {
     let Some(&second) = bytes.get(1) else {
         return expired.then_some((27, 1));
@@ -178,7 +221,7 @@ fn escape(
         b'O' | b'[' | 27 => Some((27, 1)),
         b']' | b'P' if bytes.len() == 2 && !expired => None,
         byte if raw_escape_prefixes.contains(&byte) => Some((27, 1)),
-        _ => character(&bytes[1..], keyboard_decoder, TerminalCharset::Ascii)
+        _ => key_character(&bytes[1..], keyboard_decoder, TerminalCharset::Ascii, meta_mode)
             .map(|(key, count)| (key | CHAR_META, count + 1))
             .or_else(|| expired.then_some((27, 1))),
     }
@@ -187,6 +230,64 @@ fn escape(
 #[cfg(test)]
 mod tests {
     use super::{Decoder, Input};
+
+    #[test]
+    fn high_bit_keyboard_modes_survive_queue_reset() {
+        use super::{CHAR_META, TerminalMetaMode};
+        let mut decoder = Decoder::default();
+        for (mode, expected) in [
+            (TerminalMetaMode::Strip, i128::from(b'a')),
+            (TerminalMetaMode::Meta, i128::from(b'a') | CHAR_META),
+            (TerminalMetaMode::EightBit, i128::from('é' as u32)),
+        ] {
+            decoder.set_meta_mode(mode);
+            decoder.clear();
+            if mode == TerminalMetaMode::EightBit {
+                decoder.extend("é".as_bytes());
+            } else {
+                decoder.extend(&[0xe1]);
+            }
+            assert!(matches!(
+                decoder.next(false, &[], false, None),
+                Some(Input::Key { code, .. }) if code == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn encoded_meta_uses_decoded_character() {
+        use super::{CHAR_META, TerminalMetaMode};
+        let mut decoder = Decoder::default();
+        decoder.set_meta_mode(TerminalMetaMode::Encoded);
+        decoder.extend(&[0xc3]);
+        assert!(decoder.next(false, &[], false, None).is_none());
+        decoder.extend(&[0xa9]);
+        assert!(matches!(
+            decoder.next(false, &[], false, None),
+            Some(Input::Key { code, .. }) if code == (105 | CHAR_META)
+        ));
+        decoder.extend("日".as_bytes());
+        assert!(matches!(
+            decoder.next(false, &[], false, None),
+            Some(Input::Key { code, .. }) if code == '日' as i128
+        ));
+    }
+
+    #[test]
+    fn custom_quit_byte_survives_queue_reset() {
+        let mut decoder = Decoder::default();
+        decoder.set_quit_char(24);
+        decoder.clear();
+        decoder.extend(&[7, 24]);
+        assert!(matches!(
+            decoder.next(false, &[], false, None),
+            Some(Input::Key { code: 7, quit: false })
+        ));
+        assert!(matches!(
+            decoder.next(false, &[], false, None),
+            Some(Input::Key { code: 24, quit: true })
+        ));
+    }
 
     #[test]
     fn bracketed_paste_preserves_bytes_across_reads() {

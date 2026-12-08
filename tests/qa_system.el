@@ -37,6 +37,9 @@
 ;; system-groups / system-users are lists (possibly empty)
 (qa (listp (system-groups)) t)
 (qa (listp (system-users)) t)
+;; macOS login accounts are supplied by Directory Services.
+(when (eq system-type 'darwin)
+  (qa (not (null (member (user-real-login-name) (system-users)))) t))
 
 ;; == init/uptime/loads ==
 ;; (emacs-init-time) → "N seconds" string
@@ -196,5 +199,12 @@
 ;; kill-emacs is a function (don't call it!)
 (qa (fboundp 'kill-emacs) t)
 (qa (fboundp 'emacs-pid) t)
+
+(qa (let ((caps (gnutls-available-p)))
+      (cond ((null caps) (= libgnutls-version -1))
+            ((>= libgnutls-version 30205)
+             (equal (memq 'gnutls3 caps) '(gnutls3 ClientHello\ Padding gnutls)))
+            (t (> libgnutls-version 0))))
+    t)
 
 (princ (qa--done))

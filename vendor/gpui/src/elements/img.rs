@@ -2,17 +2,12 @@ use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
     ImageId, Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SMOOTH_SVG_SCALE_FACTOR, SharedString, SharedUri, StyleRefinement, Styled, SvgRenderer,
-    SvgSize, Task,
-    Window, px, swap_rgba_pa_to_bgra,
+    SharedString, SharedUri, StyleRefinement, Styled, SvgRenderer, Task, Window, px,
 };
 use anyhow::{Context as _, Result};
 
 use futures::{AsyncReadExt, Future};
-use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageBuffer, ImageError, ImageFormat, Rgba,
-    codecs::{gif::GifDecoder, webp::WebPDecoder},
-};
+use image::{AnimationDecoder, Frame, ImageError, ImageFormat, codecs::gif::GifDecoder};
 use smallvec::SmallVec;
 use std::{
     fs,
@@ -196,7 +191,8 @@ pub enum ImageSizeLimit {
 }
 
 impl ImageSizeLimit {
-    fn resolve(self, window: &Window) -> (u64, u64) {
+    /// Resolve the limit to maximum width and height in pixels.
+    pub fn resolve(self, window: &Window) -> (u64, u64) {
         match self {
             Self::Pixels(limit) => (limit, limit),
             Self::FrameRatio(ratio) => {
@@ -283,10 +279,31 @@ pub struct Img {
     image_cache: Option<AnyImageCache>,
     on_render_image_loaded: Option<ImageLoadedCallback>,
     /// Fixed frame for multi-frame images; `None` preserves animation.
-    frame_index: Option<usize>,
+    frame_index: Option<ImageFrameIndex>,
     disabled_conversion: bool,
     edge_detection: Option<([i32; 9], i32)>,
     max_image_size: Option<ImageSizeLimit>,
+}
+
+/// Selection of a fixed frame in a decoded image.
+#[derive(Clone, Copy)]
+pub enum ImageFrameIndex {
+    /// Use the last frame for an index beyond the end of the image.
+    Clamp(usize),
+    /// Use the GIF frame index with the platform's boundary behavior.
+    Gif(usize),
+}
+
+impl ImageFrameIndex {
+    /// Resolve the index to a decoded frame.
+    pub fn resolve(self, frame_count: usize) -> Option<usize> {
+        let last_frame = frame_count.checked_sub(1)?;
+        match self {
+            Self::Clamp(index) => Some(index.min(last_frame)),
+            Self::Gif(index) if cfg!(target_os = "macos") && index == frame_count => Some(0),
+            Self::Gif(index) => (index <= last_frame).then_some(index),
+        }
+    }
 }
 
 /// Create a new image element.
@@ -389,7 +406,12 @@ impl Img {
     }
 
     /// Display one frame of a multi-frame image instead of animating it.
-    pub fn frame_index(mut self, frame_index: usize) -> Self {
+    pub fn frame_index(self, frame_index: usize) -> Self {
+        self.select_frame(ImageFrameIndex::Clamp(frame_index))
+    }
+
+    /// Select a fixed frame using the specified index rule.
+    pub fn select_frame(mut self, frame_index: ImageFrameIndex) -> Self {
         self.frame_index = Some(frame_index);
         self
     }
@@ -499,9 +521,7 @@ impl Element for Img {
                 })
             });
 
-            let mut frame_index = self
-                .frame_index
-                .unwrap_or_else(|| state.as_ref().map(|state| state.frame_index).unwrap_or(0));
+            let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
             let conversion = self.image_conversion();
             let source_key = self.source.image_dimensions_source();
             if let Some(state) = &mut state
@@ -517,7 +537,12 @@ impl Element for Img {
                 state
                     .loaded_image
                     .as_ref()
-                    .filter(|(key, _)| Some(key) == source_key.as_ref())
+                    .filter(|(key, image)| {
+                        Some(key) == source_key.as_ref()
+                            && max_image_size.is_none_or(|limit| {
+                                check_render_image_size(image, limit).is_ok()
+                            })
+                    })
                     .map(|(_, image)| Arc::clone(image))
             });
 
@@ -541,8 +566,16 @@ impl Element for Img {
                             self.on_render_image_loaded.clone(),
                         ),
                     };
-                    match loaded_data {
-                        Some(Ok(data)) => {
+                    let loaded_frame = loaded_data.map(|result| {
+                        result.ok().and_then(|data| {
+                            self.frame_index
+                                .unwrap_or(ImageFrameIndex::Clamp(frame_index))
+                                .resolve(data.frame_count())
+                                .map(|index| (data, index))
+                        })
+                    });
+                    match loaded_frame {
+                        Some(Some((data, index))) => {
                             if let Some(on_loaded) = &self.on_render_image_loaded {
                                 on_loaded(&data);
                             }
@@ -551,11 +584,8 @@ impl Element for Img {
                             }
                             let data = Self::convert_image(data, conversion, &mut state);
                             layout_state.image_data = Some(Arc::clone(&data));
-                            let frame_count = data.frame_count().max(1);
-                            frame_index = self
-                                .frame_index
-                                .map(|index| index.min(frame_count - 1))
-                                .unwrap_or_else(|| frame_index.min(frame_count - 1));
+                            let frame_count = data.frame_count();
+                            frame_index = index;
                             if let Some(state) = &mut state {
                                 if self.frame_index.is_none() && frame_count > 1 {
                                     state.frame_index = state.frame_index.min(frame_count - 1);
@@ -616,7 +646,7 @@ impl Element for Img {
                                 window.request_animation_frame();
                             }
                         }
-                        Some(_err) => {
+                        Some(None) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
                                 let mut element = fallback();
                                 replacement_id = Some(element.request_layout(window, cx));
@@ -708,7 +738,7 @@ impl Element for Img {
             cx,
             |style, window, cx| {
                 let image_data = match layout_state.image_data.clone() {
-                    Some(data) => Some(Ok(data)),
+                    Some(data) => Some((data, layout_state.frame_index)),
                     None => source
                         .use_data_with_size_limit(
                             self.image_cache
@@ -719,18 +749,20 @@ impl Element for Img {
                             cx,
                             self.on_render_image_loaded.clone(),
                         )
-                        .map(|result| {
-                            result.map(|data| {
-                                let mut state = None;
-                                Self::convert_image(data, conversion, &mut state)
-                            })
+                        .and_then(Result::ok)
+                        .and_then(|data| {
+                            let index = self.frame_index
+                                .unwrap_or(ImageFrameIndex::Clamp(layout_state.frame_index))
+                                .resolve(data.frame_count())?;
+                            let mut state = None;
+                            Some((Self::convert_image(data, conversion, &mut state), index))
                         }),
                 };
-                if let Some(Ok(data)) = image_data {
+                if let Some((data, index)) = image_data {
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(layout_state.frame_index));
+                        .get_bounds(bounds, data.size(index));
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size())
@@ -740,7 +772,7 @@ impl Element for Img {
                             new_bounds,
                             corner_radii,
                             data,
-                            layout_state.frame_index,
+                            index,
                             self.style.grayscale,
                             self.style.transform_smoothing,
                         )
@@ -885,7 +917,7 @@ fn image_decoder_format(format: crate::ImageFormat) -> Option<image::ImageFormat
     }
 }
 
-fn image_dimensions_from_bytes(
+pub(crate) fn image_dimensions_from_bytes(
     bytes: &[u8],
     format_hint: Option<crate::ImageFormat>,
     svg_renderer: &SvgRenderer,
@@ -895,7 +927,7 @@ fn image_dimensions_from_bytes(
     let is_svg = matches!(format_hint, Some(crate::ImageFormat::Svg))
         || (format_hint.is_none() && image::guess_format(bytes).is_err());
     if is_svg {
-        return Ok(svg_renderer.intrinsic_dimensions_with_svg_options(bytes, base_uri, css)?);
+        return Ok(svg_renderer.pixmap_dimensions_with_svg_options(bytes, base_uri, css)?);
     }
 
     let format = format_hint
@@ -905,8 +937,28 @@ fn image_dimensions_from_bytes(
     Ok(image::ImageReader::with_format(Cursor::new(bytes), format).into_dimensions()?)
 }
 
-fn image_exceeds_limit(width: u32, height: u32, limit: (u64, u64)) -> bool {
+pub(crate) fn image_exceeds_limit(width: u32, height: u32, limit: (u64, u64)) -> bool {
     u64::from(width) > limit.0 || u64::from(height) > limit.1
+}
+
+fn check_render_image_size(
+    image: &RenderImage,
+    limit: (u64, u64),
+) -> Result<(), ImageCacheError> {
+    if image.frame_count() > 0 {
+        let size = image.size(0);
+        let width = size.width.0 as u32;
+        let height = size.height.0 as u32;
+        if image_exceeds_limit(width, height, limit) {
+            return Err(ImageCacheError::ImageTooLarge {
+                width,
+                height,
+                max_width: limit.0,
+                max_height: limit.1,
+            });
+        }
+    }
+    Ok(())
 }
 
 impl ImageSource {
@@ -998,20 +1050,8 @@ impl ImageSource {
 
         self.use_data(cache, window, cx, on_loaded).map(|result| {
             result.and_then(|image| {
-                if image.frame_count() == 0 {
-                    return Ok(image);
-                }
-                let size = image.size(0);
-                if image_exceeds_limit(size.width.0 as u32, size.height.0 as u32, limit) {
-                    Err(ImageCacheError::ImageTooLarge {
-                        width: size.width.0 as u32,
-                        height: size.height.0 as u32,
-                        max_width: limit.0,
-                        max_height: limit.1,
-                    })
-                } else {
-                    Ok(image)
-                }
+                check_render_image_size(&image, limit)?;
+                Ok(image)
             })
         })
     }
@@ -1233,34 +1273,7 @@ impl Asset for ImageAssetLoader {
 
                         frames
                     }
-                    ImageFormat::WebP => {
-                        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
-
-                        if decoder.has_animation() {
-                            let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-                            let mut frames = SmallVec::new();
-
-                            for frame in decoder.into_frames() {
-                                let mut frame = frame?;
-                                // Convert from RGBA to BGRA.
-                                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                    pixel.swap(0, 2);
-                                }
-                                frames.push(frame);
-                            }
-
-                            frames
-                        } else {
-                            let mut data = DynamicImage::from_decoder(decoder)?.into_rgba8();
-
-                            // Convert from RGBA to BGRA.
-                            for pixel in data.chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
-                            }
-
-                            SmallVec::from_elem(Frame::new(data), 1)
-                        }
-                    }
+                    ImageFormat::WebP => crate::decode_webp_frames(&bytes)?,
                     _ => {
                         let mut data =
                             image::load_from_memory_with_format(&bytes, format)?.into_rgba8();
@@ -1276,20 +1289,7 @@ impl Asset for ImageAssetLoader {
 
                 RenderImage::new(data)
             } else {
-                let pixmap =
-                    // TODO: Can we make svgs always rescale?
-                    svg_renderer.render_pixmap(&bytes, SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR))?;
-
-                let mut buffer =
-                    ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
-
-                for pixel in buffer.chunks_exact_mut(4) {
-                    swap_rgba_pa_to_bgra(pixel);
-                }
-
-                let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
-                image.scale_factor = SMOOTH_SVG_SCALE_FACTOR;
-                image
+                svg_renderer.render_image(&bytes, None, None, None)?
             };
 
             Ok(Arc::new(data))
@@ -1350,20 +1350,8 @@ impl Asset for ImageAssetLoaderWithSvgOptions {
                 }
             };
 
-            let pixmap = svg_renderer.render_pixmap_with_svg_options(
-                &bytes,
-                SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR),
-                base_uri.as_deref(),
-                css.as_deref(),
-            )?;
-            let mut buffer =
-                ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
-            for pixel in buffer.chunks_exact_mut(4) {
-                swap_rgba_pa_to_bgra(pixel);
-            }
-
-            let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
-            image.scale_factor = SMOOTH_SVG_SCALE_FACTOR;
+            let image =
+                svg_renderer.render_image(&bytes, base_uri.as_deref(), css.as_deref(), None)?;
             Ok(Arc::new(image))
         }
     }
@@ -1438,6 +1426,7 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod image_size_tests {
     use super::*;
+    use image::{DynamicImage, ImageBuffer, Rgba};
 
     #[test]
     fn image_dimensions_can_be_checked_against_pixel_limits() {

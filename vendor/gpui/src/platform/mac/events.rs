@@ -4,8 +4,8 @@ use crate::{
     MouseUpEvent, NavigationDirection, Pixels, PlatformInput, ScrollDelta, ScrollWheelEvent,
     TouchPhase,
     platform::mac::{
-        LMGetKbdType, NSStringExt, TISCopyCurrentKeyboardLayoutInputSource,
-        TISGetInputSourceProperty, UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData,
+        LMGetKbdType, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
+        UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData, ns_string_to_string,
     },
     point, px,
 };
@@ -411,13 +411,14 @@ unsafe fn parse_keystroke(native_event: id) -> Keystroke {
     unsafe {
         use cocoa::appkit::*;
 
-        let mut characters = native_event
-            .charactersIgnoringModifiers()
-            .to_str()
-            .to_string();
+        let characters =
+            ns_string_to_string(native_event.charactersIgnoringModifiers()).unwrap_or_default();
         let mut key_char = None;
         let mut is_dead_key = false;
-        let first_char = characters.chars().next().map(|ch| ch as u16);
+        // AppKit's function key constants are single UTF-16 code units.
+        // A composed string or a supplementary scalar is ordinary text.
+        let mut units = characters.encode_utf16();
+        let first_char = units.next().filter(|_| units.next().is_none());
         let modifiers = native_event.modifierFlags();
 
         let control = modifiers.contains(NSEventModifierFlags::NSControlKeyMask);
@@ -558,7 +559,13 @@ unsafe fn parse_keystroke(native_event: id) -> Keystroke {
 
                     let (text, dead_key) =
                         chars_for_modified_key_and_dead_key(native_event.keyCode(), mods);
-                    key_char = Some(text);
+                    // The layout describes the physical key. The event can
+                    // carry different text, e.g. from an input service.
+                    key_char = Some(
+                        ns_string_to_string(native_event.characters())
+                            .filter(|actual| !actual.is_empty())
+                            .unwrap_or(text),
+                    );
                     is_dead_key = dead_key;
                 }
 
@@ -745,11 +752,36 @@ mod menu_key_tests {
 }
 
 #[cfg(test)]
+mod native_text_tests {
+    use super::*;
+    use cocoa::{
+        base::{NO, nil},
+        foundation::{NSPoint, NSString},
+    };
+
+    #[test]
+    fn native_text_can_differ_from_the_physical_key() {
+        objc::rc::autoreleasepool(|| unsafe {
+            for expected in ["日", "A日B", " 日", "\u{1f702}"] {
+                let text = NSString::alloc(nil).init_str(expected);
+                let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
+                    nil, NSEventType::NSKeyDown, NSPoint::new(0.0, 0.0),
+                    NSEventModifierFlags::empty(), 0.0, 0, nil, text, text, NO, 0,
+                );
+                let key = parse_keystroke(event);
+                let _: () = msg_send![text, release];
+                assert_eq!(key.key_char.as_deref(), Some(expected));
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 mod insert_key_tests {
     use super::*;
     #[test]
     fn insert_function_key_is_a_named_non_text_event() {
-        assert_named_function_key(NSInsertFunctionKey, "insert", 0x72);
+        assert_named_function_key(NS_INSERT_FUNCTION_KEY, "insert", 0x72);
     }
 }
 
@@ -788,7 +820,7 @@ mod help_key_tests {
     use super::*;
     #[test]
     fn help_function_key_is_a_named_non_text_event() {
-        assert_named_function_key(NSHelpFunctionKey, "help", 0x72);
+        assert_named_function_key(NS_HELP_FUNCTION_KEY, "help", 0x72);
     }
 }
 

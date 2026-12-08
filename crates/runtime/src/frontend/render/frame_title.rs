@@ -588,7 +588,7 @@ fn frame_title_context<'a>(
         let end = window
             .redisplay_end
             .filter(|(id, tick, start, _)| {
-                *id == buffer_id && *tick == buffer.text.mod_tick.get() && *start == window.start
+                *id == buffer_id && *tick == buffer.text.mod_tick.get() && *start == window.start()
             })
             .map(|(_, _, _, end)| end)
             .unwrap_or(buffer.zv);
@@ -601,11 +601,11 @@ fn frame_title_context<'a>(
             buffer.is_modified(),
             buffer.begv > 0 || buffer.zv < buffer.size(),
             buffer.zv.saturating_sub(buffer.begv),
-            window.start.clamp(buffer.begv, buffer.zv) - buffer.begv,
+            window.start().clamp(buffer.begv, buffer.zv) - buffer.begv,
             end.clamp(buffer.begv, buffer.zv) - buffer.begv,
         )
     };
-    let frame_name = frame_state.name.borrow().to_unicode_lossy();
+    let frame_name = frame_label(i, frame);
     let attached_terminal = crate::editor::attached_tty::frame_index(i, frame);
     let (coding, coding_with_eol) =
         mode_line_coding_fields(i, buffer_id, graphical, attached_terminal);
@@ -658,25 +658,42 @@ struct RootTitle {
     iconified: bool,
 }
 
+fn explicit_frame_label(i: &Interp, frame: &crate::editor::FrameRef) -> Option<Value> {
+    let state = frame.borrow();
+    if let Some(parameter) = i.q_soft("title") {
+        let value = crate::lisp::eval::plist_get(&state.params, parameter);
+        if matches!(value, Value::Str(_)) {
+            return Some(value);
+        }
+    }
+    (crate::editor::frame_is_nextstep(i, frame) && state.explicit_name)
+        .then(|| Value::Str(state.name.clone()))
+}
+
+pub(super) fn frame_label(i: &Interp, frame: &crate::editor::FrameRef) -> String {
+    match explicit_frame_label(i, frame) {
+        Some(Value::Str(text)) => text.borrow().to_unicode_lossy(),
+        // An automatic title may itself contain %F. Do not feed the
+        // previous title back into the redisplay formatter.
+        _ => "Emacs".to_owned(),
+    }
+}
+
 fn root_title(
     i: &Interp,
     frame: &crate::editor::FrameRef,
     buffer: usize,
     graphical: bool,
+    automatic_name: bool,
 ) -> RootTitle {
     let iconified = graphical
         && crate::editor::frame_visibility(i, frame) == crate::frontend::FrameVisibility::Iconified;
-    let params = frame.borrow().params.clone();
-    let literal_parameter = |name| {
-        let parameter = i.q_soft(name)?;
-        let value = crate::lisp::eval::plist_get(&params, parameter);
-        matches!(value, Value::Str(_)).then_some(value)
+    let native = crate::editor::frame_is_nextstep(i, frame);
+    let explicit_title = if automatic_name {
+        None
+    } else {
+        explicit_frame_label(i, frame)
     };
-    let explicit_title = literal_parameter("title").or_else(|| {
-        crate::editor::frame_is_nextstep(i, frame)
-            .then(|| literal_parameter("name"))
-            .flatten()
-    });
     if let Some(value) = explicit_title {
         let Value::Str(text) = &value else {
             unreachable!()
@@ -696,7 +713,8 @@ fn root_title(
     };
     let normal = variable("frame-title-format");
     let icon = variable("icon-title-format");
-    let uses_icon = iconified && !matches!(icon, Value::Sym(crate::lisp::obarray::sym::T));
+    let uses_icon = !automatic_name && iconified
+        && !matches!(icon, Value::Sym(crate::lisp::obarray::sym::T));
     let format = if uses_icon { icon } else { normal };
     let literal = (!uses_icon
         && matches!(
@@ -704,10 +722,14 @@ fn root_title(
             Value::Nil | Value::Sym(crate::lisp::obarray::sym::T)
         ))
     .then(|| {
-        i.buffers
-            .get(buffer)
-            .map(|b| b.borrow().name.to_unicode_lossy())
-            .unwrap_or_default()
+        if native {
+            String::new()
+        } else {
+            i.buffers
+                .get(buffer)
+                .map(|b| b.borrow().name.to_unicode_lossy())
+                .unwrap_or_default()
+        }
     });
     RootTitle {
         format,
@@ -750,7 +772,7 @@ pub(super) fn frame_title(
     let Some(mut context) = frame_title_context(i, frame, &window, graphical, dependencies) else {
         return frame.borrow().name.borrow().to_unicode_lossy();
     };
-    let root = root_title(i, frame, context.buffer_id, graphical);
+    let root = root_title(i, frame, context.buffer_id, graphical, false);
     if !root.explicit
         && let Some(title) = cached_title(i, frame, &context, &root)
     {
@@ -796,8 +818,14 @@ pub(super) fn prepare(
         let Some(mut context) = frame_title_context(i, &frame, &window, graphical, None) else {
             continue;
         };
-        let root = root_title(i, &frame, context.buffer_id, graphical);
-        if root.literal.is_some() {
+        let automatic_name = crate::editor::frame_is_nextstep(i, &frame)
+            && !frame.borrow().explicit_name
+            && crate::editor::frame_visibility(i, &frame) != crate::frontend::FrameVisibility::Iconified;
+        let root = root_title(i, &frame, context.buffer_id, graphical, automatic_name);
+        if let Some(title) = root.literal {
+            if automatic_name {
+                update_automatic_name(&frame, &title);
+            }
             continue;
         }
         let mark = i.specbind_depth();
@@ -830,8 +858,14 @@ pub(super) fn prepare(
         let unwind = i.unbind_to(mark);
         unwind?;
         let (evaluated, title) = result?;
-        if evaluated && !frame.borrow().dead && !window.borrow().dead {
-            let final_root = root_title(i, &frame, context.buffer_id, graphical);
+        if frame.borrow().dead || window.borrow().dead {
+            continue;
+        }
+        if automatic_name && !frame.borrow().explicit_name {
+            update_automatic_name(&frame, &title);
+        }
+        if evaluated {
+            let final_root = root_title(i, &frame, context.buffer_id, graphical, automatic_name);
             let entry = Value::list(vec![
                 Value::Int(window.borrow().id as i128),
                 Value::Int(context.buffer_id as i128),
@@ -847,10 +881,44 @@ pub(super) fn prepare(
     Ok(())
 }
 
+fn update_automatic_name(frame: &crate::editor::FrameRef, title: &str) {
+    let mut frame = frame.borrow_mut();
+    if frame.name.borrow().to_unicode_lossy() != title {
+        frame.name = Value::string_ref(title);
+    }
+}
+
 #[cfg(test)]
 mod cache_symbol_identity_tests {
     use super::*;
     use crate::lisp::{Interp, obarray::Obarray};
+
+    #[test]
+    fn automatic_ns_name_tracks_title_format_without_recursion() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                interp.eval_str(
+                    "(set-frame-parameter nil 'window-system 'ns)
+                     (switch-to-buffer (get-buffer-create \"title buffer\"))
+                     (setq frame-title-format \"[%F] %b\")",
+                ).unwrap();
+                let frame = interp.selected_frame.clone().unwrap();
+                let window = frame.borrow().selected.clone();
+                for _ in 0..2 {
+                    prepare(&mut interp, std::slice::from_ref(&window), &mut HashSet::new()).unwrap();
+                    assert_eq!(frame.borrow().name.borrow().to_unicode_lossy(), "[Emacs] title buffer");
+                }
+                interp.eval_str("(set-frame-parameter nil 'title \"Independent caption\")").unwrap();
+                prepare(&mut interp, std::slice::from_ref(&window), &mut HashSet::new()).unwrap();
+                assert_eq!(frame.borrow().name.borrow().to_unicode_lossy(), "[Independent caption] title buffer");
+                assert_eq!(frame_title(&interp, &frame, true, None), "Independent caption");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn frame_title_cache_uses_its_first_interned_symbol() {

@@ -509,6 +509,7 @@ pub trait ImageBackend {
         _frame_id: usize,
         _source: GridImageSource,
         _index: Option<usize>,
+        _max_image_size: Option<GridImageSizeLimit>,
     ) -> Result<Option<ImageInfo>, String> {
         Ok(None)
     }
@@ -545,12 +546,40 @@ pub trait AttachedTerminalBackend {
     fn set_suspended(&self, name: &str, suspended: bool) -> io::Result<()>;
     fn set_mode_sequence(&self, name: &str, reset: bool, bytes: Vec<u8>);
     fn set_coding(&self, _name: &str, _coding: TerminalCoding) {}
+    fn set_input_interrupt_mode(&self, _enabled: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_meta_mode(&self, _name: &str, _mode: TerminalMetaMode) {}
+    fn set_output_flow_control(&self, _name: &str, _enabled: bool) -> io::Result<()> {
+        Ok(())
+    }
     /// Consume a quit event while Lisp owns the selected terminal.
-    fn take_quit(&self, name: &str) -> bool;
+    fn take_quit(&self, name: &str, discard_pending: bool) -> bool;
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()>;
+    fn ring_bell(&self, name: &str, _visible: bool) -> io::Result<()> {
+        self.write(name, b"\x07")
+    }
+    fn disable_plain_underline(&self, _name: &str) {}
+    fn set_termscript(&self, _name: &str, _file: Option<&std::path::Path>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Face attributes available on a particular terminal device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalFaceCapabilities {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub styled_underlines: [bool; 4],
+    pub strike: bool,
+    pub overline: bool,
+    pub inverse: bool,
 }
 
 pub struct AttachedTerminalInfo {
+    pub face_capabilities: TerminalFaceCapabilities,
+    pub output_buffer_size: std::rc::Rc<std::cell::Cell<usize>>,
     pub size: (usize, usize),
     pub color_cells: usize,
     /// The terminal's raw key sequences and corresponding Emacs key names.
@@ -561,16 +590,47 @@ mod terminal_coding;
 pub use terminal_coding::{TerminalCharset, TerminalCoding, TerminalDecoder, TerminalDesignation, TerminalEncoder};
 pub(crate) use terminal_coding::{Iso2022Jp, TerminalLeadByte};
 
+/// Interpretation of the high bit on terminal keyboard input.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TerminalMetaMode {
+    Strip,
+    Meta,
+    Encoded,
+    #[default]
+    EightBit,
+}
+
 /// The host terminal used by a foreground text session.
 pub struct LocalTerminal {
+    pub face_capabilities: TerminalFaceCapabilities,
+    pub name: String,
+    pub controlling: bool,
+    pub device_output: Option<LocalTerminalOutput>,
+    pub hover_help_visible: bool,
+    pub output_flow_control: bool,
+    pub meta_mode: TerminalMetaMode,
+    pub quit_char: u8,
+    pub set_quit_char: Box<dyn Fn(u8)>,
+    pub set_meta_mode: Option<Box<dyn Fn(TerminalMetaMode)>>,
+    pub set_output_flow_control: Option<Box<dyn Fn(bool) -> io::Result<()>>>,
+    pub set_input_interrupt_mode: Option<Box<dyn Fn(bool) -> io::Result<()>>>,
     pub kind: String,
     pub color_cells: usize,
     pub size: Box<dyn Fn() -> (usize, usize)>,
     pub suspend: std::rc::Rc<dyn Fn() -> std::io::Result<Option<u8>>>,
-    pub take_quit: Box<dyn Fn() -> bool>,
+    pub take_quit: Box<dyn Fn(bool) -> bool>,
     pub write: Option<Box<dyn Fn(&[u8]) -> std::io::Result<()>>>,
     pub set_mode_sequence: Option<Box<dyn Fn(bool, Vec<u8>)>>,
     pub set_coding: Option<std::rc::Rc<dyn Fn(TerminalCoding)>>,
+}
+
+pub struct LocalTerminalOutput {
+    pub buffer_size: std::rc::Rc<std::cell::Cell<usize>>,
+    pub suspended: bool,
+    pub set_suspended: Box<dyn Fn(bool) -> io::Result<()>>,
+    pub set_termscript: Box<dyn Fn(Option<&std::path::Path>) -> io::Result<()>>,
+    pub disable_plain_underline: Box<dyn Fn()>,
+    pub ring_bell: Box<dyn Fn(bool) -> io::Result<()>>,
 }
 
 /// Host native window bridge used by GUI frame primitives.
@@ -618,22 +678,31 @@ pub trait FrameWindowBackend {
     fn send_items(&self, _frame_id: usize, _items: Vec<String>) -> Result<(), String> {
         Err("native item sharing is unavailable".to_owned())
     }
-    /// Move the pointer to pixel coordinates relative to FRAME's native area.
+    /// Move the pointer relative to FRAME's native area and report its
+    /// desktop position when the backend can provide it.
     fn warp_pointer_in_frame(
         &self,
         frame_id: usize,
         x: i128,
         y: i128,
-    ) -> Result<(), String>;
-    /// Move the pointer to pixel coordinates relative to FRAME's display.
+    ) -> Result<Option<(i128, i128)>, String>;
+    /// Move the pointer relative to FRAME's display and report its
+    /// desktop position when the backend can provide it.
     fn warp_pointer_absolute(
         &self,
         frame_id: usize,
         x: i128,
         y: i128,
-    ) -> Result<(), String>;
+    ) -> Result<Option<(i128, i128)>, String>;
     /// Query the current pointer position in pixels relative to FRAME's display.
     fn current_mouse_absolute_pixel_position(
+        &self,
+        _frame_id: usize,
+    ) -> Result<Option<(i128, i128)>, String> {
+        Ok(None)
+    }
+    /// Query the current pointer position in FRAME's native area.
+    fn current_mouse_frame_pixel_position(
         &self,
         _frame_id: usize,
     ) -> Result<Option<(i128, i128)>, String> {
@@ -648,6 +717,7 @@ pub struct DisplayMetrics {
     pub mm_width: Option<i128>,
     pub mm_height: Option<i128>,
     pub planes: usize,
+    pub color: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1101,6 +1171,7 @@ pub enum MouseObjectSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseObject {
     Image { source: MouseObjectSource },
+    TabBarItem { number: i128, close: bool },
     String {
         source: MouseObjectSource,
         position: usize,
@@ -1315,12 +1386,20 @@ pub trait KeyIo {
     fn take_frame_fullscreen_update(&mut self) -> Option<(usize, Option<&'static str>)> {
         None
     }
+    /// Effective appearance reported for a native frame.
+    fn take_frame_appearance(&mut self) -> Option<(usize, &'static str)> {
+        None
+    }
     /// Focus change reported by the native window manager.
     fn take_frame_focus_update(&mut self) -> Option<(usize, bool)> {
         None
     }
     /// Frame whose native window received a close request.
     fn take_frame_delete_request(&mut self) -> Option<usize> {
+        None
+    }
+    /// Whether a native sleep or wake notification is pending.
+    fn take_system_sleep_update(&mut self) -> Option<bool> {
         None
     }
     /// Whether the operating system is asking the editor to save and quit.
@@ -1352,7 +1431,7 @@ pub trait KeyIo {
 mod bitmap;
 pub mod xwidget;
 mod fringe;
-mod mode_line;
+pub(crate) mod mode_line;
 pub(crate) use mode_line::{FormattedLine, FormattedLineGlyph, FormattedWindowLines};
 pub(crate) use mode_line::format_for_lisp as format_mode_line;
 mod command;
@@ -1371,7 +1450,8 @@ pub fn prepared_tool_bar(i: &crate::lisp::Interp, frame_id: usize) -> &[Prepared
 pub use popup::{PopupMenu, PopupMenuEntry, PopupMenuNavigation};
 pub(crate) use popup::{PopupSelection, show_popup_menu};
 pub(crate) use command::{
-    KeyTranslation, key_event_lisp_value, minibuf_dispatch_key, queue_tool_bar_event,
+    KeyTranslation, event_key_code, key_event_lisp_value, minibuf_dispatch_key,
+    mouse_event_position, mouse_object_value, queue_tool_bar_event,
     translate_command_sequence,
 };
 pub use command::{
@@ -1379,7 +1459,7 @@ pub use command::{
     replay_macro_events, run_batch_editor, run_daemon_editor, run_editor_with, run_editor_with_shared,
 };
 pub use render::{
-    BoxStyle, BoxStyleKind, CellColor, CellStyle, Grid, GridBottomDivider, GridCursor,
+    BoxStyle, BoxStyleKind, CellColor, CellStyle, UnderlineStyle, Grid, GridBottomDivider, GridCursor,
     GUI_DEFAULT_BACKGROUND_RGB, GUI_DEFAULT_FOREGROUND_RGB,
     GridCursorShape, GridFringeBitmap, GridFringeBitmapAlign, GridHelpEcho, GridHelpEchoSource,
     GridImage,
@@ -1404,26 +1484,29 @@ pub use render::{
     render_grid, render_grid_mut, render_grid_with_input_cached, render_terminal_frame,
     render_grid_with_mouse_position_cached, render_grid_with_mouse_position_cached_mut,
 };
-pub(crate) use render::{position_at_display_cell, position_display_cell};
+pub(crate) use render::effective_scroll_margin;
+pub(crate) use render::{measure_window_end, position_at_display_cell, position_display_cell, window_text_rows_for_lisp};
+pub(crate) use render::{dispatch_hover_help_value, tty_hover_help};
+pub(crate) use render::TtyDisplayRow;
 pub(crate) use render::composed_display_line_bounds;
 pub(crate) use render::{
-    invisibly_displayed,
+    display_glyph_character, invisibly_displayed, invisibility_for_property, Visibility,
     motion_line_rows_for_window, native_motion_rows_from_column, native_tab_motion_line_rows,
     terminal_motion_rows_from_column,
-    truncated_terminal_line_rows_for_motion, window_display_tables,
+    truncated_terminal_line_rows_for_motion, window_display_table,
 };
 pub(crate) use render::position_at_vertical_scrollbar_row;
-pub(crate) use render::{ImageSpecInfo, image_spec_info};
-pub(crate) use render::{graphical_buffer_pixel_size, graphical_window_pixel_size};
+pub(crate) use render::{ImageSpecInfo, image_spec_info, parse_image_spec};
+pub(crate) use render::{graphical_buffer_pixel_size, window_layout_pixel_size};
 pub(crate) use render::grid_tooltip_from_string;
 pub(crate) use render::{
-    default_face_font_style, default_face_font_styles_for_window, future_default_face_font_style,
+    default_face_font_style, future_default_face_font_style, window_face_font_styles,
 };
 pub(crate) use render::{frame_chrome_layout, frame_chrome_rows};
 pub(crate) use menus::native_tab_bar_height;
 pub(crate) use render::{tool_bar_pixel_height_for_frame, tool_bar_rows_for_frame};
 pub(crate) use render::frame_fringe_pixels;
-pub(crate) use render::{window_rendered_row_metrics, window_text_geometry, window_text_pixel_rows};
+pub(crate) use render::{native_cursor_ascent, window_rendered_row_metrics, window_text_geometry, window_text_pixel_rows};
 pub(crate) use render::window_text_display_pixel_size;
 pub(crate) use render::{
     font_at_style_for_buffer_position, font_at_style_for_string_position,
@@ -1439,6 +1522,8 @@ pub(crate) use render::automatic_composition::{
     prepare_motion as prepare_motion_automatic_compositions,
     prepare_window as prepare_window_automatic_compositions,
 };
+
+pub(crate) use render::tty_face_attributes_supported;
 
 pub(crate) fn gui_face_attributes_supported(
     i: &Interp,

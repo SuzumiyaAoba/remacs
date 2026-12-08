@@ -256,9 +256,6 @@ pub(super) fn value_order_sympos(i: &Interp, value: &Value) -> Option<(SymId, i1
 pub(super) fn value_order_kind(i: &Interp, value: &Value) -> Option<ValueOrderKind> {
     use crate::lisp::value::RecordKind;
     use ValueOrderKind as K;
-    if crate::editor::window_configuration_object(value) {
-        return Some(K::WindowConfiguration);
-    }
     if i.is_overlay(value) {
         return Some(K::Overlay);
     }
@@ -274,7 +271,8 @@ pub(super) fn value_order_kind(i: &Interp, value: &Value) -> Option<ValueOrderKi
             Some(RecordKind::Obarray) => K::Obarray,
             Some(RecordKind::FontSpec) => K::Font,
             Some(RecordKind::SymbolWithPos) => K::SymbolWithPos,
-            Some(RecordKind::Xwidget | RecordKind::XwidgetView) => return None,
+            Some(RecordKind::WindowConfiguration) => K::WindowConfiguration,
+            Some(RecordKind::Xwidget | RecordKind::XwidgetView | RecordKind::Terminal) => return None,
             None => K::Record,
         },
         Value::Hash(_) => K::Hash,

@@ -236,6 +236,25 @@
   (qa (file-exists-p "/tmp/qagd_mv2.txt") t)
   (delete-file "/tmp/qagd_mv2.txt"))
 
+(qa
+ (let* ((root (make-temp-file "qa-locate-default-" t))
+        (default-directory (file-name-as-directory root))
+        (absolute (expand-file-name "leaf.dat"))
+        (process-environment (copy-sequence process-environment))
+        calls)
+   (unwind-protect
+       (progn
+         (setenv "HOME" root)
+         (write-region "data" nil absolute nil 'quiet)
+         (list (equal (locate-file "leaf" nil '(".dat")) absolute)
+               (equal (locate-file "~/leaf" nil '(".dat")) absolute)
+               (locate-file "leaf" nil '(".dat")
+                            (lambda (name) (push name calls) nil))
+               (equal calls (list absolute))
+               (locate-file "leaf" (list (expand-file-name "missing")) '(".dat"))))
+     (delete-directory root t)))
+ '(t t nil t nil))
+
 ;; == cleanup ==
 (dolist (f '("/tmp/qagd/sl.txt" "/tmp/qagd/sl2.log" "/tmp/qagd/sl3.txt"
              "/tmp/qagd/f1.txt" "/tmp/qagd/f2.log" "/tmp/qagd/fA.txt"

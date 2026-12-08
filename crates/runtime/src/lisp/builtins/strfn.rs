@@ -667,7 +667,7 @@ pub(crate) fn f_substring(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult
     substring_impl(i, args, true)
 }
 
-fn f_substring_no_properties(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_substring_no_properties(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // GNU's native-compiled copy checks `stringp' (no arrays/symbols).
     if !matches!(&args[0], Value::Str(_)) {
         return Err(i.wrong_type_mut("stringp", &args[0]));
@@ -818,7 +818,7 @@ pub(super) fn compare_string_contents(
         .cmp(b.chars().map(|c| code(c, b_unibyte)))
 }
 
-fn f_string_lessp(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(super) fn f_string_lessp(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let a = ordering_string(i, &args[0])?;
     let b = ordering_string(i, &args[1])?;
     Ok(Value::from_bool(
@@ -1932,7 +1932,7 @@ fn gnu_char_code_width_in_buffer(i: &Interp, code: u32, buffer: usize) -> usize 
     }
 }
 
-fn f_string_width(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_string_width(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     let s = match &args[0] {
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
@@ -4902,7 +4902,7 @@ fn f_clear_string(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
                 i.clear_str_props(s);
                 *contents = EmacsText::from("\0".repeat(n));
                 drop(contents);
-                i.note_string_data_change();
+                i.note_string_data_change(s);
                 i.mark_unibyte(s);
             } else {
                 i.clear_str_props(s);
@@ -4960,7 +4960,7 @@ fn f_store_substring(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
                 }
                 chars[at as usize] = *c;
                 *s.borrow_mut() = chars.iter().collect();
-                i.note_string_data_change();
+                i.note_string_data_change(s);
             }
             Ok(args[0].clone())
         }

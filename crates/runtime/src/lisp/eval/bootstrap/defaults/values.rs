@@ -76,6 +76,7 @@ impl Interp {
             .map(|(name, value)| process_environment_entry(self, &name, &value))
             .collect::<Vec<_>>();
         let (data_dir, doc_dir) = environment::data_and_doc_dirs();
+        let (exec_path, exec_directory) = environment::executable_paths();
         let charset_dir = std::path::absolute(data_dir.join("charsets"))
             .unwrap_or_else(|_| data_dir.join("charsets"));
         vec![
@@ -323,27 +324,7 @@ impl Interp {
             ("overriding-local-map", Value::Nil),
             // auto-mode-alist / interpreter-mode-alist / magic-mode-alist
             // get their real GNU defaults from prelude defvars.
-            // GNU: exec-path = $PATH dirs + exec-directory.
-            (
-                "exec-path",
-                Value::list(
-                    std::env::var("PATH")
-                        .unwrap_or_default()
-                        .split(':')
-                        .filter(|s| !s.is_empty())
-                        .map(|d| {
-                            Value::string(
-                                d.trim_end_matches('/').to_string()
-                                    + if d.trim_end_matches('/').is_empty() {
-                                        "/"
-                                    } else {
-                                        ""
-                                    },
-                            )
-                        })
-                        .collect(),
-                ),
-            ),
+            ("exec-path", exec_path),
             ("process-environment", Value::list(process_environment)),
             // Command-loop state variables (set per command interactively).
             ("last-command", Value::Nil),
@@ -364,6 +345,7 @@ impl Interp {
             ("throw-on-input", Value::Nil),
             ("mark-active", Value::Nil),
             ("minibuffer-inactive-mode", Value::Nil),
+            ("mode-line-window", Value::Nil),
             ("read-hide-char", Value::Nil),
             ("read-expression-history", Value::Nil),
             // Hook/option variables with GNU defaults.
@@ -900,6 +882,7 @@ impl Interp {
             // GNU 31 removed `directory-sep-char' — `void-variable' at -Q.
             ("insert-directory-program", Value::string("ls")),
             ("auto-save-list-file-prefix", Value::Nil),
+            ("auto-save-list-file-name", Value::Nil),
             ("auto-save-visited-file-name", Value::Nil),
             ("auto-save-mode", Value::Nil),
             ("delete-auto-save-files", Value::Sym(sym::T)),
@@ -1063,7 +1046,7 @@ impl Interp {
                 "temporary-file-directory",
                 environment::temporary_directory(),
             ),
-            ("exec-directory", Value::string("/usr/local/bin/")),
+            ("exec-directory", exec_directory),
             ("data-directory", environment::directory_value(&data_dir)),
             ("doc-directory", environment::directory_value(&doc_dir)),
             (

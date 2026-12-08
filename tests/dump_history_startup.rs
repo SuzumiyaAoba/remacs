@@ -22,7 +22,10 @@ impl Fixture {
         fixture
     }
     fn run(&self, args: &[&str], source: bool) -> String {
-        let mut command = Command::new(self.0.join("bin/remacs"));
+        self.run_at("bin/remacs", args, source)
+    }
+    fn run_at(&self, executable: &str, args: &[&str], source: bool) -> String {
+        let mut command = Command::new(self.0.join(executable));
         command
             .current_dir(self.0.join("work"))
             .args(args)
@@ -104,6 +107,34 @@ fn copied_binary_exposes_readable_provenance_and_keeps_external_loads() {
 }
 
 #[test]
+fn image_moves_cached_provenance_without_changing_copied_strings() {
+    let fixture = Fixture::new("cached-image");
+    let image = fixture.0.join("history.pdmp").to_string_lossy().into_owned();
+    let save = format!(
+        r#"(progn
+          (defvar qa122-cached-source (symbol-file 'cl-defgeneric 'defun))
+          (defvar qa122-cached-literal (copy-sequence qa122-cached-source))
+          (dump-emacs-portable {image:?})
+          (princ "saved"))"#,
+    );
+    assert_eq!(fixture.run(&["--batch", "--eval", &save], false), "saved");
+    let restore = r#"(let ((path (mapcar #'file-name-as-directory load-path)))
+          (unless (and (eq qa122-cached-source (symbol-file 'cl-defgeneric 'defun))
+                       (file-readable-p qa122-cached-source)
+                       (file-readable-p qa122-cached-literal)
+                       (not (equal qa122-cached-source qa122-cached-literal))
+                       (member (file-name-directory qa122-cached-source) path)
+                       (not (member (file-name-directory qa122-cached-literal) path)))
+            (error "Incorrect cache relocation: %S %S"
+                   qa122-cached-source qa122-cached-literal))
+          (princ "restored"))"#;
+    assert_eq!(
+        fixture.run(&["--batch", "--dump-file", &image, "--eval", restore], false),
+        "restored"
+    );
+}
+
+#[test]
 fn image_relocates_bundled_provenance_when_installed_sources_disappear() {
     let fixture = Fixture::new("image");
     let lisp = fixture.0.join("lisp");
@@ -122,6 +153,7 @@ fn image_relocates_bundled_provenance_when_installed_sources_disappear() {
         .join("history.pdmp")
         .to_string_lossy()
         .into_owned();
+    let stale = lisp.join("simple.el").to_string_lossy().into_owned();
     let save = format!(
         r#"(progn
       (defvar qa122-captured (symbol-file 'cl-defgeneric 'defun))
@@ -130,7 +162,10 @@ fn image_relocates_bundled_provenance_when_installed_sources_disappear() {
       (puthash qa122-captured 'present qa122-path-index)
       (let ((current-load-list (list qa122-captured)))
         (fset 'qa122-redefined 'car) (defalias 'qa122-redefined 'cdr))
-      (let ((vc-handled-backends nil)) (find-file-noselect qa122-captured))
+      (let ((vc-handled-backends nil))
+        (find-file-noselect qa122-captured)
+        (find-file-noselect {stale:?}))
+      (set-file-times {stale:?} '(0 0))
       (dump-emacs-portable {image:?}) (princ "saved"))"#
     );
     assert_eq!(fixture.run(&["--batch", "--eval", &save], false), "saved");
@@ -152,12 +187,99 @@ fn image_relocates_bundled_provenance_when_installed_sources_disappear() {
         (when (and (stringp (car entry)) (not (file-readable-p (car entry))))
           (error "Restored missing source %S" (car entry))))
       (with-current-buffer "cl-generic.el"
-        (unless (and (file-readable-p buffer-file-name) (file-directory-p default-directory))
+        (unless (and (file-readable-p buffer-file-name)
+                     (file-directory-p default-directory)
+                     (verify-visited-file-modtime (current-buffer)))
           (error "Source buffer did not relocate: %S in %S" buffer-file-name default-directory)))
+      (with-current-buffer "simple.el"
+        (when (verify-visited-file-modtime (current-buffer))
+          (error "An external update before dumping was forgotten")))
       (princ "restored"))"#;
     assert_eq!(
         fixture.run(&["--batch", "--dump-file", &image, "--eval", probe], false),
         "restored"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn image_uses_the_current_app_bundle_even_when_the_old_bundle_exists() {
+    let fixture = Fixture::new("relocated-app");
+    let original = "Original.app/Contents/MacOS/remacs";
+    let relocated = "資料/日本語 Remacs.app/Contents/MacOS/remacs";
+    for (name, executable, contents) in [
+        ("Original.app", original, "(setq qa-bundle-origin 'original)"),
+        ("資料/日本語 Remacs.app", relocated, "(setq qa-bundle-origin 'relocated)"),
+    ] {
+        let executable = fixture.0.join(executable);
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.0.join("bin/remacs"), executable).unwrap();
+        let lisp = fixture.0.join(name).join("Contents/Resources/lisp");
+        std::fs::create_dir_all(&lisp).unwrap();
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lisp/cl-generic.el"),
+            lisp.join("cl-generic.el"),
+        )
+        .unwrap();
+        std::fs::write(lisp.join("qa-bundle-origin.el"), contents).unwrap();
+        let info = fixture.0.join(name).join("Contents/Resources/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("qa-bundle-manual.info"), contents).unwrap();
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("info/emacs.info"),
+            info.join("emacs.info"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(fixture.0.join(name).join("Contents/Resources/etc/tutorials"))
+            .unwrap();
+    }
+    let image = fixture.0.join("session.pdmp");
+    let user_info = fixture.0.join("work/user-info");
+    std::fs::create_dir(&user_info).unwrap();
+    let user_info = format!("{}/", user_info.to_str().unwrap());
+    let save = format!(
+        "(progn (require 'cl-generic) (require 'info) (setenv \"INFOPATH\" nil) (info-initialize)
+           (add-to-list 'Info-directory-list {user_info:?} t)
+           (setq tutorial-directory (expand-file-name \"etc/tutorials/\" installation-directory))
+           (with-current-buffer (get-buffer-create \"*QA Open Info*\")
+             (Info-mode) (Info-find-node \"emacs\" \"Top\"))
+           (dump-emacs-portable {:?}) (princ \"saved\"))",
+        image.to_str().unwrap(),
+    );
+    let restore = format!(
+        r#"(progn
+          (load "qa-bundle-origin" nil t)
+          (let ((root (expand-file-name "info/" installation-directory))
+                (manual (Info-find-file "qa-bundle-manual")))
+            (unless (and (string-prefix-p root manual)
+                         (member {user_info:?} Info-directory-list)
+                         (equal tutorial-directory
+                                (expand-file-name "etc/tutorials/" installation-directory)))
+              (error "Unexpected Info paths: %S, %S" manual Info-directory-list))
+            (with-current-buffer "*QA Open Info*"
+              (unless (and (equal Info-current-node "Top")
+                           (string-prefix-p root Info-current-file))
+                (error "Unexpected open Info node: %S, %S" Info-current-file Info-current-node))))
+          (princ qa-bundle-origin))"#,
+    );
+    assert_eq!(
+        fixture.run_at(original, &["-Q", "--batch", "--eval", &save], false),
+        "saved",
+    );
+    assert_eq!(
+        fixture.run_at(
+            relocated,
+            &[
+                "-Q",
+                "--batch",
+                "--dump-file",
+                image.to_str().unwrap(),
+                "--eval",
+                &restore,
+            ],
+            false,
+        ),
+        "relocated",
     );
 }
 

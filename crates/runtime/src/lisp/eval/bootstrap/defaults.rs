@@ -93,6 +93,12 @@ impl Interp {
             let id = self.intern(name);
             self.obarray.symbol_mut(id).value = val.clone();
         }
+        let doc_directory = self.q("doc-directory");
+        if let Value::Str(directory) = &self.obarray.symbol(doc_directory).value {
+            self.startup_doc_directory = directory.borrow().clone();
+        }
+        let multibyte = self.q("enable-multibyte-characters");
+        self.obarray.symbol_mut(multibyte).constant = true;
         self.initialize_runtime_tables();
     }
     fn declare_dynamic_variables(&mut self) {

@@ -6,6 +6,7 @@
    (let ((pids (list-system-processes)))
      (or (null pids)
          (and (memq (emacs-pid) pids)
-              (memq 0 pids))))
+              (memq 0 pids)
+              t)))
    t))
 (princ (qa--done))

@@ -221,13 +221,22 @@ pub(super) fn f_buffer_text_pixel_size(i: &mut Interp, a: crate::lisp::Argv) -> 
     ))
 }
 
-/// `shrink-window-if-larger-than-buffer' — GNU window.el: live-window
-/// gate via `window-normalize-window w t' (plain "N is not a live
-/// window" error), then only shrinks when the window is taller than
-/// its buffer — nil in batch.
 pub(super) fn f_shrink_if_larger(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let _ = crate::editor::win_err_live(i, &arg(&a, 0))?;
-    Ok(Value::Nil)
+    let window = Value::Window(crate::editor::win_err_live(i, &arg(&a, 0))?);
+    let combined = Value::Sym(i.q("window-combined-p"));
+    if !i.apply(&combined, vec![window.clone()])?.truthy() {
+        return Ok(Value::Nil);
+    }
+    let point_min = Value::Sym(i.q("point-min"));
+    let start = i.apply(&point_min, Vec::new())?;
+    let visible = Value::Sym(i.q("pos-visible-in-window-p"));
+    if !i.apply(&visible, vec![start, window.clone()])?.truthy() {
+        return Ok(Value::Nil);
+    }
+    let height = Value::Sym(i.q("window-total-height"));
+    let maximum = i.apply(&height, vec![window.clone()])?;
+    let fit = Value::Sym(i.q("fit-window-to-buffer"));
+    i.apply(&fit, vec![window, maximum])
 }
 
 pub(super) fn f_minibuffer_depth(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -378,12 +387,4 @@ pub(super) fn f_set_buffer_multibyte(i: &mut Interp, a: crate::lisp::Argv) -> Ev
     });
     text.notify_multibyte_reset();
     Ok(a[0].clone())
-}
-
-/// `window-safely-shrinkable-p` — batch tty: always safe → t.
-pub(super) fn f_safely_shrinkable(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    match arg(&a, 0) {
-        Value::Nil | Value::Window(_) => Ok(Value::t()),
-        other => Err(i.wrong_type_mut("window-valid-p", &other)),
-    }
 }

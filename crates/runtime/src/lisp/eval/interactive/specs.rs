@@ -370,11 +370,9 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
         ("move-file-to-trash", "fMove file to trash: "),
         ("move-to-column", "NMove to column: "),
         ("move-to-window-line", "P"),
-        ("move-to-window-line-top-bottom", "P"),
         ("narrow-to-page", "P"),
         ("narrow-to-region", "r"),
         ("negative-argument", "P"),
-        ("newline", "*P\np"),
         ("newline-and-indent", "*p"),
         ("next-buffer", "p\np"),
         ("next-column-completion", "p"),
@@ -405,7 +403,6 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
         ("occur-symbol-at-mouse", "e"),
         ("occur-word-at-mouse", "e"),
         ("open-dribble-file", "FOpen dribble file: "),
-        ("open-line", "*p"),
         ("open-termscript", "FOpen termscript file: "),
         ("other-frame", "p"),
         ("other-window", "p\ni\np"),
@@ -470,7 +467,6 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
             "run-with-timer",
             "sRun after delay (seconds): \nNRepeat interval: \naFunction: ",
         ),
-        ("save-buffer", "p"),
         ("search-emacs-glossary", "\u{1}nil"),
         ("save-buffers-kill-emacs", "P"),
         ("save-buffers-kill-terminal", "P"),
@@ -618,14 +614,6 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
             "capitalize-region",
             "(list (region-beginning) (region-end) (region-noncontiguous-p))",
         ),
-        (
-            "clone-buffer",
-            "(progn (if buffer-file-name (error \"Cannot clone a file-visiting buffer\")) (if (get major-mode 'no-clone) (error \"Cannot clone a buffer in %s mode\" mode-name)) (list (if current-prefix-arg (read-buffer \"Name of new cloned buffer: \" (current-buffer))) t))",
-        ),
-        (
-            "clone-indirect-buffer",
-            "(progn (if (get major-mode 'no-clone-indirect) (error \"Cannot indirectly clone a buffer in %s mode\" mode-name)) (list (if current-prefix-arg (read-buffer \"Name of indirect buffer: \" (current-buffer))) t))",
-        ),
         ("copy-region-as-kill", "(list (mark) (point) 'region)"),
         (
             "delete-directory",
@@ -659,10 +647,6 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
             "(list (region-beginning) (region-end) (region-noncontiguous-p))",
         ),
         ("exit-minibuffer", "\u{1}nil"),
-        (
-            "find-file",
-            "(byte-code \"\\300\\301\\302 \\\"\\207\" [find-file-read-args \"Find file: \" confirm-nonexistent-file-or-buffer] 3)",
-        ),
         ("fit-window-to-buffer", "\u{1}nil"),
         ("fundamental-mode", "\u{1}nil"),
         (
@@ -793,10 +777,6 @@ pub(crate) fn subr_interactive(name: &str) -> Option<&'static str> {
             "(list (region-beginning) (region-end) (region-noncontiguous-p))",
         ),
         ("what-line", "\u{1}nil"),
-        (
-            "write-file",
-            "(list (if buffer-file-name (read-file-name \"Write file: \" nil nil nil nil) (read-file-name \"Write file: \" default-directory (expand-file-name (file-name-nondirectory (buffer-name)) default-directory) nil nil)) (not current-prefix-arg))",
-        ),
         (
             "zap-to-char",
             "(list (prefix-numeric-value current-prefix-arg) (read-char-from-minibuffer \"Zap to char: \" nil 'read-char-history) t)",

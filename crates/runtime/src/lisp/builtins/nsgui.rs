@@ -26,6 +26,11 @@ type SelName = unsafe extern "C" fn(*const core::ffi::c_char) -> usize;
 type MsgId0 = unsafe extern "C" fn(usize, usize) -> usize;
 type MsgId1 = unsafe extern "C" fn(usize, usize, usize) -> usize;
 type MsgInt0 = unsafe extern "C" fn(usize, usize) -> i64;
+#[cfg(target_os = "macos")]
+type MsgFileUrl = unsafe extern "C" fn(usize, usize, *const libc::c_char, u8, usize) -> usize;
+#[cfg(target_os = "macos")]
+type MsgTrash = unsafe extern "C" fn(usize, usize, usize, *mut usize, *mut usize) -> u8;
+type MsgFloat0 = unsafe extern "C" fn(usize, usize) -> f64;
 type MsgU64_2 = unsafe extern "C" fn(usize, usize, u64, usize) -> usize;
 type MsgVoid0 = unsafe extern "C" fn(usize, usize);
 type MsgVoid1 = unsafe extern "C" fn(usize, usize, usize);
@@ -50,6 +55,11 @@ pub(crate) struct Objc {
     id0: MsgId0,
     id1: MsgId1,
     int0: MsgInt0,
+    #[cfg(target_os = "macos")]
+    file_url: MsgFileUrl,
+    #[cfg(target_os = "macos")]
+    trash: MsgTrash,
+    float0: MsgFloat0,
     u64_2: MsgU64_2,
     void0: MsgVoid0,
     void1: MsgVoid1,
@@ -63,57 +73,6 @@ unsafe impl Send for Objc {}
 unsafe impl Sync for Objc {}
 
 static OBJC: OnceLock<Option<Objc>> = OnceLock::new();
-
-type CgMainDisplayId = unsafe extern "C" fn() -> u32;
-type CgDisplayBitsPerPixel = unsafe extern "C" fn(u32) -> usize;
-
-struct CoreGraphics {
-    _lib: libloading::Library,
-    main_display_id: CgMainDisplayId,
-    display_bits_per_pixel: CgDisplayBitsPerPixel,
-}
-
-unsafe impl Send for CoreGraphics {}
-unsafe impl Sync for CoreGraphics {}
-
-static CORE_GRAPHICS: OnceLock<Option<CoreGraphics>> = OnceLock::new();
-
-fn core_graphics() -> Option<&'static CoreGraphics> {
-    CORE_GRAPHICS
-        .get_or_init(|| {
-            let lib = crate::lisp::dynlib::open_library(
-                "REMACS_COREGRAPHICS_LIBRARY",
-                &[
-                    "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
-                    "CoreGraphics.framework/CoreGraphics",
-                    "CoreGraphics",
-                ],
-                "",
-                "",
-            )?;
-            unsafe {
-                Some(CoreGraphics {
-                    main_display_id: crate::lisp::dynlib::sym(&lib, b"CGMainDisplayID\0")?,
-                    display_bits_per_pixel: crate::lisp::dynlib::sym(
-                        &lib,
-                        b"CGDisplayBitsPerPixel\0",
-                    )?,
-                    _lib: lib,
-                })
-            }
-        })
-        .as_ref()
-}
-
-/// Return the primary macOS display's framebuffer depth, when CoreGraphics
-/// is available.  NS backend capability primitives use this for their
-/// plane and color-cell counts.
-pub(crate) fn ns_display_bits_per_pixel() -> Option<usize> {
-    let graphics = core_graphics()?;
-    let display = unsafe { (graphics.main_display_id)() };
-    let bits = unsafe { (graphics.display_bits_per_pixel)(display) };
-    (bits > 0).then_some(bits)
-}
 
 pub(crate) fn ns_appkit_version() -> i128 {
     objc().map_or(0, |appkit| appkit.appkit_version as i128)
@@ -145,6 +104,11 @@ fn objc() -> Option<&'static Objc> {
                 id0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 id1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 int0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
+                #[cfg(target_os = "macos")]
+                file_url: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
+                #[cfg(target_os = "macos")]
+                trash: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
+                float0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 u64_2: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 void0: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
                 void1: crate::lisp::dynlib::sym(&lib, b"objc_msgSend\0")?,
@@ -213,6 +177,67 @@ fn utf8(o: &Objc, obj: usize) -> String {
     }
 }
 
+/// Move a filesystem item to the Trash for its volume.
+#[cfg(target_os = "macos")]
+pub(crate) fn ns_trash_item(path: &std::path::Path, directory: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
+    let o = objc().ok_or_else(|| Error::other("macOS Trash API is unavailable"))?;
+    with_pool(o, |o| unsafe {
+        let url = (o.file_url)(
+            cls(o, "NSURL"),
+            sel(o, "fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:"),
+            path.as_ptr(),
+            u8::from(directory),
+            0,
+        );
+        if url == 0 {
+            return Err(Error::new(ErrorKind::InvalidInput, "Cannot create file URL"));
+        }
+        let manager = (o.id0)(cls(o, "NSFileManager"), sel(o, "defaultManager"));
+        let mut error = 0;
+        let trash = sel(o, "trashItemAtURL:resultingItemURL:error:");
+        // Foundation can leave the filesystem errno set even when its
+        // NSError only carries a localized Cocoa description.
+        *libc::__error() = 0;
+        let moved = (o.trash)(
+            manager,
+            trash,
+            url,
+            std::ptr::null_mut(),
+            &mut error,
+        );
+        let errno = *libc::__error();
+        if moved != 0 {
+            return Ok(());
+        }
+        if errno != 0 {
+            return Err(Error::from_raw_os_error(errno));
+        }
+        if error == 0 {
+            return Err(Error::other("Cannot move item to the macOS Trash"));
+        }
+        let key = ns_str(o, "NSUnderlyingError");
+        let mut current = error;
+        for _ in 0..8 {
+            let domain = (o.id0)(current, sel(o, "domain"));
+            if utf8(o, domain) == "NSPOSIXErrorDomain" {
+                return Err(Error::from_raw_os_error((o.int0)(current, sel(o, "code")) as i32));
+            }
+            let info = (o.id0)(current, sel(o, "userInfo"));
+            current = (o.id1)(info, sel(o, "objectForKey:"), key);
+            if current == 0 {
+                break;
+            }
+        }
+        let description = (o.id0)(error, sel(o, "localizedDescription"));
+        Err(Error::other(utf8(o, description)))
+    })
+}
+
 /// Wrap BODY in an autorelease pool (GNU creates temporaries the same
 /// way when these are callable during dumping).
 fn with_pool<R>(o: &Objc, f: impl FnOnce(&Objc) -> R) -> R {
@@ -248,6 +273,26 @@ fn runtime_loads_appkit_without_a_frontend() {
             .iter()
             .any(|color| matches!(color, Value::Str(name) if name.borrow().as_str() == "red"))
     );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn ns_catalog_colors_resolve_to_rgb() {
+    let (red, green, blue) = ns_catalog_color_rgb("systemRedColor", None).unwrap();
+    assert!(red > green && red > blue);
+    assert!(ns_catalog_color_rgb("labelColor", None).is_some());
+    assert!(ns_catalog_color_rgb("remacs-no-such-catalog-color", None).is_none());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn ns_catalog_color_appearance_is_scoped_to_each_lookup() {
+    let before = ns_catalog_color_rgb("labelColor", None);
+    let light = ns_catalog_color_rgb("labelColor", Some("NSAppearanceNameAqua")).unwrap();
+    let dark = ns_catalog_color_rgb("labelColor", Some("NSAppearanceNameVibrantDark")).unwrap();
+    assert!(light.0 < dark.0);
+    assert_eq!(ns_catalog_color_rgb("labelColor", None), before);
+    assert_eq!(ns_catalog_color_rgb("labelColor", Some("NSAppearanceNameAqua")), Some(light));
 }
 
 /// `[NSApplication sharedApplication]' — creates NSApp on first use,
@@ -292,59 +337,45 @@ fn f_ns_process_is_accessibility_trusted(_i: &mut Interp, _a: crate::lisp::Argv)
 // Pure-string helpers
 // ---------------------------------------------------------------------------
 
-/// GNU `Fns_font_name' + `ns_xlfd_to_fontname': non-XLFD names (and
-/// fontset names other than `fontset-startup') pass through; otherwise
-/// the XLFD family field is extracted, `$'→`-', `_'→` ', and
-/// first/after-separator letters are uppercased.  Empty → "Monaco".
+/// Convert the family in an XLFD to an AppKit font name. Other names
+/// and fontsets (except fontset-startup) are returned unchanged.
 fn f_ns_font_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let name = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        _ => return Err(i.wrong_type_mut("stringp", &a[0])),
+    let Value::Str(name) = &a[0] else {
+        return Err(i.wrong_type_mut("stringp", &a[0]));
     };
-    if !name.starts_with('-') {
+    let name = name.borrow();
+    let name = name.split('\0').next().unwrap_or_default();
+    let Some(fields) = name.strip_prefix("--").or_else(|| name.strip_prefix('-')) else {
         return Ok(a[0].clone());
-    }
+    };
     if name.contains("fontset") && !name.contains("fontset-startup") {
         return Ok(a[0].clone());
     }
-    // `-%*[^-]-%179[^-]-' (or `--' prefixed): family = 2nd field.
-    let body = name.trim_start_matches('-');
-    let family = body.split('-').nth(1).unwrap_or_default();
-    let mut fam: String = if family.is_empty() {
-        "Monaco".to_string()
-    } else {
-        family
-            .chars()
-            .take(179)
-            .filter_map(|c| c.unicode())
-            .collect()
+    let family = fields
+        .split_once('-')
+        .filter(|(foundry, _)| !foundry.is_empty())
+        .and_then(|(_, rest)| rest.split('-').next())
+        .filter(|family| !family.is_empty());
+    let Some(family) = family else {
+        return Ok(Value::string("Monaco"));
     };
-    // Uppercase the first char.
-    fam = {
-        let mut it = fam.chars();
-        match it.next() {
-            Some(c0) => c0.to_uppercase().collect::<String>() + it.as_str(),
-            None => fam,
+
+    // GNU's buffer holds 179 bytes. Stop at a UTF-8 boundary so AppKit
+    // always receives a complete character when a long name is truncated.
+    let mut out = String::new();
+    let mut uppercase = true;
+    for ch in family.chars().filter_map(|c| c.unicode()) {
+        let decoded = match ch {
+            '$' => '-',
+            '_' => ' ',
+            ch if uppercase => ch.to_ascii_uppercase(),
+            ch => ch,
+        };
+        if out.len() + decoded.len_utf8() > 179 {
+            break;
         }
-    };
-    // `$'→`-', `_'→` ', uppercasing the following char.
-    let mut out = String::with_capacity(fam.len());
-    let mut upcase_next = false;
-    // Iterate Unicode characters; treating UTF-8 bytes as chars corrupts names.
-    for (idx, ch) in fam.chars().enumerate() {
-        if ch == '$' || ch == '_' {
-            out.push(if ch == '$' { '-' } else { ' ' });
-            upcase_next = true;
-            continue;
-        }
-        if upcase_next && idx > 0 {
-            for u in ch.to_uppercase() {
-                out.push(u);
-            }
-            upcase_next = false;
-        } else {
-            out.push(ch);
-        }
+        out.push(decoded);
+        uppercase = matches!(ch, '$' | '_');
     }
     Ok(Value::string(out))
 }
@@ -352,6 +383,100 @@ fn f_ns_font_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 // ---------------------------------------------------------------------------
 // Dock-tile / process activity (real implementations)
 // ---------------------------------------------------------------------------
+
+/// The standard Nextstep palette differs from the terminal RGB values.
+pub(crate) fn ns_standard_color_rgb(name: &crate::lisp::text::EmacsStr) -> Option<(i64, i64, i64)> {
+    const COLORS: &[(&str, i64, i64, i64)] = &[
+        ("red", 65535, 9773, 0),
+        ("green", 0, 64015, 0),
+        ("blue", 1101, 12999, 65535),
+        ("cyan", 0, 64974, 65535),
+        ("magenta", 65535, 16567, 65535),
+        ("yellow", 65497, 64588, 0),
+    ];
+    COLORS.iter().find_map(|&(color, r, g, b)| {
+        name.eq_ignore_ascii_case(color).then_some((r, g, b))
+    })
+}
+
+pub(crate) fn ns_color_appearance_for_frame(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+) -> Option<&'static str> {
+    let data = frame.borrow();
+    let parameter = |name| {
+        i.q_soft(name).map(|key| crate::lisp::eval::plist_get(&data.params, key))
+            .unwrap_or(Value::Nil)
+    };
+    if let Some(symbol) = i.sym_id(&parameter("ns-appearance")) {
+        match i.symbol_name(symbol).as_str() {
+            "light" => return Some("NSAppearanceNameAqua"),
+            "dark" => return Some("NSAppearanceNameVibrantDark"),
+            _ => {}
+        }
+    }
+    let native = parameter("remacs--native-ns-appearance");
+    let Value::Str(name) = native else { return None };
+    let name = name.borrow();
+    [
+        "NSAppearanceNameAqua",
+        "NSAppearanceNameDarkAqua",
+        "NSAppearanceNameVibrantLight",
+        "NSAppearanceNameVibrantDark",
+    ].into_iter().find(|&appearance| *name == appearance)
+}
+
+/// Resolve a catalog color using the drawing appearance of its frame.
+pub(crate) fn ns_catalog_color_rgb(
+    name: &str, appearance: Option<&str>,
+) -> Option<(i64, i64, i64)> {
+    let o = objc()?;
+    with_pool(o, |o| unsafe {
+        let class = cls(o, "NSAppearance");
+        let appearance = appearance.map_or(0, |name| {
+            (o.id1)(class, sel(o, "appearanceNamed:"), ns_str(o, name))
+        });
+        let previous = if appearance != 0 {
+            let previous = (o.id0)(class, sel(o, "currentAppearance"));
+            let previous = (o.id0)(previous, sel(o, "retain"));
+            (o.void1)(class, sel(o, "setCurrentAppearance:"), appearance);
+            Some(previous)
+        } else {
+            None
+        };
+        let rgb = resolve_ns_catalog_color(o, name);
+        if let Some(previous) = previous {
+            (o.void1)(class, sel(o, "setCurrentAppearance:"), previous);
+            (o.void0)(previous, sel(o, "release"));
+        }
+        rgb
+    })
+}
+
+unsafe fn resolve_ns_catalog_color(o: &Objc, name: &str) -> Option<(i64, i64, i64)> {
+    unsafe {
+        let key = ns_str(o, name);
+        let lists = (o.id0)(cls(o, "NSColorList"), sel(o, "availableColorLists"));
+        let space = (o.id0)(cls(o, "NSColorSpace"), sel(o, "sRGBColorSpace"));
+        let count = (o.int0)(lists, sel(o, "count"));
+        for index in 0..count {
+            let list = (o.id1)(lists, sel(o, "objectAtIndex:"), index as usize);
+            let color = (o.id1)(list, sel(o, "colorWithKey:"), key);
+            if color == 0 {
+                continue;
+            }
+            let rgb = (o.id1)(color, sel(o, "colorUsingColorSpace:"), space);
+            if rgb == 0 {
+                continue;
+            }
+            let channel = |selector| {
+                ((o.float0)(rgb, sel(o, selector)).clamp(0.0, 1.0) * 65535.0).round() as i64
+            };
+            return Some((channel("redComponent"), channel("greenComponent"), channel("blueComponent")));
+        }
+        None
+    }
+}
 
 fn f_ns_list_colors(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if let Some(v) = a.first() {
@@ -914,7 +1039,7 @@ fn f_ns_mouse_absolute_pixel_position(i: &mut Interp, _a: crate::lisp::Argv) -> 
             .ok()
             .flatten()
     });
-    let (x, y) = current_position.or(i.gui_mouse_absolute_position).unwrap_or((0, 0));
+    let (x, y) = current_position.unwrap_or((0, 0));
     Ok(Value::Cons(Cons::new(Value::Int(x), Value::Int(y))))
 }
 

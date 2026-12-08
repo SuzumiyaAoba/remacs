@@ -30,11 +30,21 @@ impl FrameWindowBackend for WindowRecorder {
     fn lower(&self, _: usize) -> Result<(), String> {
         Ok(())
     }
-    fn warp_pointer_in_frame(&self, _: usize, _: i128, _: i128) -> Result<(), String> {
-        Ok(())
+    fn warp_pointer_in_frame(
+        &self,
+        _: usize,
+        _: i128,
+        _: i128,
+    ) -> Result<Option<(i128, i128)>, String> {
+        Ok(None)
     }
-    fn warp_pointer_absolute(&self, _: usize, _: i128, _: i128) -> Result<(), String> {
-        Ok(())
+    fn warp_pointer_absolute(
+        &self,
+        _: usize,
+        _: i128,
+        _: i128,
+    ) -> Result<Option<(i128, i128)>, String> {
+        Ok(None)
     }
 }
 

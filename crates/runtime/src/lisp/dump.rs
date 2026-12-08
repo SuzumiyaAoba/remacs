@@ -21,7 +21,7 @@ use session::Image;
 
 const MAGIC: &[u8] = b"REMACS-PDMP\0V1\n";
 const HEADER: usize = MAGIC.len() + 32 + 32 + 8;
-static EXECUTABLE: OnceLock<[u8; 32]> = OnceLock::new();
+static EXECUTABLE: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
 
 #[derive(Clone)]
 pub(crate) struct LoadedDump {
@@ -49,18 +49,47 @@ struct Archive {
     image: Image,
     track_referrers: bool,
     referrers: Option<Vec<Vec<u32>>>,
+    #[serde(default)]
+    preserve_doc_directory: bool,
 }
 
-fn executable_fingerprint() -> std::result::Result<[u8; 32], String> {
-    if let Some(hash) = EXECUTABLE.get() {
-        return Ok(*hash);
+fn executable_fingerprint() -> Result<[u8; 32], String> {
+    EXECUTABLE
+        .get_or_init(|| {
+            let file = File::open(std::env::current_exe().map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+            file_fingerprint(std::io::BufReader::new(file), env!("REMACS_TARGET"))
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+}
+
+/// Return the hexadecimal executable identity used by portable images.
+pub fn executable_fingerprint_hex() -> Result<String, String> {
+    use std::fmt::Write;
+
+    let digest = executable_fingerprint()?;
+    let mut text = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        write!(&mut text, "{byte:02x}").expect("writing to String cannot fail");
     }
-    let file = File::open(std::env::current_exe().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let hash = file_fingerprint(std::io::BufReader::new(file), env!("REMACS_TARGET"))
-        .map_err(|e| e.to_string())?;
-    let _ = EXECUTABLE.set(hash);
-    Ok(hash)
+    Ok(text)
+}
+
+pub(crate) fn install_fingerprint_variable(i: &mut Interp) {
+    let id = i.q("pdumper-fingerprint");
+    let value = executable_fingerprint_hex()
+        .map(|text| Value::string_with_kind(text, false))
+        .unwrap_or(Value::Nil);
+    let symbol = i.obarray.symbol_mut(id);
+    symbol.special = true;
+    symbol.value = value;
+    let documentation = i.q("variable-documentation");
+    i.put_prop(
+        id,
+        documentation,
+        Value::string("The fingerprint of this Emacs executable, as a hexadecimal string."),
+    );
 }
 
 fn file_fingerprint(mut file: impl std::io::BufRead, target: &str) -> std::io::Result<[u8; 32]> {
@@ -161,11 +190,17 @@ pub(crate) fn save(i: &mut Interp, args: Argv) -> super::EvalResult {
             }
             reverse
         });
+        let doc_directory = i.q("doc-directory");
+        let preserve_doc_directory = !matches!(
+            &i.obarray.symbol(doc_directory).value,
+            Value::Str(directory) if *directory.borrow() == i.startup_doc_directory
+        );
         let archive = Archive {
             version: 4,
             image,
             track_referrers,
             referrers,
+            preserve_doc_directory,
         };
         let mut compressor =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -216,8 +251,12 @@ const STARTUP_VALUES: &[&str] = &[
     "command-line-args",
     "command-line-args-left",
     "command-line-processed",
+    "default-directory",
     "process-environment",
     "initial-environment",
+    "exec-path",
+    "exec-directory",
+    "shell-file-name",
     "invocation-name",
     "invocation-directory",
     "user-emacs-directory",
@@ -251,6 +290,18 @@ fn restore_startup_values(i: &mut Interp, values: Vec<(String, Value)>) {
     for (name, value) in values {
         let id = i.q(&name);
         i.obarray.symbol_mut(id).value = value;
+    }
+}
+
+fn restore_initial_buffer_directories(i: &mut Interp) {
+    let symbol = i.q("default-directory");
+    let directory = i.obarray.symbol(symbol).value.clone();
+    // GNU init_buffer refreshes these two buffers for the new process.
+    // Other restored buffers can have their own working directories.
+    for name in ["*scratch*", " *Minibuf-0*"] {
+        if let Some(buffer) = i.buffers.by_name(name).and_then(|id| i.buffers.get(id)) {
+            buffer.borrow_mut().locals.insert(symbol, directory.clone());
+        }
     }
 }
 
@@ -301,30 +352,12 @@ pub fn load_with_arguments(
     let mut i = Interp::new();
     let load_path = i.q("load-path");
     let fresh_path = i.symbol_value(load_path);
-    let current_cache = super::embedded_cache::directory()
-        .map(|p| super::text::EmacsText::from_os_str(p.as_os_str()))
-        .or_else(|| {
-            fresh_path
-                .list_to_vec()
-                .ok()?
-                .into_iter()
-                .find_map(|v| match v {
-                    Value::Str(s) => {
-                        let path = std::path::PathBuf::from(s.borrow().to_os_string().ok()?);
-                        ["simple.el", "simple.elc", "simple.el.gz"]
-                            .iter()
-                            .any(|name| path.join(name).is_file())
-                            .then(|| super::text::EmacsText::from_os_str(path.as_os_str()))
-                    }
-                    _ => None,
-                })
-        });
-    if let Some(cache) = current_cache {
-        archive.image.relocate_source_cache(&cache);
-    }
     archive.image.relocate_bundled_sources().map_err(&fail)?;
     let fresh: Vec<_> = STARTUP_VALUES
         .iter()
+        // Stock resource paths follow the consumer executable. A saved
+        // custom DOC directory belongs to the saved documentation offsets.
+        .filter(|&&name| name != "doc-directory" || !archive.preserve_doc_directory)
         .filter_map(|name| {
             i.q_soft(name)
                 .map(|id| ((*name).to_owned(), i.obarray.symbol(id).value.clone()))
@@ -336,7 +369,15 @@ pub fn load_with_arguments(
     );
     i.reset_dump_execution();
     archive.image.restore(&mut i).map_err(&fail)?;
+    let doc_directory = i.q("doc-directory");
+    let relocate_docs = !archive.preserve_doc_directory
+        && !matches!(&i.obarray.symbol(doc_directory).value,
+            Value::Str(directory) if *directory.borrow() == i.startup_doc_directory);
     restore_startup_values(&mut i, fresh);
+    if relocate_docs {
+        super::builtins::misc::relocate_builtin_docs(&mut i);
+    }
+    restore_initial_buffer_directories(&mut i);
     if std::env::var_os("EMACSLOADPATH").is_some() {
         let id = i.q("load-path");
         i.obarray.symbol_mut(id).value = fresh_path;
@@ -349,7 +390,19 @@ pub fn load_with_arguments(
         i.set_startup_arguments(arguments);
     }
     match super::builtins::evalfn::call_hook(&mut i, "after-pdump-load-hook") {
-        Ok(_) => Ok(i),
+        Ok(_) => {
+            // GNU's command-line captures the startup directory after the
+            // dump hook. Our front ends call command-line-1 directly.
+            let default_directory = i.q("default-directory");
+            let directory = i
+                .buffers
+                .by_name("*scratch*")
+                .map(|buffer| i.symbol_value_in_buffer(default_directory, buffer))
+                .unwrap_or_else(|| i.obarray.symbol(default_directory).value.clone());
+            let command_line_directory = i.q("command-line-default-directory");
+            i.obarray.symbol_mut(command_line_directory).value = directory;
+            Ok(i)
+        }
         Err(Flow::Exit(code)) => Err(LoadError::Exit(code)),
         Err(flow) => {
             let message = match flow {

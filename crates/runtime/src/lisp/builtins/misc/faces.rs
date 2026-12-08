@@ -87,30 +87,54 @@ pub(super) fn f_invert_face(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     Ok(a[0].clone())
 }
 
-/// `window-font-width' / `window-font-height' — use the window's
-/// default frame font metrics (the GPUI font is shared by all windows).
 fn window_font_metric(i: &mut Interp, a: crate::lisp::Argv, horizontal: bool) -> EvalResult {
-    let window = match arg(&a, 0) {
-        Value::Nil => crate::editor::sel_window(i),
-        Value::Window(window) => Some(window),
-        other => {
-            let shown = i.princ_to_string(&other);
-            return Err(i.error(format!("{shown} is not a live window")));
-        }
-    };
-    let frame = window
-        .as_ref()
-        .and_then(|window| crate::editor::frame_of_window(i, window))
-        .or_else(|| crate::editor::sel_frame(i));
-    let Some(frame) = frame else {
+    let window = crate::editor::win_err_live(i, &arg(&a, 0))?;
+    let Some(frame) = crate::editor::frame_of_window(i, &window) else {
         return Ok(Value::Int(1));
     };
-    let metric = if horizontal {
+    let canonical = if horizontal {
         crate::editor::frame_char_width(i, &frame)
     } else {
         crate::editor::frame_char_height(i, &frame)
+    } as i128;
+    if !crate::editor::frame_is_graphical(i, &frame) {
+        return Ok(Value::Int(canonical));
+    }
+    let value = arg(&a, 1);
+    let name = if value.is_nil() {
+        "default".to_owned()
+    } else {
+        let face = crate::editor::face_symbol(i, &value)
+            .and_then(|face| crate::editor::face_resolve(i, &face))
+            .filter(|face| crate::editor::face_known(i, face))
+            .ok_or_else(|| crate::editor::invalid_face(i, &value))?;
+        i.symbol_name(face)
     };
-    Ok(Value::Int(metric as i128))
+    let Some((default_style, style)) =
+        crate::frontend::window_face_font_styles(i, &frame, &window, &name)
+    else {
+        return Ok(Value::Int(canonical));
+    };
+    let frame_id = frame.borrow().id;
+    let metric = i.font_family_list_backend.as_ref().and_then(|backend| {
+        let opened = backend.native_font_at(frame_id, &style, None, &[]).ok().flatten()?;
+        let metric = if horizontal {
+            if opened.info.average_width > 0 { opened.info.average_width } else { opened.info.space_width }
+        } else {
+            opened.info.height
+        };
+        (metric > 0).then_some(metric)
+    });
+    Ok(Value::Int(metric.unwrap_or_else(|| {
+        let default_height = default_style.height.unwrap_or(140).max(1);
+        let scale = f64::from(style.height.unwrap_or(default_height)) / f64::from(default_height);
+        let width_scale = if horizontal {
+            f64::from(style.width.unwrap_or(100)) / f64::from(default_style.width.unwrap_or(100).max(1))
+        } else {
+            1.0
+        };
+        (canonical as f64 * scale * width_scale).round().max(1.0) as i128
+    })))
 }
 
 pub(super) fn f_window_font_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -263,7 +287,7 @@ pub(super) fn f_xw_color_defined_p(i: &mut Interp, a: crate::lisp::Argv) -> Eval
     }
     match &a[0] {
         Value::Str(_) => Ok(Value::from_bool(
-            parse_color_16_with_name_alist(i, &a[0]).is_some(),
+            parse_graphical_color_16(i, &a[0], &arg(&a, 1)).is_some(),
         )),
         _ => Ok(Value::Nil),
     }
@@ -1201,14 +1225,19 @@ pub(super) fn tty_color_supported(
 }
 
 /// `color-supported-p' — GNU xfaces.c: CHECK_STRING (COLOR), then
-/// decode_any_frame (FRAME), then the tty lookup.
+/// decode_any_frame (FRAME), then the display-specific lookup.
 pub(super) fn f_color_defined_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = match &a[0] {
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
     let frame_v = arg(&a, 1);
-    let _ = crate::editor::frame_any(i, &frame_v)?;
+    let frame = crate::editor::frame_any(i, &frame_v)?;
+    if crate::editor::frame_is_graphical(i, &frame) {
+        return Ok(Value::from_bool(
+            parse_graphical_color_16(i, &a[0], &Value::Frame(frame)).is_some(),
+        ));
+    }
     Ok(Value::from_bool(tty_color_supported(
         i,
         &(s).to_unicode_lossy(),
@@ -1225,10 +1254,11 @@ pub(super) fn f_color_gray_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
     let frame_v = arg(&a, 1);
-    let _ = crate::editor::frame_any(i, &frame_v)?;
-    // tty_defined_color on "" leaves {0,0,0} → gray; otherwise the
-    // description's RGB comes from tty-color-desc (nil → not gray).
-    let rgb = if s.is_empty() || s.starts_with('\0') {
+    let frame = crate::editor::frame_any(i, &frame_v)?;
+    let rgb = if crate::editor::frame_is_graphical(i, &frame) {
+        parse_graphical_color_16(i, &a[0], &Value::Frame(frame))
+            .map(|(r, g, b)| (i128::from(r), i128::from(g), i128::from(b)))
+    } else if s.is_empty() || s.starts_with('\0') {
         // GNU tty_defined_color reads `*color_name' — a leading NUL
         // truncates the C view, so "\0xxx" lands on the {0,0,0}
         // default like "" does.
@@ -1266,7 +1296,7 @@ pub(super) fn color_hex_value(text: &crate::lisp::text::EmacsStr) -> Option<i64>
 }
 
 fn parse_rgb_spec_16(text: &crate::lisp::text::EmacsStr) -> Option<(i64, i64, i64)> {
-    let parse_component = |component: &crate::lisp::text::EmacsStr| {
+    let parse_hex_component = |component: &crate::lisp::text::EmacsStr| {
         let digits = component.len();
         if !(1..=4).contains(&digits) {
             return None;
@@ -1281,11 +1311,22 @@ fn parse_rgb_spec_16(text: &crate::lisp::text::EmacsStr) -> Option<(i64, i64, i6
         }
         let digits = hex.len() / 3;
         (
-            parse_component(&hex[0..digits])?,
-            parse_component(&hex[digits..2 * digits])?,
-            parse_component(&hex[2 * digits..3 * digits])?,
+            parse_hex_component(&hex[0..digits])?,
+            parse_hex_component(&hex[digits..2 * digits])?,
+            parse_hex_component(&hex[2 * digits..3 * digits])?,
         )
-    } else if let Some(rgb) = text.strip_prefix("rgb:") {
+    } else if let Some((rgb, intensity)) = text.strip_prefix("rgb:").map(|rgb| (rgb, false))
+        .or_else(|| text.strip_prefix("rgbi:").map(|rgb| (rgb, true)))
+    {
+        let parse_component = |component: &crate::lisp::text::EmacsStr| {
+            if intensity {
+                let value = component.to_unicode_lossy().parse::<f64>().ok()?;
+                (0.0..=1.0).contains(&value)
+                    .then(|| (value * 65_535.0).round_ties_even() as i64)
+            } else {
+                parse_hex_component(component)
+            }
+        };
         let mut components = rgb.split('/');
         let red = parse_component(components.next()?)?;
         let green = parse_component(components.next()?)?;
@@ -1340,6 +1381,23 @@ pub(crate) fn parse_color_16(v: &Value) -> Option<(i64, i64, i64)> {
         }
     }
     None
+}
+
+pub(crate) fn parse_graphical_color_16(
+    i: &mut Interp, color: &Value, display: &Value,
+) -> Option<(i64, i64, i64)> {
+    parse_color_16_with_name_alist(i, color).or_else(|| {
+        let Value::Str(name) = color else { return None };
+        let frame = super::decode_display(i, display).ok()?;
+        if crate::editor::frame_is_nextstep(i, &frame) {
+            let appearance = crate::lisp::builtins::nsgui::ns_color_appearance_for_frame(i, &frame);
+            crate::lisp::builtins::nsgui::ns_catalog_color_rgb(
+                &name.borrow().to_unicode_lossy(), appearance,
+            )
+        } else {
+            None
+        }
+    })
 }
 
 /// Resolve a color through the parsed specification and the GUI color-name
@@ -1399,32 +1457,65 @@ pub(crate) fn parse_color_16_with_name_alist(
     result
 }
 
-pub(super) fn f_color_distance(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Riemersma's "colour metric" on 16-bit components, as in GNU.
-    // GNU checks FRAME with `frame-live-p' FIRST (Fcolor_distance calls
-    // get_frame which errors on dead/non-frame args), then parses colors.
-    if a.len() > 2 && !a[2].is_nil() {
-        let live = match &a[2] {
-            Value::Frame(f) => !f.borrow().dead,
-            other => return Err(i.wrong_type_mut("frame-live-p", other)),
-        };
-        if !live {
-            return Err(i.wrong_type_mut("frame-live-p", &a[2]));
-        }
-    }
-    let (c1, c2) = match (parse_color_16(&a[0]), parse_color_16(&a[1])) {
-        (Some(x), Some(y)) => (x, y),
-        _ => {
-            // GNU reports the first INVALID color (COLOR1 before COLOR2).
-            let bad = if parse_color_16(&a[0]).is_none() {
-                &a[0]
+fn color_distance_components(
+    i: &mut Interp,
+    color: &Value,
+    frame: &crate::editor::FrameRef,
+) -> Result<(i64, i64, i64), Flow> {
+    let frame_value = Value::Frame(frame.clone());
+    let rgb = match color {
+        Value::Str(name) => {
+            let name = name.borrow().clone();
+            if crate::editor::frame_is_graphical(i, frame) {
+                let standard = crate::editor::frame_is_nextstep(i, frame)
+                    .then(|| crate::lisp::builtins::nsgui::ns_standard_color_rgb(&name))
+                    .flatten();
+                standard.or_else(|| parse_graphical_color_16(i, color, &frame_value))
+            } else if name.is_empty() || name.starts_with('\0')
+                || name == "unspecified-fg" || name == "unspecified-bg"
+            {
+                Some((0, 0, 0))
             } else {
-                &a[1]
-            };
-            let err = i.q("error");
-            return Err(i.signal_data(err, vec![Value::string("Invalid color"), bad.clone()]));
+                let description = tty_color_desc(i, color, &frame_value)?;
+                desc_rgb3(&description)
+                    .map(|(r, g, b)| (i64::from(r as u16), i64::from(g as u16), i64::from(b as u16)))
+            }
         }
+        Value::Cons(_) => {
+            let fields = color.list_to_vec().unwrap_or_default();
+            match fields.as_slice() {
+                [Value::Int(r), Value::Int(g), Value::Int(b), ..] => {
+                    Some((i64::from(*r as u16), i64::from(*g as u16), i64::from(*b as u16)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     };
+    rgb.ok_or_else(|| {
+        let mut data = vec![Value::string("Invalid color")];
+        match color {
+            Value::Nil => {}
+            Value::Cons(_) => data.extend(color.list_to_vec().unwrap_or_else(|_| vec![color.clone()])),
+            _ => data.push(color.clone()),
+        }
+        let error = i.q("error");
+        i.signal_data(error, data)
+    })
+}
+
+pub(super) fn f_color_distance(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let frame = crate::editor::frame_live(i, &arg(&a, 2))?;
+    let c1 = color_distance_components(i, &a[0], &frame)?;
+    let c2 = color_distance_components(i, &a[1], &frame)?;
+    let metric = arg(&a, 3);
+    if metric.truthy() {
+        let list = |(r, g, b): (i64, i64, i64)| {
+            Value::list(vec![Value::Int(r.into()), Value::Int(g.into()), Value::Int(b.into())])
+        };
+        return i.apply(&metric, vec![list(c1), list(c2)]);
+    }
+    // Riemersma's colour metric on 16-bit components, as in GNU.
     let r = c1.0 - c2.0;
     let g = c1.1 - c2.1;
     let b = c1.2 - c2.2;
@@ -1471,29 +1562,16 @@ pub(super) fn f_define_fringe_bitmap(i: &mut Interp, a: crate::lisp::Argv) -> Ev
     Ok(a[0].clone())
 }
 
-/// `color-values-from-color-spec` — parse #RGB/#RRGGBB/#RRRGGGBBB/
-/// #RRRRGGGGBBBB into 16-bit channel values; named colors need a
-/// display (nil in batch), non-strings get stringp.
+/// Parse a numeric color specification into 16-bit channel values.
 pub(super) fn f_color_values_from_color_spec(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = want_string(i, &a[0])?;
-    let hex = s.strip_prefix('#').unwrap_or_default();
-    if !s.starts_with('#')
-        || ![3, 4, 6, 9, 12].contains(&hex.len())
-        || !hex.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Ok(Value::Nil);
-    }
-    let n = hex.len() / 3;
-    let scale = |chunk: &crate::lisp::text::EmacsStr| -> i128 {
-        let v = color_hex_value(chunk).unwrap_or(0) as i128;
-        // Scale N-digit channel to 16 bits: v * 65535 / (16^n - 1).
-        v * 65535 / ((1i128 << (4 * n)) - 1)
-    };
-    Ok(Value::list(vec![
-        Value::Int(scale(&hex[0..n])),
-        Value::Int(scale(&hex[n..2 * n])),
-        Value::Int(scale(&hex[2 * n..3 * n])),
-    ]))
+    Ok(parse_rgb_spec_16(&s).map_or(Value::Nil, |(red, green, blue)| {
+        Value::list(vec![
+            Value::Int(red as i128),
+            Value::Int(green as i128),
+            Value::Int(blue as i128),
+        ])
+    }))
 }
 
 /// `face-attributes-as-vector` — GNU maps a plist of `:attr value'
@@ -1616,21 +1694,18 @@ mod wide_color_hex_tests {
 
     #[test]
     fn font_face_attributes_keeps_the_original_output_keyword_after_unintern() {
-        let mut interp = Interp::vacant();
-        interp.obarray = Obarray::new();
+        let mut interp = Interp::new();
         let size = interp.q(":size");
         let height = interp.q(":height");
         assert!(interp.obarray.unintern_symbol(height));
         let replacement = interp.intern(":height");
         assert_ne!(height, replacement);
 
-        let spec = Value::record_with_kind(
-            vec![
-                Value::Nil,
-                Value::list(vec![Value::Sym(size), Value::Int(12)]),
-            ],
-            crate::lisp::value::RecordKind::FontSpec,
-        );
+        let spec = crate::editor::fonts::create_font_spec(
+            &mut interp,
+            vec![Value::Sym(size), Value::Int(12)].into(),
+        )
+        .unwrap();
         let attributes = f_font_face_attributes(&mut interp, vec![spec].into())
             .unwrap()
             .list_to_vec()

@@ -491,7 +491,54 @@
 
 ;; == buffer names / creation ==
 (qa (get-buffer "qa2b-no-such") nil)
+(qa-lex
+ (with-temp-buffer
+   (let* ((name (propertize "qa-name-a" 'face 'bold))
+          (renamed (rename-buffer name))
+          (same-name (rename-buffer (copy-sequence name))))
+     (aset name (1- (length name)) ?b)
+     (list (eq renamed name) (eq same-name name) (eq (buffer-name) name)
+           (get-text-property 0 'face (buffer-name))
+           (get-buffer "qa-name-a") (eq (get-buffer "qa-name-b") (current-buffer)))))
+ '(t t t bold nil t))
+
 (qa (generate-new-buffer-name "qa2b-zzz-noexist") "qa2b-zzz-noexist")
+(qa-lex
+ (let* ((buffer (get-buffer-create "qa-last-name-a"))
+        (old (buffer-name buffer))
+        (creation-identity (eq old (buffer-last-name buffer)))
+        (renamed (propertize "qa-last-name-c" 'face 'bold)))
+   (with-current-buffer buffer (rename-buffer renamed))
+   (let ((rename-identity (eq old (buffer-last-name buffer))))
+     (aset old (1- (length old)) ?b)
+     (let ((history (buffer-last-name buffer))
+           (addressable (get-buffer "qa-last-name-b")))
+       (kill-buffer buffer)
+       (list creation-identity rename-identity history addressable
+             (eq renamed (buffer-last-name buffer))
+             (get-text-property 0 'face (buffer-last-name buffer))))))
+ '(t t "qa-last-name-b" nil t bold))
+(qa-lex
+ (let* ((name (propertize "qa2b-名前" 'face 'bold))
+        (free (eq (generate-new-buffer-name name) name))
+        (buffer (get-buffer-create name)))
+   (unwind-protect
+       (let ((candidate (generate-new-buffer-name name)))
+         (list free (eq (generate-new-buffer-name name name) name)
+               candidate (get-text-property 0 'face candidate)
+               (get-text-property (length name) 'face candidate)))
+     (kill-buffer buffer)))
+ '(t t "qa2b-名前<2>" bold nil))
+(qa-lex
+ (let ((occupied (get-buffer-create " qa2b-hidden-name")))
+   (unwind-protect
+       (with-temp-buffer
+         (let ((new-name (rename-buffer " qa2b-hidden-name" t)))
+           (and (string-match-p "\\` qa2b-hidden-name-[0-9]+\\'" new-name)
+                (eq (get-buffer new-name) (current-buffer))
+                (eq (get-buffer " qa2b-hidden-name") occupied))))
+     (kill-buffer occupied)))
+ t)
 (let ((qa2b-b (generate-new-buffer "qa2b-tmp")))
   (unwind-protect
       (progn
@@ -594,6 +641,18 @@
           (qa (buffer-string) "zz")
           (qa (with-current-buffer qa2b-c (buffer-string)) "zz!"))
       (kill-buffer qa2b-c))))
+
+(qa (save-window-excursion
+      (with-temp-buffer
+        (let ((new (clone-indirect-buffer nil t t)))
+          (unwind-protect
+              (and (eq new (window-buffer)) (eq new (current-buffer)))
+            (kill-buffer new)))))
+    t)
+(qa (with-temp-buffer
+      (setq buffer-file-name "/tmp/qa-clone-visited")
+      (condition-case problem (clone-buffer) (error (error-message-string problem))))
+    "Cannot clone a file-visiting buffer")
 
 ;; == buffer-swap-text ==
 (let ((qa2b-a (generate-new-buffer "qa2b-sa"))

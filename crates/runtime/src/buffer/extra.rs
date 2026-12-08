@@ -727,16 +727,16 @@ fn f_buffer_line_statistics(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
 }
 
 /// `match-data--translate' (search.c): add N to every recorded
-/// position, clamping at 0.  GNU stores "positions as opaque pair
-/// values" — ours are plain usize regs inside `MatchData'.
+/// position, clamping at Lisp position zero.
 fn f_match_data_translate(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU: CHECK_FIXNUM → `fixnump'.
     let n = crate::lisp::builtins::want_fixnum(i, &a[0])?;
     if let Some(md) = &mut i.match_data {
+        let bias = md.position(0);
         for r in &mut md.regs {
             if let Some(p) = r {
-                let np = *p as i128 + n;
-                *p = np.max(0) as usize;
+                let translated = (i128::from(*p) + bias + n).max(0) - bias;
+                *p = translated.min(i64::MAX as i128) as i64;
             }
         }
     }
@@ -1570,8 +1570,8 @@ fn re_search_fwd(
     ) {
         Some(regs) if regs[1].unwrap_or(0) <= bound_idx => {
             let e = regs[1].unwrap_or(0);
-            i.match_data = Some(crate::lisp::eval::MatchData {
-                regs,
+            i.record_match_data(crate::lisp::eval::MatchData {
+                regs: crate::lisp::eval::MatchData::from_search_offsets(regs),
                 in_buffer: true,
                 base: begv,
                 buffer: i.buffers.get(i.current_buffer),
@@ -1596,7 +1596,7 @@ fn match_pos(i: &Interp, n: usize, end: bool) -> Option<usize> {
             .get(2 * n + usize::from(end))
             .copied()
             .flatten()
-            .map(|p| p + md.base)
+            .and_then(|p| usize::try_from(i128::from(p) + md.base as i128).ok())
     })
 }
 
@@ -2266,8 +2266,8 @@ fn f_replace_regexp_in_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
         let rep_text: EmacsText;
         let rep_str = if let Some(f) = &rep_fn {
             let saved_md = i.match_data.clone();
-            i.match_data = Some(crate::lisp::eval::MatchData {
-                regs: tregs.clone(),
+            i.record_match_data(crate::lisp::eval::MatchData {
+                regs: crate::lisp::eval::MatchData::from_search_offsets(tregs.clone()),
                 in_buffer: false,
                 base: 0,
                 buffer: None,
@@ -2902,10 +2902,7 @@ fn f_buffer_last_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU: last name before the last rename or the kill; a fresh
     // buffer's last name is its creation name.
     let b = crate::buffer::primitives::buf_of(i, &crate::lisp::builtins::arg(&a, 0))?;
-    match &b.borrow().last_name {
-        Some(n) => Ok(Value::string(n.clone())),
-        None => Ok(Value::Nil),
-    }
+    Ok(b.borrow().last_name.clone().unwrap_or(Value::Nil))
 }
 
 fn f_buffer_mod_tick(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -2928,14 +2925,14 @@ fn f_store_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let in_buffer = i.match_data.as_ref().map(|m| m.in_buffer).unwrap_or(true);
     let base = i.match_data.as_ref().map(|m| m.base).unwrap_or(0);
     let off = base + if in_buffer { 1 } else { 0 };
-    let to_pos = |v: &Value| -> Option<usize> {
+    let to_pos = |v: &Value| -> Option<i64> {
         // GNU accepts markers in the list too (match-data returns them).
         match v {
             Value::Marker(m) => {
                 let mm = m.borrow();
-                mm.buffer.map(|_| mm.position.saturating_sub(base))
+                mm.buffer.map(|_| mm.position.saturating_sub(base) as i64)
             }
-            _ => v.int().map(|p| (p as usize).saturating_sub(off)),
+            _ => v.int().map(|p| (p as usize).saturating_sub(off) as i64),
         }
     };
     // GNU stores only complete pairs — an odd tail is dropped.
@@ -2948,7 +2945,7 @@ fn f_store_match_data(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         regs.push(e);
         k += 2;
     }
-    i.match_data = Some(crate::lisp::MatchData {
+    i.record_match_data(crate::lisp::MatchData {
         regs,
         in_buffer,
         base,
@@ -3564,7 +3561,7 @@ fn motion_character_advance(
     }
 }
 
-fn visual_vertical_motion(
+pub(crate) fn visual_vertical_motion(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
     window: &crate::editor::WindowRef,
@@ -3902,7 +3899,7 @@ pub(crate) fn window_start_after_expansion(
 ) -> Option<usize> {
     let (buffer, start) = {
         let window = window.borrow();
-        (window.buffer, window.start)
+        (window.buffer, window.start())
     };
     let buffer = i.buffers.get(buffer)?;
     let buffer = buffer.borrow();
@@ -3947,7 +3944,7 @@ fn motion_column_pixels(
     }
 }
 
-fn f_vertical_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_vertical_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (vertical-motion LINES &optional WINDOW CUR-COL).  LINES may be a
     // cons (COLS . LINES). Batch motion uses character widths and
     // ignores the horizontal goal and initial display column.
@@ -4061,7 +4058,7 @@ fn f_win_line_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU Fwindow_line_height decodes
     // the optional WINDOW via `window-live-p' first; then returns
     // (HEIGHT VPOS YPOS OFFY) or nil — always nil in batch (no glyphs).
-    let w = crate::editor::win_err_live(i, a.get(1).unwrap_or(&Value::Nil))?;
+    let w = crate::editor::win_live(i, a.get(1).unwrap_or(&Value::Nil))?;
     if i.noninteractive {
         return Ok(Value::Nil);
     }

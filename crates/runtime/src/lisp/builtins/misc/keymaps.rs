@@ -133,7 +133,7 @@ fn keymap_of(i: &mut Interp, v: &Value) -> Result<Option<Vec<(Value, Value)>>, F
 pub(super) fn f_accessible_keymaps(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // GNU Faccessible_keymaps: breadth-first walk of nested keymaps.
     // Entries are (PREFIX-VECTOR . MAP); the map itself is under PREFIX
-    // ([] when nil). Maps reached via the meta-prefix (ESC=27) binding
+    // ([] when nil). Maps reached via the configured meta-prefix binding
     // are listed under meta-bit keys: [27] + key K => [K | CHAR_META].
     let prefix_elems: Vec<Value> = match arg(&args, 1) {
         Value::Nil => Vec::new(),
@@ -251,11 +251,11 @@ pub(super) fn f_accessible_keymaps(i: &mut Interp, args: crate::lisp::Argv) -> E
     let mut qi = 0usize;
     while qi < maps.len() {
         let (thisseq, thismap) = maps[qi].clone();
-        // is_metized: last elem is the meta-prefix char (27) and not
+        // is_metized: last elem is the meta-prefix char and not
         // part of a user-supplied PREFIX.
         let is_metized = thisseq
             .last()
-            .map(|v| matches!(v, Value::Int(27)))
+            .map(|v| matches!(v, Value::Int(code) if *code == crate::editor::meta_prefix_key(i)))
             .unwrap_or(false)
             && thisseq.len() - 1 >= prefixlen;
         // Only cons maps are scanned (autoload-keymap symbols are
@@ -742,6 +742,33 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     // current buffer — out of range signals
     // (args-out-of-range BUFFER POSITION); other objects use PT.
     let olp = a.first().map(|v| v.truthy()).unwrap_or(false);
+    if let Some(fields) = a.get(1).and_then(|value| value.list_to_vec().ok())
+        && fields.len() >= 4
+        && let Value::Window(window) = &fields[0]
+        && !window.borrow().dead
+        && let Some(buffer) = i.buffers.get(window.borrow().buffer)
+    {
+        let buffer_id = window.borrow().buffer;
+        let previous = i.current_buffer;
+        let position = fields.get(5).and_then(Value::int).unwrap_or_else(|| {
+            let point = if crate::editor::sel_window(i)
+                .is_some_and(|selected| std::rc::Rc::ptr_eq(&selected, window))
+            {
+                buffer.borrow().point()
+            } else {
+                window.borrow().point()
+            };
+            point as i128 + 1
+        });
+        if buffer_id != previous {
+            i.set_current_buffer(buffer_id);
+        }
+        let maps = active_maps_at_click(i, olp, position, fields.get(4));
+        if i.current_buffer != previous {
+            i.set_current_buffer(previous);
+        }
+        return maps.map(Value::list);
+    }
     let mut position = crate::editor::cur(i).borrow().point() as i128 + 1;
     if let Some(pos) = a.get(1) {
         let pt: Option<i128> = match pos {
@@ -769,6 +796,23 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
             }
         }
     }
+    Ok(Value::list(active_maps_at(i, olp, position)?))
+}
+
+pub(crate) fn active_maps_at(
+    i: &mut Interp,
+    olp: bool,
+    position: i128,
+) -> Result<Vec<Value>, Flow> {
+    active_maps_at_click(i, olp, position, None)
+}
+
+fn active_maps_at_click(
+    i: &mut Interp,
+    olp: bool,
+    position: i128,
+    string_position: Option<&Value>,
+) -> Result<Vec<Value>, Flow> {
     let otlp = i.symbol_value(i.q_soft("overriding-terminal-local-map").unwrap_or(0));
     let olmap = i.symbol_value(i.q_soft("overriding-local-map").unwrap_or(0));
     let gmap = i.current_global_map.clone();
@@ -779,10 +823,10 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     }
     if olp && !is_keymap(i, &otlp) && is_keymap(i, &olmap) {
         maps.insert(0, olmap);
-        return Ok(Value::list(maps));
+        return Ok(maps);
     }
 
-    let local_property = map_property_at(i, position, "local-map")?;
+    let local_property = map_property_at(i, position, string_position, "local-map")?;
     let local_property = crate::editor::keymap_def_noautoload(i, &local_property);
     let local = if is_keymap(i, &local_property) {
         local_property
@@ -806,7 +850,7 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     for m in minors.into_iter().rev() {
         maps.insert(0, m);
     }
-    let keymap_property = map_property_at(i, position, "keymap")?;
+    let keymap_property = map_property_at(i, position, string_position, "keymap")?;
     let keymap_property = crate::editor::keymap_def_noautoload(i, &keymap_property);
     if is_keymap(i, &keymap_property) {
         maps.insert(0, keymap_property);
@@ -814,12 +858,31 @@ pub(super) fn f_current_active_maps(i: &mut Interp, a: crate::lisp::Argv) -> Eva
     if olp && is_keymap(i, &otlp) {
         maps.insert(0, otlp);
     }
-    Ok(Value::list(maps))
+    Ok(maps)
 }
 
-fn map_property_at(i: &mut Interp, position: i128, name: &str) -> Result<Value, Flow> {
+fn map_property_at(
+    i: &mut Interp,
+    position: i128,
+    string_position: Option<&Value>,
+    name: &str,
+) -> Result<Value, Flow> {
     let position = Value::Int(position);
     let property = Value::Sym(i.q(name));
+    if let Some(Value::Cons(pair)) = string_position {
+        let (object, index) = {
+            let pair = pair.borrow();
+            (pair.car.clone(), pair.cdr.clone())
+        };
+        if matches!(object, Value::Str(_)) && index.int().is_some() {
+            let value = crate::buffer::primitives::f_get_text_property(
+                i, vec![index, property.clone(), object].into(),
+            )?;
+            if value.truthy() {
+                return Ok(value);
+            }
+        }
+    }
     let value = crate::buffer::primitives::f_get_char_property(
         i,
         vec![position.clone(), property.clone()].into(),

@@ -91,6 +91,30 @@ fn encode(
     Ok((misc::lisp_string_bytes(i, &result), encoding))
 }
 
+fn argv_string(mut bytes: Vec<u8>) -> OsString {
+    // GNU passes encoded arguments as C strings. Leave other process
+    // data, such as region input, untouched.
+    if let Some(end) = bytes.iter().position(|&byte| byte == 0) {
+        bytes.truncate(end);
+    }
+    OsString::from_vec(bytes)
+}
+
+pub(crate) fn child_arguments(
+    i: &mut Interp,
+    arguments: &[Value],
+    requested: Value,
+) -> Result<Vec<OsString>, Flow> {
+    if arguments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoding = complete_encoding(i, requested)?;
+    arguments.iter().map(|argument| {
+        let (bytes, _) = encode(i, argument.clone(), encoding.clone(), true)?;
+        Ok(argv_string(bytes))
+    }).collect()
+}
+
 pub(super) fn region_input(i: &mut Interp, args: &[Value], source: Value) -> Result<Vec<u8>, Flow> {
     let requested = variable(i, "coding-system-for-write");
     let requested = if requested.truthy() {
@@ -155,7 +179,7 @@ impl CallCoding {
             let (bytes, _) = encode(i, value.clone(), encoding.clone(), true)?;
             let text: String = bytes.iter().copied().map(char::from).collect();
             *value = Value::string_with_kind(text, false);
-            arguments.push(OsString::from_vec(bytes));
+            arguments.push(argv_string(bytes));
         }
         Ok(arguments)
     }

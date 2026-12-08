@@ -27,7 +27,7 @@
                 (set-file-modes qa105-source #o600)
                 (set-file-times qa105-source qa105-source-time)
                 (when qa105-existing
-                  (with-temp-file qa105-target (insert "old"))
+                  (with-temp-file qa105-target (insert "longer previous contents"))
                   (set-file-modes qa105-target #o644)
                   (set-file-times qa105-target qa105-target-time))
                 (qa (copy-file qa105-source qa105-target t qa105-keep qa105-uid qa105-permissions) nil)
@@ -75,5 +75,49 @@
                     (nth 3 error) (nth 4 error) (length error)))
             (list 'file-error "Input and output files are the same" t qa105-source qa105-target 5)))
     (delete-directory qa105-directory t)))
+
+(when qa--remacs
+  (qa
+   (let* ((root (make-temp-file "qa-hardlink-overwrite-" t))
+          (default-directory (file-name-as-directory root))
+          refusal failure)
+     (unwind-protect
+         (progn
+           (write-region "source contents" nil "source" nil 'quiet)
+           (write-region "old destination" nil "destination" nil 'quiet)
+           (make-symbolic-link "missing" "dangling-link")
+           (make-directory "directory")
+           (setq refusal
+                 (condition-case err (add-name-to-file "source" "dangling-link")
+                   (file-already-exists (car err))))
+           (add-name-to-file "source" "dangling-link" t)
+           (add-name-to-file "source" "source" t)
+           (setq failure
+                 (condition-case err (add-name-to-file "directory" "destination" t)
+                   (file-error (car err))))
+           (list refusal
+                 (file-symlink-p "dangling-link")
+                 (file-equal-p "source" "dangling-link")
+                 (file-exists-p "missing")
+                 failure
+                 (with-temp-buffer (insert-file-contents "destination") (buffer-string))
+                 (directory-files root nil "^\\.remacs-link-")))
+       (delete-directory root t)))
+   '(file-already-exists nil t nil file-error "old destination" nil)))
+
+(qa
+ (let* ((root (make-temp-file "qa-hardlink-directory-" t))
+        (default-directory (file-name-as-directory root))
+        (target (expand-file-name "dest/source")))
+   (unwind-protect
+       (progn
+         (write-region "payload" nil "source" nil 'quiet)
+         (make-directory "dest")
+         (list (add-name-to-file "source" "dest/")
+               (file-equal-p "source" target)
+               (condition-case err (add-name-to-file "source" "dest/")
+                 (file-already-exists (equal (car (last err)) target)))))
+     (delete-directory root t)))
+ '(nil t t))
 
 (princ (qa--done)) (terpri)

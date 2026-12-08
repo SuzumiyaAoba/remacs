@@ -36,6 +36,25 @@ impl Interp {
             .unwrap_or(Value::Nil)
     }
 
+    pub(crate) fn consume_command_prefix(&mut self, notify_watchers: bool) -> Result<bool, Flow> {
+        let pending = self.q("prefix-arg");
+        let current = self.q("current-prefix-arg");
+        let prefix = self.symbol_value(pending);
+        let has_prefix = prefix.truthy();
+        if notify_watchers {
+            self.set_symbol(current, prefix)?;
+            self.set_symbol(pending, Value::Nil)?;
+        } else {
+            self.store_internal_value(current, prefix);
+            self.store_internal_value(pending, Value::Nil);
+        }
+        let update = self.q("prefix-command-update");
+        if has_prefix && self.fbound_p(update) {
+            self.apply(&Value::Sym(update), vec![])?;
+        }
+        Ok(has_prefix)
+    }
+
     /// The host minibuffer reader supplies a line without applying Emacs's
     /// completion keymap. Validate that line only when the default
     /// interactive reader is active. GNU's noninteractive `completing-read'
@@ -63,12 +82,21 @@ impl Interp {
     /// Mouse commands need the event object for interactive `e' arguments;
     /// ordinary keyboard dispatch uses `command_execute` above.
     pub(crate) fn command_execute_with_keys(&mut self, cmd: &Value, keys: &Value) -> EvalResult {
+        self.command_execute_with_record(cmd, keys, false, self.prefix_arg())
+    }
+
+    pub(crate) fn command_execute_with_record(
+        &mut self,
+        cmd: &Value,
+        keys: &Value,
+        record: bool,
+        prefix: Value,
+    ) -> EvalResult {
         // GNU `command-execute' (simple.el): a command symbol whose
         // `disabled' property is non-nil is not run; instead
         // `disabled-command-function' (a hook var naming a function,
-        // or a list of functions) handles it.  The `(query ...)'
-        // property form is handled by `command-execute--query' — not
-        // yet ported; such commands run normally for now.
+        // or a list of functions) handles it. For `(query ...)', the
+        // Lisp helper decides whether to proceed with this invocation.
         if let Value::Sym(id) = cmd {
             let dis_id = self.q("disabled");
             let dis = self.get_prop(*id, dis_id);
@@ -85,7 +113,12 @@ impl Interp {
                     }
                     _ => false,
                 };
-                if !query {
+                if query {
+                    let confirm = self.q("command-execute--query");
+                    if !self.apply(&Value::Sym(confirm), vec![cmd.clone()])?.truthy() {
+                        return Ok(Value::Nil);
+                    }
+                } else {
                     let dcf = self.q("disabled-command-function");
                     if self.bound_p(dcf) && self.symbol_value(dcf).truthy() {
                         return crate::lisp::builtins::evalfn::call_hook(
@@ -96,11 +129,31 @@ impl Interp {
                 }
             }
         }
-        // Keyboard macros belong to command-execute, not call-interactively.
-        if matches!(cmd, Value::Str(_) | Value::Vec(_)) {
-            return crate::editor::f_execute_kbd_macro_pub(self, vec![cmd.clone()].into());
+        // Resolve named macros and aliases before interpreting KEYS.
+        let mut target =
+            crate::lisp::builtins::data::f_indirect_function(self, vec![cmd.clone()].into())?;
+        let autoload = self.q("autoload");
+        while let Value::Cons(cell) = &target {
+            let (head, _) = super::cons_parts(self, cell)?;
+            if !self.sym_is(&head, autoload) {
+                break;
+            }
+            let loaded = crate::lisp::builtins::evalfn::autoload_do_load(self, target, false)?;
+            target = crate::lisp::builtins::data::f_indirect_function(self, vec![loaded].into())?;
         }
-        self.call_interactively_with_keys(cmd, keys)
+        if matches!(target, Value::Str(_) | Value::Vec(_)) {
+            let execute = Value::Sym(self.q("execute-kbd-macro"));
+            if record {
+                self.add_command_history_entry(Value::list(vec![
+                    execute.clone(), target.clone(), prefix.clone(),
+                ]))?;
+            }
+            return self.apply(&execute, vec![target, prefix]);
+        }
+        if !matches!(keys, Value::Nil | Value::Vec(_)) {
+            return Err(self.wrong_type_mut("vectorp", keys));
+        }
+        self.call_interactively_with_record(cmd, keys, record)
     }
 
     /// GNU call-interactively resolves the interactive form (and autoloads)
@@ -110,6 +163,15 @@ impl Interp {
     }
 
     pub(crate) fn call_interactively_with_keys(&mut self, cmd: &Value, keys: &Value) -> EvalResult {
+        self.call_interactively_with_record(cmd, keys, false)
+    }
+
+    pub(crate) fn call_interactively_with_record(
+        &mut self,
+        cmd: &Value,
+        keys: &Value,
+        record: bool,
+    ) -> EvalResult {
         // GNU callint.c restores command identity after argument reading and
         // before the body runs. Recursive minibuffer commands may replace it.
         let saved_commands = [
@@ -126,6 +188,9 @@ impl Interp {
         if !matches!(spec, Value::Cons(_)) {
             return Err(self.wrong_type_mut("commandp", cmd));
         }
+        let minibuffer_command = self.q("current-minibuffer-command");
+        let mark = self.specbind_depth();
+        self.specbind(minibuffer_command, saved_commands[0].1.clone())?;
         self.interactive_call_depth += 1;
         let result = self.with_local_terminal_quit_poll(true, |i| {
             let events = match keys {
@@ -135,7 +200,7 @@ impl Interp {
                     .map_err(|_| i.error("Cannot inspect a mutably borrowed command key vector"))?,
                 _ => i.command_key_events.clone(),
             };
-            let argv = i.eval_interactive_spec_for(&spec, cmd, &events)?;
+            let argv = i.eval_interactive_spec_for(&spec, cmd, &events, record, Some(mark))?;
             for (symbol, value) in saved_commands {
                 i.store_internal_value(symbol, value);
             }
@@ -148,6 +213,7 @@ impl Interp {
             i.apply(&dispatcher, arguments)
         });
         self.interactive_call_depth = self.interactive_call_depth.saturating_sub(1);
+        self.unbind_to(mark)?;
         result
     }
 
@@ -156,7 +222,7 @@ impl Interp {
     /// with a string spec we honor the simple codes when input is
     /// pre-supplied in `command_args`.
     pub fn eval_interactive_spec(&mut self, spec_form: &Value) -> Result<Vec<Value>, Flow> {
-        self.eval_interactive_spec_for(spec_form, &Value::Nil, &[])
+        self.eval_interactive_spec_for(spec_form, &Value::Nil, &[], false, None)
     }
 
     pub(super) fn eval_interactive_spec_for(
@@ -164,6 +230,8 @@ impl Interp {
         spec_form: &Value,
         command: &Value,
         events: &[Value],
+        record: bool,
+        minibuffer_command_binding: Option<usize>,
     ) -> Result<Vec<Value>, Flow> {
         // callint reads only the second element of INTERACTIVE-FORM.  The
         // form may be dotted or have a circular tail; walking the whole
@@ -187,8 +255,9 @@ impl Interp {
             }
             _ => Value::Nil,
         };
-        match spec {
-            Value::Nil => Ok(Vec::new()),
+        let input_event_count = self.input_event_count;
+        let (values, history_forms) = match spec {
+            Value::Nil => (Vec::new(), Vec::new()),
             Value::Str(s) => {
                 // Parse letter codes. A code's prompt is the text after
                 // the code up to the next newline (Emacs spec syntax).
@@ -196,23 +265,63 @@ impl Interp {
                     .try_borrow()
                     .map(|text| text.chars().collect())
                     .map_err(|_| self.error("Cannot inspect a mutably borrowed interactive string"))?;
-                self.read_interactive_arguments(chars, command, events)
+                if let Some(symbol) = self.sym_id(command) {
+                    let recursive = self.q("enable-recursive-minibuffers");
+                    if self.get_prop(symbol, recursive).truthy() {
+                        self.specbind(recursive, Value::t())?;
+                    }
+                }
+                let arguments = self.read_interactive_arguments(chars, command, events)?;
+                // GNU unwinds the string-spec bindings before recording
+                // history and invoking the command body.
+                if let Some(mark) = minibuffer_command_binding {
+                    self.unbind_to(mark)?;
+                }
+                arguments
             }
             _ => {
                 // (interactive (list (read-string ...) ...)) — evaluate.
                 // GNU requires the result to be a list (callint.c).
                 let v = self.eval(&spec)?;
-                crate::lisp::builtins::want_list(self, &v)
+                (crate::lisp::builtins::want_list(self, &v)?, Vec::new())
             }
+        };
+        if record || (!command.is_nil() && input_event_count != self.input_event_count) {
+            let quote = Value::Sym(self.q("quote"));
+            let mut form = vec![command.clone()];
+            form.extend(values.iter().enumerate().map(|(index, value)| {
+                if let Some(Some(replay)) = history_forms.get(index) {
+                    return replay.clone();
+                }
+                match value {
+                    Value::Sym(crate::lisp::obarray::sym::T) => value.clone(),
+                    Value::Sym(_) | Value::Cons(_) if !value.is_nil() => {
+                        Value::list(vec![quote.clone(), value.clone()])
+                    }
+                    _ => value.clone(),
+                }
+            }));
+            self.add_command_history_entry(Value::list(form))?;
         }
+        Ok(values)
+    }
+
+    fn add_command_history_entry(&mut self, form: Value) -> EvalResult {
+        let add_to_history = self.q("add-to-history");
+        let history = self.q("command-history");
+        self.apply(
+            &Value::Sym(add_to_history),
+            vec![Value::Sym(history), form, Value::Nil, Value::t()],
+        )
     }
     fn read_interactive_arguments(
         &mut self,
         chars: Vec<EmacsChar>,
         command: &Value,
         events: &[Value],
-    ) -> Result<Vec<Value>, Flow> {
+    ) -> Result<(Vec<Value>, Vec<Option<Value>>), Flow> {
         let mut reader = SpecReader::new(chars);
+        let mut history_forms = Vec::new();
         let mut arguments = InteractiveArguments {
             command,
             events,
@@ -236,10 +345,22 @@ impl Interp {
                     // this must remain before dispatch and its side effects.
                     let prompt = self.format_interactive_prompt(prompt, &arguments.values)?;
                     self.append_interactive_argument(code, prompt, &mut arguments)?;
+                    let replay: &[&str] = match code.unicode() {
+                        Some('d') => &["point"],
+                        Some('m') => &["mark"],
+                        Some('r') => &["region-beginning", "region-end"],
+                        _ => &[],
+                    };
+                    if !replay.is_empty() {
+                        history_forms.resize(arguments.values.len() - replay.len(), None);
+                        history_forms.extend(replay.iter().map(|name| {
+                            Some(Value::list(vec![Value::Sym(self.q(name))]))
+                        }));
+                    }
                 }
             }
         }
-        Ok(arguments.values)
+        Ok((arguments.values, history_forms))
     }
 
     fn format_interactive_prompt(
@@ -580,10 +701,10 @@ impl Interp {
                 // silently skipping it makes bogus specs
                 // like "~" return nil.
                 let letter = (c).code() as i128;
-                return Err(self.error_q::<str>(&format!(
-                                "Invalid control letter \u{2018}{}\u{2019} (#o{:03o}, #x{:04x}) in interactive calling string",
-                                c.to_string(), letter, letter
-                            ), &[]));
+                let format = format!(
+                    "Invalid control letter `%s' (#o{letter:03o}, #x{letter:04x}) in interactive calling string"
+                );
+                return Err(self.error_q(&format, &[c.to_string().as_str()]));
             }
         }
         Ok(())

@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::render_grid;
 use super::{
-    FrameVisibility, GridScrollBarOrientation, InputEvent, KeyIo, MouseArea, MouseButton,
-    MouseInput, MousePosition, MouseWheelDirection, RedisplayRequest,
+    GridScrollBarOrientation, InputEvent, KeyIo, MouseArea, MouseButton, MouseInput,
+    MousePosition, MouseWheelDirection, RedisplayRequest,
 };
 use crate::lisp::Flow;
 use crate::lisp::text::{EmacsChar, EmacsStr, EmacsText};
@@ -23,7 +23,7 @@ struct MacroReplayKeyIo;
 
 impl KeyIo for MacroReplayKeyIo {
     fn poll_key(&mut self, _dur: Duration) -> io::Result<Option<i128>> {
-        Ok(None)
+        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
     }
 
     fn unread(&mut self, _key: i128) {}
@@ -171,7 +171,7 @@ fn run_headless_commands(
             if let Some(code) = i.exit_status {
                 return Err(Flow::Exit(code));
             }
-            let Some(event) = crate::editor::pop_unread_command_event(i) else {
+            let Some((event, record)) = crate::editor::pop_unread_command_event(i) else {
                 crate::lisp::eval::threads::pause(i, Duration::from_millis(20))?;
                 continue;
             };
@@ -186,6 +186,7 @@ fn run_headless_commands(
                     None,
                     Some(&mut flow),
                     None,
+                    record,
                 )
                 .map_err(|error| i.error(&error.to_string()))?;
                 if flow.is_some() {
@@ -263,6 +264,29 @@ pub fn run_editor_with<T: KeyIo + 'static>(frontend: T, i: &mut Interp) -> io::R
     run_editor_with_shared(term, i)
 }
 
+fn install_minibuf_input<T: KeyIo + 'static>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+) {
+    let t = term.clone();
+    i.minibuf_reader = Some(std::rc::Rc::new(move |interp, prompt, single| {
+        // The recursive minibuffer has its own key sequence while it
+        // runs. Preserve the outer command's sequence after the read.
+        let saved_command_keys = interp.command_key_events.clone();
+        let saved_raw_keys = interp.command_raw_key_events.clone();
+        let saved_key_start = interp.command_key_start;
+        let saved_capture = interp.command_key_capture_active;
+        let result = interp.with_local_terminal_quit_poll(false, |i| {
+            minibuf_loop(&t, i, prompt, single)
+        });
+        interp.command_key_events = saved_command_keys;
+        interp.command_raw_key_events = saved_raw_keys;
+        interp.command_key_start = saved_key_start;
+        interp.command_key_capture_active = saved_capture;
+        result
+    }));
+}
+
 /// Install minibuffer input before startup Lisp runs, so startup actions can
 /// prompt through the same front-end input loop as later commands.
 pub fn install_minibuf_reader<T: KeyIo + 'static>(
@@ -284,23 +308,7 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
                 .map_err(|error| interp.error(format!("popup menu: {error}"))),
         }
     }));
-    let t = term.clone();
-    i.minibuf_reader = Some(std::rc::Rc::new(move |interp, prompt, single| {
-        // The recursive minibuffer has its own key sequence while it
-        // runs. Preserve the outer command's sequence after the read.
-        let saved_command_keys = interp.command_key_events.clone();
-        let saved_raw_keys = interp.command_raw_key_events.clone();
-        let saved_key_start = interp.command_key_start;
-        let saved_capture = interp.command_key_capture_active;
-        let result = interp.with_local_terminal_quit_poll(false, |i| {
-            minibuf_loop(&t, i, prompt, single)
-        });
-        interp.command_key_events = saved_command_keys;
-        interp.command_raw_key_events = saved_raw_keys;
-        interp.command_key_start = saved_key_start;
-        interp.command_key_capture_active = saved_capture;
-        result
-    }));
+    install_minibuf_input(term, i);
 
     let t = term.clone();
     i.sit_for_waiter = Some(std::rc::Rc::new(move |interp, duration, options| {
@@ -337,11 +345,7 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
                 .map_err(|error| interp.error(format!("sit-for input: {error}")))?;
             apply_frame_selection(&t, interp);
             sync_mouse_absolute_pixel_position(&t, interp);
-            if let Some((frame_id, left, top)) = t.borrow_mut().take_frame_moved()
-                && let Err(flow) = dispatch_frame_moved(interp, frame_id, left, top)
-            {
-                return Err(flow);
-            }
+            dispatch_pending_frame_moves(&t, interp)?;
             if let Some(input) = polled {
                 interp.pending_frontend_input.push_back(input);
                 return Ok(true);
@@ -367,11 +371,7 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
         };
         apply_frame_selection(&t, interp);
         sync_mouse_absolute_pixel_position(&t, interp);
-        if let Some((frame_id, left, top)) = t.borrow_mut().take_frame_moved()
-            && let Err(flow) = dispatch_frame_moved(interp, frame_id, left, top)
-        {
-            return Err(flow);
-        }
+        dispatch_pending_frame_moves(&t, interp)?;
         if let Some(input) = input {
             interp.pending_frontend_input.push_back(input);
             Ok(true)
@@ -448,8 +448,9 @@ fn terminal_popup_binding(
     code: i128,
 ) -> Result<Option<&'static str>, Flow> {
     keys.push(crate::editor::translate_keyboard_input_code(i, code));
-    let binding = match translate_command_sequence(i, keys, &Value::Nil)? {
+    let binding = match translate_command_sequence(i, keys, &Value::Nil, false)? {
         KeyTranslation::Prefix(_) => return Ok(None),
+        KeyTranslation::Events(_) => None,
         KeyTranslation::Command(command) => Some(command),
         KeyTranslation::Sequence(sequence) => {
             let map = i.q("tty-menu-navigation-map");
@@ -512,8 +513,18 @@ fn popup_loop<T: KeyIo>(
             .borrow_mut()
             .poll_key_or_mouse(Duration::from_millis(50))
             .map_err(|error| i.error(format!("popup menu input: {error}")))?;
+        dispatch_pending_system_sleep(term, i);
         i.maybe_quit()?;
         match input {
+            Some(InputEvent::SystemSleep { sleeping }) => {
+                if let Err(flow) = dispatch_system_sleep_event(i, sleeping) {
+                    report_flow(i, flow);
+                }
+            }
+            Some(input @ (InputEvent::NativeService { .. } | InputEvent::OpenFiles(_))) => {
+                i.pending_frontend_input.push_front(input);
+                return Ok(None);
+            }
             Some(InputEvent::PopupMenuSelection { menu_id, index }) if menu_id == menu.id => {
                 let Some(index) = index else {
                     return Ok(None);
@@ -635,6 +646,10 @@ fn popup_loop<T: KeyIo>(
                 render_needed = true;
             }
             Some(InputEvent::MouseMovement { .. }) => {}
+            Some(InputEvent::Mouse(mouse))
+                if menu.position.from_event
+                    && mouse.button == MouseButton::Right
+                    && mouse.start.area == Some(MouseArea::TabBar) => {}
             Some(_) => return Ok(None),
         }
     }
@@ -645,6 +660,66 @@ pub fn run_editor_with_shared<T: KeyIo + 'static>(
     i: &mut Interp,
 ) -> io::Result<()> {
     i.with_local_terminal_quit_poll(false, |i| run_editor_input_loop(term, i))
+}
+
+struct AutoSaveSchedule {
+    generation: u64,
+    events: u64,
+    last_input: std::time::Instant,
+}
+
+impl AutoSaveSchedule {
+    fn observe_save(&mut self, i: &Interp) {
+        if self.generation != i.auto_save_generation {
+            self.events = 0;
+            self.generation = i.auto_save_generation;
+        }
+    }
+
+    fn record_input(&mut self, i: &Interp, now: std::time::Instant) {
+        self.observe_save(i);
+        self.events = self.events.saturating_add(1);
+        self.last_input = now;
+    }
+
+    fn maybe_save(&mut self, i: &mut Interp, now: std::time::Instant) -> bool {
+        self.observe_save(i);
+        if self.events == 0 || i.noninteractive {
+            return false;
+        }
+        let interval = i.q("auto-save-interval");
+        let interval = i.symbol_value(interval).int().unwrap_or(0);
+        let due_to_events = interval > 0 && i128::from(self.events) > interval.max(20);
+        let timeout = i.q("auto-save-timeout");
+        let timeout = i.symbol_value(timeout);
+        let due_to_idle = timeout.fixnump() && timeout.int().is_some_and(|timeout| {
+            if timeout <= 0 {
+                return false;
+            }
+            let mut size = i.current_buffer_ref().map_or(0, |buffer| buffer.borrow().size());
+            size = (size >> 8) + 1;
+            let mut level = 0i128;
+            while size > 64 {
+                level += 1;
+                size -= size >> 2;
+            }
+            let seconds = timeout.saturating_mul(level.max(4)) / 4;
+            i128::from(now.saturating_duration_since(self.last_input).as_secs()) >= seconds
+        });
+        if !due_to_events && !due_to_idle {
+            return false;
+        }
+        let quiet = i.q_soft("auto-save-no-message")
+            .filter(|&symbol| i.bound_p(symbol))
+            .map_or(Value::Nil, |symbol| i.symbol_value(symbol));
+        let command = Value::Sym(i.q("do-auto-save"));
+        self.events = 0;
+        if let Err(flow) = i.apply(&command, vec![quiet]) {
+            report_flow(i, flow);
+        }
+        self.observe_save(i);
+        true
+    }
 }
 
 fn run_editor_input_loop<T: KeyIo + 'static>(
@@ -668,7 +743,16 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
     // `universal-argument' continuation behavior).
     let mut arg_mode = false;
     let mut keyboard_queues = KeyboardQueues::default();
+    let mut auto_save = AutoSaveSchedule {
+        generation: i.auto_save_generation,
+        events: 0,
+        last_input: std::time::Instant::now(),
+    };
     let mut render_needed = true;
+    let mut key_echo_since = None;
+    let mut key_echo_visible = false;
+    let input_key_counter = i.q("num-input-keys");
+    let mut echo_command_count = i.symbol_value(input_key_counter).int();
     loop {
         if let Err(flow) = check_daemon_shutdown(i) {
             report_flow(i, flow);
@@ -705,6 +789,22 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
         };
         let render_on_idle = term.borrow().render_on_idle();
         let render_requested = term.borrow_mut().take_render_request();
+        let command_count = i.symbol_value(input_key_counter).int();
+        if command_count != echo_command_count {
+            echo_command_count = command_count;
+            render_needed |= key_echo_visible;
+            key_echo_visible = false;
+            key_echo_since = None;
+        }
+        let echo_ready = if let Some(delay) = key_echo_delay(i, &keys) {
+            key_echo_visible
+                || key_echo_since.get_or_insert_with(Instant::now).elapsed().as_secs_f64() >= delay
+        } else {
+            key_echo_since = None;
+            false
+        };
+        render_needed |= echo_ready != key_echo_visible;
+        key_echo_visible = echo_ready;
         let mut idle_animation_only = render_on_idle
             && !render_needed
             && !event_activity
@@ -723,22 +823,48 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
                     idle_animation_only = false;
                 }
             }
-            if let Err(flow) = super::prepare_native_menus(i) {
-                report_flow(i, flow);
-                idle_animation_only = false;
-            }
             idle_animation_only &= !term.borrow_mut().take_render_request();
             if idle_animation_only {
                 term.borrow_mut().render_idle_animation(i)?;
             } else {
-                term.borrow_mut().render_mut(i)?;
+                if let Err(flow) = super::prepare_native_menus(i) {
+                    report_flow(i, flow);
+                }
+                let key_echo = match if key_echo_visible && !i.message_inhibited() {
+                    pending_key_echo(i, &keys)
+                } else {
+                    Ok(None)
+                } {
+                    Ok(text) => text,
+                    Err(flow) => {
+                        report_flow(i, flow);
+                        None
+                    }
+                };
+                if let Some(text) = key_echo {
+                    let (text, echo_properties) = match i.message_for_display(text) {
+                        Value::Str(text) => (text.borrow().clone(), i.str_props(&text).to_vec()),
+                        _ => (EmacsText::new(), Vec::new()),
+                    };
+                    let message = std::mem::replace(&mut i.echo_message, text);
+                    let properties = std::mem::replace(&mut i.echo_message_props, echo_properties);
+                    let result = term.borrow_mut().render_mut(i);
+                    i.echo_message = message;
+                    i.echo_message_props = properties;
+                    result?;
+                } else {
+                    term.borrow_mut().render_mut(i)?;
+                }
             }
             render_needed = false;
         }
-        if let Some((key, event)) = pop_unread_key_event(i) {
+        if let Some((key, event, record)) = pop_unread_key_event(i) {
             restore_command_buffer(i);
             keyboard_queues.activate(i, &mut keys);
-            dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode)?;
+            dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode, record)?;
+            if !key_echo_visible {
+                key_echo_since = Some(Instant::now());
+            }
             render_needed = true;
             i.macro_replaying = false;
             if let Some(f) = i.macro_pending_flow.take() {
@@ -748,9 +874,11 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
         }
         // Replayed macro events take priority over real input;
         // `executing-kbd-macro` clears once the queue drains.
-        let input = match i.macro_replay.pop_front() {
-            Some(k) => {
+        let mut macro_payload = None;
+        let input = match i.pop_macro_replay_key() {
+            Some((k, payload)) => {
                 i.macro_replaying = true;
+                macro_payload = payload;
                 InputEvent::Key(k)
             }
             None => {
@@ -766,18 +894,28 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
                     let polled = term.borrow_mut().poll_input(timeout)?;
                     apply_frame_selection(&term, i);
                     sync_mouse_absolute_pixel_position(&term, i);
-                    if let Some((frame_id, left, top)) = term.borrow_mut().take_frame_moved()
-                        && let Err(flow) = dispatch_frame_moved(i, frame_id, left, top)
-                    {
+                    if let Err(flow) = dispatch_pending_frame_moves(&term, i) {
                         report_flow(i, flow);
                     }
                     match polled {
                         Some(input) => input,
-                        None => continue,
+                        None => {
+                            render_needed |= auto_save.maybe_save(i, std::time::Instant::now());
+                            continue;
+                        }
                     }
                 }
             }
         };
+        if !i.macro_replaying && matches!(&input,
+            InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::ReplaceText { .. }
+            | InputEvent::TerminalPaste { .. } | InputEvent::Mouse(_)
+            | InputEvent::TouchEnd { .. } | InputEvent::Command(_)
+            | InputEvent::NativeMenuCommand(_) | InputEvent::NativeToolBarCommand { .. }
+            | InputEvent::CommandArgs { .. }
+        ) {
+            auto_save.record_input(i, std::time::Instant::now());
+        }
         if let InputEvent::TerminalPaste { frame_id: Some(frame_id), .. } = &input
             && !select_input_frame(i, *frame_id)
         {
@@ -787,14 +925,19 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
         // the selected window while the command loop waits for input.
         restore_command_buffer(i);
         keyboard_queues.activate(i, &mut keys);
+        if !key_echo_visible && matches!(&input, InputEvent::Key(_)) {
+            key_echo_since = Some(Instant::now());
+        }
         match input {
-            InputEvent::Key(key) => dispatch_key(&term, i, key, &mut keys, &mut arg_mode)?,
+            InputEvent::Key(key) => dispatch_macro_key(
+                &term, i, key, macro_payload.as_ref(), &mut keys, &mut arg_mode,
+            )?,
             InputEvent::Text(text) => dispatch_text(&term, i, &text, &mut keys, &mut arg_mode)?,
             InputEvent::TerminalPaste { bytes, .. } => {
                 match terminal_paste_event(i, bytes) {
                     Ok(event) => {
                         let key = crate::editor::event_code_for("xterm-paste");
-                        dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode)?;
+                        dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode, true)?;
                     }
                     Err(flow) => report_flow(i, flow),
                 }
@@ -1069,49 +1212,53 @@ pub(super) fn apply_frame_selection<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) {
-    let focus = term.borrow_mut().take_frame_focus_update();
-    if let Some((frame_id, focused)) = focus {
-        if focused && i.frames.iter().any(|frame| {
+    loop {
+        let update = term.borrow_mut().take_frame_visibility_update();
+        let Some((frame_id, frame_visibility)) = update else {
+            break;
+        };
+        let Some(frame) = i.frames.iter().find(|frame| {
             let frame = frame.borrow();
             frame.id == frame_id && !frame.dead
-        }) {
-            i.native_focused_frame_id = Some(frame_id);
-        } else if i.native_focused_frame_id == Some(frame_id) {
-            i.native_focused_frame_id = None;
-        }
-    }
-    if let Some(frame_id) = term.borrow_mut().take_frame_selection() {
-        select_input_frame(i, frame_id);
+        }).cloned() else {
+            continue;
+        };
+        crate::editor::record_native_frame_visibility(i, &frame, frame_visibility);
     }
 
-    if let Some((frame_id, frame_visibility)) = term.borrow_mut().take_frame_visibility_update()
-        && let Some(frame) = i
-            .frames
-            .iter()
-            .find(|frame| frame.borrow().id == frame_id)
-            .cloned()
-    {
-        let result = match frame_visibility {
-            FrameVisibility::Visible => crate::editor::set_frame_visibility(i, &frame, true),
-            FrameVisibility::Hidden => crate::editor::set_frame_invisible(i, &frame),
-            FrameVisibility::Iconified => crate::editor::set_frame_visibility(i, &frame, false),
+    loop {
+        let update = term.borrow_mut().take_frame_fullscreen_update();
+        let Some((frame_id, fullscreen)) = update else {
+            break;
         };
-        if let Err(flow) = result {
+        apply_native_fullscreen_update(i, frame_id, fullscreen);
+    }
+
+    loop {
+        let update = term.borrow_mut().take_frame_appearance();
+        let Some((frame_id, appearance)) = update else { break };
+        if let Err(flow) = crate::editor::record_native_frame_appearance(i, frame_id, appearance) {
             report_flow(i, flow);
         }
     }
 
-    if let Some((frame_id, fullscreen)) = term.borrow_mut().take_frame_fullscreen_update() {
-        apply_native_fullscreen_update(i, frame_id, fullscreen);
-    }
-
-    if let Some((frame_id, focused)) = focus
-        && let Some(frame) = i
-            .frames
-            .iter()
-            .find(|frame| frame.borrow().id == frame_id)
-            .cloned()
-    {
+    loop {
+        let update = term.borrow_mut().take_frame_focus_update();
+        let Some((frame_id, focused)) = update else {
+            break;
+        };
+        let Some(frame) = i.frames.iter().find(|frame| {
+            let frame = frame.borrow();
+            frame.id == frame_id && !frame.dead
+        }).cloned() else {
+            continue;
+        };
+        if focused {
+            i.native_focused_frame_id = Some(frame_id);
+            select_input_frame(i, frame_id);
+        } else if i.native_focused_frame_id == Some(frame_id) {
+            i.native_focused_frame_id = None;
+        }
         let event_name = if focused { "focus-in" } else { "focus-out" };
         let handler_name = if focused {
             "handle-focus-in"
@@ -1125,22 +1272,36 @@ pub(super) fn apply_frame_selection<T: KeyIo>(
         }
     }
 
-    if let Some(frame_id) = term.borrow_mut().take_frame_delete_request()
-        && let Some(frame) = i
-            .frames
-            .iter()
-            .find(|frame| frame.borrow().id == frame_id)
-            .cloned()
-    {
+    if let Some(frame_id) = term.borrow_mut().take_frame_selection() {
+        select_input_frame(i, frame_id);
+    }
+
+    loop {
+        let request = term.borrow_mut().take_frame_delete_request();
+        let Some(frame_id) = request else {
+            break;
+        };
+        let Some(frame) = i.frames.iter().find(|frame| {
+            let frame = frame.borrow();
+            frame.id == frame_id && !frame.dead
+        }).cloned() else {
+            continue;
+        };
         let delete_frame = Value::Sym(i.q("delete-frame"));
         if let Err(flow) = i.apply(&delete_frame, vec![Value::Frame(frame)]) {
             report_flow(i, flow);
         }
     }
 
-    if let Some((frame_id, outer_window_id)) = term.borrow_mut().take_frame_outer_window_id() {
+    loop {
+        let update = term.borrow_mut().take_frame_outer_window_id();
+        let Some((frame_id, outer_window_id)) = update else {
+            break;
+        };
         dispatch_frame_outer_window_id(i, frame_id, outer_window_id);
     }
+
+    dispatch_pending_system_sleep(term, i);
 
     if term.borrow_mut().take_power_off_request() {
         let save_and_quit = Value::Sym(i.q("save-buffers-kill-emacs"));
@@ -1158,7 +1319,10 @@ fn apply_native_fullscreen_update(
     let Some(frame) = i
         .frames
         .iter()
-        .find(|frame| frame.borrow().id == frame_id)
+        .find(|frame| {
+            let frame = frame.borrow();
+            frame.id == frame_id && !frame.dead
+        })
         .cloned()
     else {
         return;
@@ -1202,18 +1366,52 @@ mod native_fullscreen_parameter_tests {
 
 #[cfg(test)]
 mod native_visibility_update_tests {
-    use super::{apply_frame_selection, select_input_frame};
+    use super::{apply_frame_selection, dispatch_pending_frame_moves, select_input_frame};
     use crate::{
-        frontend::{FrameVisibility, KeyIo},
+        frontend::{FrameVisibility, FrameWindowBackend, KeyIo},
         lisp::{Interp, Value},
     };
-    use std::{cell::RefCell, io, rc::Rc, time::Duration};
+    use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, time::Duration};
 
-    struct VisibilityIo(Option<(usize, FrameVisibility)>);
+    struct VisibilityIo(VecDeque<(usize, FrameVisibility)>);
 
+    #[derive(Default)]
+    struct VisibilityBackend(RefCell<Vec<(usize, bool)>>);
+
+    impl FrameWindowBackend for VisibilityBackend {
+        fn set_visible(&self, frame: usize, visible: bool) -> Result<(), String> {
+            self.0.borrow_mut().push((frame, visible));
+            Ok(())
+        }
+
+        fn raise(&self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn lower(&self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn warp_pointer_in_frame(&self, _: usize, _: i128, _: i128) -> Result<Option<(i128, i128)>, String> {
+            Ok(None)
+        }
+
+        fn warp_pointer_absolute(&self, _: usize, _: i128, _: i128) -> Result<Option<(i128, i128)>, String> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
     struct SelectionIo {
         selection: Option<usize>,
-        delete: Option<usize>,
+        delete: VecDeque<usize>,
+        focus: VecDeque<(usize, bool)>,
+        outer_ids: VecDeque<(usize, u32)>,
+        moves: VecDeque<(usize, i128, i128)>,
+        sleep: VecDeque<bool>,
+        appearances: VecDeque<(usize, &'static str)>,
+        modal_input: VecDeque<crate::frontend::InputEvent>,
+        fullscreen: VecDeque<(usize, Option<&'static str>)>,
     }
 
     impl KeyIo for VisibilityIo {
@@ -1236,13 +1434,17 @@ mod native_visibility_update_tests {
         }
 
         fn take_frame_visibility_update(&mut self) -> Option<(usize, FrameVisibility)> {
-            self.0.take()
+            self.0.pop_front()
         }
     }
 
     impl KeyIo for SelectionIo {
         fn poll_key(&mut self, _dur: Duration) -> io::Result<Option<i128>> {
             Ok(None)
+        }
+
+        fn poll_key_or_mouse(&mut self, _dur: Duration) -> io::Result<Option<crate::frontend::InputEvent>> {
+            Ok(self.modal_input.pop_front())
         }
 
         fn unread(&mut self, _key: i128) {}
@@ -1263,8 +1465,32 @@ mod native_visibility_update_tests {
             self.selection.take()
         }
 
+        fn take_frame_fullscreen_update(&mut self) -> Option<(usize, Option<&'static str>)> {
+            self.fullscreen.pop_front()
+        }
+
+        fn take_frame_appearance(&mut self) -> Option<(usize, &'static str)> {
+            self.appearances.pop_front()
+        }
+
+        fn take_frame_focus_update(&mut self) -> Option<(usize, bool)> {
+            self.focus.pop_front()
+        }
+
+        fn take_system_sleep_update(&mut self) -> Option<bool> {
+            self.sleep.pop_front()
+        }
+
+        fn take_frame_moved(&mut self) -> Option<(usize, i128, i128)> {
+            self.moves.pop_front()
+        }
+
+        fn take_frame_outer_window_id(&mut self) -> Option<(usize, u32)> {
+            self.outer_ids.pop_front()
+        }
+
         fn take_frame_delete_request(&mut self) -> Option<usize> {
-            self.delete.take()
+            self.delete.pop_front()
         }
     }
 
@@ -1275,6 +1501,9 @@ mod native_visibility_update_tests {
             .spawn(|| {
                 let mut interp = Interp::new();
                 let frame_id = interp.selected_frame.as_ref().unwrap().borrow().id;
+                interp.eval_str("(set-frame-parameter nil 'window-system 'ns)").unwrap();
+                let backend = Rc::new(VisibilityBackend::default());
+                interp.set_frame_window_backend(Some(backend.clone()));
                 for name in ["icon", "visibility", "remacs--visibility-known"] {
                     let symbol = interp.q(name);
                     assert!(interp.obarray.unintern_symbol(symbol));
@@ -1284,16 +1513,110 @@ mod native_visibility_update_tests {
                     (FrameVisibility::Iconified, "icon"),
                     (FrameVisibility::Visible, "t"),
                 ] {
-                    let term = Rc::new(RefCell::new(VisibilityIo(Some((
+                    let term = Rc::new(RefCell::new(VisibilityIo(VecDeque::from([(
                         frame_id,
                         native_visibility,
-                    )))));
+                    )]))));
                     apply_frame_selection(&term, &mut interp);
                     let actual = interp
                         .eval_str("(frame-visible-p (selected-frame))")
                         .unwrap();
                     assert_eq!(interp.prin1_to_string(&actual), expected);
                 }
+                assert!(backend.0.borrow().is_empty());
+                interp.eval_str("(make-frame-invisible nil t)").unwrap();
+                assert_eq!(*backend.0.borrow(), vec![(frame_id, false)]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn native_visibility_updates_apply_to_all_live_frames_in_one_pass() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let first = interp.selected_frame.as_ref().unwrap().clone();
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                interp.frames.push(second.clone());
+                let term = Rc::new(RefCell::new(VisibilityIo(VecDeque::from([
+                    (first.borrow().id, FrameVisibility::Hidden),
+                    (usize::MAX, FrameVisibility::Visible),
+                    (second.borrow().id, FrameVisibility::Iconified),
+                ]))));
+                apply_frame_selection(&term, &mut interp);
+                assert_eq!(crate::editor::frame_visibility(&interp, &first), FrameVisibility::Hidden);
+                assert_eq!(crate::editor::frame_visibility(&interp, &second), FrameVisibility::Iconified);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn native_fullscreen_updates_apply_to_all_live_frames_in_one_pass() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let first = interp.selected_frame.as_ref().unwrap().clone();
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                interp.frames.push(second.clone());
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    fullscreen: VecDeque::from([
+                        (first.borrow().id, Some("fullboth")),
+                        (usize::MAX, Some("fullwidth")),
+                        (second.borrow().id, Some("maximized")),
+                    ]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                let parameter = Value::Sym(interp.q("frame-parameter"));
+                let fullscreen = Value::Sym(interp.q("fullscreen"));
+                for (frame, expected) in [(first, "fullboth"), (second, "maximized")] {
+                    let value = interp.apply(&parameter, vec![Value::Frame(frame), fullscreen.clone()]).unwrap();
+                    assert_eq!(interp.prin1_to_string(&value), expected);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn native_focus_updates_dispatch_every_transition_in_order() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let first_id = interp.selected_frame.as_ref().unwrap().borrow().id;
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                let second_id = second.borrow().id;
+                interp.frames.push(second);
+                interp.eval_str(
+                    "(defvar qa-focus-events nil)
+                     (defun qa-log-focus (event)
+                       (push (list (car event) (eq (cadr event) (selected-frame)))
+                             qa-focus-events))
+                     (fset 'handle-focus-in #'qa-log-focus)
+                     (fset 'handle-focus-out #'qa-log-focus)",
+                ).unwrap();
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    focus: VecDeque::from([
+                        (first_id, true), (first_id, false),
+                        (second_id, true), (second_id, false),
+                    ]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                let events = interp.eval_str("(nreverse qa-focus-events)").unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&events),
+                    "((focus-in t) (focus-out t) (focus-in t) (focus-out t))"
+                );
+                assert_eq!(interp.native_focused_frame_id, None);
             })
             .unwrap()
             .join()
@@ -1314,7 +1637,7 @@ mod native_visibility_update_tests {
 
                 let term = Rc::new(RefCell::new(SelectionIo {
                     selection: Some(target_id),
-                    delete: None,
+                    ..SelectionIo::default()
                 }));
                 apply_frame_selection(&term, &mut interp);
 
@@ -1361,6 +1684,172 @@ mod native_visibility_update_tests {
     }
 
     #[test]
+    fn modal_service_requests_end_isearch_and_remain_pending() {
+        use crate::frontend::InputEvent;
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    modal_input: VecDeque::from([
+                        InputEvent::NativeService {
+                            name: "open-selection".to_owned(),
+                            argument: "example".to_owned(),
+                        },
+                        InputEvent::Key(13),
+                    ]),
+                    ..SelectionIo::default()
+                }));
+                super::isearch_loop(&term, &mut interp, false, false).unwrap();
+                assert!(matches!(interp.pending_frontend_input.pop_front(),
+                    Some(InputEvent::NativeService { name, argument })
+                        if name == "open-selection" && argument == "example"));
+                assert!(matches!(term.borrow().modal_input.front(), Some(InputEvent::Key(13))));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn native_appearance_updates_follow_system_unless_the_frame_has_an_override() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let frame = interp.selected_frame.as_ref().unwrap().clone();
+                let frame_id = frame.borrow().id;
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    appearances: VecDeque::from([(frame_id, "NSAppearanceNameDarkAqua")]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                let appearance = |i: &Interp| {
+                    crate::lisp::builtins::nsgui::ns_color_appearance_for_frame(i, &frame)
+                };
+                assert_eq!(appearance(&interp), Some("NSAppearanceNameDarkAqua"));
+                interp.eval_str("(set-frame-parameter nil 'ns-appearance 'light)").unwrap();
+                assert_eq!(appearance(&interp), Some("NSAppearanceNameAqua"));
+                interp.eval_str("(set-frame-parameter nil 'ns-appearance nil)").unwrap();
+                assert_eq!(appearance(&interp), Some("NSAppearanceNameDarkAqua"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn system_sleep_updates_run_lisp_hooks_in_order() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                interp.eval_str(
+                    "(require 'system-sleep)
+                     (defvar qa-sleep-events nil)
+                     (setq system-sleep--back-end 'ns)
+                     (add-hook 'system-sleep-event-functions
+                               (lambda (event) (push (sleep-event-state event) qa-sleep-events)))",
+                ).unwrap();
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    sleep: VecDeque::from([true, false]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                let events = interp.eval_str("(nreverse qa-sleep-events)").unwrap();
+                assert_eq!(interp.prin1_to_string(&events), "(pre-sleep post-wake)");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn frame_moves_dispatch_hooks_for_each_frame_in_one_pass() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let first_id = interp.selected_frame.as_ref().unwrap().borrow().id;
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                let second_id = second.borrow().id;
+                interp.frames.push(second);
+                interp.eval_str(
+                    "(defvar qa-moves nil)
+                     (add-hook 'move-frame-functions
+                               (lambda (frame) (push (list (frame-parameter frame 'left)
+                                                            (frame-parameter frame 'top)) qa-moves)))",
+                ).unwrap();
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    moves: VecDeque::from([(first_id, 30, 40), (second_id, 50, 60)]),
+                    ..SelectionIo::default()
+                }));
+                dispatch_pending_frame_moves(&term, &mut interp).unwrap();
+                let moves = interp.eval_str("(nreverse qa-moves)").unwrap();
+                assert_eq!(interp.prin1_to_string(&moves), "((30 40) (50 60))");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn outer_window_ids_update_all_live_frames_in_one_pass() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let first = interp.selected_frame.as_ref().unwrap().clone();
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                interp.frames.push(second.clone());
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    outer_ids: VecDeque::from([
+                        (first.borrow().id, 107),
+                        (usize::MAX, 999),
+                        (second.borrow().id, 112),
+                    ]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                let get = Value::Sym(interp.q("frame-parameter"));
+                let key = Value::Sym(interp.q("outer-window-id"));
+                for (frame, expected) in [(first, 107), (second, 112)] {
+                    let id = interp.apply(&get, vec![Value::Frame(frame), key.clone()]).unwrap();
+                    assert_eq!(id.int(), Some(expected));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn native_frame_delete_requests_close_all_requested_frames_in_one_pass() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new();
+                let keep = interp.selected_frame.as_ref().unwrap().clone();
+                let first = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                let second = crate::editor::Frame::new_tty(0, 0, 80, 24);
+                interp.frames.extend([first.clone(), second.clone()]);
+                let first_id = first.borrow().id;
+                let second_id = second.borrow().id;
+                let term = Rc::new(RefCell::new(SelectionIo {
+                    delete: VecDeque::from([first_id, first_id, usize::MAX, second_id]),
+                    ..SelectionIo::default()
+                }));
+                apply_frame_selection(&term, &mut interp);
+                assert!(first.borrow().dead);
+                assert!(second.borrow().dead);
+                assert!(!keep.borrow().dead);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn native_frame_deletion_keeps_delete_frame_identity_after_unintern() {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
@@ -1381,7 +1870,8 @@ mod native_visibility_update_tests {
 
                 let term = Rc::new(RefCell::new(SelectionIo {
                     selection: None,
-                    delete: Some(target_id),
+                    delete: VecDeque::from([target_id]),
+                    ..SelectionIo::default()
                 }));
                 apply_frame_selection(&term, &mut interp);
 
@@ -1408,7 +1898,7 @@ pub fn dispatch_key_core(
     arg_mode: &mut bool,
     isearch: Option<&mut dyn FnMut(&mut Interp, bool, bool) -> io::Result<()>>,
 ) -> io::Result<()> {
-    dispatch_key_core_inner(i, key, keys, arg_mode, isearch, None, None)
+    dispatch_key_core_inner(i, key, keys, arg_mode, isearch, None, None, true)
 }
 
 pub(crate) fn key_event_lisp_value(i: &mut Interp, code: i128) -> Value {
@@ -1432,7 +1922,14 @@ fn dispatch_key_core_inner(
     mut isearch: Option<&mut dyn FnMut(&mut Interp, bool, bool) -> io::Result<()>>,
     mut command_flow: Option<&mut Option<crate::lisp::Flow>>,
     command_event: Option<&Value>,
+    record: bool,
 ) -> io::Result<()> {
+    if i.macro_replaying || (record && command_event.is_none()) {
+        crate::editor::set_keyboard_event_frame(i, i.macro_replaying);
+    }
+    if record && !i.macro_replaying && command_event.is_none() {
+        i.clear_echo_for_input();
+    }
     // GNU read_char updates `last-input-event' for every event as it is
     // read, including prefix keys that do not execute a command yet.
     // `last-command-event' is updated later, when a command is found.
@@ -1441,15 +1938,20 @@ fn dispatch_key_core_inner(
         .unwrap_or_else(|| key_event_lisp_value(i, key));
     let last_input_event = i.q("last-input-event");
     i.store_internal_value(last_input_event, input_event.clone());
-    if command_event.is_none() {
+    if record && command_event.is_none() {
         crate::editor::record_recent_input_event(i, input_event.clone());
     }
     // Prefix-argument digits take the early path below, but still belong to
     // the recorded input, just like all other keys.
-    if !i.macro_replaying {
+    if record && !i.macro_replaying && !crate::editor::input_recording_inhibited(i) {
         let defining = i.q("defining-kbd-macro");
         if i.symbol_value(defining).truthy() {
-            i.kbd_macro_events.push(Value::Int(key));
+            let recorded = if mouse_event_position(&input_event).is_some() {
+                input_event.clone()
+            } else {
+                Value::Int(key)
+            };
+            i.kbd_macro_events.push(recorded);
         }
     }
     if keys.is_empty() {
@@ -1459,52 +1961,11 @@ fn dispatch_key_core_inner(
         i.store_internal_value(shift_translated, Value::Nil);
     }
     {
-        if *arg_mode {
-            let digit = (48..58).contains(&key);
-            let minus = key == 45;
-            let cu = key == 21;
-            if digit || minus || cu {
-                i.command_key_events = vec![input_event.clone()];
-                i.command_raw_key_events = vec![input_event.clone()];
-                i.command_key_start = 0;
-                let lce = i.q("last-command-event");
-                i.store_internal_value(lce, input_event);
-                let name = if cu {
-                    "universal-argument"
-                } else {
-                    "digit-argument"
-                };
-                let id = i.intern(name);
-                let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
-                match i.command_execute(&Value::Sym(id)) {
-                    Ok(_) => post_command_undo_boundary(i),
-                    Err(flow) if flow.is_quit() => {
-                        *arg_mode = false;
-                        command_quit(i, flow);
-                    }
-                    Err(flow) if i.macro_replaying || i.macro_strict => {
-                        i.macro_replay.clear();
-                        i.macro_pending_flow = Some(flow);
-                    }
-                    Err(flow) => report_flow(i, flow),
-                }
-                i.command_key_capture_active = was_capturing;
-                crate::editor::record_recent_command(i, Value::Sym(id));
-                i.command_key_events.clear();
-                i.command_raw_key_events.clear();
-                i.command_key_start = 0;
-                return Ok(());
-            }
-            *arg_mode = false;
-        }
+        *arg_mode = false;
         if keys.is_empty() {
             i.command_key_events.clear();
             i.command_raw_key_events.clear();
             i.command_key_start = 0;
-        }
-        if key & CHAR_SHIFT != 0 {
-            let shift_translated = i.q("this-command-keys-shift-translated");
-            i.store_internal_value(shift_translated, Value::t());
         }
         keys.push(key);
         if i.command_raw_key_events.is_empty() && keys.len() > 1 {
@@ -1520,11 +1981,11 @@ fn dispatch_key_core_inner(
         // separately from the raw events used to produce it.
         let lookup = match command_event {
             Some(event) if mouse_event_position(event).is_some() => {
-                Ok((lookup_command_at_event(i, &seq, event), keys.clone()))
+                Ok((lookup_command_at_event_with_remap(i, &seq, event, false), keys.clone(), None))
             }
-            _ => lookup_command_with_sequence(i, &seq),
+            _ => lookup_command_with_sequence(i, &seq, false),
         };
-        let (binding, logical_keys) = match lookup {
+        let (binding, logical_keys, translated_events) = match lookup {
             Ok(result) => result,
             Err(flow) => {
                 if let Some(slot) = command_flow.as_mut() {
@@ -1542,11 +2003,11 @@ fn dispatch_key_core_inner(
             }
         };
         *keys = logical_keys;
-        let logical_events = keys
+        let logical_events = translated_events.unwrap_or_else(|| keys
             .iter()
             .copied()
             .map(|code| key_event_lisp_value(i, code))
-            .collect();
+            .collect());
         i.command_key_events = logical_events;
         if let Some(last) = i.command_key_events.last_mut()
             && command_event.is_some()
@@ -1558,14 +2019,37 @@ fn dispatch_key_core_inner(
             i.command_raw_key_events.clear();
             return Ok(());
         }
+        if !matches!(binding, LookupResult::Prefix) {
+            count_input_key_sequence(i);
+        }
+        let fallback_edit = match keys.as_slice() {
+            &[13] => Some((13, "newline")),
+            &[127] => Some((127, "delete-backward-char")),
+            &[key] if (32..CHAR_CTL).contains(&key) => Some((key, "self-insert-command")),
+            _ => None,
+        };
+        let binding = if matches!(binding, LookupResult::None) && keys.len() > 1 {
+            prefix_help_binding(i).map_or(binding, LookupResult::Command)
+        } else {
+            binding
+        };
+        let undefined = matches!(binding, LookupResult::None) && fallback_edit.is_none();
+        let binding = match binding {
+            LookupResult::None if fallback_edit.is_none() => {
+                LookupResult::Command(Value::Sym(i.q("undefined")))
+            }
+            binding => binding,
+        };
         match binding {
             LookupResult::Command(raw_cmd) => {
                 // GNU command_loop_1: a symbol binding is checked
                 // against `[remap CMD]' in the active maps first —
                 // `self-insert-command' under `y-or-n-p-map' becomes
                 // `y-or-n-p-insert-y'.
+                let position = i.command_key_events.last()
+                    .and_then(mouse_event_position).unwrap_or(Value::Nil);
                 let cmd = match &raw_cmd {
-                    Value::Sym(_) => crate::editor::command_remapping_pub(i, &raw_cmd)
+                    Value::Sym(_) => crate::editor::command_remapping_pub(i, &raw_cmd, position)
                         .ok()
                         .filter(|v| v.truthy())
                         .unwrap_or_else(|| raw_cmd.clone()),
@@ -1580,15 +2064,19 @@ fn dispatch_key_core_inner(
                 let prev = i.symbol_value(this_cmd);
                 let lc = i.q("last-command");
                 i.store_internal_value(lc, prev);
-                i.store_internal_value(this_cmd, cmd.clone());
-                let pa = i.q("prefix-arg");
-                let prefix = i.symbol_value(pa);
-                let has_prefix_arg = !prefix.is_nil();
-                let cpa = i.q("current-prefix-arg");
-                i.store_internal_value(cpa, prefix);
-                // Consume prefix-arg BEFORE executing so commands that
-                // set it (C-u, digit-argument) affect the NEXT command.
-                i.store_internal_value(pa, Value::Nil);
+                let original = if undefined { Value::Nil } else { raw_cmd };
+                set_command_identity(i, original, &cmd);
+                // Hooks can replace the command without changing the
+                // original binding or real-this-command.
+                let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
+                let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "pre-command-hook");
+                let cmd = command_after_pre_hook(i, this_cmd);
+                // Macro playback's self-insert fast path consumes the
+                // prefix without invoking Lisp variable watchers.
+                let self_insert = i.q("self-insert-command");
+                let notify_watchers = !i.macro_replaying || !i.sym_is(&cmd, self_insert);
+                let prefix_result = i.consume_command_prefix(notify_watchers);
+                let has_prefix_arg = matches!(prefix_result, Ok(true));
                 // isearch commands enter a dedicated incremental loop
                 // rather than running once through command_execute.
                 let isearch_cmd = if let Value::Sym(id) = &cmd {
@@ -1602,46 +2090,23 @@ fn dispatch_key_core_inner(
                 } else {
                     None
                 };
-                if let Some((back, re)) = isearch_cmd {
-                    if let Some(hook) = isearch.as_mut() {
-                        let was_capturing =
-                            std::mem::replace(&mut i.command_key_capture_active, true);
-                        let result = hook(i, back, re);
-                        i.command_key_capture_active = was_capturing;
-                        result?;
-                        post_command_undo_boundary(i);
-                        i.command_key_events.clear();
-                        i.command_raw_key_events.clear();
-                        i.command_key_start = 0;
-                        return Ok(());
-                    } else if i.macro_replaying {
-                        // GNU keyboard macros feed their remaining events to
-                        // the nested isearch loop. Running the Lisp
-                        // interactive fallback here would instead prompt
-                        // for a search string and hit EOF in batch mode.
-                        let term = std::rc::Rc::new(std::cell::RefCell::new(MacroReplayKeyIo));
-                        let was_capturing =
-                            std::mem::replace(&mut i.command_key_capture_active, true);
-                        let result = isearch_loop(&term, i, back, re);
-                        i.command_key_capture_active = was_capturing;
-                        result?;
-                        post_command_undo_boundary(i);
-                        i.command_key_events.clear();
-                        i.command_raw_key_events.clear();
-                        i.command_key_start = 0;
-                        return Ok(());
-                    }
-                }
-                // GNU command_loop_1: `pre-command-hook' runs before
-                // the command, `post-command-hook' after it — even on
-                // error (both via safe_run_hooks).
-                let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
-                let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "pre-command-hook");
-                let ignore_command = i.q("ignore");
-                let skip_command =
-                    matches!(i.symbol_value(this_cmd), Value::Sym(id) if id == ignore_command);
                 let mut boundary = false;
-                let result = if skip_command {
+                let result = if let Err(flow) = prefix_result {
+                    Err(flow)
+                } else if let Some((back, re)) = isearch_cmd
+                    && (isearch.is_some() || i.macro_replaying)
+                {
+                    let search = if let Some(hook) = isearch.as_mut() {
+                        hook(i, back, re)
+                    } else {
+                        // Macro replay feeds events to the same nested search loop.
+                        let term = std::rc::Rc::new(std::cell::RefCell::new(MacroReplayKeyIo));
+                        isearch_loop(&term, i, back, re)
+                    };
+                    if let Err(error) = search {
+                        i.command_key_capture_active = was_capturing;
+                        return Err(error);
+                    }
                     Ok(Value::Nil)
                 } else if let Some(event) = command_event {
                     i.command_execute_with_keys(&cmd, &Value::vector(vec![event.clone()]))
@@ -1651,7 +2116,7 @@ fn dispatch_key_core_inner(
                 let command_succeeded = result.is_ok();
                 match result {
                     Ok(_) => {
-                        boundary = !skip_command;
+                        boundary = true;
                         if matches!(&cmd, Value::Sym(id) if i.symbol_name(*id) == "self-insert-command")
                         {
                             hide_pointer_after_self_insert(i);
@@ -1669,16 +2134,10 @@ fn dispatch_key_core_inner(
                             // GNU `command_loop_2': an error during a
                             // macro iteration terminates the macro and
                             // propagates out of `execute-kbd-macro'.
-                            i.macro_replay.clear();
+                            i.discard_active_macro_keys();
                             i.macro_pending_flow = Some(e);
                         } else {
-                            let crate::lisp::error::Flow::Signal(signal) = e else {
-                                unreachable!()
-                            };
-                            let sym = signal.symbol();
-                            let data = signal.data();
-                            let msg = signal_text(i, &sym, &data);
-                            i.message(&msg);
+                            report_interactive_command_error(i, e);
                         }
                     }
                     Err(crate::lisp::error::Flow::Throw(tag, v)) => {
@@ -1717,7 +2176,7 @@ fn dispatch_key_core_inner(
                         } else if i.macro_replaying || i.macro_strict {
                             // Uncaught throw aborts the macro (GNU
                             // command_loop_2 → `no-catch' signal).
-                            i.macro_replay.clear();
+                            i.discard_active_macro_keys();
                             i.macro_pending_flow = Some(crate::lisp::error::Flow::Throw(tag, v));
                         } else {
                             let mut message = EmacsText::from("No catch for tag: ");
@@ -1734,8 +2193,19 @@ fn dispatch_key_core_inner(
                 if boundary {
                     post_command_undo_boundary(i);
                 }
-                if !command_flow.as_ref().is_some_and(|flow| flow.is_some()) {
+                // A nonlocal exit leaves the minibuffer command loop before
+                // post-command-hook. Input methods can block in that hook
+                // while waiting for input to a minibuffer that just exited.
+                let leaving_minibuffer = i.minibuf_catching_exit
+                    && (i.minibuf_exited || i.minibuf_pending_flow.is_some());
+                if command_succeeded {
+                    remember_command_prefix(i);
+                }
+                if !leaving_minibuffer && !command_flow.as_ref().is_some_and(|flow| flow.is_some()) {
                     let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "post-command-hook");
+                }
+                if command_succeeded {
+                    remember_real_command(i);
                 }
                 i.command_key_capture_active = was_capturing;
                 // Continue arg entry after C-u / M-digit / M--.
@@ -1743,7 +2213,8 @@ fn dispatch_key_core_inner(
                     let n = i.symbol_name(*id);
                     *arg_mode = command_succeeded && matches!(
                         n.as_str(),
-                        "universal-argument" | "digit-argument" | "negative-argument"
+                        "universal-argument" | "universal-argument-more"
+                            | "digit-argument" | "negative-argument"
                     );
                 }
                 // Command boundary: `cancel-kbd-macro-events` truncates
@@ -1760,82 +2231,58 @@ fn dispatch_key_core_inner(
                 // Plain char → self-insert.  GNU treats these as
                 // `self-insert-command'/`newline'/`delete-backward-char'
                 // commands: this-command is set and the command hooks run.
-                if keys.len() == 1 {
-                    if let Some(&k) = keys.first() {
-                        let name = if k < CHAR_CTL && k >= 32 && k != 127 {
-                            Some("self-insert-command")
-                        } else if k == b'\r' as i128 {
-                            Some("newline")
-                        } else if k == 127 {
-                            Some("delete-backward-char")
-                        } else {
-                            None
-                        };
-                        if let Some(n) = name {
-                            let cmd_sym = Value::Sym(i.intern(n));
-                            crate::editor::record_recent_command(i, cmd_sym.clone());
-                            let this_cmd = i.q("this-command");
-                            let prev = i.symbol_value(this_cmd);
-                            let lc = i.q("last-command");
-                            i.store_internal_value(lc, prev);
-                            i.store_internal_value(this_cmd, cmd_sym);
-                            let was_capturing =
-                                std::mem::replace(&mut i.command_key_capture_active, true);
-                            let _ = crate::lisp::builtins::evalfn::safe_call_hook(
-                                i,
-                                "pre-command-hook",
-                            );
-                            let ignore_command = i.q("ignore");
-                            let skip_command = matches!(
-                                i.symbol_value(this_cmd),
-                                Value::Sym(id) if id == ignore_command
-                            );
-                            if !skip_command {
-                                if k == 127 {
-                                    if let Some(b) = i.current_buffer_ref() {
-                                        let p = b.borrow().point();
-                                        if p > 0 {
-                                            let _ =
-                                                crate::buffer::primitives::chg_delete(i, p - 1, p);
-                                        }
-                                    }
-                                } else if i.current_buffer_ref().is_some() {
-                                    let s = if k == b'\r' as i128 {
-                                        "\n".to_string()
-                                    } else {
-                                        char::from_u32(k as u32).unwrap_or('?').to_string()
-                                    };
-                                    let _ = crate::buffer::primitives::chg_insert_pt(i, &s, false);
-                                    if n == "self-insert-command" {
-                                        hide_pointer_after_self_insert(i);
-                                    }
+                if let Some((k, n)) = fallback_edit {
+                    let cmd_sym = Value::Sym(i.intern(n));
+                    crate::editor::record_recent_command(i, cmd_sym.clone());
+                    let this_cmd = i.q("this-command");
+                    let prev = i.symbol_value(this_cmd);
+                    let lc = i.q("last-command");
+                    i.store_internal_value(lc, prev);
+                    set_command_identity(i, cmd_sym.clone(), &cmd_sym);
+                    let was_capturing =
+                        std::mem::replace(&mut i.command_key_capture_active, true);
+                    let _ = crate::lisp::builtins::evalfn::safe_call_hook(
+                        i,
+                        "pre-command-hook",
+                    );
+                    let ignore_command = i.q("ignore");
+                    let skip_command = matches!(
+                        i.symbol_value(this_cmd),
+                        Value::Sym(id) if id == ignore_command
+                    );
+                    if !skip_command {
+                        if k == 127 {
+                            if let Some(b) = i.current_buffer_ref() {
+                                let p = b.borrow().point();
+                                if p > 0 {
+                                    let _ =
+                                        crate::buffer::primitives::chg_delete(i, p - 1, p);
                                 }
-                                post_command_undo_boundary(i);
                             }
-                            keys.clear();
-                            let _ = crate::lisp::builtins::evalfn::safe_call_hook(
-                                i,
-                                "post-command-hook",
-                            );
-                            i.command_key_capture_active = was_capturing;
-                            i.command_key_events.clear();
-                            i.command_raw_key_events.clear();
-                            i.command_key_start = 0;
-                            return Ok(());
+                        } else if i.current_buffer_ref().is_some() {
+                            let s = if k == b'\r' as i128 {
+                                "\n".to_string()
+                            } else {
+                                char::from_u32(k as u32).unwrap_or('?').to_string()
+                            };
+                            let _ =
+                                crate::buffer::primitives::insert_str_at_point(i, &s, false);
+                            if n == "self-insert-command" {
+                                hide_pointer_after_self_insert(i);
+                            }
                         }
+                        post_command_undo_boundary(i);
                     }
+                    keys.clear();
+                    let _ = crate::lisp::builtins::evalfn::safe_call_hook(
+                        i,
+                        "post-command-hook",
+                    );
+                    i.command_key_capture_active = was_capturing;
+                    i.command_key_events.clear();
+                    i.command_raw_key_events.clear();
+                    i.command_key_start = 0;
                 }
-                i.message(&format!(
-                    "{} is undefined",
-                    keys.iter()
-                        .map(|k| crate::editor::describe_key_pub(*k))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ));
-                keys.clear();
-                i.command_key_events.clear();
-                i.command_raw_key_events.clear();
-                i.command_key_start = 0;
             }
         }
     }
@@ -1850,27 +2297,50 @@ fn dispatch_key_core_inner(
 /// outer call's still-queued events are left for the outer drain.
 /// Stops early when a command error set `macro_pending_flow'.
 pub fn replay_macro_events(i: &mut Interp, stop: usize) {
+    let terminal = std::rc::Rc::new(std::cell::RefCell::new(MacroReplayKeyIo));
+    let use_macro_reader = i.minibuf_reader.is_none();
+    if use_macro_reader {
+        install_minibuf_input(&terminal, i);
+    }
     let mut keys: Vec<i128> = Vec::new();
     let mut arg_mode = false;
-    // Events consumed in this drain — GNU's executing_kbd_macro_index,
-    // the number already read from the current iteration.
-    let mut idx: i128 = 0;
-    while i.macro_replay.len() > stop {
-        let Some(k) = i.macro_replay.pop_front() else {
+    let parent_floor = std::mem::replace(&mut i.macro_replay_floor, stop);
+    loop {
+        let Some((key, payload)) = i.pop_macro_replay_key() else {
             break;
         };
-        let eki = i.q("executing-kbd-macro-index");
-        i.store_internal_value(eki, Value::Int(idx));
-        idx += 1;
-        i.macro_replaying = true;
-        if dispatch_key_core(i, k, &mut keys, &mut arg_mode, None).is_err() {
-            i.macro_replaying = false;
-            return;
+        let previous = std::mem::replace(&mut i.macro_replaying, true);
+        let result = dispatch_macro_key(&terminal, i, key, payload.as_ref(), &mut keys, &mut arg_mode);
+        i.macro_replaying = previous;
+        if result.is_err() {
+            break;
         }
-        i.macro_replaying = false;
         if i.macro_pending_flow.is_some() || i.quit_editor {
-            return;
+            break;
         }
+    }
+    i.discard_active_macro_keys();
+    i.macro_replay_floor = parent_floor;
+    if use_macro_reader {
+        i.minibuf_reader = None;
+    }
+}
+
+fn dispatch_macro_key<T: KeyIo>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+    key: i128,
+    payload: Option<&Value>,
+    keys: &mut Vec<i128>,
+    arg_mode: &mut bool,
+) -> io::Result<()> {
+    if let Some(event) = payload {
+        if keys.is_empty() && let Some(area) = mouse_event_area(i, event) {
+            keys.push(area);
+        }
+        dispatch_unread_event(term, i, key, event, keys, arg_mode, false)
+    } else {
+        dispatch_key(term, i, key, keys, arg_mode)
     }
 }
 
@@ -1880,10 +2350,142 @@ fn command_quit(i: &mut Interp, flow: crate::lisp::error::Flow) {
     if i.minibuf_catching_exit {
         i.minibuf_pending_flow = Some(flow);
     } else if i.macro_replaying || i.macro_strict {
-        i.macro_replay.clear();
+        i.discard_active_macro_keys();
         i.macro_pending_flow = Some(flow);
     } else {
-        i.message("Quit");
+        report_interactive_command_error(i, flow);
+    }
+}
+
+fn count_input_key_sequence(i: &mut Interp) {
+    let counter = i.q("num-input-keys");
+    let count = i.symbol_value(counter).int().unwrap_or(0);
+    i.store_internal_value(counter, Value::Int(count.saturating_add(1)));
+}
+
+fn prefix_help_binding(i: &mut Interp) -> Option<Value> {
+    let command = i.q("prefix-help-command");
+    let command = i.symbol_value(command);
+    if command.is_nil() {
+        return None;
+    }
+    let event = match i.command_key_events.last()? {
+        Value::Cons(event) => event.try_borrow().ok()?.car.clone(),
+        event => event.clone(),
+    };
+    let help_char = i.q("help-char");
+    if crate::lisp::eq_values(&event, &i.symbol_value(help_char)) {
+        return Some(command);
+    }
+    let help_events = i.q("help-event-list");
+    let events = i.symbol_value(help_events);
+    crate::lisp::builtins::call_canonical_builtin(i, "memq", vec![event, events])
+        .is_ok_and(|found| found.truthy())
+        .then_some(command)
+}
+
+fn key_echo_delay(i: &mut Interp, keys: &[i128]) -> Option<f64> {
+    let pending = i.q("prefix-arg");
+    if i.minibuf_level > 0 || (keys.is_empty() && i.symbol_value(pending).is_nil()) {
+        return None;
+    }
+    let delay = i.q("echo-keystrokes");
+    let seconds = match i.symbol_value(delay) {
+        Value::Int(n) => n as f64,
+        Value::Float(n) => *n,
+        _ => return None,
+    };
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
+fn pending_key_echo(i: &mut Interp, keys: &[i128]) -> Result<Option<Value>, Flow> {
+    let describe_prefix = i.q("internal-echo-keystrokes-prefix");
+    let mut text = EmacsText::new();
+    if i.fbound_p(describe_prefix)
+        && let Value::Str(prefix) = i.apply(&Value::Sym(describe_prefix), vec![])?
+    {
+        text = prefix.borrow().clone();
+    }
+    if !keys.is_empty() {
+        let describe_keys = i.q("key-description");
+        let sequence = Value::vector(keys.iter().copied().map(Value::Int).collect());
+        if let Value::Str(description) = i.apply(&Value::Sym(describe_keys), vec![sequence])? {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.append(&*description.borrow());
+        }
+    }
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.push('-');
+    let text = Value::string(text);
+    let show_help = i.q("echo-keystrokes-help");
+    let append_help = i.q("help--append-keystrokes-help");
+    if i.bound_p(show_help) && i.symbol_value(show_help).truthy() && i.fbound_p(append_help)
+        && let with_help @ Value::Str(_) = i.apply(&Value::Sym(append_help), vec![text.clone()])?
+    {
+        return Ok(Some(with_help));
+    }
+    Ok(Some(text))
+}
+
+fn set_command_identity(i: &mut Interp, original: Value, command: &Value) {
+    let original_symbol = i.q("this-original-command");
+    i.store_internal_value(original_symbol, original);
+    for name in ["this-command", "real-this-command"] {
+        let symbol = i.q(name);
+        i.store_internal_value(symbol, command.clone());
+    }
+}
+
+fn command_after_pre_hook(i: &mut Interp, this_command: crate::lisp::value::SymId) -> Value {
+    let command = i.symbol_value(this_command);
+    if command.is_nil() {
+        Value::Sym(i.q("undefined"))
+    } else {
+        command
+    }
+}
+
+fn remember_command_prefix(i: &mut Interp) {
+    let current = i.q("current-prefix-arg");
+    let last = i.q("last-prefix-arg");
+    i.store_internal_value(last, i.symbol_value(current));
+}
+
+fn remember_real_command(i: &mut Interp) {
+    let real_this = i.q("real-this-command");
+    let real_last = i.q("real-last-command");
+    let command = i.symbol_value(real_this);
+    i.store_internal_value(real_last, command.clone());
+    let event = i.q("last-command-event");
+    if !matches!(i.symbol_value(event), Value::Cons(_)) {
+        let repeatable = i.q("last-repeatable-command");
+        i.store_internal_value(repeatable, command);
+    }
+}
+
+fn report_interactive_command_error(i: &mut Interp, flow: crate::lisp::error::Flow) {
+    if i.noninteractive {
+        report_flow(i, flow);
+        return;
+    }
+    let data = match flow {
+        crate::lisp::error::Flow::Signal(signal) => Value::cons(signal.symbol(), signal.data()),
+        crate::lisp::error::Flow::Quit => Value::list(vec![Value::Sym(crate::lisp::obarray::sym::QUIT)]),
+        other => {
+            report_flow(i, other);
+            return;
+        }
+    };
+    let result = crate::lisp::builtins::evalfn::command_error(i, data, "");
+    i.clear_quit_flag();
+    let inhibit = i.q("inhibit-quit");
+    i.store_internal_value(inhibit, Value::Nil);
+    if let Err(error) = result {
+        report_flow(i, error);
     }
 }
 
@@ -2019,7 +2621,7 @@ fn dispatch_tool_bar_command<T: KeyIo>(
         crate::editor::record_recent_input_event(i, prefix);
         crate::editor::record_recent_input_event(i, event.clone());
         keys.push(crate::editor::event_code_for("tool-bar"));
-        dispatch_unread_event(term, i, key, &event, keys, arg_mode)?;
+        dispatch_unread_event(term, i, key, &event, keys, arg_mode, true)?;
     }
     Ok(())
 }
@@ -2063,6 +2665,21 @@ fn dispatch_ns_service(
     i.store_internal_value(service_name, Value::string(name));
     i.store_internal_value(service_argument, Value::string(argument));
     dispatch_frontend_command(i, "ns-spi-service-call", keys, arg_mode);
+}
+
+fn dispatch_pending_system_sleep<T: KeyIo>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+) {
+    loop {
+        let update = term.borrow_mut().take_system_sleep_update();
+        let Some(sleeping) = update else {
+            break;
+        };
+        if let Err(flow) = dispatch_system_sleep_event(i, sleeping) {
+            report_flow(i, flow);
+        }
+    }
 }
 
 fn dispatch_system_sleep_event(i: &mut Interp, sleeping: bool) -> Result<(), Flow> {
@@ -2198,7 +2815,7 @@ fn dispatch_mouse_movement_event(
     }
     let last_input = i.q("last-input-event");
     i.store_internal_value(last_input, event.clone());
-    dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event))
+    dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event), true)
 }
 
 fn remember_gui_mouse_position(
@@ -2306,7 +2923,7 @@ fn dispatch_gui_window_autoselect(
         }
     }
 
-    let point = window.borrow().point.saturating_add(1) as i128;
+    let point = window.borrow().point().saturating_add(1) as i128;
     let (pixel_x, pixel_y) = frame_pixel_position.unwrap_or((x, y));
     let position = Value::list(vec![
         Value::Window(window),
@@ -2324,6 +2941,7 @@ fn dispatch_gui_window_autoselect(
         None,
         None,
         Some(&event),
+        true,
     )
 }
 
@@ -2434,6 +3052,7 @@ fn dispatch_frontend_command_action(
     report_errors: bool,
     execute: impl FnOnce(&mut Interp) -> Result<Value, Flow>,
 ) -> Result<(), Flow> {
+    count_input_key_sequence(i);
     keys.clear();
     *arg_mode = false;
     i.gui_popup_menu = None;
@@ -2447,7 +3066,7 @@ fn dispatch_frontend_command_action(
         let input = i.q("last-input-event");
         i.store_internal_value(input, last.clone());
     }
-    if !i.macro_replaying {
+    if !i.macro_replaying && !crate::editor::input_recording_inhibited(i) {
         let defining = i.q("defining-kbd-macro");
         if i.symbol_value(defining).truthy() {
             i.kbd_macro_events.extend_from_slice(events);
@@ -2459,20 +3078,26 @@ fn dispatch_frontend_command_action(
     let previous = i.symbol_value(this_command);
     let last_command = i.q("last-command");
     i.store_internal_value(last_command, previous);
-    i.store_internal_value(this_command, command.clone());
+    set_command_identity(i, command.clone(), &command);
     let last_event = i.q("last-command-event");
     i.store_internal_value(last_event, events.last().unwrap_or(&command).clone());
-    let prefix = i.q("prefix-arg");
-    let current_prefix = i.q("current-prefix-arg");
-    let prefix_value = i.symbol_value(prefix);
-    i.store_internal_value(current_prefix, prefix_value);
-    i.store_internal_value(prefix, Value::Nil);
-
     let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
     let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "pre-command-hook");
-    let flow = match execute(i) {
+    let selected = command_after_pre_hook(i, this_command);
+    let result = i.consume_command_prefix(true).and_then(|_| {
+        if crate::lisp::eq_values(&selected, &command) {
+            execute(i)
+        } else if events.is_empty() {
+            i.command_execute(&selected)
+        } else {
+            i.command_execute_with_keys(&selected, &Value::vector(events.to_vec()))
+        }
+    });
+    let succeeded = result.is_ok();
+    let flow = match result {
         Ok(_) => {
             post_command_undo_boundary(i);
+            remember_command_prefix(i);
             None
         }
         Err(flow) if report_errors => {
@@ -2482,6 +3107,9 @@ fn dispatch_frontend_command_action(
         Err(flow) => Some(flow),
     };
     let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "post-command-hook");
+    if succeeded {
+        remember_real_command(i);
+    }
     i.command_key_capture_active = was_capturing;
     i.kbd_macro_mark = i.kbd_macro_events.len();
     i.command_args = saved_args;
@@ -2507,6 +3135,11 @@ pub(super) fn dispatch_key<T: KeyIo>(
     } else {
         crate::editor::translate_keyboard_input_code(i, key)
     };
+    if let Some((character, function)) = input_method_for_key(i, key, keys) {
+        return dispatch_text_through_input_method(
+            i, character.encode_utf8(&mut [0; 4]), &function, keys, arg_mode,
+        );
+    }
     dispatch_key_pretranslated(term, i, key, keys, arg_mode)
 }
 
@@ -2528,13 +3161,16 @@ fn dispatch_unread_event<T: KeyIo>(
     event: &Value,
     keys: &mut Vec<i128>,
     arg_mode: &mut bool,
+    record: bool,
 ) -> io::Result<()> {
-    if matches!(event, Value::Int(_) | Value::Sym(_)) {
-        return dispatch_key_pretranslated(term, i, key, keys, arg_mode);
-    }
-    crate::editor::record_recent_input_event(i, event.clone());
     let mut hook = |i: &mut Interp, back: bool, re: bool| isearch_loop(term, i, back, re);
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(event))
+    if matches!(event, Value::Int(_) | Value::Sym(_)) {
+        return dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, None, record);
+    }
+    if record {
+        crate::editor::record_recent_input_event(i, event.clone());
+    }
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(event), record)
 }
 
 fn dispatch_mouse<T: KeyIo>(
@@ -2558,7 +3194,11 @@ fn dispatch_mouse<T: KeyIo>(
         .q_soft("context-menu-mode")
         .map(|symbol| i.symbol_value(symbol).truthy())
         .unwrap_or(false);
-    if mouse.button == MouseButton::Right && !drag && context_menu_mode {
+    if mouse.button == MouseButton::Right
+        && !drag
+        && context_menu_mode
+        && mouse.end.area != Some(MouseArea::TabBar)
+    {
         let command = i.q("context-menu-open");
         if i.fbound_p(command) {
             dispatch_frontend_command(i, "context-menu-open", keys, arg_mode);
@@ -2582,6 +3222,9 @@ fn dispatch_mouse<T: KeyIo>(
         }
     }
     match mouse.end.area {
+        Some(super::MouseArea::TabBar) => {
+            keys.push(crate::editor::event_code_for("tab-bar"));
+        }
         Some(super::MouseArea::ImageMap(area)) => {
             keys.push(crate::editor::event_code_for(&i.symbol_name(area)));
         }
@@ -2642,7 +3285,7 @@ fn dispatch_mouse<T: KeyIo>(
 
     let mut hook = |i: &mut Interp, back: bool, re: bool| isearch_loop(term, i, back, re);
     let result =
-        dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event));
+        dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true);
     i.gui_mouse_position = old_mouse_position;
     result
 }
@@ -2664,7 +3307,7 @@ fn mouse_wheel_event(
     let name = mouse_event_name(base, modifiers);
     let key = crate::editor::event_code_for(&name);
     let mut event_fields = vec![
-        Value::Sym(i.intern(&name)),
+        mouse_click_symbol(i, &name),
         mouse_position_value(i, position).unwrap_or(Value::Nil),
         Value::Nil,
         line_count
@@ -2743,7 +3386,7 @@ fn dispatch_touch_end<T: KeyIo>(
             None => {}
         }
     }
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event))
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true)
 }
 
 fn dispatch_mouse_wheel<T: KeyIo>(
@@ -2817,7 +3460,7 @@ fn dispatch_mouse_wheel<T: KeyIo>(
             None => {}
         }
     }
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event))
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true)
 }
 
 fn dispatch_mouse_down(
@@ -2834,7 +3477,7 @@ fn dispatch_mouse_down(
     };
     let name = mouse_event_name(&base, mouse.modifiers);
     let event = Value::list(vec![
-        Value::Sym(i.intern(&name)),
+        mouse_click_symbol(i, &name),
         mouse_position_value(i, mouse.end).unwrap_or(Value::Nil),
         Value::Int(mouse.click_count.max(1) as i128),
     ]);
@@ -2856,7 +3499,7 @@ fn dispatch_mouse_down(
     let binding = lookup_command_at_event(i, &sequence, &event);
     if !matches!(binding, LookupResult::None) {
         keys.extend(area);
-        dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event))?;
+        dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event), true)?;
     }
     Ok(())
 }
@@ -2927,7 +3570,7 @@ fn dispatch_scroll_bar(
                 (bb.begv, bb.zv, target)
             };
             let mut wb = window.borrow_mut();
-            wb.start = target.clamp(begv, zv);
+            wb.set_start(target.clamp(begv, zv));
             wb.suspend_vscroll = true;
             wb.redisplay_end = None;
         }
@@ -3041,7 +3684,7 @@ fn dispatch_drop(
                     buffer.point()
                 };
                 let mut window = window.borrow_mut();
-                window.point = point;
+                window.set_point(point);
                 crate::editor::set_window_old_point(i, &mut window, point);
             }
             i.apply(&handler, vec![Value::Window(window), urls, action])
@@ -3169,7 +3812,7 @@ fn dispatch_color_drop(
         });
     let cursor_window_point = cursor_window.as_ref().and_then(|window| {
             let window = window.borrow();
-            (window.buffer == position.buffer_id).then_some(window.point)
+            (window.buffer == position.buffer_id).then_some(window.point())
         });
     let cursor_position =
         position.area.is_none() && cursor_window_point == Some(position.buffer_position);
@@ -3331,7 +3974,7 @@ mod color_drop_tests {
                 let window = frame.borrow().selected.clone();
                 let (window_id, buffer_id, point) = {
                     let window = window.borrow();
-                    (window.id, window.buffer, window.point)
+                    (window.id, window.buffer, window.point())
                 };
                 let cursor = MousePosition {
                     buffer_id,
@@ -3429,7 +4072,7 @@ mod color_drop_tests {
                 else {
                     panic!("selected window buffer was not a buffer value");
                 };
-                window.borrow_mut().point = buffer.borrow().point;
+                window.borrow_mut().set_point(buffer.borrow().point);
                 let original_face = interp
                     .eval_str(
                         "(face-attribute 'color-drop-test-face :foreground (selected-frame))",
@@ -3499,7 +4142,7 @@ fn mouse_event(i: &mut Interp, mouse: MouseInput) -> Option<(i128, Value)> {
         base
     };
     let name = mouse_event_name(&base, mouse.modifiers);
-    let event_symbol = Value::Sym(i.intern(&name));
+    let event_symbol = mouse_click_symbol(i, &name);
     let key = crate::editor::event_code_for(&name);
     let event = if drag {
         Value::list(vec![
@@ -3515,6 +4158,16 @@ fn mouse_event(i: &mut Interp, mouse: MouseInput) -> Option<(i128, Value)> {
         ])
     };
     Some((key, event))
+}
+
+fn mouse_click_symbol(i: &mut Interp, name: &str) -> Value {
+    let symbol = i.intern(name);
+    let event_kind = i.q("event-kind");
+    if i.get_prop(symbol, event_kind).is_nil() {
+        let mouse_click = i.q("mouse-click");
+        i.put_prop(symbol, event_kind, Value::Sym(mouse_click));
+    }
+    Value::Sym(symbol)
 }
 
 fn mouse_event_name(base: &str, modifiers: i128) -> String {
@@ -3550,7 +4203,7 @@ fn translate_mouse_click(i: &mut Interp) -> Option<Value> {
     }
 }
 
-fn event_key_code(i: &mut Interp, event: &Value) -> Option<i128> {
+pub(crate) fn event_key_code(i: &mut Interp, event: &Value) -> Option<i128> {
     let event_type = match event {
         Value::Cons(cell) => cell.borrow().car.clone(),
         _ => event.clone(),
@@ -3559,6 +4212,15 @@ fn event_key_code(i: &mut Interp, event: &Value) -> Option<i128> {
 }
 
 fn lookup_command_at_event(i: &mut Interp, seq: &Value, event: &Value) -> LookupResult {
+    lookup_command_at_event_with_remap(i, seq, event, true)
+}
+
+fn lookup_command_at_event_with_remap(
+    i: &mut Interp,
+    seq: &Value,
+    event: &Value,
+    remap: bool,
+) -> LookupResult {
     let Some(position) = mouse_event_position(event) else {
         return lookup_command(i, seq);
     };
@@ -3566,7 +4228,7 @@ fn lookup_command_at_event(i: &mut Interp, seq: &Value, event: &Value) -> Lookup
     let binding = i
         .apply(
             &key_binding,
-            vec![seq.clone(), Value::Nil, Value::Nil, position],
+            vec![seq.clone(), Value::Nil, Value::from_bool(!remap), position],
         )
         .unwrap_or(Value::Nil);
     if binding.is_nil() {
@@ -3580,19 +4242,33 @@ fn lookup_command_at_event(i: &mut Interp, seq: &Value, event: &Value) -> Lookup
     }
 }
 
-fn mouse_event_position(event: &Value) -> Option<Value> {
+pub(crate) fn mouse_event_position(event: &Value) -> Option<Value> {
     let fields = event.list_to_vec().ok()?;
     let position = fields.get(1)?.clone();
     let posn = position.list_to_vec().ok()?;
-    match posn.get(1) {
-        Some(Value::Int(point)) => Some(Value::Int(*point)),
-        Some(_) if posn.len() >= 4 => Some(position),
-        _ => None,
-    }
+    (posn.len() >= 4).then_some(position)
 }
 
 fn mouse_position_value(i: &mut Interp, position: MousePosition) -> Option<Value> {
     let frame = i.selected_frame.as_ref()?;
+    if position.area == Some(super::MouseArea::TabBar) {
+        let frame = Value::Frame(frame.clone());
+        let area = super::MouseArea::TabBar.symbol(i);
+        let coordinates = Value::cons(Value::Int(position.x), Value::Int(position.y));
+        let mut fields = vec![frame, area, coordinates, Value::Int(position.timestamp)];
+        if let Some(super::MouseObject::TabBarItem { number, close }) = position.object {
+            let key = Value::Sym(i.q(&format!("tab-{number}")));
+            let property = Value::Sym(i.q("menu-item"));
+            let item = Value::list(vec![key, Value::Nil, Value::from_bool(close)]);
+            let caption = Value::string(" ");
+            crate::buffer::primitives::f_put_text_property(
+                i,
+                vec![Value::Int(0), Value::Int(1), property, item, caption.clone()].into(),
+            ).ok()?;
+            fields.push(Value::cons(caption, Value::Int(0)));
+        }
+        return Some(Value::list(fields));
+    }
     let no_buffer_position =
         position.buffer_position == super::MOUSE_POSITION_NO_BUFFER;
     let window = {
@@ -3723,7 +4399,7 @@ fn mouse_position_value(i: &mut Interp, position: MousePosition) -> Option<Value
     }
 }
 
-fn mouse_object_value(i: &Interp, buffer_id: usize, object: super::MouseObject) -> Option<Value> {
+pub(crate) fn mouse_object_value(i: &Interp, buffer_id: usize, object: super::MouseObject) -> Option<Value> {
     fn source_value(
         i: &Interp,
         buffer_id: usize,
@@ -3753,6 +4429,7 @@ fn mouse_object_value(i: &Interp, buffer_id: usize, object: super::MouseObject) 
     }
 
     match object {
+        super::MouseObject::TabBarItem { .. } => None,
         super::MouseObject::String { source, position } => {
             match source_value(i, buffer_id, source)? {
                 value @ Value::Str(_) => Some(Value::cons(value, Value::Int(position as i128))),
@@ -3767,6 +4444,19 @@ fn mouse_object_value(i: &Interp, buffer_id: usize, object: super::MouseObject) 
             let head = cell.borrow().car.clone();
             matches!(head, Value::Sym(symbol) if i.symbol_name(symbol) == "image").then_some(value)
         }
+    }
+}
+
+fn dispatch_pending_frame_moves<T: KeyIo>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+) -> Result<(), Flow> {
+    loop {
+        let update = term.borrow_mut().take_frame_moved();
+        let Some((frame_id, left, top)) = update else {
+            return Ok(());
+        };
+        dispatch_frame_moved(i, frame_id, left, top)?;
     }
 }
 
@@ -3877,34 +4567,34 @@ pub(super) fn dispatch_text<T: KeyIo>(
         return Ok(());
     }
 
-    let has_input_method = i
-        .q_soft("current-input-method")
-        .is_some_and(|symbol| i.bound_p(symbol) && i.symbol_value(symbol).truthy());
     let mut chars = text.chars();
     if let Some(ch) = chars.next()
         && chars.next().is_none()
         && !ch.is_control()
     {
         let key = crate::editor::translate_keyboard_input_code(i, ch as i128);
-        if !has_input_method || key != ch as i128 {
-            // A single printable GUI text event is still a keyboard event.
-            // Send it through normal key lookup so key-translation-map can
-            // affect printable characters, then self-insert when unbound.
-            return dispatch_key_pretranslated(term, i, key, keys, arg_mode);
+        if key == ch as i128
+            && let Some((_, function)) = input_method_for_key(i, key, keys)
+        {
+            return dispatch_text_through_input_method(i, text, &function, keys, arg_mode);
         }
+        return dispatch_key_pretranslated(term, i, key, keys, arg_mode);
     }
-    if has_input_method
+    if keys.is_empty()
+        && !i.macro_replaying
         && text.chars().all(|character| !character.is_control())
-        && let Some(function) = i
-            .q_soft("input-method-function")
-            .map(|symbol| i.symbol_value(symbol))
-        && !function.is_nil()
+        && let Some(function) = active_input_method(i)
     {
         return dispatch_text_through_input_method(i, text, &function, keys, arg_mode);
     }
 
     // The OS text path bypasses `dispatch_key_core_inner', so record its
     // characters explicitly while a keyboard macro is being defined.
+    if !i.macro_replaying {
+        crate::editor::set_keyboard_event_frame(i, false);
+        i.clear_echo_for_input();
+    }
+    count_input_key_sequence(i);
     let text_events = text
         .chars()
         .map(|character| Value::Int(character as i128))
@@ -3915,7 +4605,7 @@ pub(super) fn dispatch_text<T: KeyIo>(
     i.command_key_events = text_events.clone();
     i.command_raw_key_events = text_events;
     i.command_key_start = 0;
-    if !i.macro_replaying {
+    if !i.macro_replaying && !crate::editor::input_recording_inhibited(i) {
         let defining = i.q("defining-kbd-macro");
         if i.symbol_value(defining).truthy() {
             i.kbd_macro_events
@@ -3927,18 +4617,12 @@ pub(super) fn dispatch_text<T: KeyIo>(
     // no numeric-prefix interpretation.
     keys.clear();
     *arg_mode = false;
-    let prefix_arg = i.q("prefix-arg");
-    let prefix = i.symbol_value(prefix_arg);
-    let current_prefix_arg = i.q("current-prefix-arg");
-    i.store_internal_value(current_prefix_arg, prefix);
-    i.store_internal_value(prefix_arg, Value::Nil);
-
     let this_command = i.q("this-command");
     let previous = i.symbol_value(this_command);
     let last_command = i.q("last-command");
     i.store_internal_value(last_command, previous);
-    let self_insert = i.q("self-insert-command");
-    i.store_internal_value(this_command, Value::Sym(self_insert));
+    let self_insert = Value::Sym(i.q("self-insert-command"));
+    set_command_identity(i, self_insert.clone(), &self_insert);
     if let Some(ch) = text.chars().last() {
         let last_event = i.q("last-command-event");
         let event = Value::Int(ch as i128);
@@ -3948,17 +4632,24 @@ pub(super) fn dispatch_text<T: KeyIo>(
     }
     let was_capturing = std::mem::replace(&mut i.command_key_capture_active, true);
     let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "pre-command-hook");
-
-    if i.current_buffer_ref().is_some() {
-        match crate::buffer::primitives::chg_insert_pt(i, text, false) {
+    let mut succeeded = false;
+    if let Err(flow) = i.consume_command_prefix(true) {
+        report_flow(i, flow);
+    } else if i.current_buffer_ref().is_some() {
+        match crate::buffer::primitives::insert_str_at_point(i, text, false) {
             Ok(_) => {
                 post_command_undo_boundary(i);
                 hide_pointer_after_self_insert(i);
+                remember_command_prefix(i);
+                succeeded = true;
             }
             Err(flow) => report_flow(i, flow),
         }
     }
     let _ = crate::lisp::builtins::evalfn::safe_call_hook(i, "post-command-hook");
+    if succeeded {
+        remember_real_command(i);
+    }
     i.command_key_capture_active = was_capturing;
     i.command_key_events.clear();
     i.command_raw_key_events.clear();
@@ -3973,28 +4664,39 @@ fn dispatch_text_through_input_method(
     keys: &mut Vec<i128>,
     arg_mode: &mut bool,
 ) -> io::Result<()> {
-    keys.clear();
-    *arg_mode = false;
-    let prefix_arg = i.q("prefix-arg");
-    let prefix = i.symbol_value(prefix_arg);
-    let current_prefix_arg = i.q("current-prefix-arg");
-    i.store_internal_value(current_prefix_arg, prefix);
-    i.store_internal_value(prefix_arg, Value::Nil);
     i.command_key_events.clear();
     i.command_raw_key_events.clear();
     i.command_key_start = 0;
 
     for character in text.chars() {
+        if !i.macro_replaying {
+            crate::editor::set_keyboard_event_frame(i, false);
+            i.clear_echo_for_input();
+        }
         // Record the GUI input character before the input method expands it
         // into events.  Those events go through
         // `dispatch_key_core_inner` with COMMAND_EVENT set and are not
         // recorded there.
-        crate::editor::record_recent_input_event(i, Value::Int(character as i128));
-        let result = i.apply(function, vec![Value::Int(character as i128)]);
+        let event = Value::Int(character as i128);
+        crate::editor::record_recent_input_event(i, event.clone());
+        let defining = i.q("defining-kbd-macro");
+        let record = !i.macro_replaying
+            && !crate::editor::input_recording_inhibited(i)
+            && i.symbol_value(defining).truthy();
+        if record {
+            i.kbd_macro_events.push(event.clone());
+        }
+        let previous = std::mem::replace(&mut i.macro_reading_input_method, record);
+        let result = i.apply(function, vec![event]);
+        i.macro_reading_input_method = previous;
         let output = match result {
             Ok(output) => output,
             Err(flow) => {
-                report_flow(i, flow);
+                if i.macro_replaying {
+                    i.macro_pending_flow = Some(flow);
+                } else {
+                    report_flow(i, flow);
+                }
                 return Ok(());
             }
         };
@@ -4015,7 +4717,7 @@ fn dispatch_text_through_input_method(
                 }
             };
             for code in codes {
-                dispatch_key_core_inner(i, code, keys, arg_mode, None, None, Some(&event))?;
+                dispatch_key_core_inner(i, code, keys, arg_mode, None, None, Some(&event), false)?;
             }
         }
     }
@@ -4059,7 +4761,7 @@ fn dispatch_text_range(
         let last_event = i.q("last-command-event");
         i.store_internal_value(last_event, Value::Int(ch as i128));
     }
-    if !i.macro_replaying {
+    if !i.macro_replaying && !crate::editor::input_recording_inhibited(i) {
         let defining = i.q("defining-kbd-macro");
         if i.symbol_value(defining).truthy() {
             i.kbd_macro_events
@@ -4081,7 +4783,8 @@ fn dispatch_text_range(
         };
         buffer.borrow_mut().set_point(start);
         if start < end {
-            match crate::buffer::primitives::chg_delete(i, start, end) {
+            let args = vec![Value::Int(start as i128 + 1), Value::Int(end as i128 + 1)];
+            match crate::buffer::primitives::f_delete_region(i, args.into()) {
                 Ok(_) => changed = true,
                 Err(flow) => report_flow(i, flow),
             }
@@ -4090,7 +4793,7 @@ fn dispatch_text_range(
             if let Some(buffer) = i.current_buffer_ref() {
                 buffer.borrow_mut().set_point(start);
             }
-            match crate::buffer::primitives::chg_insert_pt(i, text, false) {
+            match crate::buffer::primitives::insert_str_at_point(i, text, false) {
                 Ok(_) => {
                     changed = true;
                     inserted = true;
@@ -4135,8 +4838,39 @@ pub(crate) fn minibuf_dispatch_key(
     keys: &mut Vec<i128>,
     arg_mode: &mut bool,
 ) -> Result<(), crate::lisp::error::Flow> {
-    dispatch_key_core(i, key, keys, arg_mode, None)
-        .map_err(|e| i.error(format!("minibuffer input: {e}")))
+    let result = if let Some((character, function)) = input_method_for_key(i, key, keys) {
+        dispatch_text_through_input_method(
+            i, character.encode_utf8(&mut [0; 4]), &function, keys, arg_mode,
+        )
+    } else {
+        dispatch_key_core(i, key, keys, arg_mode, None)
+    };
+    result.map_err(|e| i.error(format!("minibuffer input: {e}")))
+}
+
+fn input_method_for_key(
+    i: &Interp,
+    key: i128,
+    keys: &[i128],
+) -> Option<(char, Value)> {
+    if !keys.is_empty() {
+        return None;
+    }
+    let character = char::from_u32(u32::try_from(key).ok()?)?;
+    if character.is_control() {
+        return None;
+    }
+    Some((character, active_input_method(i)?))
+}
+
+fn active_input_method(i: &Interp) -> Option<Value> {
+    let method = i.q_soft("current-input-method")?;
+    if !i.bound_p(method) || !i.symbol_value(method).truthy() {
+        return None;
+    }
+    let function = i.q_soft("input-method-function")?;
+    let function = i.symbol_value(function);
+    function.truthy().then_some(function)
 }
 
 /// GNU `command_loop_1' calls `undo-boundary' after each successfully
@@ -4156,14 +4890,15 @@ enum LookupResult {
 
 pub(crate) enum KeyTranslation {
     Sequence(Vec<i128>),
+    Events(Vec<Value>),
     Prefix(Vec<i128>),
     Command(Value),
 }
 
-fn pop_unread_key_event(i: &mut Interp) -> Option<(i128, Value)> {
-    let event = crate::editor::pop_unread_input_event(i)?;
+fn pop_unread_key_event(i: &mut Interp) -> Option<(i128, Value, bool)> {
+    let (event, record) = crate::editor::pop_unread_input_event(i)?;
     let key = event_key_code(i, &event)?;
-    Some((key, event))
+    Some((key, event, record))
 }
 
 fn translation_map_binding(
@@ -4182,6 +4917,7 @@ fn translation_map_binding(
     }
 
     let mut translated = Vec::with_capacity(keys.len());
+    let mut event_payloads = Vec::new();
     let mut cursor = 0;
     let mut changed = false;
     while cursor < keys.len() {
@@ -4194,11 +4930,17 @@ fn translation_map_binding(
             if crate::editor::is_keymap(i, &binding) {
                 if end == keys.len() {
                     translated.extend_from_slice(&keys[cursor..]);
-                    return Ok(Some(KeyTranslation::Prefix(translated)));
+                    return Ok(Some(if event_payloads.is_empty() {
+                        KeyTranslation::Prefix(translated)
+                    } else {
+                        translated_event_sequence(i, translated, event_payloads)
+                    }));
                 }
                 continue;
             }
-            if allow_commands {
+            // Strings and vectors are keyboard macros to commandp, but in a
+            // translation map they replace this part of the key sequence.
+            if allow_commands && !matches!(binding, Value::Str(_) | Value::Vec(_)) {
                 let commandp = Value::Sym(i.q("commandp"));
                 if i.apply(&commandp, vec![binding.clone()])
                     .is_ok_and(|command| command.truthy())
@@ -4212,11 +4954,29 @@ fn translation_map_binding(
                 let symbol = i.q("current-key-remap-sequence");
                 let depth = i.specbind_depth();
                 i.specbind(symbol, Value::vector(events))?;
-                let translated = i.apply(&binding, vec![prompt.clone()]);
-                let result = i.unbind_to(depth).and(translated)?;
+                let result = i.apply(&binding, vec![prompt.clone()]);
+                let result = i.unbind_to(depth).and(result)?;
                 match result {
                     Value::Nil => continue,
-                    Value::Vec(_) | Value::Str(_) => {
+                    Value::Vec(events) => {
+                        let mut sequence = Vec::new();
+                        for event in events.borrow().iter() {
+                            if mouse_event_position(event).is_some()
+                                && let Some(code) = event_key_code(i, event)
+                            {
+                                if let Some(area) = mouse_event_area(i, event) {
+                                    sequence.push(area);
+                                }
+                                event_payloads.push((translated.len() + sequence.len(), event.clone()));
+                                sequence.push(code);
+                            } else if let Some(code) = crate::editor::key_seq_elt(i, event)? {
+                                sequence.push(code);
+                            }
+                        }
+                        replacement = Some((sequence, end));
+                        break;
+                    }
+                    Value::Str(_) => {
                         replacement = Some((crate::editor::key_seq(i, &result)?, end));
                         break;
                     }
@@ -4243,28 +5003,122 @@ fn translation_map_binding(
             cursor += 1;
         }
     }
-    Ok(changed.then_some(KeyTranslation::Sequence(translated)))
+    Ok(changed.then(|| {
+        if event_payloads.is_empty() {
+            KeyTranslation::Sequence(translated)
+        } else {
+            translated_event_sequence(i, translated, event_payloads)
+        }
+    }))
+}
+
+fn mouse_event_area(i: &Interp, event: &Value) -> Option<i128> {
+    let fields = event.list_to_vec().ok()?;
+    let position = fields.get(1)?.list_to_vec().ok()?;
+    let Value::Sym(area) = position.get(1)? else {
+        return None;
+    };
+    Some(crate::editor::event_code_for(&i.symbol_name(*area)))
+}
+
+fn translated_event_sequence(
+    i: &mut Interp,
+    codes: Vec<i128>,
+    payloads: Vec<(usize, Value)>,
+) -> KeyTranslation {
+    let mut events: Vec<_> = codes.into_iter().map(|code| key_event_lisp_value(i, code)).collect();
+    for (index, event) in payloads {
+        events[index] = event;
+    }
+    KeyTranslation::Events(events)
 }
 
 pub(crate) fn translate_command_sequence(
     i: &mut Interp,
     keys: &[i128],
     prompt: &Value,
+    preserve_last: bool,
 ) -> Result<KeyTranslation, Flow> {
     let mut translated = keys.to_vec();
     match translation_map_binding(i, "input-decode-map", &translated, false, prompt)? {
-        Some(prefix @ KeyTranslation::Prefix(_)) => return Ok(prefix),
+        Some(KeyTranslation::Prefix(sequence)) => {
+            // An incomplete input decoding must not delay a complete
+            // binding such as C-x ESC ESC. Complete decodings still win.
+            if !matches!(lookup_codes(i, &sequence), LookupResult::Command(_)) {
+                return Ok(KeyTranslation::Prefix(sequence));
+            }
+            translated = sequence;
+        }
         Some(KeyTranslation::Sequence(sequence)) => {
             translated = sequence;
         }
         Some(command @ KeyTranslation::Command(_)) => return Ok(command),
+        Some(events @ KeyTranslation::Events(_)) => return Ok(events),
         None => {}
     }
 
-    let active = lookup_command_raw(
+    let translation = translate_keymaps(i, translated, prompt)?;
+    let KeyTranslation::Sequence(sequence) = &translation else {
+        return Ok(translation);
+    };
+    let Some(&last) = sequence.last() else {
+        return Ok(translation);
+    };
+    let enable = i.q("translate-upper-case-key-bindings");
+    if !i.symbol_value(enable).truthy() {
+        return Ok(translation);
+    }
+    let base = last & !crate::editor::CHAR_MODIFIER_MASK;
+    let lower = if last & CHAR_SHIFT != 0 {
+        last & !CHAR_SHIFT
+    } else if (0..=0x3fffff).contains(&base) {
+        use crate::lisp::builtins::strfn::{CaseOp, casify};
+        let mapped = casify(i, &Value::Int(base), CaseOp::Down)?;
+        mapped.int().unwrap_or(base) | (last & crate::editor::CHAR_MODIFIER_MASK)
+    } else {
+        return Ok(translation);
+    };
+    if lower == last || !matches!(lookup_codes(i, sequence), LookupResult::None) {
+        return Ok(translation);
+    }
+
+    // Retry the unshifted event through the function and key translation
+    // maps. A prefix must still be followed even with DONT-DOWNCASE-LAST.
+    let mut retry = sequence.clone();
+    *retry.last_mut().unwrap() = lower;
+    let fallback = translate_keymaps(i, retry, prompt)?;
+    let use_fallback = match &fallback {
+        KeyTranslation::Sequence(keys) => match lookup_codes(i, keys) {
+            LookupResult::None => false,
+            LookupResult::Prefix => true,
+            LookupResult::Command(_) => !preserve_last,
+        },
+        KeyTranslation::Prefix(_) => true,
+        KeyTranslation::Command(_) => !preserve_last,
+        KeyTranslation::Events(_) => !preserve_last,
+    };
+    if use_fallback {
+        let flag = i.q("this-command-keys-shift-translated");
+        i.store_internal_value(flag, Value::t());
+        Ok(fallback)
+    } else {
+        Ok(translation)
+    }
+}
+
+fn lookup_codes(i: &mut Interp, keys: &[i128]) -> LookupResult {
+    lookup_command_raw(
         i,
-        &Value::vector(translated.iter().copied().map(Value::Int).collect()),
-    );
+        &Value::vector(keys.iter().copied().map(Value::Int).collect()),
+    )
+}
+
+fn translate_keymaps(
+    i: &mut Interp,
+    mut translated: Vec<i128>,
+    prompt: &Value,
+) -> Result<KeyTranslation, Flow> {
+    let active = lookup_codes(i, &translated);
     let function_translation_allowed = match active {
         LookupResult::None => true,
         LookupResult::Prefix => false,
@@ -4276,6 +5130,7 @@ pub(crate) fn translate_command_sequence(
             Some(prefix @ KeyTranslation::Prefix(_)) => return Ok(prefix),
             Some(KeyTranslation::Sequence(sequence)) => translated = sequence,
             Some(command @ KeyTranslation::Command(_)) => return Ok(command),
+            Some(events @ KeyTranslation::Events(_)) => return Ok(events),
             None => {}
         }
     }
@@ -4284,27 +5139,34 @@ pub(crate) fn translate_command_sequence(
         .unwrap_or(KeyTranslation::Sequence(translated)))
 }
 
-fn lookup_command_with_sequence(i: &mut Interp, seq: &Value) -> Result<(LookupResult, Vec<i128>), Flow> {
+fn lookup_command_with_sequence(
+    i: &mut Interp,
+    seq: &Value,
+    remap_mouse: bool,
+) -> Result<(LookupResult, Vec<i128>, Option<Vec<Value>>), Flow> {
     let keys = match seq {
         Value::Vec(_) | Value::Str(_) => crate::editor::key_seq(i, seq).unwrap_or_default(),
-        _ => return Ok((LookupResult::None, Vec::new())),
+        _ => return Ok((LookupResult::None, Vec::new(), None)),
     };
-    Ok(match translate_command_sequence(i, &keys, &Value::Nil)? {
-        KeyTranslation::Prefix(sequence) => (LookupResult::Prefix, sequence),
-        KeyTranslation::Command(command) => (LookupResult::Command(command), keys),
-        KeyTranslation::Sequence(translated) => (
-            lookup_command_raw(
-                i,
-                &Value::vector(translated.iter().copied().map(Value::Int).collect()),
-            ),
-            translated,
-        ),
+    Ok(match translate_command_sequence(i, &keys, &Value::Nil, false)? {
+        KeyTranslation::Prefix(sequence) => (LookupResult::Prefix, sequence, None),
+        KeyTranslation::Command(command) => (LookupResult::Command(command), keys, None),
+        KeyTranslation::Sequence(translated) => (lookup_codes(i, &translated), translated, None),
+        KeyTranslation::Events(events) => {
+            let codes: Vec<_> = events.iter().filter_map(|event| event_key_code(i, event)).collect();
+            let sequence = Value::vector(codes.iter().copied().map(Value::Int).collect());
+            let binding = match events.last() {
+                Some(event) => lookup_command_at_event_with_remap(i, &sequence, event, remap_mouse),
+                None => LookupResult::None,
+            };
+            (binding, codes, Some(events))
+        }
     })
 }
 
 fn lookup_command(i: &mut Interp, seq: &Value) -> LookupResult {
-    match lookup_command_with_sequence(i, seq) {
-        Ok((binding, _)) => binding,
+    match lookup_command_with_sequence(i, seq, true) {
+        Ok((binding, _, _)) => binding,
         Err(flow) => {
             report_flow(i, flow);
             LookupResult::None
@@ -4390,13 +5252,16 @@ fn minibuf_loop<T: KeyIo>(
             || render_on_idle
             || render_requested;
         if render_needed {
-            let shown = if single {
-                prompt.to_string()
-            } else {
-                minibuf_echo_text(i, prompt)
-            };
             if single {
-                let _ = term.borrow_mut().draw_echo(&shown.to_unicode_lossy());
+                let mut frontend = term.borrow_mut();
+                if i.selected_frame.as_ref().is_some_and(|frame| frame.borrow().tty_layout.is_some()) {
+                    frontend.render_mut(i).and_then(|()| frontend.finish_redisplay())
+                        .map_err(|error| i.error(format!("key read redisplay: {error}")))?;
+                }
+                if !prompt.is_empty() {
+                    frontend.draw_echo_with_state(i, &prompt.to_unicode_lossy())
+                        .map_err(|error| i.error(format!("key read prompt: {error}")))?;
+                }
             } else {
                 if let Err(flow) = term.borrow_mut().run_pre_redisplay_functions(i) {
                     report_flow(i, flow);
@@ -4407,14 +5272,19 @@ fn minibuf_loop<T: KeyIo>(
                 if let Err(flow) = super::prepare_native_menus(i) {
                     report_flow(i, flow);
                 }
-                let _ = term
-                    .borrow_mut()
-                    .draw_echo_with_state(i, &shown.to_unicode_lossy());
+                let mut frontend = term.borrow_mut();
+                if i.selected_frame.as_ref().is_some_and(|frame| frame.borrow().tty_layout.is_some()) {
+                    frontend.render_mut(i).and_then(|()| frontend.finish_redisplay())
+                        .map_err(|error| i.error(format!("minibuffer redisplay: {error}")))?;
+                } else {
+                    let shown = minibuf_echo_text(i, prompt);
+                    let _ = frontend.draw_echo_with_state(i, &shown.to_unicode_lossy());
+                }
             }
             render_needed = false;
         }
-        if !single && let Some((key, event)) = pop_unread_key_event(i) {
-            if let Err(e) = dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode) {
+        if !single && let Some((key, event, record)) = pop_unread_key_event(i) {
+            if let Err(e) = dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode, record) {
                 return Err(i.error(format!("minibuffer input: {e}")));
             }
             if let Some(f) = i.minibuf_exit_fn.take() {
@@ -4431,8 +5301,11 @@ fn minibuf_loop<T: KeyIo>(
         }
         // Propagate io errors — swallowing them as None spins an
         // infinite poll loop on a dead input source.
-        let polled = if i.macro_replaying && !i.macro_replay.is_empty() {
-            Ok(i.macro_replay.pop_front().map(InputEvent::Key))
+        let macro_key = i.macro_replaying.then(|| i.pop_macro_replay_key()).flatten();
+        let mut macro_payload = None;
+        let polled = if let Some((key, payload)) = macro_key {
+            macro_payload = payload;
+            Ok(Some(InputEvent::Key(key)))
         } else if let Some(input) = i.pending_frontend_input.pop_front() {
             Ok(Some(input))
         } else {
@@ -4440,17 +5313,24 @@ fn minibuf_loop<T: KeyIo>(
         };
         apply_frame_selection(term, i);
         sync_mouse_absolute_pixel_position(term, i);
-        if let Some((frame_id, left, top)) = term.borrow_mut().take_frame_moved() {
-            dispatch_frame_moved(i, frame_id, left, top)?;
-        }
+        dispatch_pending_frame_moves(term, i)?;
         sync_nested_frame_geometry(term, i)?;
         let input = match polled {
             Ok(Some(input)) => input,
             Ok(None) => continue,
+            Err(error) if i.macro_replaying && error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(if single {
+                    MinibufInput::Key(13)
+                } else {
+                    MinibufInput::Text(i.minibuf_contents())
+                });
+            }
             Err(e) => return Err(i.error(format!("minibuffer input: {e}"))),
         };
         match input {
-            InputEvent::Key(code) if single => return Ok(MinibufInput::Key(code)),
+            InputEvent::Key(code) if single => {
+                return Ok(macro_payload.map_or(MinibufInput::Key(code), MinibufInput::Event));
+            }
             InputEvent::Text(text) | InputEvent::ReplaceText { text, .. } if single => {
                 let mut chars = text.chars();
                 let Some(first) = chars.next() else {
@@ -4528,7 +5408,9 @@ fn minibuf_loop<T: KeyIo>(
                 }
             }
             InputEvent::Key(code) => {
-                if let Err(e) = dispatch_key(term, i, code, &mut keys, &mut arg_mode) {
+                if let Err(e) = dispatch_macro_key(
+                    term, i, code, macro_payload.as_ref(), &mut keys, &mut arg_mode,
+                ) {
                     return Err(i.error(format!("minibuffer input: {e}")));
                 }
             }
@@ -4546,7 +5428,7 @@ fn minibuf_loop<T: KeyIo>(
                     return Ok(MinibufInput::Event(event));
                 }
                 let key = crate::editor::event_code_for("xterm-paste");
-                dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode)
+                dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode, true)
                     .map_err(|error| i.error(format!("minibuffer input: {error}")))?;
             }
             InputEvent::PopupMenuSelection { .. }
@@ -4777,7 +5659,7 @@ mod wrapped_vertical_scrollbar_tests {
                     max_offset,
                     text_width,
                 );
-                let start = window.borrow().start;
+                let start = window.borrow().start();
                 assert!(start > 0, "dragging to later wrapped rows should move start");
                 assert!(start < 5000, "start should remain inside the long logical line");
             })
@@ -4897,11 +5779,16 @@ mod wide_echo_text_tests {
 mod image_map_mouse_tests {
     use super::*;
 
-    struct NoopKeyIo;
+    #[derive(Default)]
+    struct NoopKeyIo(std::collections::VecDeque<InputEvent>);
 
     impl KeyIo for NoopKeyIo {
         fn poll_key(&mut self, _dur: Duration) -> io::Result<Option<i128>> {
             Ok(None)
+        }
+
+        fn poll_key_or_mouse(&mut self, _dur: Duration) -> io::Result<Option<InputEvent>> {
+            Ok(Some(self.0.pop_front().expect("unexpected popup input request")))
         }
 
         fn unread(&mut self, _key: i128) {}
@@ -4950,6 +5837,63 @@ mod image_map_mouse_tests {
             mode_line_buffer_name: false,
             timestamp: 0,
         }
+    }
+
+    #[test]
+    fn tab_bar_mouse_position_identifies_the_clicked_tab_to_lisp() {
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+            let (mut interp, buffer_id, window_id) = interp_with_mouse_object_buffer();
+            let mut position = mouse_position_with_object(
+                buffer_id,
+                window_id,
+                super::super::MouseObject::TabBarItem { number: 2, close: true },
+            );
+            position.area = Some(super::super::MouseArea::TabBar);
+            position.x = 57;
+            position.y = 8;
+            let value = mouse_position_value(&mut interp, position).unwrap();
+            let popup = crate::lisp::builtins::misc::decode_popup_position(&mut interp, &value)
+                .unwrap()
+                .unwrap();
+            assert_eq!((popup.x, popup.y, popup.from_event), (57, 8, true));
+            let symbol = interp.q("qa-tab-bar-event-position");
+            interp.store_internal_value(symbol, value);
+            let result = interp.eval_str(
+                "(progn (require 'tab-bar)
+                   (list (framep (posn-window qa-tab-bar-event-position))
+                         (posn-area qa-tab-bar-event-position)
+                         (tab-bar--event-to-item qa-tab-bar-event-position)))",
+            ).unwrap();
+            assert_eq!(interp.prin1_to_string(&result), "(t tab-bar (tab-2 nil t))");
+            interp.eval_str(
+                "(progn (set-frame-parameter nil 'window-system 'ns)
+                   (tab-bar-mode 1)
+                   (tab-bar-rename-tab \"first\")
+                   (tab-bar-new-tab)
+                   (tab-bar-rename-tab \"second\"))",
+            ).unwrap();
+            let click = MouseInput {
+                button: MouseButton::Right,
+                click_count: 1,
+                dragged: false,
+                modifiers: 0,
+                start: position,
+                end: position,
+            };
+            interp.popup_menu_reader = Some(std::rc::Rc::new(move |interp, menu| {
+                assert_eq!((menu.position.x, menu.position.y), (57, 8));
+                let index = menu.entries.iter().position(|entry| entry.label == "Close").unwrap();
+                let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo([
+                    InputEvent::Mouse(click),
+                    InputEvent::PopupMenuSelection { menu_id: menu.id, index: Some(index) },
+                ].into())));
+                popup_loop(&term, interp, &menu)
+            }));
+            dispatch_mouse_down(&mut interp, click, &mut Vec::new(), &mut false).unwrap();
+            let result = interp.eval_str("(mapcar (lambda (tab) (alist-get 'name tab)) (tab-bar-tabs))")
+                .unwrap();
+            assert_eq!(interp.prin1_to_string(&result), "(\"first\")");
+        }).unwrap().join().unwrap();
     }
 
     #[test]
@@ -5115,7 +6059,7 @@ mod image_map_mouse_tests {
             start: position,
             end: position,
         };
-        let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo));
+        let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo::default()));
         dispatch_mouse(&term, &mut interp, mouse, &mut Vec::new(), &mut false).unwrap();
 
         let area_variable = interp.intern("qa-image-map-area");
@@ -5153,7 +6097,7 @@ mod image_map_mouse_tests {
             )
             .unwrap();
 
-        let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo));
+        let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo::default()));
         for (area, expected_area) in [
             (super::super::MouseArea::LeftMargin, "left-margin"),
             (super::super::MouseArea::RightMargin, "right-margin"),

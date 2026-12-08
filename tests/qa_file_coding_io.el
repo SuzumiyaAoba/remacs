@@ -230,6 +230,30 @@
         (coding-system-put 'utf-8 :pre-write-conversion old) (delete-file file)))
     '((33 230 151 165 230 156 172) (1 3 bold) #("日本" 0 2 (face bold))))
 
+(qa
+ (let ((old (coding-system-get 'utf-8 :pre-write-conversion))
+       (file (make-temp-file "qa-pre-write-ascii-"))
+       qa-io-pre-state)
+   (unwind-protect
+       (progn
+         (coding-system-put 'utf-8 :pre-write-conversion #'qa-io-pre)
+         (with-temp-buffer
+           (insert "ascii")
+           (let ((coding-system-for-write 'utf-8-unix))
+             (list (progn (write-region nil nil file nil 'quiet) (qa-io-bytes file))
+                   qa-io-pre-state
+                   (progn (write-region "text" nil file nil 'quiet) (qa-io-bytes file))
+                   (progn
+                     (setq qa-io-pre-state nil)
+                     (write-region "" nil file nil 'quiet)
+                     (qa-io-bytes file))
+                   (encode-coding-string "ascii" 'utf-8-unix)
+                   qa-io-pre-state
+                   (buffer-string)))))
+     (coding-system-put 'utf-8 :pre-write-conversion old)
+     (delete-file file)))
+ '((33 97 115 99 105 105) (1 6 nil) (33 116 101 120 116) nil "ascii" nil "ascii"))
+
 (defun qa-io-policy (arguments)
   (setq qa-io-policy-state (list (car arguments) (length arguments) (nth 1 arguments) (nth 2 arguments)))
   '(euc-jp . shift_jis))

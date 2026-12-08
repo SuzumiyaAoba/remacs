@@ -91,7 +91,7 @@ pub(super) const POSTBOOT_AOT_LIBRARIES: &[&str] = &[
 /// Libraries whose on-demand GNU byte-compiled twins are safe to use
 /// independently of the Org compilation window.
 pub(super) const STANDALONE_POSTBOOT_AOT_LIBRARIES: &[&str] =
-    &["bytecomp", "byte-opt", "generator", "info", "rx"];
+    &["bytecomp", "byte-opt", "facemenu", "generator", "info", "rx"];
 
 pub(super) const NATIVE_COMPILER_AOT_LIBRARIES: &[&str] =
     &["comp-common", "comp-cstr", "comp", "comp-run"];

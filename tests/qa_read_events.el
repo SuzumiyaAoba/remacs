@@ -1,4 +1,10 @@
 ;;; -*- lexical-binding: t; -*-
+
+(qa
+ (let* ((unread-command-events (list ?a (cons 'no-record ?b) (cons t ?c)))
+        (events (list (read-event) (read-event) (read-event))))
+   (list events (last (append (recent-keys) nil) 2)))
+ '((97 98 99) (97 99)))
 ;; GNU keyboard.c read_filtered_event and the public event-property protocol.
 (qa (mapcar (lambda (event) (lookup-key special-event-map (vector event)))
             '(delete-frame iconify-frame make-frame-visible save-session

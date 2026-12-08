@@ -6211,7 +6211,8 @@ and replace a sub-expression, e.g.
   ;; might be reasonable to do so for long enough STRING.]
   (let ((l (length string))
 	(start (or start 0))
-	(first-search t)
+	;; Remacs: Only strings can match at the initial end position.
+	(first-search (stringp string))
 	matches str mb me)
     (save-match-data
       (while (and (or (< start l) (and first-search (= start l)))

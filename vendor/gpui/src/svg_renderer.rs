@@ -1,5 +1,8 @@
-use crate::{AssetSource, DevicePixels, IsZero, Result, SharedString, Size};
+use crate::{AssetSource, DevicePixels, IsZero, RenderImage, Result, SharedString, Size};
+use http_client::Url;
+use image::{Frame, ImageBuffer};
 use resvg::tiny_skia::Pixmap;
+use smallvec::SmallVec;
 use std::{
     hash::Hash,
     path::Path,
@@ -49,9 +52,34 @@ impl SvgRenderer {
                 default_font_resolver(font, db)
             },
         );
+        let resolve_file = usvg::ImageHrefResolver::default_string_resolver();
         usvg::Options {
             resources_dir,
             style_sheet,
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_string: Box::new(move |href, options| {
+                    if href.contains(['?', '#']) || href.starts_with("//") {
+                        return None;
+                    }
+                    let directory = options.resources_dir.as_ref()?.canonicalize().ok()?;
+                    let path = if href.split('/').next()?.contains(':') {
+                        let url = Url::parse(href).ok()?;
+                        if url.scheme() != "file" || url.host_str().is_some() {
+                            return None;
+                        }
+                        url.to_file_path().ok()?
+                    } else {
+                        let decoded = percent_encoding::percent_decode_str(href).decode_utf8().ok()?;
+                        directory.join(decoded.as_ref())
+                    }
+                    .canonicalize().ok()?;
+                    if !path.starts_with(&directory) || !path.is_file() {
+                        return None;
+                    }
+                    resolve_file(path.to_str()?, options)
+                }),
+                ..Default::default()
+            },
             font_resolver: usvg::FontResolver {
                 select_font: font_resolver,
                 select_fallback: usvg::FontResolver::default_fallback_selector(),
@@ -106,6 +134,17 @@ impl SvgRenderer {
         base_uri: Option<&Path>,
         css: Option<&str>,
     ) -> Result<Pixmap, usvg::Error> {
+        self.render_pixmap_with_size_limit(bytes, size, base_uri, css, None)
+    }
+
+    fn render_pixmap_with_size_limit(
+        &self,
+        bytes: &[u8],
+        size: SvgSize,
+        base_uri: Option<&Path>,
+        css: Option<&str>,
+        limit: Option<(u64, u64)>,
+    ) -> Result<Pixmap, usvg::Error> {
         let resources_dir = base_uri
             .and_then(Path::parent)
             .map(Path::to_path_buf);
@@ -118,11 +157,11 @@ impl SvgRenderer {
         };
 
         // Render the SVG to a pixmap with the specified width and height.
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(
-            (svg_size.width() * scale) as u32,
-            (svg_size.height() * scale) as u32,
-        )
-        .ok_or(usvg::Error::InvalidSize)?;
+        let (width, height) = pixmap_dimensions(svg_size, scale);
+        if limit.is_some_and(|limit| crate::image_exceeds_limit(width, height, limit)) {
+            return Err(usvg::Error::InvalidSize);
+        }
+        let mut pixmap = Pixmap::new(width, height).ok_or(usvg::Error::InvalidSize)?;
 
         let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
 
@@ -131,7 +170,31 @@ impl SvgRenderer {
         Ok(pixmap)
     }
 
-    pub(crate) fn intrinsic_dimensions_with_svg_options(
+    pub(crate) fn render_image(
+        &self,
+        bytes: &[u8],
+        base_uri: Option<&Path>,
+        css: Option<&str>,
+        limit: Option<(u64, u64)>,
+    ) -> Result<RenderImage, usvg::Error> {
+        let pixmap = self.render_pixmap_with_size_limit(
+            bytes,
+            SvgSize::ScaleFactor(SMOOTH_SVG_SCALE_FACTOR),
+            base_uri,
+            css,
+            limit,
+        )?;
+        let mut buffer =
+            ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
+        for pixel in buffer.chunks_exact_mut(4) {
+            crate::swap_rgba_pa_to_bgra(pixel);
+        }
+        let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
+        image.scale_factor = SMOOTH_SVG_SCALE_FACTOR;
+        Ok(image)
+    }
+
+    pub(crate) fn pixmap_dimensions_with_svg_options(
         &self,
         bytes: &[u8],
         base_uri: Option<&Path>,
@@ -140,7 +203,11 @@ impl SvgRenderer {
         let resources_dir = base_uri.and_then(Path::parent).map(Path::to_path_buf);
         let options = Self::options(resources_dir, css.map(str::to_owned));
         let tree = usvg::Tree::from_data(bytes, &options)?;
-        let size = tree.size();
-        Ok((size.width().ceil() as u32, size.height().ceil() as u32))
+        Ok(pixmap_dimensions(tree.size(), SMOOTH_SVG_SCALE_FACTOR))
     }
+}
+
+
+fn pixmap_dimensions(size: usvg::Size, scale: f32) -> (u32, u32) {
+    ((size.width() * scale) as u32, (size.height() * scale) as u32)
 }

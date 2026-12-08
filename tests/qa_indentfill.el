@@ -1,8 +1,8 @@
 ;; indentfill — indentation, tab stops, filling and paragraph motion.
 ;; GNU-31.1 quirks pinned below: `indent-to' returns the column actually
 ;; reached (a no-op when already past COLUMN; the second arg is a minimum
-;; number of COLUMNS to add, not a minimum resulting column); negative
-;; columns are clamped to 0 rather than signalling; `indent-line-to'
+;; number of columns to add). A negative minimum can lower the recorded
+;; column without moving point. `indent-line-to'
 ;; returns the column only when it INDENTED (nil when it dedented or was
 ;; already right); `indent-region' returns t even though docstrings say
 ;; nil; `forward-paragraph' returns the number of paragraphs left to
@@ -123,6 +123,28 @@
     '(21 "123456789	     "))
 ;; negative column clamps to 0 and does nothing (no error)
 (qa (with-temp-buffer (indent-to -2)) 0)
+(qa (with-temp-buffer
+      (insert "abc")
+      (list (indent-to 0 -1) (current-column)
+            (indent-to 0 -1) (current-column)
+            (progn (backward-char) (current-column))
+            (progn (forward-char) (current-column)) (buffer-string)))
+    '(2 2 1 1 2 3 "abc"))
+(qa (with-temp-buffer
+      (let ((tab-width 8) (indent-tabs-mode t))
+        (insert "123456789")
+        (list (indent-to 0 -3) (current-column) (buffer-string))))
+    '(6 6 "123456789      "))
+(qa (with-temp-buffer
+      (insert "abc")
+      (list (move-to-column 5 'coerce) (buffer-string)))
+    '(3 "abc"))
+(qa (with-temp-buffer
+      (insert "abc\t")
+      (narrow-to-region 2 5)
+      (let ((tab-width 8) (indent-tabs-mode t))
+        (list (move-to-column 4 'coerce) (point) (buffer-string) (current-column))))
+    '(4 6 "bc  \t" 4))
 (qa (with-temp-buffer
       (insert "x")
       (goto-char (point-min))
@@ -625,5 +647,18 @@
 (qa (with-temp-buffer
       (list (funcall 'set-fill-column 33) fill-column))
     '(33 33))
+
+(qa (with-temp-buffer
+      (insert "a\nb\n\nc\n")
+      (use-hard-newlines 1 'always)
+      (let ((hard (mapcar (lambda (pos) (get-text-property pos 'hard)) '(2 4 5 7)))
+            (calls 0))
+        (let ((post-self-insert-hook (list (lambda () (setq calls (1+ calls))))))
+          (goto-char (point-max))
+          (newline 1 t)
+          (open-line 1)
+          (list hard calls (get-text-property (1- (point)) 'hard)
+                (get-text-property (point) 'hard)))))
+    '((nil t t t) 1 t t))
 
 (princ (qa--done))

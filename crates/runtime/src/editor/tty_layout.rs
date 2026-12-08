@@ -43,7 +43,8 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn visible_rows(&self, height: usize) -> (usize, usize) {
-        let available = height.saturating_sub(2);
+        // Leave room for a two-line text window and the minibuffer.
+        let available = height.saturating_sub(3);
         let menu = self.menu_lines.min(available);
         (menu, self.tab_lines.min(available - menu))
     }

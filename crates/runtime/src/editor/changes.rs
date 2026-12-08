@@ -93,7 +93,7 @@ fn global(i: &mut Interp, hook: &str, frame: &FrameRef) -> Result<(), Flow> {
     call_list(i, functions, &[Value::Frame(frame.clone())], true)
 }
 
-fn configuration_hook(i: &mut Interp, frame: &FrameRef) -> Result<(), Flow> {
+pub(super) fn configuration_hook(i: &mut Interp, frame: &FrameRef) -> Result<(), Flow> {
     let symbol = i.q("window-configuration-change-hook");
     let default = i.obarray.symbol(symbol).value.clone();
     let original_frame = i.selected_frame.clone();
@@ -113,7 +113,11 @@ fn configuration_hook(i: &mut Interp, frame: &FrameRef) -> Result<(), Flow> {
             let window = frame.borrow().selected.clone();
             f_select_window(i, vec![Value::Window(window), Value::t()].into())?;
         }
-        let windows = frame.borrow().windows.clone();
+        let mut windows = frame.borrow().windows.clone();
+        let selected = frame.borrow().selected.clone();
+        if let Some(start) = windows.iter().position(|window| Rc::ptr_eq(window, &selected)) {
+            windows.rotate_left(start);
+        }
         for window in windows {
             if window.borrow().dead {
                 continue;
@@ -183,7 +187,7 @@ fn record(i: &mut Interp) {
             data.change_clock = Some(clock.clone());
             data.change_size = Some(size);
             data.old_pixel_size = pixel_size;
-            data.change_start = Some(data.start);
+            data.change_start = Some(data.start());
         }
     }
 }
@@ -241,6 +245,7 @@ pub fn run(i: &mut Interp) -> Result<bool, Flow> {
                     continue;
                 }
                 let size = window_size(i, window);
+                let pixel_size = winxtra::window_pixel_sizes(i, window).ok();
                 let (buffer, old, buffer_change, size_change, selection_change, scroll_change) = {
                     let data = window.borrow();
                     let same_buffer = matches!(&data.old_buffer, Value::Buffer(b) if b.borrow().id == data.buffer);
@@ -249,10 +254,13 @@ pub fn run(i: &mut Interp) -> Result<bool, Flow> {
                         data.buffer,
                         data.old_buffer.clone(),
                         buffer_change,
-                        buffer_change || data.change_size != Some(size) || frame_pixel_size_changed,
+                        buffer_change
+                            || data.change_size != Some(size)
+                            || data.old_pixel_size != pixel_size
+                            || frame_pixel_size_changed,
                         (selection || frame_selected)
                             && (old_selected == Some(data.id) || selected == data.id),
-                        data.change_start.is_some_and(|start| start != data.start),
+                        data.change_start.is_some_and(|start| start != data.start()),
                     )
                 };
                 buffers |= buffer_change;

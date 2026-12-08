@@ -422,6 +422,28 @@
     (qa (load "/tmp/qa_load_pref" nil t) t)
     (qa qa-pref 'el-newer)))
 
+(qa
+ (let* ((root (make-temp-file "qa-load-newer-suffix-" t))
+        (load-path (list root))
+        (load-prefer-newer t)
+        (source (expand-file-name "qa-newer-leaf.el" root))
+        (compiled (concat source "c"))
+        (bare (expand-file-name "qa-newer-leaf" root))
+        qa-newer-loaded)
+   (unwind-protect
+       (progn
+         (write-region "(setq qa-newer-loaded 'source)\n" nil source nil 'quiet)
+         (with-temp-file compiled
+           (insert ";ELC\037\0\0\0\n;;; in Emacs version 31.1\n"
+                   "(setq qa-newer-loaded 'compiled)\n"))
+         (write-region "(setq qa-newer-loaded 'bare)\n" nil bare nil 'quiet)
+         (set-file-times compiled 2000)
+         (set-file-times source 3000)
+         (set-file-times bare 4000)
+         (list (load "qa-newer-leaf" nil t nil t) qa-newer-loaded))
+     (delete-directory root t)))
+ '(t source))
+
 ;; == eval-after-load ==
 ;; string key: fires after the file loads
 (setq qa-eal1 nil)

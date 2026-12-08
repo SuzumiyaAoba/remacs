@@ -358,16 +358,25 @@ fn tui_find_file_quit_aborts_read() {
 fn tui_find_file_directory_opens_dired() {
     run_on_big_stack(move || {
         let mut i = Interp::new();
+        let directory = i.eval_str("(make-temp-file \"remacs-tui-dired-\" t)").unwrap();
+        let remacs::lisp::Value::Str(directory) = directory else {
+            panic!("make-temp-file should return a directory name");
+        };
+        let directory = directory.borrow().to_unicode_lossy();
         let mut script = vec![C_X, 6];
-        keys(&mut script, "/tmp/");
+        keys(&mut script, &format!("{directory}/"));
         script.push(RET);
         script.extend([C_X, 3]);
         run(script, &mut i);
+        std::fs::remove_dir(&directory).unwrap();
         let bn = i
             .buffers
             .get(i.current_buffer)
             .map(|b| b.borrow().name.clone());
-        assert_eq!(bn.as_ref().map(|s| s.to_unicode_lossy()).as_deref(), Some("tmp"));
+        assert_eq!(
+            bn.as_ref().map(|s| s.to_unicode_lossy()).as_deref(),
+            std::path::Path::new(&directory).file_name().and_then(|name| name.to_str()),
+        );
         let mode = i
             .eval_str("(buffer-local-value 'major-mode (current-buffer))")
             .expect("major-mode eval");
@@ -447,7 +456,7 @@ fn tui_window_scrolls_to_keep_point_visible() {
         let (_, grids) = run_capture(script, &mut i);
         let last = grids.borrow().last().expect("a rendered grid").clone();
         assert_eq!(i.eval_str("(window-hscroll)").unwrap().int(), Some(80));
-        assert_eq!(last.rows[0].trim(), "x".repeat(40));
+        assert_eq!(last.rows[0].trim(), format!("${}", "x".repeat(39)));
         assert_eq!(last.cursor, Some((40, 0)), "cursor: {:?}", last.cursor);
 
         // C-a back to column 0 scrolls the window back to column 0.
@@ -610,7 +619,7 @@ fn tui_hscroll_suspends_until_point_moves() {
         let last = grids.borrow().last().expect("a rendered grid").clone();
         assert_eq!(
             last.rows[0].trim(),
-            "x".repeat(60), // cols 60..120 of the 120-char line
+            format!("${}", "x".repeat(59)), // first visible cell holds the truncation indicator
             "row0: {:?}",
             last.rows[0]
         );
@@ -625,7 +634,7 @@ fn tui_hscroll_suspends_until_point_moves() {
         let last = grids.borrow().last().expect("a rendered grid").clone();
         assert_eq!(
             last.rows[0].trim(),
-            "x".repeat(80), // cols 40..120
+            format!("${}$", "x".repeat(78)), // the last cell is reserved for truncation too
             "row0: {:?}",
             last.rows[0]
         );

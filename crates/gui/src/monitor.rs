@@ -3,6 +3,73 @@
 use super::logic::MonitorGeometry;
 use gpui::{App, Window};
 
+#[cfg(target_os = "macos")]
+struct MouseScreen {
+    left: f64,
+    top: f64,
+}
+
+#[cfg(target_os = "macos")]
+impl MouseScreen {
+    fn from_appkit_frame(x: f64, y: f64, height: f64) -> Self {
+        Self { left: x, top: y + height }
+    }
+
+    fn relative_position(&self, x: f64, y: f64) -> (i128, i128) {
+        ((x - self.left).round() as i128, (self.top - y).round() as i128)
+    }
+
+    fn desktop_position(&self, x: i128, y: i128, primary_height: f64) -> (f64, f64) {
+        (self.left + x as f64, primary_height - self.top + y as f64)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn pointer_coordinates_use_the_selected_screens_top_left() {
+    let primary = MouseScreen::from_appkit_frame(0.0, 0.0, 900.0);
+    let upper_left = MouseScreen::from_appkit_frame(-1200.0, 900.0, 800.0);
+    let lower_right = MouseScreen::from_appkit_frame(1440.0, -600.0, 600.0);
+
+    assert_eq!(upper_left.relative_position(-1170.0, 1660.0), (30, 40));
+    assert_eq!(upper_left.desktop_position(30, 40, 900.0), (-1170.0, -760.0));
+    assert_eq!(lower_right.relative_position(1470.0, -40.0), (30, 40));
+    assert_eq!(lower_right.desktop_position(30, 40, 900.0), (1470.0, 940.0));
+    assert_eq!(primary.relative_position(-1170.0, 1660.0), (-1170, -760));
+    assert_eq!(primary.desktop_position(-1170, -760, 900.0), (-1170.0, -760.0));
+}
+
+#[cfg(target_os = "macos")]
+fn native_mouse_screen(window: &Window) -> Option<MouseScreen> {
+    use cocoa::appkit::NSScreen;
+    use cocoa::base::{id, nil};
+    use objc::{msg_send, sel, sel_impl};
+
+    let native = super::appkit_native_window(window)?;
+    unsafe {
+        let screen: id = msg_send![native, screen];
+        if screen == nil {
+            return None;
+        }
+        let frame = NSScreen::frame(screen);
+        Some(MouseScreen::from_appkit_frame(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.height,
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn mouse_absolute_pixel_position(window: &Window) -> Option<(i128, i128)> {
+    use cocoa::foundation::NSPoint;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    let screen = native_mouse_screen(window)?;
+    let point: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+    Some(screen.relative_position(point.x, point.y))
+}
+
 #[cfg(not(target_os = "macos"))]
 fn monitor_name(display_id: u32) -> String {
     format!("display-{display_id}")
@@ -11,7 +78,7 @@ fn monitor_name(display_id: u32) -> String {
 #[cfg(target_os = "macos")]
 pub(super) fn display_metrics() -> Option<remacs_runtime::frontend::DisplayMetrics> {
     use cocoa::appkit::NSScreen;
-    use cocoa::base::nil;
+    use cocoa::base::{id, nil, BOOL, YES};
     use cocoa::foundation::{NSArray, NSInteger};
     use core_graphics::display::{CGDisplayBounds, CGDisplayScreenSize, CGMainDisplayID};
     use objc::{msg_send, sel, sel_impl};
@@ -20,6 +87,9 @@ pub(super) fn display_metrics() -> Option<remacs_runtime::frontend::DisplayMetri
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         fn NSBitsPerPixelFromDepth(depth: i32) -> NSInteger;
+        fn NSColorSpaceFromDepth(depth: i32) -> id;
+        static NSDeviceWhiteColorSpace: id;
+        static NSCalibratedWhiteColorSpace: id;
     }
 
     unsafe {
@@ -45,6 +115,15 @@ pub(super) fn display_metrics() -> Option<remacs_runtime::frontend::DisplayMetri
         let real_size = CGDisplayScreenSize(primary_id);
         let primary_bounds = CGDisplayBounds(primary_id);
         let depth: i32 = msg_send![primary, depth];
+        let space = NSColorSpaceFromDepth(depth);
+        let monochrome = if space == nil {
+            false
+        } else {
+            let device_white: BOOL = msg_send![space, isEqualToString: NSDeviceWhiteColorSpace];
+            let calibrated_white: BOOL =
+                msg_send![space, isEqualToString: NSCalibratedWhiteColorSpace];
+            device_white == YES || calibrated_white == YES
+        };
         Some(DisplayMetrics {
             pixel_width: width as i128,
             pixel_height: height as i128,
@@ -53,6 +132,7 @@ pub(super) fn display_metrics() -> Option<remacs_runtime::frontend::DisplayMetri
             mm_height: (primary_bounds.size.height > 0.0)
                 .then(|| (height * (real_size.height / primary_bounds.size.height)) as i128),
             planes: NSBitsPerPixelFromDepth(depth).max(0) as usize,
+            color: !monochrome,
         })
     }
 }
@@ -169,11 +249,27 @@ pub(super) fn warp_mouse_pointer(
     x: i128,
     y: i128,
     absolute: bool,
-) -> Result<(), String> {
+) -> Result<Option<(i128, i128)>, String> {
     #[cfg(target_os = "macos")]
     {
+        use cocoa::{appkit::NSScreen, base::nil, foundation::NSArray};
         use core_graphics::{display::CGDisplay, geometry::CGPoint};
 
+        if absolute {
+            let screen = native_mouse_screen(window)
+                .ok_or_else(|| "GUI frame has no display".to_owned())?;
+            let primary_height = unsafe {
+                let screens = NSScreen::screens(nil);
+                if NSArray::count(screens) == 0 {
+                    return Err("GUI has no displays".to_owned());
+                }
+                NSScreen::frame(NSArray::objectAtIndex(screens, 0)).size.height
+            };
+            let (x, y) = screen.desktop_position(x, y, primary_height);
+            return CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y))
+                .map_err(|error| format!("Unable to move mouse pointer: {error:?}"))
+                .map(|()| Some((x.round() as i128, y.round() as i128)));
+        }
         let display_id = window
             .display(cx)
             .map(|display| u32::from(display.id()))
@@ -182,9 +278,7 @@ pub(super) fn warp_mouse_pointer(
             .into_iter()
             .find(|monitor| monitor.display_id == display_id)
             .ok_or_else(|| "GUI frame display geometry is unavailable".to_owned())?;
-        let (screen_x, screen_y) = if absolute {
-            (x, y)
-        } else {
+        let (global_x, global_y) = {
             let bounds = window.bounds();
             let viewport = window.viewport_size();
             let frame_left = f32::from(bounds.origin.x).round() as i128 + monitor.native_origin[0];
@@ -199,27 +293,24 @@ pub(super) fn warp_mouse_pointer(
                 .round() as i128;
             (
                 frame_left
-                    .saturating_sub(monitor.geometry[0])
                     .saturating_add(content_left_offset)
                     .saturating_add(x),
                 frame_top
-                    .saturating_sub(monitor.geometry[1])
                     .saturating_add(content_top_offset)
                     .saturating_add(y),
             )
         };
-        let global_x = monitor.geometry[0].saturating_add(screen_x);
-        let global_y = monitor.geometry[1].saturating_add(screen_y);
         CGDisplay::warp_mouse_cursor_position(CGPoint::new(global_x as f64, global_y as f64))
             .map_err(|error| format!("Unable to move mouse pointer: {error:?}"))
+            .map(|()| Some((global_x, global_y)))
     }
     #[cfg(target_os = "linux")]
     {
-        warp_mouse_pointer_x11(window, cx, x, y, absolute)
+        warp_mouse_pointer_x11(window, cx, x, y, absolute).map(|()| None)
     }
     #[cfg(target_os = "windows")]
     {
-        warp_mouse_pointer_windows(window, cx, x, y, absolute)
+        warp_mouse_pointer_windows(window, cx, x, y, absolute).map(|()| None)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {

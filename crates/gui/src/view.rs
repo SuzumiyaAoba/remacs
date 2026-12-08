@@ -16,8 +16,8 @@ use remacs_runtime::frontend::{
     GUI_DEFAULT_BACKGROUND_RGB, GUI_DEFAULT_FOREGROUND_RGB, Grid, GridBidiDirection, GridBottomDivider, GridCursor,
     GridImage, GridImageConversion, GridImageSizeLimit, GridImageSource, GridMenu, GridMenuItem, GridModeLine,
     GridPointerShape, GridRightDivider, GridScrollBar, GridScrollBarOrientation, GridStipple, GridTooltipPosition,
-    GridWindowRowHeights, MouseArea, MouseButton as RemacsMouseButton, MouseInput, MousePosition,
-    NativeMenuCommandId, OpenedFontsetCandidate, QuitRequest, WeakNativeMenuCommandId,
+    GridWindowRowHeights, MouseArea, MouseButton as RemacsMouseButton, MouseInput, MouseObject, MousePosition,
+    NativeMenuCommandId, OpenedFontsetCandidate, QuitRequest, UnderlineStyle as FaceUnderlineStyle, WeakNativeMenuCommandId,
 };
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -1317,19 +1317,23 @@ struct TooltipPlacement {
 
 fn tooltip_placement(
     position: GridTooltipPosition,
-    frame_left: i128,
-    frame_top: i128,
-    content_top_offset: i128,
+    (content_left, content_top): (i128, i128),
     viewport: Size<Pixels>,
-    pointer: Point<Pixels>,
+    window_pointer: Point<Pixels>,
 ) -> TooltipPlacement {
+    let pointer = position.pointer.map_or(window_pointer, |(x, y)| {
+        point(
+            px(x.saturating_sub(content_left) as f32),
+            px(y.saturating_sub(content_top) as f32),
+        )
+    });
     let left = position
         .left
-        .map(|left| px(left.saturating_sub(frame_left) as f32));
+        .map(|left| px(left.saturating_sub(content_left) as f32));
     let right = if left.is_none() {
         position
             .right
-            .map(|right| viewport.width - px(right.saturating_sub(frame_left) as f32))
+            .map(|right| viewport.width - px(right.saturating_sub(content_left) as f32))
     } else {
         None
     };
@@ -1339,17 +1343,10 @@ fn tooltip_placement(
             .then(|| pointer.x + px(position.dx as f32))
     });
 
-    let top = position.top.map(|top| {
-        px(top
-            .saturating_sub(frame_top)
-            .saturating_sub(content_top_offset) as f32)
-    });
+    let top = position.top.map(|top| px(top.saturating_sub(content_top) as f32));
     let bottom = if top.is_none() {
         position.bottom.map(|bottom| {
-            viewport.height
-                - px(bottom
-                    .saturating_sub(frame_top)
-                    .saturating_sub(content_top_offset) as f32)
+            viewport.height - px(bottom.saturating_sub(content_top) as f32)
         })
     } else {
         None
@@ -2139,6 +2136,8 @@ pub(super) struct EditorView {
     alpha_background: u8,
     borders_respect_alpha_background: bool,
     appearance: WindowAppearance,
+    #[cfg(target_os = "macos")]
+    reported_appearance: Option<WindowAppearance>,
     physical_modifier_state: Rc<Cell<PhysicalModifierState>>,
     installed_menus: Vec<GridMenu>,
     window_title: Option<String>,
@@ -2271,6 +2270,19 @@ impl EditorView {
         // can still reflect an earlier size when another resize is in flight.
         if super::resize_native_frame_viewport(window, size, cx) || size == window.viewport_size() {
             self.applied_viewport_generation = Some(generation);
+            // A background daemon window may already have reported these
+            // bounds and receive no further paint after the resize. Tell
+            // the logic thread which request that measurement now satisfies.
+            let viewport = window.viewport_size();
+            if let Some(geometry) = &mut self.geometry
+                && self.grid.frame_font_cell_size.is_some()
+                && geometry.pixel_width == f32::from(viewport.width).round() as i128
+                && geometry.pixel_height == f32::from(viewport.height).round() as i128
+                && self.tx.frame_id().is_some()
+            {
+                geometry.applied_viewport_generation = Some(generation);
+                let _ = self.tx.send(GuiEvent::Geometry(geometry.clone()));
+            }
             cx.notify();
             true
         } else {
@@ -2305,7 +2317,7 @@ impl EditorView {
     }
 
     pub(super) fn update_outer_window_id(&mut self, window: &Window) {
-        let (Some(_frame_id), Some(outer_window_id)) =
+        let (Some(frame_id), Some(outer_window_id)) =
             (self.tx.frame_id(), window.outer_window_id())
         else {
             return;
@@ -2316,7 +2328,7 @@ impl EditorView {
         self.native_outer_window_id = Some(outer_window_id);
         let _ = self
             .tx
-            .send(GuiEvent::FrameOuterWindowId { outer_window_id });
+            .send_outer_window_id(frame_id, outer_window_id);
     }
 
     pub(super) fn share_picker_anchor(&self) -> Option<(f32, f32, f32)> {
@@ -2448,6 +2460,8 @@ impl EditorView {
             alpha_background: 100,
             borders_respect_alpha_background: false,
             appearance: WindowAppearance::Dark,
+            #[cfg(target_os = "macos")]
+            reported_appearance: None,
             physical_modifier_state: Rc::new(Cell::new(PhysicalModifierState::default())),
             installed_menus: Vec::new(),
             window_title: None,
@@ -2509,6 +2523,8 @@ impl EditorView {
 
     pub(super) fn set_frame_id(&mut self, frame_id: usize) {
         self.tx.set_frame_id(frame_id);
+        #[cfg(target_os = "macos")]
+        { self.reported_appearance = None; }
         self.follow_tooltip_drag = false;
         self.resize_increments = None;
         self.native_minimum_size = None;
@@ -2531,6 +2547,33 @@ impl EditorView {
 
     pub(super) fn set_follow_tooltip_drag(&mut self, follow: bool) {
         self.follow_tooltip_drag = follow;
+    }
+
+    fn tab_bar_context_position(
+        &self,
+        point: Point<Pixels>,
+        cell_width: Pixels,
+        line_height: Pixels,
+        scale_factor: f32,
+    ) -> Option<MousePosition> {
+        let row = self.grid.tab_bar_rows.iter().find(|tab_row| {
+            let top = grid_row_top(&self.grid, tab_row.row, line_height);
+            point.y >= top && point.y < top + grid_row_height(&self.grid, tab_row.row, line_height)
+        })?.row;
+        let mut position =
+            input::tab_bar_mouse_position(&self.grid, point, cell_width, scale_factor, row)?;
+        if let Some(PressedButton {
+            action: ButtonAction::Tab { command, command_id: None, argument: Some(number) },
+            ..
+        }) = self.button_at(point)
+            && matches!(command.as_str(), "tab-bar-select-tab" | "tab-bar-close-tab")
+        {
+            position.object = Some(MouseObject::TabBarItem {
+                number,
+                close: command == "tab-bar-close-tab",
+            });
+        }
+        Some(position)
     }
 
     /// Snapshot the action and painted bounds together: two adjacent buttons
@@ -2622,11 +2665,22 @@ impl EditorView {
     }
 
     pub(super) fn set_appearance(&mut self, appearance: WindowAppearance) -> bool {
-        if self.appearance == appearance {
-            return false;
+        #[cfg(target_os = "macos")]
+        if self.reported_appearance != Some(appearance)
+            && let Some(frame_id) = self.tx.frame_id()
+        {
+            let name = match appearance {
+                WindowAppearance::Light => "NSAppearanceNameAqua",
+                WindowAppearance::Dark => "NSAppearanceNameDarkAqua",
+                WindowAppearance::VibrantLight => "NSAppearanceNameVibrantLight",
+                WindowAppearance::VibrantDark => "NSAppearanceNameVibrantDark",
+            };
+            self.tx.send_frame_appearance(frame_id, name);
+            self.reported_appearance = Some(appearance);
         }
+        let changed = self.appearance != appearance;
         self.appearance = appearance;
-        true
+        changed
     }
 
     pub(super) fn needs_frame_size_update(
@@ -2887,37 +2941,43 @@ impl EditorView {
         &self,
         window: &Window,
     ) -> Option<(i128, i128)> {
-        let geometry = self.geometry.as_ref()?;
-        let bounds = window.bounds();
-        let viewport = window.viewport_size();
-        let content_left_offset = ((f32::from(bounds.size.width)
-            - f32::from(viewport.width))
-            / 2.0)
-            .max(0.0)
-            .round() as i128;
-        let content_top_offset =
-            (f32::from(bounds.size.height) - f32::from(viewport.height)).round() as i128;
-        let absolute = absolute_mouse_pixel_position(
-            window.native_mouse_position(),
-            geometry.frame_left,
-            geometry.frame_top,
-            content_left_offset,
-            content_top_offset,
-        );
-        let display_origin = geometry
-            .current_display_id
-            .and_then(|display_id| {
-                geometry
-                    .monitors
-                    .iter()
-                    .find(|monitor| monitor.display_id == display_id)
-                    .map(|monitor| (monitor.geometry[0], monitor.geometry[1]))
-            })
-            .unwrap_or((0, 0));
-        Some((
-            absolute.0.saturating_sub(display_origin.0),
-            absolute.1.saturating_sub(display_origin.1),
-        ))
+        #[cfg(target_os = "macos")]
+        return super::monitor::mouse_absolute_pixel_position(window);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let geometry = self.geometry.as_ref()?;
+            let bounds = window.bounds();
+            let viewport = window.viewport_size();
+            let content_left_offset = ((f32::from(bounds.size.width)
+                - f32::from(viewport.width))
+                / 2.0)
+                .max(0.0)
+                .round() as i128;
+            let content_top_offset =
+                (f32::from(bounds.size.height) - f32::from(viewport.height)).round() as i128;
+            let absolute = absolute_mouse_pixel_position(
+                window.native_mouse_position(),
+                geometry.frame_left,
+                geometry.frame_top,
+                content_left_offset,
+                content_top_offset,
+            );
+            let display_origin = geometry
+                .current_display_id
+                .and_then(|display_id| {
+                    geometry
+                        .monitors
+                        .iter()
+                        .find(|monitor| monitor.display_id == display_id)
+                        .map(|monitor| (monitor.geometry[0], monitor.geometry[1]))
+                })
+                .unwrap_or((0, 0));
+            Some((
+                absolute.0.saturating_sub(display_origin.0),
+                absolute.1.saturating_sub(display_origin.1),
+            ))
+        }
     }
 
     pub(super) fn set_no_accept_focus(
@@ -2969,6 +3029,138 @@ impl EditorView {
             });
         })
         .detach();
+    }
+}
+
+impl EditorView {
+    pub(super) fn report_initial_geometry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = window.viewport_size();
+        if self.geometry.is_some() || viewport.width <= px(0.0) || viewport.height <= px(0.0) {
+            return;
+        }
+        let (_, _, cell_width, line_height) = frame_font_metrics(&self.grid, window);
+        self.report_geometry(window, cx, viewport, cell_width, line_height);
+    }
+
+    fn report_geometry(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        vp: Size<Pixels>,
+        cell_width: Pixels,
+        line_height: Pixels,
+    ) -> GuiGeometry {
+        let border = px(self.internal_border_width as f32);
+        let border_total = border * 2.0;
+        let content_width = px((f32::from(vp.width) - f32::from(border_total)).max(0.0));
+        let content_height = px((f32::from(vp.height) - f32::from(border_total)).max(0.0));
+        let cols = (f32::from(content_width) / f32::from(cell_width)) as usize;
+        let rows = if cfg!(target_os = "macos") {
+            // AppKit reports the frame in canonical text units even when
+            // redisplay fits fewer glyph rows, for example above a tall image.
+            (f32::from(content_height) / f32::from(line_height).max(1.0)) as usize
+        } else {
+            rows_fitting_viewport(&self.grid, content_height, line_height)
+        };
+        let cols = cols.max(super::MIN_FRAME_COLUMNS);
+        let rows = rows.max(3);
+        if self.pending_font_pixel_resize {
+            self.pending_font_pixel_resize = false;
+            self.pending_font_pixel_size = Some((cols, rows));
+        }
+        if (cols, rows) != (self.cols, self.rows) {
+            self.cols = cols;
+            self.rows = rows;
+            if self.tx.frame_id().is_some() {
+                let _ = self.tx.send(GuiEvent::Resize(cols, rows));
+            }
+        }
+        let scale_factor = window.scale_factor();
+        let to_pixels = |value: Pixels| {
+            if self.grid.frame_font_cell_size.is_some() {
+                f32::from(value).round() as i128
+            } else {
+                device_pixels(value, scale_factor)
+            }
+        };
+        let to_screen_coordinate = |value: Pixels| f32::from(value).round() as i128;
+        let bounds = window.bounds();
+        let current_display_id = window.display(cx).map(|display| u32::from(display.id()));
+        let monitors = monitor_geometry(window, cx);
+        let frame_left = to_screen_coordinate(bounds.origin.x);
+        let frame_top = to_screen_coordinate(bounds.origin.y);
+        // Translate GPUI's AppKit screen-relative bounds to Emacs's global
+        // monitor coordinate system when the frame is on a secondary screen.
+        #[cfg(target_os = "macos")]
+        let frame_left = frame_left.saturating_add(
+            current_display_id
+                .and_then(|display_id| {
+                    monitors
+                        .iter()
+                        .find(|monitor| monitor.display_id == display_id)
+                })
+                .map(|monitor| monitor.native_origin[0])
+                .unwrap_or(0),
+        );
+        #[cfg(target_os = "macos")]
+        let frame_top = frame_top.saturating_add(
+            current_display_id
+                .and_then(|display_id| {
+                    monitors
+                        .iter()
+                        .find(|monitor| monitor.display_id == display_id)
+                })
+                .map(|monitor| monitor.geometry[1])
+                .unwrap_or(0),
+        );
+        let content_top_offset =
+            (f32::from(bounds.size.height) - f32::from(vp.height)).round() as i128;
+        #[cfg(target_os = "macos")]
+        let native_bars = super::native_toolbar::heights(window);
+        #[cfg(not(target_os = "macos"))]
+        let native_bars = None;
+        #[cfg(target_os = "macos")]
+        let applied_viewport_generation = self.applied_viewport_generation;
+        #[cfg(not(target_os = "macos"))]
+        let applied_viewport_generation = None;
+        #[cfg(target_os = "macos")]
+        let partial_fullscreen = self.native_frame_zoom.and_then(|zoom| match zoom.axes {
+            (true, false) => Some("fullwidth"),
+            (false, true) => Some("fullheight"),
+            _ => None,
+        });
+        #[cfg(not(target_os = "macos"))]
+        let partial_fullscreen = None;
+        let geometry = GuiGeometry {
+            cols,
+            rows,
+            pixel_width: to_pixels(vp.width),
+            pixel_height: to_pixels(vp.height),
+            outer_width: to_pixels(bounds.size.width),
+            outer_height: to_pixels(bounds.size.height),
+            char_width: to_pixels(cell_width).max(1),
+            char_height: to_pixels(line_height).max(1),
+            scale_factor: scale_factor as f64,
+            frame_left,
+            frame_top,
+            content_top_offset,
+            native_bars,
+            applied_viewport_generation,
+            fullscreen_mode: if window.is_fullscreen() {
+                Some("fullboth")
+            } else {
+                partial_fullscreen.or_else(|| window.is_maximized().then_some("maximized"))
+            },
+            current_display_id,
+            monitors,
+        };
+        if self.geometry.as_ref() != Some(&geometry) {
+            self.geometry = Some(geometry.clone());
+            if self.tx.frame_id().is_some() {
+                let _ = self.tx.send(GuiEvent::Geometry(geometry.clone()));
+            }
+        }
+        geometry
     }
 }
 
@@ -3150,122 +3342,16 @@ impl Render for EditorView {
             ));
         }
         let border = px(self.internal_border_width as f32);
-        let border_total = border * 2.0;
-        let content_width = px((f32::from(vp.width) - f32::from(border_total)).max(0.0));
-        let content_height = px((f32::from(vp.height) - f32::from(border_total)).max(0.0));
-        let cols = (f32::from(content_width) / f32::from(cell_width)) as usize;
-        let rows = if cfg!(target_os = "macos") {
-            // AppKit reports the frame in canonical text units even when
-            // redisplay fits fewer glyph rows, for example above a tall image.
-            (f32::from(content_height) / f32::from(line_height).max(1.0)) as usize
-        } else {
-            rows_fitting_viewport(&self.grid, content_height, line_height)
-        };
-        let cols = cols.max(super::MIN_FRAME_COLUMNS);
-        let rows = rows.max(3);
-        if self.pending_font_pixel_resize {
-            self.pending_font_pixel_resize = false;
-            self.pending_font_pixel_size = Some((cols, rows));
-        }
-        if (cols, rows) != (self.cols, self.rows) {
-            self.cols = cols;
-            self.rows = rows;
-            if self.tx.frame_id().is_some() {
-                let _ = self.tx.send(GuiEvent::Resize(cols, rows));
-            }
-        }
-        let scale_factor = window.scale_factor();
-        let to_pixels = |value: Pixels| {
-            if self.grid.frame_font_cell_size.is_some() {
-                f32::from(value).round() as i128
-            } else {
-                device_pixels(value, scale_factor)
-            }
-        };
-        let to_screen_coordinate = |value: Pixels| f32::from(value).round() as i128;
-        let bounds = window.bounds();
-        let current_display_id = window.display(cx).map(|display| u32::from(display.id()));
-        let monitors = monitor_geometry(window, cx);
-        let frame_left = to_screen_coordinate(bounds.origin.x);
-        let frame_top = to_screen_coordinate(bounds.origin.y);
-        // Translate GPUI's AppKit screen-relative bounds to Emacs's global
-        // monitor coordinate system when the frame is on a secondary screen.
-        #[cfg(target_os = "macos")]
-        let frame_left = frame_left.saturating_add(
-            current_display_id
-                .and_then(|display_id| {
-                    monitors
-                        .iter()
-                        .find(|monitor| monitor.display_id == display_id)
-                })
-                .map(|monitor| monitor.native_origin[0])
-                .unwrap_or(0),
-        );
-        #[cfg(target_os = "macos")]
-        let frame_top = frame_top.saturating_add(
-            current_display_id
-                .and_then(|display_id| {
-                    monitors
-                        .iter()
-                        .find(|monitor| monitor.display_id == display_id)
-                })
-                .map(|monitor| monitor.geometry[1])
-                .unwrap_or(0),
-        );
+        let geometry = self.report_geometry(window, cx, vp, cell_width, line_height);
+        let GuiGeometry { frame_left, frame_top, .. } = geometry;
         let pointer_screen_left = frame_left;
         let pointer_screen_top = frame_top;
-        let content_left_offset = ((f32::from(bounds.size.width) - f32::from(vp.width)) / 2.0)
+        let content_left_offset = ((f32::from(window.bounds().size.width) - f32::from(vp.width)) / 2.0)
             .max(0.0)
             .round() as i128;
-        let content_top_offset =
-            (f32::from(bounds.size.height) - f32::from(vp.height)).round() as i128;
-        #[cfg(target_os = "macos")]
-        let native_bars = super::native_toolbar::heights(window);
-        #[cfg(not(target_os = "macos"))]
-        let native_bars = None;
-        #[cfg(target_os = "macos")]
-        let applied_viewport_generation = self.applied_viewport_generation;
-        #[cfg(not(target_os = "macos"))]
-        let applied_viewport_generation = None;
-        #[cfg(target_os = "macos")]
-        let partial_fullscreen = self.native_frame_zoom.and_then(|zoom| match zoom.axes {
-            (true, false) => Some("fullwidth"),
-            (false, true) => Some("fullheight"),
-            _ => None,
-        });
-        #[cfg(not(target_os = "macos"))]
-        let partial_fullscreen = None;
-        let geometry = GuiGeometry {
-            cols,
-            rows,
-            pixel_width: to_pixels(vp.width),
-            pixel_height: to_pixels(vp.height),
-            outer_width: to_pixels(bounds.size.width),
-            outer_height: to_pixels(bounds.size.height),
-            char_width: to_pixels(cell_width).max(1),
-            char_height: to_pixels(line_height).max(1),
-            scale_factor: scale_factor as f64,
-            frame_left,
-            frame_top,
-            content_top_offset,
-            native_bars,
-            applied_viewport_generation,
-            fullscreen_mode: if window.is_fullscreen() {
-                Some("fullboth")
-            } else {
-                partial_fullscreen.or_else(|| window.is_maximized().then_some("maximized"))
-            },
-            current_display_id,
-            monitors,
-        };
+        let content_top_offset = geometry.content_top_offset;
         #[cfg(target_os = "macos")]
         let accessibility_geometry = accessibility_frame_key(&geometry);
-        if self.geometry.as_ref() != Some(&geometry) {
-            self.geometry = Some(geometry.clone());
-            if self.tx.frame_id().is_some() {
-                let _ = self.tx.send(GuiEvent::Geometry(geometry));
-            }
-        }
 
         #[cfg(target_os = "macos")]
         {
@@ -3459,25 +3545,19 @@ impl Render for EditorView {
             .then(|| grid.tooltip.clone())
             .flatten();
         let tooltip_position = grid.tooltip_position.unwrap_or_default();
-        let tooltip_pointer = tooltip_position.pointer.map_or_else(
-            || window.mouse_position(),
-            |(x, y)| {
-                point(
-                    px((x.saturating_sub(frame_left)) as f32),
-                    px((y
-                        .saturating_sub(frame_top)
-                        .saturating_sub(content_top_offset)) as f32),
-                )
-            },
-        );
         let tooltip_placement = tooltip_placement(
             tooltip_position,
-            frame_left,
-            frame_top,
-            content_top_offset,
+            (
+                frame_left.saturating_add(content_left_offset),
+                frame_top.saturating_add(content_top_offset),
+            ),
             vp,
-            tooltip_pointer,
+            window.mouse_position(),
         );
+        let tooltip_follows_pointer = tooltip_position.left.is_none()
+            && tooltip_position.right.is_none()
+            && tooltip_position.top.is_none()
+            && tooltip_position.bottom.is_none();
         let tx = self.tx.clone();
         let scroll_tx = self.tx.clone();
         let scroll_bar_tx = self.tx.clone();
@@ -4258,9 +4338,14 @@ impl Render for EditorView {
                                 return;
                             }
                             if let Some(position) = point.and_then(|point| {
-                                input::mouse_position_for_point_with_cell_width(
+                                let tab_position = (button == MouseButton::Right)
+                                    .then(|| this.tab_bar_context_position(
+                                        point, cell_width, line_height, window.scale_factor(),
+                                    ))
+                                    .flatten();
+                                tab_position.or_else(|| input::mouse_position_for_point_with_cell_width(
                                     &this.grid, point, cell_width, window,
-                                )
+                                ))
                                 .or_else(|| {
                                     input::mode_line_mouse_position_with_window(
                                         &this.grid,
@@ -4340,7 +4425,12 @@ impl Render for EditorView {
                                 gpui::point(event.position.x - border, event.position.y - border)
                             });
                             let hit = point.and_then(|point| {
-                                mouse_release_hit(&this.grid, point, cell_width, window)
+                                let tab_position = (button == MouseButton::Right)
+                                    .then(|| this.tab_bar_context_position(
+                                        point, cell_width, line_height, window.scale_factor(),
+                                    ))
+                                    .flatten();
+                                tab_position.or_else(|| mouse_release_hit(&this.grid, point, cell_width, window))
                             });
                             if let Some(position) = mouse_release_position(
                                 &this.grid,
@@ -4714,7 +4804,7 @@ impl Render for EditorView {
                                                 color: st
                                                     .underline_color
                                                     .map(|color| rgb(color_rgb(color)).into()),
-                                                wavy: st.underline_wave,
+                                                wavy: st.underline_style == FaceUnderlineStyle::Wave,
                                             }),
                                             strikethrough: st.strike.then(|| StrikethroughStyle {
                                                 thickness: px(1.0),
@@ -4894,7 +4984,7 @@ impl Render for EditorView {
                                             .style
                                             .underline_color
                                             .map(|color| rgb(color_rgb(color)).into()),
-                                        wavy: indicator.style.underline_wave,
+                                        wavy: indicator.style.underline_style == FaceUnderlineStyle::Wave,
                                     }),
                                     strikethrough: indicator.style.strike.then(|| {
                                         StrikethroughStyle {
@@ -5448,7 +5538,7 @@ impl Render for EditorView {
                                 color: style
                                     .underline_color
                                     .map(|color| rgb(color_rgb(color)).into()),
-                                wavy: style.underline_wave,
+                                wavy: style.underline_style == FaceUnderlineStyle::Wave,
                             }),
                             strikethrough: style.strike.then(|| StrikethroughStyle {
                                 thickness: px(1.0),
@@ -5472,7 +5562,30 @@ impl Render for EditorView {
                 );
                 let tooltip_background =
                     tooltip_background.unwrap_or_else(|| rgb(0x303438).into());
-                let tooltip = div().absolute();
+                let (columns, lines) = tooltip_text.max_size;
+                let tooltip = div()
+                    .debug_selector(|| "remacs-explicit-tooltip".to_owned())
+                    .max_w(vp.width.min(cell_width * columns as f32))
+                    .max_h(vp.height.min(line_height * lines as f32))
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .bg(tooltip_background)
+                    .text_color(tooltip_foreground)
+                    .text_size(
+                        tooltip_text
+                            .style
+                            .font_height
+                            .map(face_font_size)
+                            .unwrap_or(font_size),
+                    )
+                    .font_family(tooltip_text_font.family.clone())
+                    .child(text);
+                if tooltip_follows_pointer
+                    && let (Some(left), Some(top)) = (tooltip_placement.left, tooltip_placement.top)
+                {
+                    return this.child(anchored().position(point(left, top)).child(tooltip));
+                }
+                let tooltip = tooltip.absolute();
                 let tooltip = if let Some(left) = tooltip_placement.left {
                     tooltip.left(left)
                 } else if let Some(right) = tooltip_placement.right {
@@ -5487,20 +5600,7 @@ impl Render for EditorView {
                 } else {
                     tooltip
                 };
-                this.child(
-                    tooltip
-                        .bg(tooltip_background)
-                        .text_color(tooltip_foreground)
-                        .text_size(
-                            tooltip_text
-                                .style
-                                .font_height
-                                .map(face_font_size)
-                                .unwrap_or(font_size),
-                        )
-                        .font_family(tooltip_text_font.family.clone())
-                        .child(text),
-                )
+                this.child(tooltip)
             })
     }
 }
@@ -5982,18 +6082,29 @@ fn grid_image_element(
     image.column.hash(&mut id_hasher);
     cache_epoch.hash(&mut id_hasher);
     let element_id = ("remacs-image", id_hasher.finish());
-    let frame_index = image.index;
-    let conversion = image.conversion;
-    let transform_smoothing = image.transform_smoothing;
-    let max_image_size = image.max_image_size.map(|limit| match limit {
-        GridImageSizeLimit::Pixels(pixels) => ImageSizeLimit::Pixels(pixels),
-        GridImageSizeLimit::FrameRatioBits(bits) => {
-            ImageSizeLimit::FrameRatio(f64::from_bits(bits))
+    let frame_index = image.index.map(|index| {
+        let is_gif = match &image.source {
+            GridImageSource::File { path, format } => format.as_deref().map_or_else(
+                || image_format_for_path(path) == Some(ImageFormat::Gif),
+                |format| format == "gif",
+            ),
+            GridImageSource::Data { format, .. }
+            | GridImageSource::DataWithBaseUri { format, .. }
+            | GridImageSource::DataWithSvgOptions { format, .. } => format == "gif",
+            _ => false,
+        };
+        if is_gif {
+            ImageFrameIndex::Gif(index)
+        } else {
+            ImageFrameIndex::Clamp(index)
         }
     });
+    let conversion = image.conversion;
+    let transform_smoothing = image.transform_smoothing;
+    let max_image_size = image.max_image_size.map(gpui_image_size_limit);
     let source = match image.source {
         GridImageSource::Xwidget(_) => return div().into_any_element(),
-        GridImageSource::File(path) => img(std::path::PathBuf::from(path)),
+        GridImageSource::File { path, .. } => img(std::path::PathBuf::from(path)),
         GridImageSource::FileWithSvgOptions {
             path,
             base_uri,
@@ -6052,7 +6163,7 @@ fn grid_image_element(
         }
     });
     let source = match frame_index {
-        Some(index) => source.frame_index(index),
+        Some(index) => source.select_frame(index),
         None => source,
     };
     let source = match conversion {
@@ -6452,7 +6563,7 @@ fn grid_data_image_source(
 fn grid_image_source(source: &GridImageSource) -> Option<ImageSource> {
     match source {
         GridImageSource::Xwidget(_) => None,
-        GridImageSource::File(path) => Some(ImageSource::from(std::path::PathBuf::from(path))),
+        GridImageSource::File { path, .. } => Some(ImageSource::from(std::path::PathBuf::from(path))),
         GridImageSource::FileWithSvgOptions {
             path,
             base_uri,
@@ -6496,9 +6607,9 @@ fn image_format_for_path(path: &str) -> Option<ImageFormat> {
     }
 }
 
-fn image_from_data(format: &str, bytes: &[u8]) -> Result<Image, String> {
+fn image_from_data(format: &str, bytes: &[u8], limit: Option<(u64, u64)>) -> Result<Image, String> {
     if matches!(format, "pbm" | "ppm" | "pgm" | "pam") {
-        return Image::from_pnm_bytes(bytes.to_vec())
+        return Image::from_pnm_bytes_with_size_limit(bytes.to_vec(), limit)
             .ok_or_else(|| "invalid portable anymap image".to_owned());
     }
     let format = match format.to_ascii_lowercase().as_str() {
@@ -6516,12 +6627,15 @@ fn image_from_data(format: &str, bytes: &[u8]) -> Result<Image, String> {
 
 pub(super) fn image_from_grid_source(
     source: &GridImageSource,
+    limit: Option<(u64, u64)>,
 ) -> Result<(Image, Option<std::path::PathBuf>, Option<String>), String> {
     match source {
         GridImageSource::Xwidget(_) => Err("WebKit is a native view".to_owned()),
-        GridImageSource::File(path) => {
+        GridImageSource::File { path, format } => {
             let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-            let image = if matches!(
+            let image = if let Some(format) = format {
+                image_from_data(format, &bytes, limit)?
+            } else if matches!(
                 std::path::Path::new(path)
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -6529,7 +6643,7 @@ pub(super) fn image_from_grid_source(
                     .as_deref(),
                 Some("pbm" | "ppm" | "pgm" | "pam")
             ) {
-                Image::from_pnm_bytes(bytes)
+                Image::from_pnm_bytes_with_size_limit(bytes, limit)
                     .ok_or_else(|| "invalid portable anymap image".to_owned())?
             } else {
                 let format = image_format_for_path(path)
@@ -6547,18 +6661,18 @@ pub(super) fn image_from_grid_source(
                 ImageFormat::Svg,
                 std::fs::read(path).map_err(|error| error.to_string())?,
             ),
-            base_uri.as_deref().map(std::path::PathBuf::from),
+            Some(std::path::PathBuf::from(base_uri.as_deref().unwrap_or(path))),
             css.clone(),
         )),
         GridImageSource::Data { format, bytes } => {
-            Ok((image_from_data(format, bytes)?, None, None))
+            Ok((image_from_data(format, bytes, limit)?, None, None))
         }
         GridImageSource::DataWithBaseUri {
             format,
             bytes,
             base_uri,
         } => Ok((
-            image_from_data(format, bytes)?,
+            image_from_data(format, bytes, limit)?,
             Some(std::path::PathBuf::from(base_uri)),
             None,
         )),
@@ -6568,27 +6682,44 @@ pub(super) fn image_from_grid_source(
             base_uri,
             css,
         } => Ok((
-            image_from_data(format, bytes)?,
+            image_from_data(format, bytes, limit)?,
             base_uri.as_deref().map(std::path::PathBuf::from),
             css.clone(),
         )),
     }
 }
 
+pub(super) fn gpui_image_size_limit(limit: GridImageSizeLimit) -> ImageSizeLimit {
+    match limit {
+        GridImageSizeLimit::Pixels(pixels) => ImageSizeLimit::Pixels(pixels),
+        GridImageSizeLimit::FrameRatioBits(bits) => ImageSizeLimit::FrameRatio(f64::from_bits(bits)),
+    }
+}
+
 pub(super) fn inspect_image_source(
     source: &GridImageSource,
     index: Option<usize>,
+    limit: Option<(u64, u64)>,
     app: &App,
-) -> Result<Option<remacs_runtime::frontend::ImageInfo>, String> {
+) -> Option<remacs_runtime::frontend::ImageInfo> {
     let svg_renderer = app.svg_renderer();
-    let (image, base_uri, css) = image_from_grid_source(source)?;
+    let (image, base_uri, css) = image_from_grid_source(source, limit).ok()?;
     let data = image
-        .to_image_data_with_svg_options(svg_renderer.clone(), base_uri.as_deref(), css.as_deref())
-        .map_err(|error| error.to_string())?;
-    let frame_index = index.unwrap_or(0);
-    if frame_index >= data.frame_count() {
-        return Ok(None);
+        .to_image_data_with_size_limit(
+            svg_renderer,
+            base_uri.as_deref(),
+            css.as_deref(),
+            limit,
+        )
+        .ok()?;
+    let frame_count = data.frame_count();
+    let index = index.unwrap_or(0);
+    let frame_index = match image.format {
+        ImageFormat::Webp => ImageFrameIndex::Clamp(index),
+        ImageFormat::Gif => ImageFrameIndex::Gif(index),
+        _ => ImageFrameIndex::Clamp(0),
     }
+    .resolve(frame_count)?;
     let size = data.size(frame_index);
     let svg_scale = if image.format == ImageFormat::Svg {
         2
@@ -6597,6 +6728,11 @@ pub(super) fn inspect_image_source(
     };
     let width = size.width.0.max(0) as usize / svg_scale;
     let height = size.height.0.max(0) as usize / svg_scale;
+    // A supersampled SVG can rasterize even when its logical pixel size
+    // rounds to zero. Treat it as undecodable for the Lisp image APIs.
+    if width == 0 || height == 0 {
+        return None;
+    }
     let pixels = data.as_bytes(frame_index).unwrap_or_default();
     let has_mask = pixels
         .chunks_exact(4)
@@ -6604,18 +6740,18 @@ pub(super) fn inspect_image_source(
     let (delay_numerator, delay_denominator) = data.delay(frame_index).numer_denom_ms();
     let frame_delay = (delay_numerator > 0 && delay_denominator > 0)
         .then(|| delay_numerator as f64 / delay_denominator as f64 / 1000.0);
-    Ok(Some(remacs_runtime::frontend::ImageInfo {
+    Some(remacs_runtime::frontend::ImageInfo {
         width,
         height,
         has_mask,
-        frame_count: data.frame_count(),
+        frame_count,
         frame_delay,
-    }))
+    })
 }
 
 fn image_source_matches_filename(source: &GridImageSource, filename: &str) -> bool {
     match source {
-        GridImageSource::File(path) | GridImageSource::FileWithSvgOptions { path, .. } => {
+        GridImageSource::File { path, .. } | GridImageSource::FileWithSvgOptions { path, .. } => {
             path == filename
         }
         GridImageSource::Data { .. }
@@ -8498,27 +8634,17 @@ pub(super) fn build_managed_editor_view(
         }
         close_events.send_delete_request_or_defer().is_err()
     });
-    let frame_events = view.tx.clone();
     let focus_modifier_state = view.physical_modifier_state.clone();
-    let subscription = cx.on_focus_out(&view.focus, window, move |view, _event, window, _cx| {
+    let subscription = cx.on_focus_out(&view.focus, window, move |view, _event, _window, _cx| {
         clear_physical_modifier_state(&focus_modifier_state);
         view.cancel_interrupted_mouse_state();
-        if let Some(frame_id) = frame_events.frame_id() {
-            let visibility = crate::native_frame_visibility(window);
-            let _ = frame_events.send_visibility_update(frame_id, visibility);
-        }
     });
     view.focus_subscriptions.push(subscription);
     let no_accept_focus = view.no_accept_focus.clone();
     let no_accept_focus_on_focus_in = no_accept_focus.clone();
-    let frame_events = view.tx.clone();
     let subscription = window.on_focus_in(&view.focus, cx, move |window, _cx| {
         if no_accept_focus_on_focus_in.get() {
             window.blur();
-        }
-        if let Some(frame_id) = frame_events.frame_id() {
-            let visibility = crate::native_frame_visibility(window);
-            let _ = frame_events.send_visibility_update(frame_id, visibility);
         }
     });
     view.focus_subscriptions.push(subscription);

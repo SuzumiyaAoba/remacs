@@ -69,6 +69,13 @@ fn attach(
         let mut native_frames = HashSet::new();
         while let Ok(request) = received_requests.recv_blocking() {
             match request {
+                GuiRequest::OpenDisplay { reply } => {
+                    reply.send(()).unwrap();
+                }
+                #[cfg(target_os = "macos")]
+                GuiRequest::DisplayMetrics { reply } => {
+                    reply.send(None).unwrap();
+                }
                 GuiRequest::FrameSnapshots(mailbox) => {
                     if let Some(snapshots) = mailbox.take_latest() {
                         trace.snapshots_after_ready +=
@@ -137,11 +144,24 @@ fn attach(
                     let _ = reply.send(if matches!(outcome, Outcome::RejectWarp) {
                         Err("native pointer move rejected".into())
                     } else {
-                        Ok(())
+                        Ok(Some((x + 1000, y - 800)))
                     });
                 }
+                GuiRequest::CurrentMousePosition { frame_id, relative_to_frame, reply } => {
+                    assert!(relative_to_frame);
+                    assert!(native_frames.contains(&frame_id));
+                    let _ = reply.send(Some((25, 35)));
+                }
+                GuiRequest::FrameListZOrder { reply } => {
+                    let mut order: Vec<_> = native_frames.iter().copied().collect();
+                    order.sort_unstable_by(|a, b| b.cmp(a));
+                    let _ = reply.send(Ok(order));
+                }
                 GuiRequest::FrameVisibility { .. } | GuiRequest::FrameOrder { .. } => {}
-                _ => panic!("unexpected GUI service in frame readiness test"),
+                other => panic!(
+                    "unexpected GUI service in frame readiness test: {:?}",
+                    std::mem::discriminant(&other)
+                ),
             }
         }
         trace
@@ -181,16 +201,32 @@ fn new_frame_is_ready_before_cell_pixel_and_absolute_pointer_requests() {
                        (internal-border-width . 3)))))
              (list (set-mouse-position frame 0 0)
                    (set-mouse-pixel-position frame 17 23)
+                   (and (eq (car (mouse-pixel-position)) frame)
+                        (cdr (mouse-pixel-position)))
+                   (and (eq (car (mouse-position)) frame)
+                        (cdr (mouse-position)))
                    (progn (select-frame frame)
-                          (set-mouse-absolute-pixel-position 101 203))
+                          (set-mouse-absolute-pixel-position 101 203)
+                          (let ((x-max-tooltip-size '(17 . 3)))
+                            (x-show-tip "Pointer tooltip" frame)))
+                   (cdr (mouse-pixel-position))
                    (condition-case err (set-mouse-position frame 'bad 0)
                      (error (car err)))))"#,
     );
     let trace = finish(&mut interp, &frontend, worker);
     assert_eq!(
         interp.prin1_to_string(&result.unwrap()),
-        "(nil nil nil wrong-type-argument)"
+        "(nil nil (17 . 23) (1 . 1) nil (25 . 35) wrong-type-argument)"
     );
+    assert_eq!(
+        interp.gui_tip_position.as_ref().and_then(|tip| tip.pointer),
+        Some((1101, -597))
+    );
+    assert_eq!(interp.gui_tip.as_ref().map(|tip| tip.max_size), Some((17, 3)));
+    interp
+        .eval_str("(let ((x-max-tooltip-size '(0 . 3))) (x-show-tip \"Default size\"))")
+        .unwrap();
+    assert_eq!(interp.gui_tip.as_ref().map(|tip| tip.max_size), Some((80, 40)));
     let frame = trace
         .frames
         .iter()

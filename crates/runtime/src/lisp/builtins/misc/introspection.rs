@@ -41,7 +41,9 @@ pub(super) fn f_help_function_arglist(i: &mut Interp, a: crate::lisp::Argv) -> E
             // PRESERVE-NAMES: GNU recovers the real arg names from the
             // docstring's `(fn ARGLIST)' trailer, lowercased.
             if a.get(1).map(|v| v.truthy()).unwrap_or(false) {
-                let doc = doc_text(i, &format!("F{}", s.name)).unwrap_or_else(|| s.doc.to_string());
+                let doc = doc_text(i, s.name)?
+                    .map(|text| text.to_unicode_lossy())
+                    .unwrap_or_else(|| s.doc.to_string());
                 if let Some(list) = doc_arglist(i, &doc) {
                     return Ok(list);
                 }

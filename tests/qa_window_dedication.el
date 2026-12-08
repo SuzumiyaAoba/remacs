@@ -130,4 +130,26 @@
         (set-window-dedicated-p window old)))
     t)
 
+;; GNU prepares the destination even when reading STATE subsequently fails.
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((old (selected-window))
+             (side (split-window-right)))
+        (set-window-parameter side 'window-side 'right)
+        (list (condition-case err (window-state-put "bad")
+                (error (car err)))
+              (length (window-list)) (window-live-p old) (window-live-p side))))
+    '(wrong-type-argument 1 nil nil))
+
+(qa (save-window-excursion
+      (delete-other-windows)
+      (let* ((old (selected-window))
+             (state (window-state-get old))
+             (outside (split-window-right))
+             (inside (split-window-below)))
+        (window-state-put state (window-parent inside))
+        (list (window-live-p old) (window-live-p inside)
+              (window-live-p outside) (length (window-list)))))
+    '(nil nil t 2))
+
 (princ (qa--done))

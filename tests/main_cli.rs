@@ -154,6 +154,19 @@ fn version_prints_and_exits() {
     assert_eq!(code, 0);
 }
 
+#[test]
+fn facemenu_uses_its_compiled_local_bindings() {
+    let source = r#"(progn
+        (defvar function nil)
+        (require 'facemenu)
+        (add-variable-watcher 'function (lambda (&rest _) (error "unexpected dynamic binding")))
+        (facemenu-add-new-face 'default)
+        (princ "face-ready"))"#;
+    let (out, err, code) = remacs(&["-Q", "--batch", "--eval", source], "");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "face-ready");
+}
+
 #[cfg(all(target_os = "macos", feature = "gui"))]
 #[test]
 #[ignore = "opens a native AppKit window; run under tools/guarded_exec.py"]
@@ -590,10 +603,29 @@ fn macos_tab_bar_uses_the_redisplayed_height() {
           (list (frame-parameter nil 'tab-bar-lines) (tab-bar-height) (tab-bar-height nil t)
                 (frame-native-height) (frame-text-height) (frame-height)
                 (window-pixel-top root) (window-pixel-height root))))
+      (defun qa-tab-check-posn (height)
+        (let* ((frame (selected-frame))
+               (left (frame-parameter frame 'internal-border-width))
+               (right (- (frame-pixel-width frame) left)))
+          (when (> height 0)
+            (dolist (probe (list (list left 0 'tab-bar)
+                                 (list (1- right) (1- height) 'tab-bar)
+                                 (list (1- left) 0 nil)
+                                 (list right 0 nil)
+                                 (list left height nil)))
+              (let* ((x (nth 0 probe)) (y (nth 1 probe))
+                     (position (posn-at-x-y x y frame)))
+                (unless (and (eq (posn-window position) frame)
+                             (eq (posn-area position) (nth 2 probe))
+                             (equal (posn-x-y position) (cons x y)))
+                  (prin1 (list 'unexpected-tab-position probe position)
+                         #'external-debugging-output)
+                  (kill-emacs 45)))))))
       (defun qa-tab-verify (steps deadline)
         (let ((expected (caar steps)) (actual (qa-tab-state)))
           (cond
            ((equal expected actual)
+            (qa-tab-check-posn (nth 6 actual))
             (if (cdr steps)
                 (progn (eval (cadr (cadr steps)) t)
                        (run-at-time 0.1 nil #'qa-tab-verify (cdr steps) (+ (float-time) 10)))
@@ -4005,6 +4037,19 @@ fn macos_position_visibility_tracks_text_and_partial_rows() {
                              (equal (posn-object-x-y partial) '(0 . 5)))
                   (error "Incorrect partly visible row %S %S"
                          (pos-visible-in-window-p 1 a t) partial)))
+              (with-current-buffer (window-buffer a)
+                (save-restriction
+                  (let ((start (window-start a)))
+                    (narrow-to-region
+                     (save-excursion (goto-char start) (forward-line 1) (point))
+                     (point-max))
+                    (unless (and (< (window-start a) (point-min))
+                                 (null (pos-visible-in-window-p (point-min) a t))
+                                 (null (pos-visible-in-window-p t a t)))
+                      (error "Window with an inaccessible start reported visible text %S"
+                             (list (window-start a) (point-min)
+                                   (pos-visible-in-window-p (point-min) a t)
+                                   (pos-visible-in-window-p t a t)))))))
               (prin1 'native-posn-at-point-ok #'external-debugging-output)
               (kill-emacs 42))
           (error (prin1 err #'external-debugging-output) (kill-emacs 43))))
@@ -4096,6 +4141,130 @@ fn macos_scrollbar_changes_preserve_the_split_frame_text_width() {
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 #[test]
+#[ignore = "moves the native pointer temporarily; run under a descendant-aware guard"]
+fn macos_pointer_warp_updates_native_and_lisp_positions() {
+    let fixture = FileArgumentFixture::new();
+    let expression = r#"(progn
+      (defun qa-check-pointer-warp ()
+        (condition-case err
+            (let* ((frame (selected-frame))
+                   (original (mouse-absolute-pixel-position))
+                   first second destination)
+              (unwind-protect
+                  (progn
+                    (set-mouse-pixel-position frame 30 40)
+                    (setq first (mouse-absolute-pixel-position))
+                    (unless (equal (mouse-pixel-position) (cons frame '(30 . 40)))
+                      (error "Incorrect first frame-relative position %S"
+                             (mouse-pixel-position)))
+                    (set-mouse-pixel-position frame 62 66)
+                    (setq second (mouse-absolute-pixel-position))
+                    (unless (and (equal (mouse-pixel-position) (cons frame '(62 . 66)))
+                                 (= (- (car second) (car first)) 32)
+                                 (= (- (cdr second) (cdr first)) 26))
+                      (error "Incorrect native pointer movement %S"
+                             (list first second (mouse-pixel-position))))
+                    (set-mouse-absolute-pixel-position (car first) (cdr first))
+                    (unless (equal (mouse-pixel-position) (cons frame '(30 . 40)))
+                      (error "Incorrect frame-relative position after absolute warp %S"
+                             (mouse-pixel-position)))
+                    (setq destination
+                          (make-frame '((name . "Pointer destination")
+                                        (z-group . above)
+                                        (no-accept-focus . t)
+                                        (width . 22) (height . 10))))
+                    (let ((target
+                           (with-selected-frame destination
+                             (set-mouse-pixel-position destination 30 40)
+                             (mouse-absolute-pixel-position))))
+                      (set-mouse-pixel-position frame 62 66)
+                      (select-frame frame)
+                      (raise-frame destination)
+                      (unless (eq (car (frame-list-z-order)) destination)
+                        (error "Unexpected AppKit frame order %S" (frame-list-z-order)))
+                      (set-mouse-absolute-pixel-position (car target) (cdr target))
+                      (unless (and (eq (selected-frame) frame)
+                                   (equal (mouse-pixel-position)
+                                          (cons destination '(30 . 40))))
+                        (error "Incorrect frame under pointer after absolute warp %S"
+                               (mouse-pixel-position)))))
+                (when (frame-live-p destination) (delete-frame destination))
+                (select-frame frame)
+                (set-mouse-absolute-pixel-position (car original) (cdr original)))
+              (prin1 'native-pointer-warp-ok #'external-debugging-output)
+              (kill-emacs 42))
+          (error (prin1 err #'external-debugging-output) (kill-emacs 43))))
+      (add-hook 'window-setup-hook
+                (lambda () (run-at-time 0.5 nil #'qa-check-pointer-warp))))"#;
+    let (_, stderr, status) = remacs_before_deadline(&[
+        "-Q",
+        "--init-directory",
+        fixture.0.to_str().unwrap(),
+        "--eval",
+        expression,
+    ]);
+    assert_eq!(status, 42, "{stderr}");
+    assert!(stderr.contains("native-pointer-warp-ok"), "{stderr}");
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[test]
+#[ignore = "creates a second AppKit frame; run under a descendant-aware guard"]
+fn macos_window_end_update_uses_the_target_frames_viewport() {
+    let fixture = FileArgumentFixture::new();
+    let expression = r#"(progn
+      (defun qa-window-end-other-frame ()
+        (condition-case err
+            (let* ((primary (selected-frame))
+                   (secondary (make-frame '((width . 32) (height . 9)
+                                            (no-accept-focus . t))))
+                   (window (frame-selected-window secondary))
+                   (buffer (get-buffer-create " *qa-window-end*")))
+              (with-current-buffer buffer
+                (dotimes (_ 100) (insert "text\n")))
+              (set-window-buffer window buffer)
+              (select-frame primary)
+              (set-window-point window (with-current-buffer buffer (point-max)))
+              (set-window-start window 1)
+              (let ((end (window-end window t)))
+                (unless (and (eq (selected-frame) primary)
+                             (= (window-start window) 1)
+                             (< 1 end (with-current-buffer buffer (point-max))))
+                  (error "Incorrect background window endpoint %S"
+                         (list end (window-start window) (selected-frame)))))
+              (set-window-point window 1)
+              (redisplay t)
+              (let ((recorded (window-end window)))
+                (unless (< 1 recorded (with-current-buffer buffer (point-max)))
+                  (error "Missing completed redisplay endpoint %S" recorded))
+                (set-window-start window 31)
+                (unless (= (window-end window) recorded)
+                  (error "Changing the start lost the recorded endpoint %S"
+                         (list recorded (window-end window))))
+                (with-current-buffer buffer
+                  (goto-char (point-max))
+                  (insert "extra\n"))
+                (unless (= (window-end window) (+ recorded 6))
+                  (error "Editing lost the endpoint offset %S"
+                         (list recorded (window-end window)))))
+              (prin1 'native-window-end-ok #'external-debugging-output)
+              (kill-emacs 42))
+          (error (prin1 err #'external-debugging-output) (kill-emacs 43))))
+      (add-hook 'window-setup-hook
+                (lambda () (run-at-time 0.5 nil #'qa-window-end-other-frame))))"#;
+    let (_, stderr, status) = remacs_before_deadline(&[
+        "-Q",
+        "--init-directory",
+        fixture.0.to_str().unwrap(),
+        "--eval",
+        expression,
+    ]);
+    assert_eq!(status, 42, "{stderr}");
+    assert!(stderr.contains("native-window-end-ok"), "{stderr}");
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[test]
 #[ignore = "opens an AppKit frame; run under a descendant-aware guard"]
 fn macos_line_height_uses_the_displayed_window_rows() {
     let fixture = FileArgumentFixture::new();
@@ -4114,6 +4283,8 @@ fn macos_line_height_uses_the_displayed_window_rows() {
                    (other-dimensions (window-lines-pixel-dimensions b nil nil t))
                    (other-leading (window-lines-pixel-dimensions b 0 3 t t t))
                    (image-bottom (- 43 (if scrolled 5 0))))
+              (unless (= baud-rate 38400)
+                (error "Unexpected baud-rate for the NS terminal %S" baud-rate))
               (unless (and (= (car line) 43)
                            (= (nth 1 line) 0)
                            (equal other (list ch 1 ch 0))
@@ -4143,6 +4314,18 @@ fn macos_line_height_uses_the_displayed_window_rows() {
                              (args-out-of-range t)))
                 (error "Incorrect rendered glyph dimensions %S"
                        (list dimensions leading other-dimensions other-leading)))
+              (with-selected-window a
+                (save-excursion
+                  (let* ((expected (- (nth 1 last) (if (> (nth 3 last) 0) 1 0)))
+                         (actual (move-to-window-line -1)))
+                    (unless (and (= actual expected)
+                                 (= (point) (+ (window-start) (* 16 expected))))
+                      (error "Incorrect movement to last fully visible row %S"
+                             (list scrolled expected actual (point)))))
+                  (when scrolled
+                    (unless (and (= (move-to-window-line 0) 1)
+                                 (= (point) (+ (window-start) 16)))
+                      (error "Movement to top selected a partially visible row %S" (point))))))
               (if scrolled
                   (progn
                     (unless (and (= (window-vscroll a t) 5)
@@ -4151,6 +4334,27 @@ fn macos_line_height_uses_the_displayed_window_rows() {
                                  (equal (window-line-height nil a)
                                         (list ch 3 (+ (- qa-line-top 5) 43) 0)))
                       (error "Incorrect scrolled line geometry %S %S" line (window-line-height nil a)))
+                    (with-selected-window a
+                      (set-window-scroll-bars a nil t 0 nil)
+                      (redisplay t)
+                      (let* ((observed nil)
+                             (window-size-change-functions
+                              (list (lambda (frame)
+                                      (when (eq frame (window-frame a))
+                                        (setq observed (window-body-height a t)))))))
+                        (set-window-scroll-bars a nil t 11 'bottom)
+                        (redisplay t)
+                        (unless (equal observed (window-body-height a t))
+                          (error "Size hook did not observe the changed text height %S"
+                                 (list observed (window-body-height a t)))))
+                      (let* ((edges (window-inside-pixel-edges))
+                             (height (- (nth 3 edges) (nth 1 edges)))
+                             (expected (/ (float height) (default-line-height))))
+                        (unless (= (window-text-height a t) height)
+                          (error "Text height and text bounds disagree under a horizontal scroll bar"))
+                        (unless (= (window-screen-lines) expected)
+                          (error "Screen line count includes the horizontal scroll bar %S"
+                                 (list (window-screen-lines) expected)))))
                     (prin1 'native-line-height-ok #'external-debugging-output)
                     (kill-emacs 42))
                 (setq qa-line-top (+ (car (window-line-height 'tab-line a))
@@ -5972,6 +6176,99 @@ fn macos_native_row_geometry_accounts_for_face_boxes_and_font_sizes() {
 #[cfg(all(target_os = "macos", feature = "gui"))]
 #[test]
 #[ignore = "opens an AppKit frame; run under a descendant-aware guard"]
+fn macos_fit_frame_preserves_the_other_text_dimension() {
+    let fixture = FileArgumentFixture::new();
+    let expression = r#"(run-at-time 0.5 nil
+      (lambda ()
+        (condition-case err
+            (progn
+              (delete-other-windows)
+              (switch-to-buffer (get-buffer-create "fit frame probe"))
+              (insert "short line\nsecond line\n")
+              (let ((columns (frame-width)) (rows (frame-height)))
+                (fit-frame-to-buffer nil 12 12 nil nil 'vertically)
+                (run-at-time 0.5 nil
+                  (lambda (columns rows)
+                    (let ((actual (list (frame-width) (frame-height))))
+                      (prin1 actual #'external-debugging-output)
+                      (if (and (= (car actual) columns) (< (cadr actual) rows))
+                          (let ((height (frame-text-height))
+                                (width (* 36 (frame-char-width))))
+                            (fit-frame-to-buffer nil nil nil 36 36 'horizontally)
+                            (run-at-time 0.5 nil
+                              (lambda (width height)
+                                (let ((actual (list (frame-text-width) (frame-text-height))))
+                                  (prin1 actual #'external-debugging-output)
+                                  (kill-emacs (if (equal actual (list width height)) 42 43))))
+                              width height))
+                        (kill-emacs 43))))
+                  columns rows)))
+          (error (prin1 err #'external-debugging-output) (kill-emacs 43)))))"#;
+    let (_, stderr, status) = remacs_before_deadline(&[
+        "-Q",
+        "--init-directory",
+        fixture.0.to_str().unwrap(),
+        "--eval",
+        expression,
+    ]);
+    assert_eq!(status, 42, "{stderr}");
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[test]
+#[ignore = "opens an AppKit frame; run under a descendant-aware guard"]
+fn macos_window_cursor_info_reports_visible_bar() {
+    let fixture = FileArgumentFixture::new();
+    let expression = r#"(run-at-time 0.5 nil
+      (lambda ()
+        (condition-case err
+            (progn
+              (switch-to-buffer (get-buffer-create "cursor probe"))
+              (insert "hello\nsecond line")
+              (goto-char 1)
+              (setq-local cursor-type '(bar . 3))
+              (redisplay t)
+              (let ((cursor (window-cursor-info)))
+                (unless (and (vectorp cursor) (= (length cursor) 6)
+                             (eq (aref cursor 0) 'bar) (= (aref cursor 3) 3)
+                             (>= (aref cursor 1) 0)
+                             (>= (aref cursor 2) 0) (> (aref cursor 4) 0)
+                             (< 0 (aref cursor 5) (aref cursor 4)))
+                  (error "Unexpected cursor %S" cursor))
+                (forward-char 1)
+                (redisplay t)
+                (let ((next (window-cursor-info)))
+                  (unless (and (vectorp next) (> (aref next 1) (aref cursor 1)))
+                    (error "Cursor did not move right of %S: %S" cursor next)))
+                (forward-line 1)
+                (redisplay t)
+                (let ((next (window-cursor-info)))
+                  (unless (and (vectorp next) (> (aref next 2) (aref cursor 2)))
+                    (error "Cursor did not move below %S: %S" cursor next))))
+              (setq-local cursor-type 'box)
+              (redisplay t)
+              (let ((cursor (window-cursor-info)))
+                (unless (and (vectorp cursor) (eq (aref cursor 0) 'box)
+                             (> (aref cursor 3) 0))
+                  (error "Unexpected box cursor %S" cursor)))
+              (setq-local cursor-type nil)
+              (redisplay t)
+              (when (window-cursor-info) (error "Hidden cursor is still reported"))
+              (kill-emacs 42))
+          (error (prin1 err #'external-debugging-output) (kill-emacs 43)))))"#;
+    let (_, stderr, status) = remacs_before_deadline(&[
+        "-Q",
+        "--init-directory",
+        fixture.0.to_str().unwrap(),
+        "--eval",
+        expression,
+    ]);
+    assert_eq!(status, 42, "{stderr}");
+}
+
+#[cfg(all(target_os = "macos", feature = "gui"))]
+#[test]
+#[ignore = "opens an AppKit frame; run under a descendant-aware guard"]
 fn macos_redisplay_reveals_a_clipped_cursor_line_when_it_fits() {
     let fixture = FileArgumentFixture::new();
     let expression = r#"(progn
@@ -6520,15 +6817,11 @@ fn macos_window_applies_command_line_parameters_before_user_init() {
 (defun qa-window-position-matches-p (edges)
   (if (eq qa-command-line-action 'from-top-left)
       (equal (list (car edges) (cadr edges)) '(43 59))
-    (let ((monitor (cdr (assq 'geometry (car (display-monitor-attributes-list)))))
-          (scale (frame-parameter nil 'scale-factor)))
-      (when (and edges monitor scale)
-        (let* ((width (/ (- (nth 2 edges) (nth 0 edges)) scale))
-               (height (/ (- (nth 3 edges) (nth 1 edges)) scale))
-               (right (+ (nth 0 edges) width))
-               (bottom (+ (nth 1 edges) height)))
-          (and (<= (abs (- right (+ (nth 0 monitor) (nth 2 monitor) -43))) 1)
-               (<= (abs (- bottom (+ (nth 1 monitor) (nth 3 monitor)))) 4)))))))
+    ;; NSWindow and NSScreen report these rectangles in the same screen coordinates.
+    (let ((monitor (cdr (assq 'geometry (frame-monitor-attributes)))))
+      (and edges monitor
+           (<= (abs (- (nth 2 edges) (+ (nth 0 monitor) (nth 2 monitor) -43))) 1)
+           (<= (abs (- (nth 3 edges) (+ (nth 1 monitor) (nth 3 monitor)))) 4)))))
 (defun qa-report-window (deadline)
   (let ((edges (frame-edges nil 'outer-edges)))
     (cond
@@ -6653,7 +6946,7 @@ fn macos_window_resolves_registered_display_names_and_terminals() {
       (lambda ()
         (let* ((terminal (frame-terminal))
                (display (terminal-name terminal))
-               (queries '(display-color-p display-graphic-p display-pixel-width
+               (queries '(display-color-p xw-display-color-p display-graphic-p display-pixel-width
                           display-pixel-height display-color-cells display-mm-height
                           display-mm-width display-planes x-display-screens
                           x-display-pixel-width x-display-pixel-height
@@ -7945,6 +8238,47 @@ impl Drop for FileArgumentFixture {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_exec_path_preserves_empty_entries_and_helper_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = FileArgumentFixture::new();
+    let helper = fixture.0.join("qa-startup-path");
+    std::fs::write(&helper, "#!/bin/sh\nprintf 'from cwd'\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    for path in [Some(":/bin/::relative/:"), Some(""), None] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_remacs"));
+        command
+            .current_dir(&fixture.0)
+            .env("EMACSPATH", "helper-tools:/usr/libexec/")
+            .args(["-Q", "--batch", "--eval"]);
+        let (expression, expected) = match path {
+            Some(":/bin/::relative/:") => (
+                r#"(prin1 (list exec-path exec-directory
+                         (with-temp-buffer
+                           (call-process "qa-startup-path" nil t)
+                           (buffer-string))))"#,
+                r#"(("." "/bin/" "." "relative/" "." "helper-tools" "/usr/libexec/") "helper-tools/" "from cwd")"#,
+            ),
+            _ => (
+                r#"(prin1 (list (and (member "/usr/bin" exec-path) t)
+                               (last exec-path 2) exec-directory))"#,
+                r#"(t ("helper-tools" "/usr/libexec/") "helper-tools/")"#,
+            ),
+        };
+        if let Some(path) = path {
+            command.env("PATH", path);
+        } else {
+            command.env_remove("PATH");
+        }
+        let output = command.arg(expression).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
 #[test]
 fn batch_file_arguments_use_the_startup_directory_in_order() {
     let files = FileArgumentFixture::new();
@@ -8107,6 +8441,125 @@ impl Drop for PtyChild {
     }
 }
 
+#[test]
+fn recover_session_restores_unsaved_text_after_forced_exit() {
+    let fixture = FileArgumentFixture::new();
+    let file = fixture.0.join("original.txt");
+    std::fs::write(&file, "on disk").unwrap();
+    let mut file_options = std::fs::OpenOptions::new();
+    file_options.write(true);
+    file_options.open(&file).unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10))
+        .unwrap();
+    let setup = r#"
+        (setq auto-save-file-name-transforms nil
+              auto-save-list-file-prefix (expand-file-name "sessions/.saves-"))"#;
+    let producer = format!(r#"(progn {setup}
+        (setq auto-save-list-file-name (concat auto-save-list-file-prefix "fixture~"))
+        (find-file (expand-file-name "original.txt"))
+        (erase-buffer)
+        (insert "未保存の本文")
+        (auto-save-mode 1)
+        (setq-local buffer-auto-save-file-name "relative-recovery-copy")
+        (with-current-buffer (get-buffer-create "temporary recovery draft")
+          (insert "ファイル未指定の下書き")
+          (auto-save-mode 1))
+        (let ((conflict (expand-file-name "conflict.txt"))
+              (auto-save-visited-file-name t))
+          (write-region "starting contents" nil conflict nil 'silent)
+          (set-file-times conflict (seconds-to-time 10))
+          (with-current-buffer (find-file-noselect conflict)
+            (auto-save-mode 1)
+            (erase-buffer)
+            (insert "競合時の編集")
+            (with-temp-buffer
+              (write-region "external edit" nil conflict nil 'silent)
+              (set-file-times conflict (seconds-to-time 20)))
+            (do-auto-save t t)))
+        (do-auto-save t)
+        (with-current-buffer "temporary recovery draft"
+          (rename-buffer "renamed recovery draft"))
+        (write-region "ready" nil (expand-file-name "ready") nil 'silent)
+        (sleep-for 60))"#);
+    let mut child = PtyChild(Command::new(env!("CARGO_BIN_EXE_remacs"))
+        .current_dir(&fixture.0)
+        .args(["-Q", "--batch", "--eval", &producer])
+        .spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !fixture.0.join("ready").exists() {
+        assert!(child.0.try_wait().unwrap().is_none(), "auto-save producer exited early");
+        assert!(std::time::Instant::now() < deadline, "auto-save producer did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+
+    let alternate = fixture.0.join("alternate-copy");
+    std::fs::write(&alternate, "別の自動保存").unwrap();
+    let session_file = fixture.0.join("sessions/.saves-fixture~");
+    let records = std::fs::read_to_string(&session_file).unwrap();
+    let original_record = records.lines().find(|line| line.ends_with("/original.txt")).unwrap();
+    let mut session = std::fs::OpenOptions::new()
+        .append(true)
+        .open(session_file)
+        .unwrap();
+    writeln!(session, "{}\n{}", original_record, alternate.display()).unwrap();
+    drop(session);
+
+    let reader = format!(r#"(progn {setup}
+        (require 'cl-lib)
+        (setq auto-save-file-name-transforms
+              (list (list ".*" (expand-file-name "different-auto-save-directory/") t)))
+        (let ((qa-recovery-original-file (expand-file-name "original.txt"))
+              (qa-recovery-conflict-file (expand-file-name "conflict.txt"))
+              recovered-files copies
+              (session (concat auto-save-list-file-prefix "fixture~")))
+          (recover-session)
+          (unless (dired-goto-file session)
+            (error "Session missing from the recovery listing"))
+          (cl-letf (((symbol-function 'map-y-or-n-p)
+                     (lambda (prompt action entries &rest _)
+                       (setq recovered-files (mapcar #'car entries))
+                       (dolist (entry entries)
+                         (unless (string-match-p (regexp-quote (car entry)) (funcall prompt entry))
+                           (error "Recovery prompt omitted the file name"))
+                         (funcall action entry)
+                         (when (equal (car entry) qa-recovery-original-file)
+                           (push (with-current-buffer (get-file-buffer qa-recovery-original-file) (buffer-string))
+                                 copies)))))
+                    ((symbol-function 'read-answer) (lambda (&rest _) "yes")))
+            (recover-session-finish))
+          (let ((buffer (get-file-buffer qa-recovery-original-file)))
+            (unless (and buffer (with-current-buffer buffer
+                                  (and (equal (buffer-string) "別の自動保存")
+                                       (buffer-modified-p))))
+              (error "Session recovery did not restore the unsaved buffer")))
+          (unless (equal copies '("別の自動保存" "未保存の本文"))
+            (error "Distinct auto-save records were conflated: %S" copies))
+          (let* ((draft-file (car (delete qa-recovery-conflict-file
+                                         (delete qa-recovery-original-file recovered-files))))
+                 (draft (and draft-file (get-file-buffer draft-file))))
+            (unless (and draft (with-current-buffer draft
+                                 (and (equal (buffer-string) "ファイル未指定の下書き")
+                                      (buffer-modified-p))))
+              (error "Session recovery did not restore the renamed draft")))
+          (let ((conflict (get-file-buffer qa-recovery-conflict-file)))
+            (unless (and conflict (with-current-buffer conflict
+                                    (and (equal (buffer-string) "競合時の編集")
+                                         (buffer-modified-p))))
+              (error "Session recovery did not restore the conflicting edit")))))"#);
+    let output = Command::new(env!("CARGO_BIN_EXE_remacs"))
+        .current_dir(&fixture.0)
+        .args(["-Q", "--batch", "--eval", &reader])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "on disk");
+    assert_eq!(
+        std::fs::read_to_string(fixture.0.join("conflict.txt")).unwrap(),
+        "external edit"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "opens a controlling terminal; run under a descendant-aware guard"]
@@ -8158,6 +8611,24 @@ fn pty_redisplays_and_retains_committed_synchronous_output() {
             .expect("run synchronous-process redisplay fixture");
         assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "mounts a temporary disk image; run under a descendant-aware guard"]
+fn macos_rename_file_across_volumes_preserves_files_and_metadata() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/support/rename_cross_volume.py");
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg(env!("CARGO_BIN_EXE_remacs"))
+        .output()
+        .expect("run cross-volume rename fixture");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -8224,7 +8695,7 @@ fn macos_terminal_suspends_and_resumes_as_a_foreground_job() {
 fn macos_terminal_initializes_lisp_keymaps_and_handles_bracketed_paste() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/support/local_tty_setup.py");
-    for option in [None, Some("--late-reply")] {
+    for option in [None, Some("--late-reply"), Some("--stdin-tty")] {
         let output = Command::new("python3")
             .arg("-B")
             .arg(&script)
@@ -8274,6 +8745,63 @@ fn macos_daemon_opens_client_frames_and_keeps_listening_after_they_close() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn batch_terminal_option_redirects_to_the_requested_pty() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut master_fd = -1;
+    let mut slave_fd = -1;
+    let mut name = [0; libc::PATH_MAX as usize];
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let mut master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    let _slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_str().unwrap();
+
+    let (stdout, stderr, code) = remacs(
+        &[
+            "-Q",
+            "--batch",
+            &format!("--terminal={path}"),
+            "--eval",
+            "(princ \"terminal-probe\")",
+        ],
+        "",
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty(), "output escaped the selected terminal: {stdout}");
+    let mut readable = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut readable, 1, 1000) }, 1);
+    // Keep the slave open until the buffered bytes have been read on macOS.
+    let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+    let mut received = [0; b"terminal-probe".len()];
+    master.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"terminal-probe");
 }
 
 /// Drive the real interactive loop through a pseudo-terminal (the

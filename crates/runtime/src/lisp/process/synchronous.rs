@@ -138,10 +138,11 @@ fn check_quit(i: &mut Interp) -> Result<(), Flow> {
     {
         reader(i)?;
     }
+    let quit_char = crate::editor::winxtra::input_quit_char(i);
     if let Some(index) = i
         .pending_frontend_input
         .iter()
-        .position(|event| matches!(event, InputEvent::Key(7)))
+        .position(|event| matches!(event, InputEvent::Key(key) if *key == quit_char))
     {
         i.pending_frontend_input.remove(index);
         i.quit_flag = true;
@@ -285,6 +286,23 @@ fn wait_for_output(
     }
 }
 
+pub(super) fn signal_description(signal: i32) -> Vec<u8> {
+    // Copy the platform description before another call can reuse
+    // strsignal's backing storage.
+    static SIGNAL_TEXT: Mutex<()> = Mutex::new(());
+    let _guard = SIGNAL_TEXT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let name = unsafe { libc::strsignal(signal) };
+    if name.is_null() {
+        b"unknown".to_vec()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_bytes()
+            .to_vec()
+    }
+}
+
 pub(crate) fn result(i: &mut Interp, status: ExitStatus) -> EvalResult {
     if let Some(code) = status.code() {
         return Ok(Value::Int(code.into()));
@@ -292,22 +310,7 @@ pub(crate) fn result(i: &mut Interp, status: ExitStatus) -> EvalResult {
     let Some(signal) = status.signal() else {
         return Ok(Value::string("internal error"));
     };
-    let bytes = {
-        // Copy the platform description before another call can reuse
-        // strsignal's backing storage.
-        static SIGNAL_TEXT: Mutex<()> = Mutex::new(());
-        let _guard = SIGNAL_TEXT
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let name = unsafe { libc::strsignal(signal) };
-        if name.is_null() {
-            b"unknown".to_vec()
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(name) }
-                .to_bytes()
-                .to_vec()
-        }
-    };
+    let bytes = signal_description(signal);
     let locale = i.q("locale-coding-system");
     let coding = i.symbol_value(locale);
     let (text, used) =

@@ -1075,7 +1075,7 @@ away from the bottom.  Counts wrapped lines as real lines."
     ;; accumulators are unsupported.)
     (let (mpl mcl)
       (dolist (tup tuples)
-        (setq mpl (max (or mpl 0) (string-width (cadr tup)))
+        (setq mpl (max (or mpl 0) (string-width (or (cadr tup) "")))
               mcl (max (or mcl 0) (string-width (car tup)))))
       (setq max-prefix-len mpl
             max-comp-len mcl))
@@ -1084,7 +1084,7 @@ away from the bottom.  Counts wrapped lines as real lines."
     (let ((lines-aux nil) (nsec 0))
       (dolist (tup tuples)
         (let* ((comp-no-indicator (car tup))
-               (prefix (cadr tup))
+               (prefix (or (cadr tup) ""))
                (suffix (caddr tup))
                (section (cadddr tup))
                (comp

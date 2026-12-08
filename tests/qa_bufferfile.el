@@ -19,8 +19,7 @@
 ;;   writing "ZZ" at offset 0 of "STRAP" yields "ZZRAP".
 ;; - write-region VISIT: t sets buffer-file-name and clears the
 ;;   modified flag; a string becomes the new buffer-file-name;
-;;   'quiet only records the file modtime (verify-visited-file-modtime
-;;   t afterwards) without setting buffer-file-name.
+;;   'quiet suppresses the message without updating visit state.
 ;; - `require-final-newline' defaults to t, so write-file puts a
 ;;   trailing newline in the FILE while the buffer stays "wf".
 ;; - `save-some-buffers' with a non-nil arg returns t when it saved
@@ -135,6 +134,20 @@
     (write-region "ZZ" nil qabf-f 0 'quiet)
     (qa (with-temp-buffer (insert-file-contents qabf-f) (buffer-string))
         "ZZRAP"))
+  ;; Integral floats are offsets, including offsets past EOF.
+  (write-region "Y" nil qabf-f 1.0 'quiet)
+  (write-region "Z" nil qabf-f 7.0 'quiet)
+  (qa (with-temp-buffer (insert-file-contents-literally qabf-f) (buffer-string))
+      (concat "ZYRAP" (string 0 0) "Z"))
+  (let ((missing (expand-file-name "missing.txt" qabf-dir)))
+    (dolist (offset (list -1 0.5 (expt 2 63) (expt 2 128)))
+      (qa-err-data (write-region "BAD" nil qabf-f offset 'quiet)
+                   'wrong-type-argument (list 'file-offset offset))
+      (qa-err-data (write-region "BAD" nil missing offset 'quiet)
+                   'wrong-type-argument (list 'file-offset offset)))
+    (qa (file-exists-p missing) nil)
+    (qa (with-temp-buffer (insert-file-contents-literally qabf-f) (buffer-string))
+        (concat "ZYRAP" (string 0 0) "Z")))
   ;; nil START/END writes the whole buffer
   (qa (with-temp-buffer (insert "xyz") (write-region nil nil qabf-f nil 'quiet))
       nil)
@@ -442,6 +455,50 @@
   (qa-err (with-temp-buffer (insert "x") (save-buffer)) 'end-of-file)
   (delete-directory qabf-dir t))
 
+(qa-lex
+ (let* ((root (make-temp-file "qa-write-visit-modtime-" t))
+        (file (expand-file-name "visited" root))
+        buffer)
+   (unwind-protect
+       (progn
+         (write-region "original" nil file nil 'silent)
+         (setq buffer (find-file-noselect file))
+         (with-current-buffer buffer
+           (mapcar (lambda (visit)
+                     (set-file-times file '(0 3000 0 0))
+                     (set-visited-file-modtime)
+                     (write-region "updated" nil file nil visit)
+                     (verify-visited-file-modtime buffer))
+                   '(nil quiet t))))
+     (when buffer (kill-buffer buffer))
+     (delete-directory root t)))
+ '(nil nil t))
+
+(qa-lex
+ (let* ((dir (make-temp-file "qa-write-lock-" t))
+        (file (expand-file-name "destination" dir))
+        (lockname (expand-file-name "lock-target" dir))
+        (lock (expand-file-name ".#lock-target" dir))
+        (owner "qawriter@qa-foreign-host.42")
+        (create-lockfiles t))
+   (unwind-protect
+       (progn
+         (write-region "original" nil file nil 'silent)
+         (make-symbolic-link owner lock)
+         (let ((blocked (condition-case err
+                             (write-region "overwritten" nil file nil 'silent lockname)
+                           (file-locked (car err))))
+               (contents (with-temp-buffer (insert-file-contents file) (buffer-string)))
+               (retained-owner (file-symlink-p lock)))
+           (delete-file lock)
+           (condition-case nil
+               (write-region "bad" nil (expand-file-name "missing/child" dir)
+                             nil 'silent lockname)
+             (file-missing nil))
+           (list blocked contents retained-owner (file-symlink-p lock))))
+     (delete-directory dir t)))
+ '(file-locked "original" "qawriter@qa-foreign-host.42" nil))
+
 ;; == modtime bookkeeping ==
 (let* ((qabf-dir (make-temp-file "qabf-mt" t))
        (qabf-f (expand-file-name "m.txt" qabf-dir)))
@@ -496,6 +553,144 @@
   (delete-directory qabf-dir t))
 
 ;; == file locks ==
+(require 'cl-lib)
+(qa-lex
+ (let* ((dir (make-temp-file "qa-lock-choices-" t))
+        (file (expand-file-name "file" dir))
+        (lock (expand-file-name ".#file" dir))
+        (owner "qawriter@qa-foreign-host.42")
+        (create-lockfiles t)
+        buffer choices)
+   (unwind-protect
+       (progn
+         (write-region "initial" nil file nil 'silent)
+         (setq buffer (find-file-noselect file))
+         (make-symbolic-link owner lock)
+         (cl-letf (((symbol-function 'ask-user-about-lock)
+                    (lambda (name _opponent)
+                      (push (equal (file-name-nondirectory name) "file") choices)
+                      nil)))
+           (with-current-buffer buffer (insert "proceed"))
+           (write-region "proceeded" nil file nil 'silent))
+         (let ((continued (equal (file-symlink-p lock) owner)))
+           (cl-letf (((symbol-function 'ask-user-about-lock)
+                      (lambda (name _opponent)
+                        (push (equal (file-name-nondirectory name) "file") choices)
+                        t)))
+             (with-current-buffer buffer
+               (set-visited-file-modtime nil)
+               (lock-buffer)
+               (let ((ours (file-locked-p file)))
+                 (delete-file lock)
+                 (make-symbolic-link owner lock)
+                 (set-buffer-modified-p nil)
+                 (list (nreverse choices) continued ours
+                       (equal (file-symlink-p lock) owner)))))))
+     (when buffer (kill-buffer buffer))
+     (delete-directory dir t)))
+ '((t t t) t t t))
+
+(load "userlock" nil t)
+(qa-lex
+ (mapcar
+  (lambda (create-lockfiles)
+    (let* ((dir (make-temp-file "qa-file-supersession-" t))
+           (file (expand-file-name "file" dir))
+           (other (expand-file-name "replacement" dir))
+           buffer)
+      (unwind-protect
+          (progn
+            (write-region "original" nil file nil 'silent)
+            (setq buffer (find-file-noselect file))
+            (write-region "changed on disk" nil other nil 'silent)
+            (rename-file other file t)
+            (set-file-times file '(0 3000 0 0))
+            (with-current-buffer buffer
+              (cl-letf (((symbol-function 'ask-user-about-supersession-threat)
+                         (lambda (name) (signal 'file-supersession (list name)))))
+                (list (condition-case err (insert "local")
+                        (file-supersession (car err)))
+                      (buffer-string)))))
+        (when buffer
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))
+        (delete-directory dir t))))
+  '(t nil))
+ '((file-supersession "original") (file-supersession "original")))
+
+(qa-lex
+ (let* ((dir (make-temp-file "qa-save-supersession-" t))
+        (file (expand-file-name "file" dir))
+        (replacement (expand-file-name "replacement" dir))
+        (make-backup-files nil)
+        buffer)
+   (unwind-protect
+       (progn
+         (write-region "original\n" nil file nil 'silent)
+         (set-file-times file '(0 3000))
+         (setq buffer (find-file-noselect file))
+         (with-current-buffer buffer
+           (erase-buffer)
+           (insert "local edit\n")
+           (write-region "external edit\n" nil replacement nil 'silent)
+           (set-file-times replacement '(0 4000))
+           (rename-file replacement file t)
+           (let ((decline
+                  (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
+                    (condition-case err (save-buffer)
+                      (user-error (car err)))))
+                 (still-modified (buffer-modified-p))
+                 (external (with-temp-buffer
+                             (insert-file-contents file)
+                             (buffer-string))))
+             (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+               (save-buffer))
+             (list decline still-modified external (buffer-modified-p)
+                   (verify-visited-file-modtime buffer)
+                   (with-temp-buffer
+                     (insert-file-contents file)
+                     (buffer-string))))))
+     (when buffer (kill-buffer buffer))
+     (delete-directory dir t)))
+ '(user-error t "external edit\n" nil t "local edit\n"))
+
+(qa-lex
+ (let* ((dir (make-temp-file "qa-write-replaced-" t))
+        (file (expand-file-name "file" dir))
+        (replacement (expand-file-name "replacement" dir)))
+   (unwind-protect
+       (with-temp-buffer
+         (write-region "external replacement\n" nil replacement nil 'silent)
+         (set-file-times replacement '(0 4000))
+         (insert "local edit\n")
+         (let ((write-region-post-annotation-function
+                (lambda () (rename-file replacement file t))))
+           (write-region nil nil file nil t))
+         (list (verify-visited-file-modtime (current-buffer))
+               (buffer-modified-p)
+               (with-temp-buffer
+                 (insert-file-contents file)
+                 (buffer-string))))
+     (delete-directory dir t)))
+ '(nil nil "external replacement\n"))
+
+(let* ((dir (make-temp-file "qabf-lock-unavailable" t))
+       (file (expand-file-name "new.txt" dir))
+       (lock (expand-file-name ".#new.txt" dir))
+       (missing (expand-file-name "missing/new.txt" dir)))
+  (unwind-protect
+      (with-temp-buffer
+        (insert "contents\n")
+        (qa (lock-buffer missing) nil)
+        (make-directory lock)
+        (qa (set-visited-file-name file) nil)
+        (let ((make-backup-files nil))
+          (save-buffer))
+        (qa (file-directory-p lock) t)
+        (qa (with-temp-buffer (insert-file-contents file) (buffer-string))
+            "contents\n"))
+    (delete-directory dir t)))
+
 (let* ((qabf-dir (make-temp-file "qabf-lk" t))
        (qabf-f (expand-file-name "w.txt" qabf-dir))
        (qabf-lock (expand-file-name ".#w.txt" qabf-dir)))
@@ -599,6 +794,30 @@
   (qa-err (with-temp-buffer (insert "x") (revert-buffer t t)) 'error)
   (delete-directory qabf-dir t))
 
+(let ((file (make-temp-file "qabf-revert-coding-")))
+  (unwind-protect
+      (progn
+        (let ((coding-system-for-write 'no-conversion))
+          (write-region (unibyte-string 233) nil file nil 'silent))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (setq-local buffer-file-coding-system-explicit '(iso-latin-1-unix))
+          (let ((revert-buffer-preserve-modes nil))
+            (revert-buffer-insert-file-contents--default-function file nil))
+          (qa (list enable-multibyte-characters (buffer-string)) '(t "é")))
+        (with-temp-buffer
+          (require 'cl-lib)
+          (let ((revert-buffer-preserve-modes t))
+            (setq-local buffer-file-format '(original))
+            (cl-letf (((symbol-function 'insert-file-contents)
+                       (lambda (&rest _)
+                         (setq buffer-file-format '(changed))
+                         coding-system-for-read)))
+              (qa (revert-buffer-insert-file-contents--default-function file t)
+                  'auto-save-coding))
+            (qa buffer-file-format '(original)))))
+    (delete-file file)))
+
 ;; == buffer naming ==
 (let ((b1 (get-buffer-create "qadup")))
   (qa-same (get-buffer-create "qadup") b1)
@@ -638,7 +857,236 @@
 ;; renaming to the current name is a no-op returning the name
 (qa (with-temp-buffer (rename-buffer "qasame") (rename-buffer "qasame"))
        "qasame")
+
+(let ((base (get-buffer-create "qa-rename-hook"))
+      (other (get-buffer-create "qa-rename-hook<2>")))
+  (unwind-protect
+      (with-current-buffer other
+        (require 'cl-lib)
+        (let* ((calls nil)
+               (uniquify-buffer-name-style nil)
+               (buffer-list-update-hook
+                (list (lambda () (push (list 'hook (buffer-name)) calls)))))
+          (setq-local buffer-auto-save-file-name "/qa-rename-auto-save")
+          (cl-letf (((symbol-function 'rename-auto-save-file)
+                     (lambda () (push (list 'auto-save (buffer-name)) calls))))
+            (qa (rename-buffer "qa-rename-hook" t) "qa-rename-hook<2>")
+            (qa (rename-buffer "qa-rename-hook<2>") "qa-rename-hook<2>")
+            (qa (nreverse calls)
+                '((auto-save "qa-rename-hook<2>") (hook "qa-rename-hook<2>"))))
+          (setq buffer-auto-save-file-name nil)))
+    (kill-buffer other)
+    (kill-buffer base)))
+
+;; Rename an auto-save file written by this session.
+(qa
+ (let ((directory (make-temp-file "qa-auto-save-real-" t))
+       (buffer (generate-new-buffer "qa-auto-save-original"))
+       visiting visited-copy
+       (auto-save-list-file-name nil)
+       (auto-save-file-name-transforms nil))
+   (unwind-protect
+       (with-current-buffer buffer
+         (setq default-directory (file-name-as-directory directory))
+         (setq visiting (find-file-noselect (expand-file-name "visited.txt" directory)))
+         (with-current-buffer visiting
+           (auto-save-mode 1)
+           (setq visited-copy (concat buffer-file-name "\n" buffer-auto-save-file-name "\n")))
+         (auto-save-mode 1)
+         (let ((original buffer-auto-save-file-name)
+               (auto-save-list-file-name
+                (expand-file-name "sessions/.saves-fixture" directory)))
+           (insert "before é after")
+           (narrow-to-region 8 9)
+           (do-auto-save t t)
+           (let ((recent (recent-auto-save-p))
+                 (modified (buffer-modified-p)))
+             (rename-buffer "qa-auto-save-renamed")
+             (let ((target buffer-auto-save-file-name))
+               (list (not (equal original target))
+                     (file-exists-p original)
+                     (with-temp-buffer
+                       (let ((coding-system-for-read 'utf-8-emacs-unix))
+                         (insert-file-contents target))
+                       (buffer-string))
+                     recent modified (point-min) (point-max)
+                     (with-temp-buffer
+                       (insert-file-contents auto-save-list-file-name)
+                       (and (string-match-p (regexp-quote
+                                             (concat "\n" (if qa--remacs target original) "\n"))
+                                            (buffer-string))
+                            (or (not qa--remacs)
+                                (not (string-match-p (regexp-quote (concat "\n" original "\n"))
+                                                     (buffer-string))))
+                            (string-match-p (regexp-quote visited-copy) (buffer-string))
+                            t)))))))
+     (when (buffer-live-p buffer)
+       (with-current-buffer buffer (auto-save-mode -1))
+       (kill-buffer buffer))
+     (when (buffer-live-p visiting) (kill-buffer visiting))
+     (delete-directory directory t)))
+ '(t nil "before é after" t autosaved 8 9 t))
+
+(when qa--remacs
+  (qa
+   (let ((directory (make-temp-file "qa-auto-save-failure-" t))
+         (auto-save-list-file-name nil))
+     (unwind-protect
+         (with-temp-buffer
+           (let ((target (expand-file-name "copy" directory)))
+             (setq-local buffer-auto-save-file-name target)
+             (insert "first version")
+             (do-auto-save t t)
+             (insert " second version")
+             (let ((write-region-post-annotation-function
+                    (lambda () (error "Injected auto-save failure"))))
+               (do-auto-save t t))
+             (let ((previous (with-temp-buffer
+                               (insert-file-contents target)
+                               (buffer-string))))
+               (do-auto-save t t)
+               (list previous
+                     (with-temp-buffer
+                       (insert-file-contents target)
+                       (buffer-string))
+                     (progn (clear-buffer-auto-save-failure)
+                            (do-auto-save t t)
+                            (recent-auto-save-p))
+                     (with-temp-buffer
+                       (insert-file-contents target)
+                       (buffer-string))
+                     (directory-files directory nil "remacs-autosave-")))))
+       (delete-directory directory t)))
+   '("first version" "first version" t "first version second version" nil)))
+
+;; Large deletions preserve the previous auto-save until an explicit save.
+(qa
+ (let ((root (make-temp-file "qa-auto-save-deletion-" t))
+       (auto-save-list-file-name nil)
+       (auto-save-file-name-transforms nil)
+       (auto-save-include-big-deletions nil)
+       buffer)
+   (unwind-protect
+       (let ((file (expand-file-name "edit.txt" root)))
+         (write-region (make-string 6000 ?x) nil file nil 'silent)
+         (setq buffer (find-file-noselect file))
+         (with-current-buffer buffer
+           (auto-save-mode 1)
+           (goto-char (point-max))
+           (insert "!")
+           (do-auto-save t t)
+           (let ((copy buffer-auto-save-file-name))
+             (delete-region (point-min) (point-max))
+             (insert "short")
+             (do-auto-save nil t)
+             (do-auto-save t t)
+             (let ((protected (with-temp-buffer
+                                (insert-file-contents copy)
+                                (= (buffer-size) 6001))))
+               (save-buffer)
+               (goto-char (point-max))
+               (insert "new edit")
+               (do-auto-save t t)
+               (list protected
+                     (with-temp-buffer
+                       (insert-file-contents copy)
+                       (and (search-forward "new edit" nil t) t)))))))
+     (when (buffer-live-p buffer)
+       (with-current-buffer buffer (set-buffer-modified-p nil))
+       (kill-buffer buffer))
+     (delete-directory root t)))
+ '(t t))
+
+;; Auto-save can use an independent format.
+(qa
+ (let ((file (make-temp-file "qa-autosave-format-"))
+       (auto-save-list-file-name nil)
+       (format-alist
+        '((qa-normal "Normal" nil nil
+                     (lambda (start _end _buffer) (list (cons (or start 1) "normal:"))))
+          (qa-auto "Auto" nil nil
+                   (lambda (start _end _buffer) (list (cons (or start 1) "auto:")))))))
+   (unwind-protect
+       (with-temp-buffer
+         (setq-local buffer-auto-save-file-name file)
+         (setq-local buffer-file-format '(qa-normal))
+         (mapcar
+          (lambda (format)
+            (setq-local buffer-auto-save-file-format format)
+            (erase-buffer)
+            (insert "body")
+            (do-auto-save t t)
+            (list buffer-file-format
+                  (with-temp-buffer
+                    (insert-file-contents-literally file)
+                    (buffer-string))))
+          '(t nil (qa-auto))))
+     (delete-file file)))
+ '(((qa-normal) "normal:body") ((qa-normal) "body") ((qa-normal) "auto:body")))
+
 ;; dead buffers: buffer-name nil, buffer-live-p nil
+(qa
+ (let ((file (make-temp-file "qa-auto-save-visited-"))
+       (auto-save-visited-file-name t)
+       (auto-save-list-file-name nil)
+       buffer)
+   (unwind-protect
+       (progn
+         (setq buffer (find-file-noselect file))
+         (with-current-buffer buffer
+           (set-buffer-file-coding-system 'iso-latin-1-unix)
+           (auto-save-mode 1)
+           (insert "é")
+           (do-auto-save t t)
+           (list (equal buffer-auto-save-file-name file)
+                 (buffer-modified-p)
+                 (verify-visited-file-modtime (current-buffer))
+                 (with-temp-buffer
+                   (set-buffer-multibyte nil)
+                   (insert-file-contents-literally file)
+                   (string-to-list (buffer-string))))))
+     (when (buffer-live-p buffer)
+       (with-current-buffer buffer (set-buffer-modified-p nil))
+       (kill-buffer buffer))
+     (delete-file file)))
+ '(t nil t (233)))
+
+(when qa--remacs
+  (qa
+   (let* ((root (make-temp-file "qa-auto-save-conflict-" t))
+         (file (expand-file-name "original.txt" root))
+         (auto-save-visited-file-name t)
+         (auto-save-list-file-name (expand-file-name "session" root))
+         (auto-save-file-name-transforms nil)
+         buffer)
+     (unwind-protect
+         (progn
+           (write-region "original" nil file nil 'silent)
+           (setq buffer (find-file-noselect file))
+           (with-current-buffer buffer
+             (auto-save-mode 1)
+             (goto-char (point-max))
+             (insert " buffer edit")
+             (with-temp-buffer
+               (write-region "external edit" nil file nil 'silent))
+             (do-auto-save t t)
+             (let ((copy buffer-auto-save-file-name))
+               (list (buffer-string) (buffer-modified-p) (recent-auto-save-p)
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (buffer-string))
+                     (with-temp-buffer
+                       (insert-file-contents copy)
+                       (buffer-string))
+                     (with-temp-buffer
+                       (insert-file-contents auto-save-list-file-name)
+                       (equal (buffer-string) (concat file "\n" copy "\n")))))))
+       (when (buffer-live-p buffer)
+         (with-current-buffer buffer (set-buffer-modified-p nil))
+         (kill-buffer buffer))
+       (delete-directory root t)))
+   '("original buffer edit" autosaved t "external edit" "original buffer edit" t)))
+
 (let ((b (get-buffer-create "qadead")))
   (kill-buffer b)
   (qa (buffer-name b) nil)
@@ -664,5 +1112,267 @@
                     (buffer-string))))
         (delete-file file)))
     '("wf\n" "wf\n"))
+
+;; A literal visit preserves the bytes and asks before switching representation.
+(qa (let ((file (make-temp-file "qa-literal-" nil nil "日本"))
+          buffer)
+      (unwind-protect
+          (save-window-excursion
+            (setq buffer (find-file-literally file))
+            (list (eq buffer (current-buffer)) enable-multibyte-characters
+                  (string-to-list (buffer-string))
+                  (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
+                    (condition-case err (find-file-noselect file t)
+                      (error (cadr err))))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (delete-file file)))
+    '(t nil (230 151 165 230 156 172) "File already visited literally"))
+
+;; Visiting a missing file records its name before reporting the error.
+(qa (with-temp-buffer
+      (let ((file (make-temp-name (expand-file-name "qa-visit" temporary-file-directory)))
+            (original default-directory)
+            (coding-system-for-read 'utf-8))
+        (set-buffer-modified-p t)
+        (list (condition-case e (insert-file-contents file t) (error (car e)))
+              (equal buffer-file-name file) (visited-file-modtime)
+              buffer-file-truename (equal default-directory original)
+              (buffer-modified-p) buffer-file-coding-system)))
+    '(file-missing t -1 nil t nil utf-8))
+(when (eq system-type 'darwin)
+  (qa (let ((write-region-inhibit-fsync nil))
+        (write-region "discarded" nil "/dev/null" nil 'quiet))
+      nil)
+  (qa (with-temp-buffer
+        (list (condition-case e (insert-file-contents "/dev/null" t) (error e))
+              (progn (insert "old")
+                     (condition-case e (insert-file-contents "/dev/null" t) (error e)))
+              (progn (insert-file-contents "/dev/null" nil nil nil 'if-regular)
+                     (buffer-string))))
+      '((file-error "not a regular file" "/dev/null")
+        (error "Cannot do file visiting in a non-empty buffer") "")))
+
+;; Saving an unchanged buffer leaves the filesystem and save hooks alone.
+(qa (with-temp-buffer
+      (let ((before-save-hook (list (lambda () (error "Unexpected save")))))
+        (save-buffer)))
+    nil)
+
+(qa (let* ((file (make-temp-file "qa-save-hooks-"))
+           (buffer (find-file-noselect file))
+           events)
+      (unwind-protect
+          (with-current-buffer buffer
+            (let ((make-backup-files nil)
+                  (require-final-newline nil)
+                  (before-save-hook (list (lambda () (push 'before events) (insert "!"))))
+                  (after-save-hook (list (lambda () (push 'after events)))))
+              (insert "new")
+              (save-buffer)
+              (save-buffer)
+              (list (reverse events) (buffer-modified-p)
+                    (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+        (kill-buffer buffer)
+        (delete-file file)))
+    '((before after) nil "new!"))
+
+(qa
+ (let* ((root (make-temp-file "qa-visit-handler-" t))
+        (alias (expand-file-name "alias.txt" root))
+        (real (file-truename (expand-file-name "real.txt" root)))
+        (handler (make-symbol "qa-visit-handler"))
+        (file-name-handler-alist
+         (list (cons "^qa-visit:target$" handler)
+               (cons (concat "^" (regexp-quote alias) "$") handler)))
+        (auto-save-default nil))
+   (fset handler
+         (lambda (operation _name &rest _args)
+           (if (eq operation 'expand-file-name) alias real)))
+   (put handler 'operations '(expand-file-name file-truename))
+   (unwind-protect
+       (cl-loop for visit-truename in '(nil t)
+                collect
+                (with-temp-buffer
+                  (let ((find-file-visit-truename visit-truename))
+                    (set-visited-file-name "qa-visit:target" t)
+                    (list (equal buffer-file-name (if visit-truename real alias))
+                          (equal buffer-file-truename (abbreviate-file-name real))))))
+     (delete-directory root t)))
+ '((t t) (t t)))
+
+(qa
+ (let* ((root (make-temp-file "qa-write-visit-" t))
+        (output (expand-file-name "output.txt" root))
+        (alias (expand-file-name "alias.txt" root))
+        (old (expand-file-name "previous.txt" root))
+        (auto-save-default nil))
+   (unwind-protect
+       (cl-loop for visit in (list t alias)
+                append
+                (cl-loop for previous in '(nil t)
+                         collect
+                         (with-temp-buffer
+                           (when previous (set-visited-file-name old t))
+                           (let ((original-truename buffer-file-truename)
+                                 (default-directory temporary-file-directory))
+                             (insert "written")
+                             (write-region nil nil output nil visit)
+                             (list (equal buffer-file-name (if (eq visit t) output alias))
+                                   (equal buffer-file-truename original-truename)
+                                   (equal default-directory temporary-file-directory)
+                                   (buffer-modified-p))))))
+     (delete-directory root t)))
+ '((t t t nil) (t t t nil) (t t t nil) (t t t nil)))
+
+(let* ((root (make-temp-file "qa-write-exclusive-" t))
+       (file (expand-file-name "file" root))
+       (link (expand-file-name "link" root))
+       (target (expand-file-name "missing" root)))
+  (unwind-protect
+      (progn
+        (make-symbolic-link target link)
+        (dolist (append '(nil t 2))
+          (qa (write-region "new" nil file append 'quiet nil 'excl) nil)
+          (qa-err-data (write-region "BAD" nil file append 'quiet nil 'excl)
+                       'file-already-exists (list "File exists" file))
+          (qa-err-data (write-region "BAD" nil link append 'quiet nil 'excl)
+                       'file-already-exists (list "File exists" link))
+          (qa (with-temp-buffer
+                (insert-file-contents-literally file)
+                (buffer-string))
+              (if (eq append 2) (concat (string 0 0) "new") "new"))
+          (delete-file file))
+        (qa (file-symlink-p link) target)
+        (qa (file-exists-p target) nil))
+    (delete-directory root t)))
+
+(qa
+ (let ((file (make-temp-file "qa-write-annotated-"))
+       (replacement (generate-new-buffer " *qa-write-annotated*"))
+       events)
+   (unwind-protect
+       (with-temp-buffer
+         (insert "abcdef")
+         (let* ((source (current-buffer))
+                (write-region-annotate-functions
+                 (list (lambda (start end)
+                         (push (list start end) events)
+                         '((2 . "〈") (4 . "〉")))
+                       (lambda (_start _end)
+                         (push write-region-annotations-so-far events)
+                         '((2 . "★")))))
+                (write-region-post-annotation-function
+                 (lambda () (push 'post events))))
+           (write-region 2 4 file nil 'quiet)
+           (let ((annotated (with-temp-buffer (insert-file-contents file) (buffer-string))))
+             (let ((write-region-annotate-functions
+                    (list (lambda (_start _end)
+                            (set-buffer replacement)
+                            (insert "replacement")
+                            nil))))
+               (write-region nil nil file nil 'quiet))
+             (list (reverse events) (buffer-string) annotated
+                   (eq source (current-buffer))
+                   (with-temp-buffer (insert-file-contents file) (buffer-string))))))
+     (kill-buffer replacement)
+     (delete-file file)))
+ '(((2 4) ((2 . "〈") (4 . "〉")) post post post)
+   "abcdef" "★〈bc〉" t "replacement"))
+
+(qa
+ (let ((file (make-temp-file "qa-write-narrowed-"))
+       bounds)
+   (unwind-protect
+       (with-temp-buffer
+         (insert "abcdef")
+         (narrow-to-region 2 4)
+         (let ((write-region-post-annotation-function
+                (lambda ()
+                  (push (list (point-min) (point-max)) bounds)
+                  (goto-char (point-max))
+                  (when (= (length bounds) 2) (error "Post annotation failed")))))
+           (write-region nil nil file nil 'quiet)
+           (let ((first (list (point-min) (point-max) (point)))
+                 (failure (condition-case err
+                              (write-region nil nil file nil 'quiet)
+                            (error (cadr err)))))
+             (list bounds first failure
+                   (list (point-min) (point-max) (point))
+                   (with-temp-buffer (insert-file-contents file) (buffer-string))))))
+     (delete-file file)))
+ '(((1 7) (1 7)) (2 4 4) "Post annotation failed" (2 4 4) "abcdef"))
+
+(defvar qa-bufferfile-coding-args)
+(defun qa-bufferfile-coding-policy (args)
+  (setq qa-bufferfile-coding-args (cons (current-buffer) args))
+  '(utf-8-unix . utf-8-unix))
+
+(qa
+ (let* ((root (make-temp-file "qa-write-coding-lock-" t))
+        (directory (file-name-as-directory root))
+        (file (expand-file-name "output" directory))
+        (replacement (generate-new-buffer " *qa-write-coding-lock*"))
+        (qa-bufferfile-coding-args nil)
+        (file-coding-system-alist '(("output$" . qa-bufferfile-coding-policy))))
+   (unwind-protect
+       (with-temp-buffer
+         (let ((default-directory directory)
+               (write-region-annotate-functions
+                (list (lambda (_start _end)
+                        (set-buffer replacement)
+                        (setq default-directory "/")
+                        (insert "replacement")
+                        nil))))
+           (write-region nil nil file nil "visit")
+           (list (eq (car qa-bufferfile-coding-args) replacement)
+                 (nth 2 qa-bufferfile-coding-args)
+                 (nth 3 qa-bufferfile-coding-args)
+                 (equal (nth 4 qa-bufferfile-coding-args) file)
+                 (equal (nth 7 qa-bufferfile-coding-args)
+                        (expand-file-name "visit" directory))
+                 (with-temp-buffer (insert-file-contents file) (buffer-string)))))
+     (kill-buffer replacement)
+     (delete-directory root t)))
+ '(t 1 12 t t "replacement"))
+
+(qa
+ (let ((file (make-temp-file "qa-write-selective-")))
+   (unwind-protect
+       (with-temp-buffer
+         (insert "a\rb")
+         (let ((coding-system-for-write 'utf-8-dos)
+               (write-region-annotate-functions
+                (list (lambda (_start _end) '((2 . "x\ry"))))))
+           (mapcar
+            (lambda (setting)
+              (let ((selective-display setting))
+                (write-region nil nil file nil 'quiet)
+                (let ((region (with-temp-buffer
+                                (insert-file-contents-literally file)
+                                (buffer-string))))
+                  (write-region (buffer-string) nil file nil 'quiet)
+                  (list region
+                        (with-temp-buffer
+                          (insert-file-contents-literally file)
+                          (buffer-string))))))
+            '(nil t 2))))
+     (delete-file file)))
+ '(("ax\ry\rb" "a\rb") ("ax\r\ny\r\nb" "a\rb") ("ax\ry\rb" "a\rb")))
+
+(qa-lex
+ (let ((file (make-temp-file "qa-find-file-same-window-" nil nil "日本\n"))
+       buffer)
+   (unwind-protect
+       (save-window-excursion
+         (delete-other-windows)
+         (let ((window (selected-window)))
+           (setq buffer (find-file file))
+           (list (eq (selected-window) window)
+                 (eq (window-buffer window) buffer)
+                 (length (window-list nil 'nomini))
+                 (buffer-string))))
+     (when buffer (kill-buffer buffer))
+     (delete-file file)))
+ '(t t 1 "日本\n"))
 
 (princ (qa--done))

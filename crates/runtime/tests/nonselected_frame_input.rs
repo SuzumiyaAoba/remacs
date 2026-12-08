@@ -74,7 +74,7 @@ fn nonselected_frame_grid_maps_input_to_its_selected_window() {
         .insert("target buffer\n");
     let target_minibuffer = interp.create_buffer(" *Minibuf-1*");
     let target_frame = Frame::new_tty(target_buffer, target_minibuffer, 80, 25);
-    target_frame.borrow().selected.borrow_mut().point = 7;
+    target_frame.borrow().selected.borrow().set_point(7);
     interp.frames.push(target_frame.clone());
 
     let grid = render_frame_grid_with_input_cached(&interp, &target_frame, 80, 24, None);

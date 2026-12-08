@@ -43,6 +43,23 @@
 
 ;; == kmacro-start-macro / end-macro run through start-kbd-macro ==
 (qa (fboundp 'start-kbd-macro) t)
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (mapcar
+      (lambda (no-exec)
+        (erase-buffer)
+        (let ((last-kbd-macro "xy"))
+          (start-kbd-macro t no-exec)
+          (unwind-protect
+              (list (buffer-string)
+                    (condition-case err (start-kbd-macro nil) (error err))
+                    defining-kbd-macro)
+            (end-kbd-macro))))
+      '(nil t))))
+ '(("xy" (error "Already defining kbd macro") t)
+   ("" (error "Already defining kbd macro") t)))
 (qa (fboundp 'end-kbd-macro) t)
 (qa (fboundp 'call-last-kbd-macro) t)
 
@@ -71,5 +88,23 @@
 (qa (commandp 'kmacro-start-macro) t)
 (qa (commandp 'kmacro-end-macro) t)
 (qa (commandp 'kmacro-end-or-call-macro) t)
+
+(qa-lex
+ (save-window-excursion
+   (with-temp-buffer
+     (switch-to-buffer (current-buffer))
+     (let ((map (make-sparse-keymap)))
+       (define-key map (kbd "M-a") (lambda () (interactive) (insert "META")))
+       (define-key map [225] (lambda () (interactive) (insert "UNICODE")))
+       (use-local-map map)
+       (mapcar
+        (lambda (macro)
+          (erase-buffer)
+          (execute-kbd-macro macro)
+          (buffer-substring-no-properties (point-min) (point-max)))
+        (list (unibyte-string 225) "á" [225] "か" [12363]
+              (string-to-multibyte (unibyte-string 225)))))))
+ (list "META" "META" "UNICODE" "か" "か"
+       (string-to-multibyte (unibyte-string 225))))
 
 (princ (qa--done))

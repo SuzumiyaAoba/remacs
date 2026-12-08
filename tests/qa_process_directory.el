@@ -107,6 +107,13 @@
   (qa (qa204-program qa204-method "tool" '("bin")) t))
 
 ;; Relative call-process INFILE is opened in the same directory.
+(qa (let ((file (make-temp-name (expand-file-name "qa-missing" temporary-file-directory))))
+      (mapcar (lambda (fn)
+                (condition-case e (funcall fn 8 file nil nil 'bad)
+                  (file-missing (list (cadr e) (equal (nth 3 e) file)))))
+              '(call-process process-file)))
+    '(("Opening process input file" t) ("Opening process input file" t)))
+
 (qa-lex
  (let* ((directory (make-temp-file "qa204-input-" t))
         (file (expand-file-name "input" directory))
@@ -138,16 +145,22 @@
   (qa-err-data (qa204-output nil qa204-method) 'wrong-type-argument '(stringp nil))
   (qa-err-data (qa204-output 42 qa204-method) 'wrong-type-argument '(stringp 42)))
 
+;; Compare canonical paths: other processes can update the shared temporary
+;; directory between the two attribute reads made by `file-equal-p'.
+(defun qa204-invocation-directory-p (relative method)
+  (equal (directory-file-name (file-truename (qa204-output relative method)))
+         (directory-file-name (file-truename temporary-file-directory))))
+
 ;; Relative default-directory has GNU's invocation-directory base.
 (let ((invocation-directory temporary-file-directory))
-  (qa (file-equal-p (qa204-output "" 'pipe) temporary-file-directory) t)
-  (qa (file-equal-p (qa204-output "." 'call) temporary-file-directory) t))
+  (qa (qa204-invocation-directory-p "" 'pipe) t)
+  (qa (qa204-invocation-directory-p "." 'call) t))
 
 ;; Relative default-directory still uses the original invocation-directory
 ;; cell after the symbol is removed from the public obarray.
 (let ((invocation-directory temporary-file-directory))
   (unintern 'invocation-directory obarray)
-  (qa (file-equal-p (qa204-output "." 'pipe) temporary-file-directory) t))
+  (qa (qa204-invocation-directory-p "." 'pipe) t))
 
 ;; File-name handlers may supply a local directory or nil for HOME.
 (defun qa204-handler (operation &rest arguments)
@@ -168,9 +181,59 @@
                 (file-equal-p (qa204-output "/qa204-virtual/" qa204-method) qa204-directory)) t)))
     (delete-directory qa204-directory)))
 
+(when (eq system-type 'darwin)
+  (qa
+   (let* ((root (make-temp-file "qa204-byte-cwd-" t))
+          (directory (expand-file-name "diré" root))
+          (raw (concat (file-name-as-directory root) "dir" (unibyte-string 195 169))))
+     (unwind-protect
+         (progn
+           (let ((file-name-coding-system 'utf-8-unix))
+             (make-directory directory))
+           (let* ((file-name-coding-system 'iso-latin-1)
+                  (unhandled (unhandled-file-name-directory raw))
+                  (output (qa204-output raw 'call)))
+             (let ((file-name-coding-system 'utf-8-unix))
+               (list (multibyte-string-p unhandled)
+                     (equal unhandled (concat raw "/"))
+                     (file-equal-p output directory)))))
+       (let ((file-name-coding-system 'utf-8-unix))
+         (delete-directory root t))))
+   '(nil t t)))
+
 ;; Quoted local directory names use the same physical directory.
 (let ((qa204-directory (make-temp-file "qa204-quoted-" t)))
   (unwind-protect
       (qa (file-equal-p (qa204-output (concat "/:" qa204-directory) 'pipe) qa204-directory) t)
     (delete-directory qa204-directory)))
+(defvar qa-process-expanded-cwd nil)
+(defvar qa-process-local-cwd nil)
+(defun qa-process-cwd-handler (operation &rest args)
+  (if (eq operation 'unhandled-file-name-directory)
+      qa-process-local-cwd
+    (if (and (equal (car args) qa-process-local-cwd)
+             (equal (cadr args) "/qa-process-cwd/"))
+        qa-process-expanded-cwd
+      (let ((file-name-handler-alist nil))
+        (apply #'expand-file-name args)))))
+(put 'qa-process-cwd-handler 'operations '(unhandled-file-name-directory expand-file-name))
+
+(qa-lex
+ (let* ((root (make-temp-file "qa-process-expand-dir-" t))
+        (qa-process-local-cwd (file-name-as-directory (expand-file-name "initial" root)))
+        (qa-process-expanded-cwd (file-name-as-directory (expand-file-name "redirected" root))))
+   (unwind-protect
+       (progn
+         (make-directory qa-process-local-cwd)
+         (make-directory qa-process-expanded-cwd)
+         (let ((file-name-handler-alist '(("^/qa-process-cwd/" . qa-process-cwd-handler)))
+               (expected (directory-file-name (file-truename qa-process-expanded-cwd))))
+           (mapcar (lambda (method)
+                     (equal (directory-file-name
+                             (file-truename (qa204-output "/qa-process-cwd/" method)))
+                            expected))
+                   '(pipe call region))))
+     (delete-directory root t)))
+ '(t t t))
+
 (princ (qa--done)) (terpri)

@@ -13,7 +13,6 @@ use crate::lisp::{Interp, memory};
 #[derive(Serialize, Deserialize)]
 pub(super) struct Image {
     pub nodes: Vec<Node>,
-    source_caches: Vec<Vec<u32>>,
     sources: super::sources::Sources,
     interned: Vec<Ref>,
     symbol_counters: (u64, u64),
@@ -42,6 +41,8 @@ pub(super) struct Image {
 #[derive(Default, Serialize, Deserialize)]
 struct FrameSelectionData {
     old: Option<Ref>,
+    #[serde(default)]
+    batch_initial_window: Option<Ref>,
     last_nonminibuffer: Option<Ref>,
     focus_redirects: Vec<(usize, Ref)>,
 }
@@ -74,9 +75,13 @@ struct TextData {
 struct BufferData {
     id: usize,
     name: Vec<u32>,
+    #[serde(default)]
+    name_object: Option<Ref>,
     text: usize,
     #[serde(default)]
     auto_save_tick: u64,
+    #[serde(default)]
+    auto_save_length: i64,
     point: usize,
     last_window_start: usize,
     last_selected_window: Option<Ref>,
@@ -95,9 +100,13 @@ struct BufferData {
     narrow_labels: Vec<(usize, usize, Ref)>,
     file_modtime_ns: String,
     file_modtime_size: String,
+    #[serde(default)]
+    visited_file_unchanged: bool,
     create_lockfiles: bool,
     suspended_mode: Option<Ref>,
     last_name: Option<Vec<u32>>,
+    #[serde(default)]
+    last_name_object: Option<Ref>,
     inhibit_buffer_hooks: bool,
 }
 
@@ -122,11 +131,23 @@ struct FrameData {
     #[serde(default)]
     lisp_id: Option<usize>,
     name: Ref,
+    #[serde(default)]
+    explicit_name: bool,
     windows: Vec<Ref>,
     selected: Ref,
     minibuffer: Option<Ref>,
     root: Option<Ref>,
     menu_shift: bool,
+    #[serde(default)]
+    batch_resized: bool,
+    #[serde(default)]
+    batch_native_height: Option<usize>,
+    #[serde(default)]
+    batch_reported_size: Option<(usize, usize)>,
+    #[serde(default)]
+    batch_pixel_row_offsets: (i128, i128),
+    #[serde(default)]
+    batch_root_top: Option<usize>,
     text_margin: usize,
     width: usize,
     height: usize,
@@ -165,11 +186,22 @@ fn frame_pixel_size_from_params(i: &Interp, params: &Value) -> (usize, usize) {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedCombinationLimit {
+    Lisp(Ref),
+    Legacy(bool),
+}
+
+#[derive(Serialize, Deserialize)]
 struct WindowData {
     id: usize,
     buffer: usize,
     point: usize,
     start: usize,
+    #[serde(default)]
+    point_marker: Option<Ref>,
+    #[serde(default)]
+    start_marker: Option<Ref>,
     hscroll: usize,
     top: usize,
     height: usize,
@@ -182,6 +214,8 @@ struct WindowData {
     #[serde(default)]
     normal_size: Option<(f64, f64)>,
     dedicated: Ref,
+    #[serde(default)]
+    display_table: Option<Ref>,
     minibuffer: bool,
     params: Ref,
     margins: (usize, usize),
@@ -208,7 +242,7 @@ struct WindowData {
     horiz: Option<bool>,
     children: Vec<Ref>,
     parent: Option<Ref>,
-    combination_limit: bool,
+    combination_limit: SavedCombinationLimit,
     dead: bool,
     new_total: String,
     new_pixel: String,
@@ -234,32 +268,25 @@ impl Image {
             if let Some(file) = &mut buffer.file_name {
                 if let Some(new) = files.get(file) {
                     *file = new.clone();
+                    // This source was republished from identical, shipped
+                    // bytes. Keep a stale or unknown saved timestamp intact.
+                    if buffer.visited_file_unchanged
+                        && let Ok(path) = decode_text(new).to_os_string()
+                        && let Ok(metadata) = std::fs::metadata(path)
+                        && let Ok(time) = metadata.modified()
+                        && let crate::buffer::VisitedFileModtime::Recorded(ns) = time.into()
+                    {
+                        buffer.file_modtime_ns = if ns < 0 {
+                            format!("recorded:{ns}")
+                        } else {
+                            ns.to_string()
+                        };
+                        buffer.file_modtime_size = metadata.len().to_string();
+                    }
                 }
             }
         }
         Ok(())
-    }
-    pub fn relocate_source_cache<T: crate::lisp::text::TextSource + ?Sized>(&mut self, root: &T) {
-        fn replace(text: &mut Vec<u32>, old: &[u32], new: &[u32]) {
-            if text.starts_with(old)
-                && (text.len() == old.len() || text.get(old.len()) == Some(&('/' as u32)))
-            {
-                text.splice(..old.len(), new.iter().copied());
-            }
-        }
-        let new = encode_text(root);
-        for old in &self.source_caches {
-            for node in &mut self.nodes {
-                if let Node::String { text, .. } = node {
-                    replace(text, old, &new);
-                }
-            }
-            for buffer in self.buffers.iter_mut().flatten() {
-                if let Some(file) = &mut buffer.file_name {
-                    replace(file, old, &new);
-                }
-            }
-        }
     }
     fn external<'a>(
         &self,
@@ -322,11 +349,17 @@ impl Image {
                 lisp_id: frame.lisp_id.unwrap_or(frame.id),
                 pointer_visible: true,
                 name: Value::string_ref(""),
+                explicit_name: frame.explicit_name,
                 windows: Vec::new(),
                 selected: selected.clone(),
                 minibuffer: None,
                 root: None,
                 menu_shift: frame.menu_shift,
+                batch_resized: frame.batch_resized,
+                batch_native_height: frame.batch_native_height,
+                batch_reported_size: frame.batch_reported_size,
+                batch_pixel_row_offsets: frame.batch_pixel_row_offsets,
+                batch_root_top: frame.batch_root_top,
                 text_margin: frame.text_margin,
                 tty_layout: None,
                 width: frame.width,
@@ -418,6 +451,13 @@ impl Image {
                     })
                 })
                 .collect::<Result<_>>()?;
+            let last_name = data.last_name_object.as_ref()
+                .map(|reference| decoder.value(i, reference))
+                .transpose()?
+                .or_else(|| data.last_name.as_ref().map(|name| Value::string(decode_text(name))));
+            let name_object = data.name_object.as_ref()
+                .map(|reference| decoder.value(i, reference))
+                .transpose()?;
             let last_selected_window = data
                 .last_selected_window
                 .as_ref()
@@ -461,8 +501,10 @@ impl Image {
                 .transpose()?;
             {
                 let mut b = object.borrow_mut();
+                b.name_object = name_object;
                 b.text = text;
                 b.auto_save_tick = data.auto_save_tick;
+                b.auto_save_length = data.auto_save_length;
                 b.point = data.point;
                 b.begv = data.begv;
                 b.zv = data.zv;
@@ -479,10 +521,15 @@ impl Image {
                 b.case_table = case_table;
                 b.category_table = category_table;
                 b.narrow_labels = narrow_labels;
-                b.file_modtime_ns = data
-                    .file_modtime_ns
-                    .parse()
-                    .map_err(|_| "Invalid dumped file timestamp")?;
+                use crate::buffer::VisitedFileModtime;
+                b.file_modtime = match data.file_modtime_ns.as_str() {
+                    "-2" => VisitedFileModtime::Unknown,
+                    "-1" => VisitedFileModtime::Missing,
+                    time => VisitedFileModtime::Recorded(
+                        time.strip_prefix("recorded:").unwrap_or(time)
+                            .parse().map_err(|_| "Invalid dumped file timestamp")?,
+                    ),
+                };
                 b.file_modtime_size = data
                     .file_modtime_size
                     .parse()
@@ -490,7 +537,7 @@ impl Image {
                 b.file_lock_name = None;
                 b.create_lockfiles = data.create_lockfiles;
                 b.suspended_mode = suspended_mode;
-                b.last_name = data.last_name.as_ref().map(|s| decode_text(s));
+                b.last_name = last_name;
                 b.inhibit_buffer_hooks = data.inhibit_buffer_hooks;
             }
             object.borrow().text.add_viewer(&object);
@@ -510,6 +557,14 @@ impl Image {
             };
             let dedicated = decoder.value(i, &data.dedicated)?;
             let params = decoder.value(i, &data.params)?;
+            let display_table = match &data.display_table {
+                Some(reference) => decoder.value(i, reference)?,
+                None => crate::lisp::eval::plist_get(&params, i.q("display-table")),
+            };
+            let combination_limit = match &data.combination_limit {
+                SavedCombinationLimit::Lisp(reference) => decoder.value(i, reference)?,
+                SavedCombinationLimit::Legacy(flag) => Value::from_bool(*flag),
+            };
             let prev_buffers = decoder.value(i, &data.prev_buffers)?;
             let next_buffers = decoder.value(i, &data.next_buffers)?;
             let children = data
@@ -531,10 +586,26 @@ impl Image {
                 .map(|marker| decoder.value(i, marker))
                 .transpose()?
                 .unwrap_or(Value::Nil);
+            let mut position_marker = |reference: &Option<Ref>| {
+                reference.as_ref().map(|reference| {
+                    match decoder.value(i, reference)? {
+                        Value::Marker(marker) => Ok(marker),
+                        _ => Err("Invalid window position marker in dump".to_owned()),
+                    }
+                }).transpose()
+            };
+            let point_marker = position_marker(&data.point_marker)?;
+            let start_marker = position_marker(&data.start_marker)?;
             let mut w = object.borrow_mut();
             w.buffer = data.buffer;
-            w.point = data.point;
-            w.start = data.start;
+            if let Some(marker) = point_marker {
+                w.point_marker = marker;
+            }
+            if let Some(marker) = start_marker {
+                w.start_marker = marker;
+            }
+            w.set_point(data.point);
+            w.set_start(data.start);
             w.hscroll = data.hscroll;
             w.top = data.top;
             w.height = data.height;
@@ -553,6 +624,7 @@ impl Image {
                 .parse()
                 .map_err(|_| "Invalid dumped window pixel height adjustment")?;
             w.dedicated = dedicated;
+            w.display_table = display_table;
             w.minibuffer = data.minibuffer;
             w.params = params;
             w.margins = data.margins;
@@ -569,7 +641,7 @@ impl Image {
             w.horiz = data.horiz;
             w.children = children;
             w.parent = parent;
-            w.combination_limit = data.combination_limit;
+            w.combination_limit = combination_limit;
             w.dead = data.dead;
             w.new_total = data
                 .new_total
@@ -703,6 +775,9 @@ impl Image {
                 _ => Err("Invalid frame list in dump".to_owned()),
             })
             .collect::<Result<_>>()?;
+        for frame in &i.frames {
+            crate::editor::register_frame_windows(i, frame);
+        }
         i.selected_frame = self
             .selected_frame
             .as_ref()
@@ -722,6 +797,14 @@ impl Image {
         i.old_selected_frame = self.frame_selection.old.as_ref()
             .map(|r| decode_frame(i, &mut decoder, r))
             .transpose()?.or_else(|| i.selected_frame.clone());
+        i.batch_initial_window = self.frame_selection.batch_initial_window.as_ref()
+            .map(|reference| match decoder.value(i, reference)? {
+                Value::Window(window) => Ok(window),
+                _ => Err("Invalid initial batch window in dump".to_owned()),
+            })
+            .transpose()?
+            .or_else(|| i.noninteractive.then(|| i.frames.first()).flatten()
+                .map(|frame| frame.borrow().selected.clone()));
         i.last_nonminibuffer_frame = self.frame_selection.last_nonminibuffer.as_ref()
             .map(|r| decode_frame(i, &mut decoder, r))
             .transpose()?.or_else(|| {
@@ -846,6 +929,8 @@ impl Image {
         let frame_selection = FrameSelectionData {
             old: i.old_selected_frame.as_ref()
                 .map(|frame| encoder.value(&Value::Frame(frame.clone()))).transpose()?,
+            batch_initial_window: i.batch_initial_window.as_ref()
+                .map(|window| encoder.value(&Value::Window(window.clone()))).transpose()?,
             last_nonminibuffer: i.last_nonminibuffer_frame.as_ref()
                 .map(|frame| encoder.value(&Value::Frame(frame.clone()))).transpose()?,
             focus_redirects: i.frame_focus_redirects.iter()
@@ -889,8 +974,14 @@ impl Image {
                     Value::Window(window) => window_data.push(Self::window(&window, &mut encoder)?),
                     Value::Buffer(buffer) => {
                         let id = buffer.borrow().id;
-                        if buffer_data.get(id).is_none_or(Option::is_none) {
+                        let Some(slot) = buffer_data.get_mut(id) else {
                             return Err("Buffer outside its session registry".into());
+                        };
+                        if slot.is_none() {
+                            if buffer.borrow().live {
+                                return Err("Live buffer missing from its session registry".into());
+                            }
+                            *slot = Some(Self::buffer(&buffer, &mut encoder, &mut texts, &mut text_ids)?);
                         }
                     }
                     Value::Thread(thread) if Rc::ptr_eq(&thread, &i.threads[0]) => {}
@@ -900,22 +991,8 @@ impl Image {
         }
         let sources = super::sources::Sources::capture(i, &mut encoder)?;
         let nodes = encoder.finish()?;
-        let mut source_caches = Vec::new();
-        if let Some(cache) = crate::lisp::embedded_cache::directory() {
-            source_caches.push(encode_text(&crate::lisp::text::EmacsText::from_os_str(
-                cache.as_os_str(),
-            )));
-            if let Ok(real) = std::fs::canonicalize(&cache) {
-                let real =
-                    encode_text(&crate::lisp::text::EmacsText::from_os_str(real.as_os_str()));
-                if !source_caches.contains(&real) {
-                    source_caches.push(real);
-                }
-            }
-        }
         Ok(Self {
             nodes,
-            source_caches,
             sources,
             interned,
             symbol_counters: i.obarray.dump_counters(),
@@ -977,11 +1054,25 @@ impl Image {
         };
         let optional =
             |e: &mut Encoder<'_>, v: &Option<Value>| v.as_ref().map(|v| e.value(v)).transpose();
+        let visited_file_unchanged =
+            if let crate::buffer::VisitedFileModtime::Recorded(_) = b.file_modtime
+                && let Some(name) = &b.file_name
+                && let Ok(path) = name.to_os_string()
+                && let Ok(metadata) = std::fs::metadata(path)
+                && let Ok(time) = metadata.modified()
+            {
+                b.file_modtime == time.into()
+                && (b.file_modtime_size < 0 || b.file_modtime_size == i128::from(metadata.len()))
+            } else {
+                false
+            };
         Ok(BufferData {
             id: b.id,
             name: encode_text(&b.name),
+            name_object: optional(e, &b.name_object)?,
             text,
             auto_save_tick: b.auto_save_tick,
+            auto_save_length: b.auto_save_length,
             point: b.point,
             last_window_start: b.last_window_start,
             last_selected_window: b
@@ -1029,11 +1120,18 @@ impl Image {
                 .iter()
                 .map(|(a, b, v)| Ok((*a, *b, e.value(v)?)))
                 .collect::<Result<_>>()?,
-            file_modtime_ns: b.file_modtime_ns.to_string(),
+            file_modtime_ns: match b.file_modtime {
+                crate::buffer::VisitedFileModtime::Unknown => "-2".to_owned(),
+                crate::buffer::VisitedFileModtime::Missing => "-1".to_owned(),
+                crate::buffer::VisitedFileModtime::Recorded(ns) if ns < 0 => format!("recorded:{ns}"),
+                crate::buffer::VisitedFileModtime::Recorded(ns) => ns.to_string(),
+            },
             file_modtime_size: b.file_modtime_size.to_string(),
+            visited_file_unchanged,
             create_lockfiles: b.create_lockfiles,
             suspended_mode: optional(e, &b.suspended_mode)?,
-            last_name: b.last_name.as_deref().map(encode_text),
+            last_name: None,
+            last_name_object: optional(e, &b.last_name)?,
             inhibit_buffer_hooks: b.inhibit_buffer_hooks,
         })
     }
@@ -1045,6 +1143,7 @@ impl Image {
             id: f.id,
             lisp_id: Some(f.lisp_id),
             name: e.value(&Value::Str(f.name.clone()))?,
+            explicit_name: f.explicit_name,
             windows: f
                 .windows
                 .iter()
@@ -1054,6 +1153,11 @@ impl Image {
             minibuffer: f.minibuffer.as_ref().map(|w| window(e, w)).transpose()?,
             root: f.root.as_ref().map(|w| window(e, w)).transpose()?,
             menu_shift: f.menu_shift,
+            batch_resized: f.batch_resized,
+            batch_native_height: f.batch_native_height,
+            batch_reported_size: f.batch_reported_size,
+            batch_pixel_row_offsets: f.batch_pixel_row_offsets,
+            batch_root_top: f.batch_root_top,
             text_margin: f.text_margin,
             width: f.width,
             height: f.height,
@@ -1081,8 +1185,10 @@ impl Image {
         Ok(WindowData {
             id: w.id,
             buffer: w.buffer,
-            point: w.point,
-            start: w.start,
+            point: w.point(),
+            start: w.start(),
+            point_marker: Some(e.value(&Value::Marker(w.point_marker.clone()))?),
+            start_marker: Some(e.value(&Value::Marker(w.start_marker.clone()))?),
             hscroll: w.hscroll,
             top: w.top,
             height: w.height,
@@ -1092,6 +1198,7 @@ impl Image {
             pixelwise_height_adjustment: Some(w.pixelwise_height_adjustment.to_string()),
             normal_size: Some(w.normal_size),
             dedicated: e.value(&w.dedicated)?,
+            display_table: Some(e.value(&w.display_table)?),
             minibuffer: w.minibuffer,
             params: e.value(&w.params)?,
             margins: w.margins,
@@ -1121,7 +1228,7 @@ impl Image {
                 .and_then(|w| w.upgrade())
                 .map(|w| e.value(&Value::Window(w)))
                 .transpose()?,
-            combination_limit: w.combination_limit,
+            combination_limit: SavedCombinationLimit::Lisp(e.value(&w.combination_limit)?),
             dead: w.dead,
             new_total: w.new_total.to_string(),
             new_pixel: w.new_pixel.to_string(),
@@ -1223,6 +1330,14 @@ mod tests {
             source.eval_str("(set-window-buffer qa289-live qa289-next)").unwrap();
             crate::editor::changes::run(&mut source).unwrap();
             source.eval_str("(delete-window qa289-dead) (set-window-buffer qa289-live (get-buffer \"*scratch*\"))").unwrap();
+            source.eval_str(
+                "(setq qa-dead-buffer (generate-new-buffer \" *dump-killed*\"))
+                 (kill-buffer qa-dead-buffer)
+                 (setq qa-saved-table (make-display-table))
+                 (set-window-display-table qa289-live qa-saved-table)
+                 (set-window-parameter qa289-live 'display-table 'old-param)
+                 (lossage-size 125)",
+            ).unwrap();
             let bytes = serde_json::to_vec(&Image::capture(&source).unwrap()).unwrap();
             drop(source);
             let image: Image = serde_json::from_slice(&bytes).unwrap();
@@ -1234,6 +1349,13 @@ mod tests {
             crate::editor::changes::run(&mut restored).unwrap();
             let after = restored.eval_str("(list (eq (window-old-buffer qa289-live) (get-buffer \"*scratch*\")) (window-old-buffer qa289-dead))").unwrap();
             assert_eq!(restored.prin1_to_string(&after), "(t t)");
+            let display = restored.eval_str(
+                "(list (eq qa-saved-table (window-display-table qa289-live))
+                       (window-parameter qa289-live 'display-table) (lossage-size)
+                       (bufferp qa-dead-buffer) (buffer-live-p qa-dead-buffer)
+                       (memq qa-dead-buffer (buffer-list)))",
+            ).unwrap();
+            assert_eq!(restored.prin1_to_string(&display), "(t old-param 125 t nil nil)");
             // Keeping a window must keep enough of its owning frame's epoch
             // to interpret the history even after that frame leaves the UI.
             restored.frames.clear();
@@ -1253,6 +1375,8 @@ mod tests {
             }
             for window in legacy["window_data"].as_array_mut().unwrap() {
                 let fields = window.as_object_mut().unwrap();
+                fields.remove("display_table");
+                fields.insert("combination_limit".into(), false.into());
                 for name in [
                     "change_stamp",
                     "change_frame",
@@ -1265,6 +1389,8 @@ mod tests {
             }
             let legacy: Image = serde_json::from_value(legacy).unwrap();
             legacy.restore(&mut restored).unwrap();
+            let table = restored.eval_str("(window-display-table qa289-live)").unwrap();
+            assert_eq!(restored.prin1_to_string(&table), "old-param");
             crate::editor::changes::run(&mut restored).unwrap();
             let old = restored.eval_str("(eq (window-old-buffer qa289-live) (get-buffer \"*scratch*\"))").unwrap();
             assert!(old.truthy());
@@ -1312,10 +1438,13 @@ mod tests {
                   (window-old-point dump288-other))"#,
                     )
                     .unwrap();
-                assert_eq!(restored.prin1_to_string(&point), "16");
+                assert_eq!(restored.prin1_to_string(&point), "22");
                 let mut legacy = serde_json::to_value(&image).unwrap();
                 for window in legacy["window_data"].as_array_mut().unwrap() {
-                    window.as_object_mut().unwrap().remove("old_point_marker");
+                    let window = window.as_object_mut().unwrap();
+                    window.remove("old_point_marker");
+                    window.remove("point_marker");
+                    window.remove("start_marker");
                 }
                 let legacy: Image = serde_json::from_value(legacy).unwrap();
                 legacy.restore(&mut restored).unwrap();

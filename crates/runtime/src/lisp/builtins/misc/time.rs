@@ -112,11 +112,11 @@ unsafe extern "C" {
 }
 
 /// Process-global TZ lock: `tz_local_tm' and `mktime_secs' flip TZ +
-/// call `tzset', and ambient readers (`local_tm', `mktime' with no
+/// call `tzset', and ambient readers (`wall_tm_named', `mktime' with no
 /// zone) depend on the CURRENT TZ.  GNU Emacs is effectively
 /// single-threaded here; parallel Rust test threads race, so
 /// serialize every TZ-sensitive section (holders call
-/// `local_tm_locked' instead of `local_tm' — no recursion).
+/// `local_tm_locked' instead of acquiring the lock again).
 /// `set-time-zone-rule' itself never touches process state: it stores
 /// the rule on the Interp (`tz_rule') and `interp_local_tm' applies it.
 pub(crate) fn tz_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -150,114 +150,134 @@ fn with_tz<R>(zone: Option<&str>, f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Local-time breakdown for a unix-second timestamp.
-pub(crate) fn local_tm(secs: i64) -> Tm {
-    let _g = tz_lock();
+/// Break down local time for callers already holding `tz_lock'.
+fn local_tm_locked(secs: i64) -> Option<Tm> {
     let mut tm = unsafe { std::mem::zeroed::<Tm>() };
-    unsafe { localtime_r(&secs, &mut tm) };
-    tm
-}
-
-/// Same as `local_tm' but for callers already holding `tz_lock'.
-fn local_tm_locked(secs: i64) -> Tm {
-    let mut tm = unsafe { std::mem::zeroed::<Tm>() };
-    unsafe { localtime_r(&secs, &mut tm) };
-    tm
+    let result = unsafe { localtime_r(&secs, &mut tm) };
+    (!result.is_null()).then_some(tm)
 }
 
 /// Local-time breakdown honoring the interpreter's `tz_rule'
 /// (set by `set-time-zone-rule'); `None' falls back to the ambient
 /// zone.  This is the single entry point every "local zone" reader
 /// should use so one `Interp's rule can't leak into another's.
-pub(crate) fn interp_local_tm(i: &Interp, secs: i64) -> Tm {
-    interp_local_tm_named(i, secs).0
+pub(crate) fn interp_local_tm(i: &Interp, secs: i64) -> Option<Tm> {
+    interp_local_tm_named(i, secs).map(|(tm, _)| tm)
 }
 
-/// `interp_local_tm' plus the resolved zone abbreviation — under a
-/// rule the breakdown comes from `tz_local_tm', whose restore
-/// `tzset()' invalidates `tm_zone', so the name must come from the
-/// pre-restore copy, not the returned `Tm' (which reads as garbage
-/// like "LMT" on macOS).
-pub(crate) fn interp_local_tm_named(i: &Interp, secs: i64) -> (Tm, String) {
+pub(crate) fn interp_local_tm_named(i: &Interp, secs: i64) -> Option<(Tm, String)> {
     match &i.tz_rule {
-        Some(z) => tz_local_tm(secs, z),
-        None => {
-            let t = local_tm(secs);
-            let name = if t.tm_zone.is_null() {
-                String::new()
-            } else {
-                unsafe { std::ffi::CStr::from_ptr(t.tm_zone as *const i8) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            (t, name)
-        }
+        Some(rule) => rule.local_tm_named(secs),
+        None => wall_tm_named(secs),
     }
+}
+
+pub(crate) fn wall_tm_named(secs: i64) -> Option<(Tm, String)> {
+    let _guard = tz_lock();
+    local_tm_named_locked(secs)
+}
+
+// Copy the abbreviation while tz_lock still protects libc's storage.
+fn local_tm_named_locked(secs: i64) -> Option<(Tm, String)> {
+    let mut tm = local_tm_locked(secs)?;
+    let name = if tm.tm_zone.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone.cast()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    tm.tm_zone = std::ptr::null();
+    Some((tm, name))
 }
 
 /// UTC breakdown for a unix-second timestamp.
-pub(crate) fn gmt_tm(secs: i64) -> Tm {
+pub(crate) fn gmt_tm(secs: i64) -> Option<Tm> {
     let mut tm = unsafe { std::mem::zeroed::<Tm>() };
-    unsafe { gmtime_r(&secs, &mut tm) };
-    tm
+    let result = unsafe { gmtime_r(&secs, &mut tm) };
+    (!result.is_null()).then_some(tm)
 }
 
-/// Run one `strftime` conversion against a broken-down time.  Returns the
-/// locale-formatted text (e.g. `%a` -> weekday abbrev, `%p` -> AM/PM).
-/// The C library's locale is initialized once from the environment, like
-/// GNU does at startup; an explicit LOCALE (`system-time-locale')
-/// temporarily overrides it — GNU's Fformat_time_string does exactly
-/// this pair of setlocale calls, falling back to "C" for unknown
-/// locale names.
-pub(crate) fn strftime_spec(fmt: &str, tm: &Tm, locale: Option<&str>) -> Option<String> {
-    // setlocale/strftime share process-global C state — serialize with
-    // the TZ lock so parallel threads can't observe a half-switched
-    // locale (or vice versa).
-    let _g = tz_lock();
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| unsafe {
-        libc::setlocale(libc::LC_TIME, c"".as_ptr());
-    });
-    // Only portable, unadorned locale directives reach libc. Field widths,
-    // flags, numeric conversions and GNU extensions live in timefmt.rs.
-    // Match gnulib's underlying_strftime buffer and sentinel: locale
-    // composites can include a long caller-supplied zone abbreviation, and
-    // a leading space distinguishes valid empty locale output from failure.
-    let mut cfmt = format!(" {fmt}").into_bytes();
-    cfmt.push(0);
-    let mut buf = vec![0u8; 1024];
-    // Our `Tm' mirrors the POSIX `struct tm' layout used by strftime.
-    let n = if let Some(loc) = locale {
-        unsafe {
-            let cloc = std::ffi::CString::new(loc).unwrap_or_default();
-            if libc::setlocale(libc::LC_TIME, cloc.as_ptr()).is_null() {
-                // GNU: an unusable locale name falls back to "C".
-                libc::setlocale(libc::LC_TIME, c"C".as_ptr());
-            }
-            let n = libc::strftime(
-                buf.as_mut_ptr() as *mut i8,
-                buf.len(),
-                cfmt.as_ptr() as *const i8,
-                tm as *const Tm as *const libc::tm,
-            );
-            libc::setlocale(libc::LC_TIME, c"".as_ptr());
-            n
-        }
-    } else {
-        unsafe {
-            libc::strftime(
-                buf.as_mut_ptr() as *mut i8,
-                buf.len(),
-                cfmt.as_ptr() as *const i8,
-                tm as *const Tm as *const libc::tm,
-            )
-        }
-    };
-    if n == 0 {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&buf[1..n]).into_owned())
+pub(crate) fn require_time_tm<T>(i: &Interp, result: Option<T>) -> Result<T, Flow> {
+    result.ok_or_else(|| i.error("Specified time is not representable"))
+}
+
+/// An owned POSIX locale. Each interpreter retains the last usable LC_TIME
+/// when libc rejects a later request, independently of other interpreters.
+pub(crate) struct NativeLocale(libc::locale_t);
+
+impl NativeLocale {
+    fn new(mask: libc::c_int, name: &std::ffi::CStr) -> Option<Self> {
+        let handle = unsafe { libc::newlocale(mask, name.as_ptr(), std::ptr::null_mut()) };
+        (!handle.is_null()).then(|| Self(handle))
     }
+
+    pub(super) fn item(&self, item: libc::nl_item) -> Vec<u8> {
+        unsafe extern "C" {
+            fn nl_langinfo_l(item: libc::nl_item, loc: libc::locale_t) -> *const libc::c_char;
+        }
+        unsafe { std::ffi::CStr::from_ptr(nl_langinfo_l(item, self.0)) }
+            .to_bytes()
+            .to_vec()
+    }
+
+    pub(super) fn codeset() -> Option<Vec<u8>> {
+        let locale =
+            Self::new(libc::LC_CTYPE_MASK, c"").or_else(|| Self::new(libc::LC_CTYPE_MASK, c"C"))?;
+        Some(locale.item(libc::CODESET))
+    }
+
+    pub(crate) fn strftime(&self, fmt: &str, tm: &Tm) -> Option<Vec<u8>> {
+        // A leading space distinguishes valid empty output from failure.
+        let cfmt = std::ffi::CString::new(format!(" {fmt}")).ok()?;
+        let mut buf = [0u8; 1024];
+        let n = unsafe {
+            libc::strftime_l(
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                cfmt.as_ptr(),
+                (tm as *const Tm).cast(),
+                self.0,
+            )
+        };
+        (n > 0).then(|| buf[1..n].to_vec())
+    }
+}
+
+impl Drop for NativeLocale {
+    fn drop(&mut self) {
+        unsafe { libc::freelocale(self.0) };
+    }
+}
+
+pub(crate) fn system_time_locale(i: &mut Interp) -> Result<&NativeLocale, Flow> {
+    let id = i.q("system-time-locale");
+    let requested = match i.symbol_value(id) {
+        Value::Str(s) => s
+            .try_borrow()
+            .map_err(|_| i.error("Cannot inspect a mutably borrowed system-time-locale"))?
+            .to_unicode_lossy()
+            .split('\0')
+            .next()
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    if i.time_locale.is_none() {
+        let ambient = NativeLocale::new(libc::LC_TIME_MASK, c"")
+            .or_else(|| NativeLocale::new(libc::LC_TIME_MASK, c"C"))
+            .ok_or_else(|| i.error("Cannot initialize time locale"))?;
+        i.time_locale = Some((String::new(), ambient));
+    }
+    let (last_request, locale) = i.time_locale.as_mut().unwrap();
+    if requested != *last_request {
+        let name = std::ffi::CString::new(requested.as_bytes()).unwrap();
+        if let Some(new) = NativeLocale::new(libc::LC_TIME_MASK, &name) {
+            *locale = new;
+        }
+        *last_request = requested;
+    }
+    Ok(locale)
 }
 
 /// Local-time breakdown under an explicit TZ spec (e.g. "Europe/Paris",
@@ -265,31 +285,11 @@ pub(crate) fn strftime_spec(fmt: &str, tm: &Tm, locale: Option<&str>) -> Option<
 /// zone's abbreviation (`tm_zone`) — the pointer is copied BEFORE the
 /// restore `tzset()` because on macOS it aliases libc-internal zone
 /// state that `tzset` invalidates (reads as stale "LMT" garbage).
-pub(crate) fn tz_local_tm(secs: i64, zone: &str) -> (Tm, String) {
+pub(crate) fn tz_local_tm(secs: i64, zone: &str) -> Option<(Tm, String)> {
     // GNU passes the TZ rule as a C string: ignore the suffix after NUL.
     let zone = zone.split('\0').next().unwrap_or("");
     let _g = tz_lock();
-    let saved = std::env::var_os("TZ");
-    unsafe {
-        std::env::set_var("TZ", zone);
-        tzset();
-    }
-    let tm = local_tm_locked(secs);
-    let name = if tm.tm_zone.is_null() {
-        String::new()
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(tm.tm_zone as *const i8) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    unsafe {
-        match saved {
-            Some(v) => std::env::set_var("TZ", v),
-            None => std::env::remove_var("TZ"),
-        }
-        tzset();
-    }
-    (tm, name)
+    with_tz(Some(zone), || local_tm_named_locked(secs))
 }
 
 /// Days since 1970-01-01 for (y, m, d) — Howard Hinnant's algorithm.
@@ -303,145 +303,96 @@ pub(super) fn days_from_civil(y: i128, m: i128, d: i128) -> i128 {
     era * 146097 + doe - 719468
 }
 
-/// Resolve a local wall-clock time by iterating the UTC offset around
-/// its naive UTC equivalent.  Caller must hold `tz_lock`.
-fn fallback_local_mktime(
-    result: i64,
-    sec: i32,
-    min: i32,
-    hour: i32,
-    day: i32,
-    mon: i32,
-    year: i32,
-    isdst: i32,
-) -> Option<i64> {
-    let total_m = (year as i128 + 1900) * 12 + mon as i128;
+fn naive_wall_seconds(tm: &Tm) -> Option<i64> {
+    let total_m = (i128::from(tm.tm_year) + 1900) * 12 + i128::from(tm.tm_mon);
     let (year, month) = (total_m.div_euclid(12), total_m.rem_euclid(12) + 1);
-    let wall_seconds = days_from_civil(year, month, day as i128)
-        .checked_mul(86400)?
-        .checked_add(hour as i128 * 3600)?
-        .checked_add(min as i128 * 60)?
-        .checked_add(sec as i128)?;
-    let wall_seconds = i64::try_from(wall_seconds).ok()?;
-    let expected = gmt_tm(wall_seconds);
-    let matches = |tm: &Tm| {
-        tm.tm_year == expected.tm_year
-            && tm.tm_mon == expected.tm_mon
-            && tm.tm_mday == expected.tm_mday
-            && tm.tm_hour == expected.tm_hour
-            && tm.tm_min == expected.tm_min
-            && tm.tm_sec == expected.tm_sec
-            && (isdst < 0 || (tm.tm_isdst > 0) == (isdst > 0))
-    };
-    if matches(&local_tm_locked(result)) {
-        return None;
-    }
+    let seconds = days_from_civil(year, month, i128::from(tm.tm_mday)) * 86400
+        + i128::from(tm.tm_hour) * 3600
+        + i128::from(tm.tm_min) * 60
+        + i128::from(tm.tm_sec);
+    i64::try_from(seconds).ok()
+}
 
-    let mut candidate = wall_seconds;
-    for _ in 0..4 {
-        let offset = local_tm_locked(candidate).tm_gmtoff;
-        let adjusted = wall_seconds.checked_sub(offset)?;
-        if adjusted == candidate {
-            break;
+/// Try the offset used by the previous conversion first. During a DST
+/// overlap it determines which of the two valid instants GNU selects.
+fn resolve_wall_time(wall_seconds: i64, mut offset: i64, isdst: i32) -> Option<i64> {
+    for _ in 0..6 {
+        let candidate = wall_seconds.checked_sub(offset)?;
+        let tm = local_tm_locked(candidate)?;
+        if tm.tm_gmtoff == offset {
+            return (naive_wall_seconds(&tm) == Some(wall_seconds)
+                && (isdst < 0 || (tm.tm_isdst > 0) == (isdst > 0)))
+                .then_some(candidate);
         }
-        candidate = adjusted;
+        offset = tm.tm_gmtoff;
     }
-    matches(&local_tm_locked(candidate)).then_some(candidate)
+    // An oscillation can indicate a spring-forward gap.
+    None
 }
 
 fn time_tm_field(i: &mut Interp, value: i128) -> Result<i32, Flow> {
     i32::try_from(value).map_err(|_| i.error("Specified time is not representable"))
 }
 
-/// POSIX mktime: interpret a (possibly out-of-range) broken-down time
-/// in the given TZ spec — None means the ambient local zone — honoring
-/// tm_isdst (-1 guess / 0 standard / >0 DST).  Returns epoch seconds.
-fn mktime_secs(
-    sec: i32,
-    min: i32,
-    hour: i32,
-    day: i32,
-    mon: i32,
-    year: i32,
-    isdst: i32,
-    tz: Option<&str>,
-) -> i64 {
-    let _g = tz_lock();
-    let mut tm: Tm = unsafe { std::mem::zeroed() };
-    tm.tm_sec = sec;
-    tm.tm_min = min;
-    tm.tm_hour = hour;
-    tm.tm_mday = day;
-    tm.tm_mon = mon;
-    tm.tm_year = year;
-    tm.tm_isdst = isdst;
-    // GNU's gnulib mktime normalizes a forced tm_isdst to the zone's
-    // real flag: an isdst=1 request in a non-DST zone (e.g. JST) must
-    // produce the standard-offset instant, not the blindly-shifted
-    // result libc mktime returns.  Pass 1 asks with the requested flag;
-    // pass 2 re-runs with the flag mktime resolved to, which GNU
-    // guarantees matches the zone's rule.
-    // Run `f' with TZ=Z (restored after).  Named-zone mktime and the
-    // roundtrip's localtime must share the same zone, so the TZ flip
-    // brackets both passes.
-    // GNU's gnulib mktime (lib/mktime.c): libc mktime on a forced
-    // isdst=1 blind-shifts -1h even when the zone never observes DST
-    // (e.g. Asia/Tokyo).  GNU resolves the request by probing
-    // localtime around the result: when the resolved isdst differs
-    // from the request, it scans ±1yr for an instant whose resolved
-    // flag matches and extrapolates back; none found → keep the
-    // zone's resolved interpretation.  Emulate: first pass asks libc,
-    // then a localtime roundtrip normalizes fields under the resolved
-    // flag; when the request is still unmet and the zone never shows
-    // DST at the probed instants, the resolved result stands.
-    let r = with_tz(tz, || unsafe { mktime(&mut tm) });
+fn mktime_checked(tm: &mut Tm) -> Option<i64> {
+    let seconds = unsafe { mktime(tm) };
+    if seconds != -1 {
+        return Some(seconds);
+    }
+    // The failure sentinel is also a valid instant. When conversion
+    // succeeds, mktime has normalized the fields to that instant.
+    let recovered = local_tm_locked(seconds)?;
+    (recovered.tm_year == tm.tm_year
+        && recovered.tm_mon == tm.tm_mon
+        && recovered.tm_mday == tm.tm_mday
+        && recovered.tm_hour == tm.tm_hour
+        && recovered.tm_min == tm.tm_min
+        && recovered.tm_sec == tm.tm_sec)
+        .then_some(seconds)
+}
+
+/// Convert a normalized civil time to epoch seconds in the chosen zone.
+fn mktime_secs(tm: Tm, tz: Option<&str>, offset_hint: i64) -> Option<(i64, i64)> {
+    let wall_seconds = naive_wall_seconds(&tm)?;
+    let _guard = tz_lock();
+    with_tz(tz, || {
+        let secs = if tm.tm_isdst < 0 && tm.tm_sec != 60 {
+            resolve_wall_time(wall_seconds, offset_hint, -1)
+                .or_else(|| libc_mktime(tm, wall_seconds))?
+        } else {
+            libc_mktime(tm, wall_seconds)?
+        };
+        Some((secs, wall_seconds.checked_sub(secs)?))
+    })
+}
+
+fn libc_mktime(original: Tm, wall_seconds: i64) -> Option<i64> {
+    let mut tm = original;
+    let secs = mktime_checked(&mut tm)?;
+    let isdst = original.tm_isdst;
     if isdst >= 0 && (tm.tm_isdst > 0) != (isdst > 0) {
-        // Resolved flag disagrees with the request.  Find a nearby
-        // instant (gnulib probes ±1yr, stride 601200s) whose resolved
-        // flag matches the request; extrapolating its offset back is
-        // exactly what libc already did on pass 1, so KEEP r when a
-        // matching probe exists — the blind shift is the honored
-        // interpretation.  Otherwise re-run under the resolved flag.
-        let mut found = false;
-        for delta in (601200i64..366 * 86400 + 601200).step_by(601200) {
-            for dir in [-1i64, 1] {
-                let ot = r.saturating_add(delta.saturating_mul(dir));
-                let resolved = with_tz(tz, || {
-                    let mut otm: Tm = unsafe { std::mem::zeroed() };
-                    unsafe { localtime_r(&ot, &mut otm) };
-                    otm.tm_isdst as i64
-                });
-                if (resolved > 0) == (isdst > 0) {
-                    found = true;
-                    break;
-                }
-            }
-            if found {
-                break;
-            }
-        }
-        if !found {
-            // Zone never shows the requested flag: return the
-            // zone-resolved interpretation — re-run with the flag
-            // libc resolved (fields were normalized in place, so
-            // rebuild the tm from the request first).
-            let mut tm2: Tm = unsafe { std::mem::zeroed() };
-            tm2.tm_sec = sec;
-            tm2.tm_min = min;
-            tm2.tm_hour = hour;
-            tm2.tm_mday = day;
-            tm2.tm_mon = mon;
-            tm2.tm_year = year;
-            tm2.tm_isdst = if tm.tm_isdst > 0 { 1 } else { 0 };
-            return with_tz(tz, || unsafe { mktime(&mut tm2) });
+        // A forced flag can make libc shift the result in a zone with no
+        // matching season. Keep the shift only when that season exists.
+        let has_requested_season = (601200i64..366 * 86400 + 601200)
+            .step_by(601200)
+            .any(|delta| {
+                [-delta, delta].into_iter().any(|delta| {
+                    local_tm_locked(secs.saturating_add(delta))
+                        .is_some_and(|probe| (probe.tm_isdst > 0) == (isdst > 0))
+                })
+            });
+        if !has_requested_season {
+            let mut retry = original;
+            retry.tm_isdst = i32::from(tm.tm_isdst > 0);
+            return mktime_checked(&mut retry);
         }
     }
-    if let Some(fallback) = with_tz(tz, || {
-        fallback_local_mktime(r, sec, min, hour, day, mon, year, isdst)
-    }) {
-        return fallback;
+    if naive_wall_seconds(&tm) == Some(wall_seconds)
+        && (isdst < 0 || (tm.tm_isdst > 0) == (isdst > 0))
+    {
+        return Some(secs);
     }
-    r
+    resolve_wall_time(wall_seconds, 0, isdst).or(Some(secs))
 }
 
 /// How `encode-time' interprets ZONE: a fixed seconds-east-of-UTC
@@ -450,24 +401,15 @@ fn mktime_secs(
 /// startup wall clock (GNU's `wall_tz', immune to `set-time-zone-rule'),
 /// other strings name a TZ spec.
 enum ZoneKind {
-    Fixed(i128),
-    /// nil: the interpreter's current rule, or ambient zone.
     Local,
-    /// `wall': ambient system zone regardless of `set-time-zone-rule'.
     Wall,
-    Named(String),
+    Rule(TimeZoneRule),
 }
 
-// GNU `decode_time_zone' accepts offsets strictly between -7 and +7 days.
-// At either boundary it treats integer ZONE as an invalid offset and falls
-// back to UTC; cons-based zone specifications signal instead.
-pub(crate) const MAX_FIXED_ZONE_OFFSET: i128 = 7 * 24 * 60 * 60 - 1;
+// GNU falls back to UTC for a fixed offset at or beyond either boundary.
+const MAX_FIXED_ZONE_OFFSET: i128 = 7 * 24 * 60 * 60 - 1;
 
-pub(crate) fn valid_fixed_zone_offset(offset: i128) -> bool {
-    (-MAX_FIXED_ZONE_OFFSET..=MAX_FIXED_ZONE_OFFSET).contains(&offset)
-}
-
-pub(crate) fn invalid_time_zone(i: &mut Interp, zone: &Value) -> Flow {
+fn invalid_time_zone(i: &mut Interp, zone: &Value) -> Flow {
     i.signal_data(
         sym::ERROR,
         vec![
@@ -477,75 +419,52 @@ pub(crate) fn invalid_time_zone(i: &mut Interp, zone: &Value) -> Flow {
     )
 }
 
-pub(crate) fn checked_time_zone_cons(i: &mut Interp, zone: &Value) -> Result<(i128, String), Flow> {
-    let Value::Cons(pair) = zone else {
-        return Err(invalid_time_zone(i, zone));
-    };
-    let (offset, tail) = {
-        let pair = pair.borrow();
-        (pair.car.clone(), pair.cdr.clone())
-    };
-    let Value::Int(offset) = offset else {
-        return Err(invalid_time_zone(i, zone));
-    };
-    let Value::Cons(name_cell) = tail else {
-        return Err(invalid_time_zone(i, zone));
-    };
-    let (name, end) = {
-        let name_cell = name_cell.borrow();
-        (name_cell.car.clone(), name_cell.cdr.clone())
-    };
-    let Value::Str(name) = name else {
-        return Err(invalid_time_zone(i, zone));
-    };
-    if !end.is_nil() || !valid_fixed_zone_offset(offset) {
-        return Err(invalid_time_zone(i, zone));
-    }
-    Ok((offset, (name.borrow().clone()).to_unicode_lossy()))
-}
-
 fn decode_zone(i: &mut Interp, zone: &Value) -> Result<ZoneKind, Flow> {
-    let t_sym = i.q("t");
-    let wall_sym = i.q("wall");
-    // GNU decode_time_zone: t = UTC, "UTC"/"t" = UTC, integer = fixed
-    // offset, a cons uses the car as a fixed offset, nil and `wall'
-    // mean local; anything else signals "Invalid time zone
-    // specification".
-    Ok(match zone {
-        Value::Int(off) if zone.fixnump() => ZoneKind::Fixed(if valid_fixed_zone_offset(*off) {
-            *off
-        } else {
-            0
-        }),
-        Value::Sym(s) if *s == t_sym => ZoneKind::Fixed(0),
-        Value::Sym(s) if *s == wall_sym => ZoneKind::Wall,
-        Value::Str(z) => {
-            let z = z.borrow().clone();
-            if z == "UTC" || z == "t" {
-                ZoneKind::Fixed(0)
+    let rule = match zone {
+        Value::Nil => return Ok(ZoneKind::Local),
+        Value::Sym(s) if *s == i.q("wall") => return Ok(ZoneKind::Wall),
+        Value::Sym(sym::T) | Value::Int(0) => TimeZoneRule::utc(true),
+        Value::Int(offset) if zone.fixnump() => TimeZoneRule::fixed(*offset, None),
+        Value::Str(rule) => {
+            let rule = rule
+                .try_borrow()
+                .map_err(|_| i.error("Cannot inspect a mutably borrowed time-zone string"))?;
+            if rule.is_empty() || *rule == "UTC" || *rule == "t" {
+                TimeZoneRule::utc(false)
             } else {
-                ZoneKind::Named((z).to_unicode_lossy())
+                TimeZoneRule::Named(rule.to_unicode_lossy())
             }
         }
-        Value::Cons(_) => ZoneKind::Fixed(checked_time_zone_cons(i, zone)?.0),
-        Value::Nil => ZoneKind::Local,
-        v => return Err(invalid_time_zone(i, v)),
-    })
+        Value::Cons(pair) => {
+            let pair = pair.borrow();
+            let (Value::Int(offset), Value::Cons(tail)) = (&pair.car, &pair.cdr) else {
+                return Err(invalid_time_zone(i, zone));
+            };
+            if !pair.car.fixnump() {
+                return Err(invalid_time_zone(i, zone));
+            }
+            let tail = tail.borrow();
+            let Value::Str(name) = &tail.car else {
+                return Err(i.wrong_type_mut("stringp", &tail.car));
+            };
+            TimeZoneRule::fixed(*offset, Some(&name.borrow().to_external_bytes()))
+        }
+        _ => return Err(invalid_time_zone(i, zone)),
+    };
+    Ok(ZoneKind::Rule(rule))
+}
+
+pub(crate) fn time_tm_named(i: &mut Interp, secs: i64, zone: &Value) -> Result<(Tm, String), Flow> {
+    let tm = match decode_zone(i, zone)? {
+        ZoneKind::Rule(rule) => rule.local_tm_named(secs),
+        ZoneKind::Local => interp_local_tm_named(i, secs),
+        ZoneKind::Wall => wall_tm_named(secs),
+    };
+    require_time_tm(i, tm)
 }
 
 pub(crate) fn time_tm(i: &mut Interp, secs: i64, zone: &Value) -> Result<Tm, Flow> {
-    Ok(match decode_zone(i, zone)? {
-        ZoneKind::Fixed(offset) => {
-            let adjusted = (secs as i128)
-                .checked_add(offset)
-                .and_then(|n| i64::try_from(n).ok())
-                .ok_or_else(|| i.error("Specified time is not representable"))?;
-            gmt_tm(adjusted)
-        }
-        ZoneKind::Local => interp_local_tm(i, secs),
-        ZoneKind::Wall => local_tm(secs),
-        ZoneKind::Named(zone) => tz_local_tm(secs, &zone).0,
-    })
+    time_tm_named(i, secs, zone).map(|(tm, _)| tm)
 }
 
 pub(super) fn f_encode_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -622,13 +541,10 @@ pub(super) fn f_encode_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResu
         (zone, -1i32)
     } else {
         let zone = items.get(8).cloned().unwrap_or(Value::Nil);
-        let t_sym = i.q("t");
         let isdst = match items.get(7) {
-            Some(Value::Int(n)) => (*n).clamp(-1, 1) as i32,
-            Some(Value::Sym(s)) if *s == t_sym => 1,
-            // GNU list form: DST nil means "not in effect" (0), -1 asks
-            // mktime to guess; absent fields guess too.
             Some(Value::Nil) => 0,
+            Some(Value::Sym(_)) => 1,
+            // GNU uses non-symbols to request automatic DST detection.
             _ => -1,
         };
         (zone, isdst)
@@ -636,56 +552,48 @@ pub(super) fn f_encode_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResu
     // Every broken-down field is ultimately stored in a C `struct tm`.
     // Reject values that cannot be represented there before either the
     // libc or fixed-zone path can wrap or normalize a truncated value.
-    let tm_sec = time_tm_field(i, sec_whole)?;
-    let tm_min = time_tm_field(i, min)?;
-    let tm_hour = time_tm_field(i, hour)?;
-    let tm_mday = time_tm_field(i, day)?;
-    let tm_mon = time_tm_field(i, mon - 1)?;
-    let tm_year = time_tm_field(i, year - 1900)?;
-    let secs = match decode_zone(i, &zone)? {
-        ZoneKind::Fixed(off) => {
-            // Arithmetic path: normalize overflowing fields like
-            // mktime does (Jan 32 -> Feb 1, hour 24 -> next day).
-            let total_m = year * 12 + (mon - 1);
-            let (ny, nm0) = (total_m.div_euclid(12), total_m.rem_euclid(12) + 1);
-            let days = days_from_civil(ny, nm0, day);
-            let seconds = days
-                .checked_mul(86400)
-                .and_then(|n| n.checked_add(hour.checked_mul(3600)?))
-                .and_then(|n| n.checked_add(min.checked_mul(60)?))
-                .and_then(|n| n.checked_add(sec_whole))
-                .and_then(|n| n.checked_sub(off))
-                .ok_or_else(|| i.error("Specified time is not representable"))?;
-            i64::try_from(seconds)
-                .map(i128::from)
-                .map_err(|_| i.error("Specified time is not representable"))?
-        }
-        ZoneKind::Local => mktime_secs(
-            tm_sec,
-            tm_min,
-            tm_hour,
-            tm_mday,
-            tm_mon,
-            tm_year,
-            isdst,
-            // The interpreter's `set-time-zone-rule', when set, IS the
-            // local zone — don't read the process `TZ'.
-            i.tz_rule.as_deref(),
-        ) as i128,
-        ZoneKind::Named(z) => mktime_secs(
-            tm_sec,
-            tm_min,
-            tm_hour,
-            tm_mday,
-            tm_mon,
-            tm_year,
-            isdst,
-            Some(&z),
-        ) as i128,
-        ZoneKind::Wall => mktime_secs(
-            tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, isdst, None,
-        ) as i128,
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    tm.tm_sec = time_tm_field(i, sec_whole)?;
+    tm.tm_min = time_tm_field(i, min)?;
+    tm.tm_hour = time_tm_field(i, hour)?;
+    tm.tm_mday = time_tm_field(i, day)?;
+    tm.tm_mon = time_tm_field(i, mon - 1)?;
+    tm.tm_year = time_tm_field(i, year - 1900)?;
+    tm.tm_isdst = isdst;
+    let zone = decode_zone(i, &zone)?;
+    let rule = match &zone {
+        ZoneKind::Rule(rule) => Some(rule),
+        ZoneKind::Local => i.tz_rule.as_ref(),
+        ZoneKind::Wall => None,
     };
+    let (secs, offset_hint) = match rule {
+        Some(TimeZoneRule::Fixed {
+            offset,
+            preserve_offset_hint,
+            ..
+        }) => {
+            let wall_seconds = require_time_tm(i, naive_wall_seconds(&tm))?;
+            require_time_tm(i, gmt_tm(wall_seconds))?;
+            let secs = require_time_tm(i, wall_seconds.checked_sub(*offset))?;
+            // Explicit UTC (t or 0) bypasses GNU's local-time conversion.
+            let hint = if *preserve_offset_hint {
+                i.encode_time_offset
+            } else {
+                *offset
+            };
+            (secs, hint)
+        }
+        rule => {
+            let name = match rule {
+                Some(TimeZoneRule::Named(zone)) => Some(zone.as_str()),
+                _ => None,
+            };
+            let result = mktime_secs(tm, name, i.encode_time_offset);
+            require_time_tm(i, result)?
+        }
+    };
+    i.encode_time_offset = offset_hint;
+    let secs = i128::from(secs);
     // Emacs returns (HIGH LOW), plus (HIGH LOW USEC PSEC) when the
     // SEC argument carried a sub-second fraction.
     let hi = secs.div_euclid(65536);
@@ -710,58 +618,7 @@ pub(super) fn f_decode_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResu
     };
     let secs = i64::try_from(ticks.div_euclid(hz))
         .map_err(|_| i.error("Specified time is not representable"))?;
-    // GNU decode_time_zone: nil/`wall' = local wall clock, t and
-    // "UTC"/"Universal" = UTC, integer = fixed seconds-east offset,
-    // other strings name a TZ spec, a (OFFSET . NAME) cons uses car.
-    // Anything else signals "Invalid time zone specification".
-    let t_sym = i.q("t");
-    let wall_sym = i.q("wall");
-    let (tm, zone) = match args.get(1) {
-        Some(Value::Int(off)) if valid_fixed_zone_offset(*off) => {
-            let adjusted = secs
-                .checked_add(*off as i64)
-                .ok_or_else(|| i.error("Specified time is not representable"))?;
-            (gmt_tm(adjusted), *off)
-        }
-        Some(Value::Int(_)) => (gmt_tm(secs), 0),
-        Some(Value::Sym(s)) if *s == t_sym => (gmt_tm(secs), 0),
-        Some(Value::Sym(s)) if *s == wall_sym => {
-            // `wall' is the system wall clock — GNU keeps a separate
-            // `wall_tz' allocated at startup, so `set-time-zone-rule'
-            // does NOT affect it; use the ambient zone, not tz_rule.
-            let t = local_tm(secs);
-            let off = t.tm_gmtoff as i128;
-            (t, off)
-        }
-        Some(Value::Str(z)) => {
-            let z = z.borrow().clone();
-            if z == "UTC" || z == "t" {
-                (gmt_tm(secs), 0)
-            } else {
-                let (t, _zone_name) = tz_local_tm(secs, &(z).to_unicode_lossy());
-                let off = t.tm_gmtoff as i128;
-                (t, off)
-            }
-        }
-        Some(zone @ Value::Cons(_)) => {
-            let (offset, _) = checked_time_zone_cons(i, zone)?;
-            let adjusted = secs
-                .checked_add(offset as i64)
-                .ok_or_else(|| i.error("Specified time is not representable"))?;
-            (gmt_tm(adjusted), offset)
-        }
-        Some(Value::Nil) | None => {
-            let t = interp_local_tm(i, secs);
-            let off = t.tm_gmtoff as i128;
-            (t, off)
-        }
-        Some(v) => {
-            return Err(i.signal_data(
-                sym::ERROR,
-                vec![Value::string("Invalid time zone specification"), v.clone()],
-            ));
-        }
-    };
+    let tm = time_tm(i, secs, &arg(&args, 1))?;
     Ok(Value::list(vec![
         if hz == 1 {
             Value::Int(tm.tm_sec as i128)
@@ -779,7 +636,7 @@ pub(super) fn f_decode_time(i: &mut Interp, args: crate::lisp::Argv) -> EvalResu
         Value::Int(tm.tm_year as i128 + 1900),
         Value::Int(tm.tm_wday as i128),
         Value::from_bool(tm.tm_isdst > 0),
-        Value::Int(zone),
+        Value::Int(i128::from(tm.tm_gmtoff)),
     ]))
 }
 
@@ -1237,11 +1094,8 @@ pub(crate) fn uptime_text(secs: i128) -> String {
     }
 }
 
-pub(super) fn f_current_cpu_time(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // GNU sysdep.c `get_current_time' for CPU time: on POSIX it is
-    // `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)' with microsecond ticks;
-    // 31.1 returns (TICKS . HZ) with HZ = 1000000.
-    let us = unsafe {
+pub(crate) fn process_cpu_time_us() -> i128 {
+    unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         if libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) == 0 {
             (ts.tv_sec as i128) * 1_000_000 + (ts.tv_nsec as i128) / 1_000
@@ -1255,97 +1109,96 @@ pub(super) fn f_current_cpu_time(_i: &mut Interp, _a: crate::lisp::Argv) -> Eval
                 0
             }
         }
-    };
-    Ok(Value::cons(Value::Int(us), Value::Int(1_000_000)))
+    }
+}
+
+pub(super) fn f_current_cpu_time(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    Ok(Value::cons(Value::Int(process_cpu_time_us()), Value::Int(1_000_000)))
 }
 
 static START: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 
-/// `set-time-zone-rule' — GNU's set_time_zone_rule: adopt TZ as the
-/// process-local zone (like `(setenv "TZ" TZ)' minus the
-/// `process-environment' entry).  nil/`wall' restores system wall
-/// clock (TZ unset); t = "UTC0"; an integer offset or a (OFFSET NAME)
-/// cons uses a fabricated POSIX spec.  Returns nil.
-pub(super) fn f_set_time_zone(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let _g = tz_lock();
-    let t_sym = i.q("t");
-    let wall_sym = i.q("wall");
-    /// GNU's name for an integer zone: sign plus HH, then MM/SS only
-    /// when non-zero ("+01", "+0130", "+010101").
-    fn offset_name(off: i64) -> String {
-        let sign = if off < 0 { '-' } else { '+' };
-        let a = off.abs();
-        let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
-        if s != 0 {
-            format!("{}{:02}{:02}{:02}", sign, h, m, s)
-        } else if m != 0 {
-            format!("{}{:02}{:02}", sign, h, m)
-        } else {
-            format!("{}{:02}", sign, h)
+/// A time-zone rule that can also be stored in a portable dump.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TimeZoneRule {
+    Named(String),
+    Fixed {
+        offset: i64,
+        name: String,
+        #[serde(default)]
+        preserve_offset_hint: bool,
+    },
+}
+
+/// GNU's synthesized abbreviation for a fixed offset without a name.
+pub(crate) fn time_zone_offset_name(offset: i64) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.unsigned_abs();
+    let (hours, minutes, seconds) = (abs / 3600, abs / 60 % 60, abs % 60);
+    if seconds != 0 {
+        format!("{sign}{hours:02}{minutes:02}{seconds:02}")
+    } else if minutes != 0 {
+        format!("{sign}{hours:02}{minutes:02}")
+    } else {
+        format!("{sign}{hours:02}")
+    }
+}
+
+impl TimeZoneRule {
+    fn utc(preserve_offset_hint: bool) -> Self {
+        Self::Fixed {
+            offset: 0,
+            name: "UTC".into(),
+            preserve_offset_hint,
         }
     }
-    /// POSIX TZ field for a fixed offset: POSIX inverts the sign
-    /// (the field is what to subtract from local time to get UTC).
-    fn posix_off(off: i64) -> String {
-        let sign = if off > 0 { '-' } else { '+' };
-        let a = off.abs();
-        let (h, m, s) = (a / 3600, (a % 3600) / 60, a % 60);
-        if s != 0 {
-            format!("{}{}:{:02}:{:02}", sign, h, m, s)
-        } else if m != 0 {
-            format!("{}{}:{:02}", sign, h, m)
-        } else {
-            format!("{}{}", sign, h)
+
+    fn fixed(offset: i128, name: Option<&[u8]>) -> Self {
+        if !(-MAX_FIXED_ZONE_OFFSET..=MAX_FIXED_ZONE_OFFSET).contains(&offset)
+            || name.is_some_and(|name| name.iter().any(|byte| matches!(byte, b'>' | 0)))
+        {
+            return Self::utc(false);
         }
-    }
-    /// Fabricate "NAME±H[:M[:S]]"; POSIX needs >=3 chars or <...>
-    /// quoting for NAME, and macOS honors "<+01>" but not "<X>", so
-    /// short/empty names use the offset's own "+HH" rendering.
-    fn fixed_spec(name: &str, off: i64) -> String {
-        let name = if name.len() >= 3 {
-            name.to_string()
-        } else {
-            offset_name(off)
+        let offset = offset as i64;
+        let name = match name {
+            None => time_zone_offset_name(offset),
+            // GNU's tzcode sanitizes each byte of the abbreviation.
+            Some(name) => name
+                .iter()
+                .map(|&byte| match byte {
+                    b' ' | b'+' | b'-' | b'.' | b':' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
+                        char::from(byte)
+                    }
+                    _ => '_',
+                })
+                .collect(),
         };
-        format!("<{}>{}", name, posix_off(off))
+        Self::Fixed {
+            offset,
+            name,
+            preserve_offset_hint: false,
+        }
     }
-    let spec: Option<String> = match &a[0] {
-        Value::Str(z) => Some((z.borrow().clone()).to_unicode_lossy()),
-        Value::Sym(s) if *s == t_sym => Some("UTC0".to_string()),
-        Value::Sym(s) if *s == wall_sym => None,
-        Value::Int(off) => Some(fixed_spec("", *off as i64)),
-        Value::Cons(c) => {
-            let (off, name) = {
-                let b = c.borrow();
-                let off = match &b.car {
-                    Value::Int(n) => *n as i64,
-                    _ => 0,
-                };
-                let name = match &b.cdr {
-                    Value::Cons(c2) => match &c2.borrow().car {
-                        Value::Str(s) => s.borrow().clone(),
-                        _ => String::new().into(),
-                    },
-                    Value::Str(s) => s.borrow().clone(),
-                    _ => (String::new()).into(),
-                };
-                (off, name)
-            };
-            Some(fixed_spec(&(name).to_unicode_lossy(), off))
+
+    fn local_tm_named(&self, secs: i64) -> Option<(Tm, String)> {
+        match self {
+            Self::Named(zone) => tz_local_tm(secs, zone),
+            Self::Fixed { offset, name, .. } => {
+                let mut tm = gmt_tm(secs.checked_add(*offset)?)?;
+                tm.tm_gmtoff = *offset;
+                Some((tm, name.clone()))
+            }
         }
-        Value::Nil => None,
-        v => {
-            return Err(i.signal_data(
-                sym::ERROR,
-                vec![Value::string("Invalid time zone specification"), v.clone()],
-            ));
-        }
+    }
+}
+
+pub(super) fn f_set_time_zone(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    i.tz_rule = match decode_zone(i, &a[0])? {
+        ZoneKind::Rule(rule) => Some(rule),
+        ZoneKind::Local | ZoneKind::Wall => None,
     };
-    // Unlike GNU we do NOT set the process `TZ'/call `tzset': the rule
-    // lives on the Interp so parallel interpreters never see each
-    // other's zone (libtest runs them in the same process).
-    i.tz_rule = spec;
     Ok(Value::Nil)
 }
 
@@ -1496,7 +1349,9 @@ pub(super) fn f_date_to_time(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         // Broken-down fields are local wall time unless a zone was given.
         secs -= match zone {
             Some(z) => z as i128,
-            None => interp_local_tm(i, secs as i64).tm_gmtoff as i128,
+            None => require_time_tm(i, interp_local_tm(i,
+                i64::try_from(secs).map_err(|_| i.error("Specified time is not representable"))?,
+            ))?.tm_gmtoff as i128,
         };
         let hi = secs.div_euclid(65536);
         let lo = secs.rem_euclid(65536);
@@ -1531,7 +1386,7 @@ pub(super) fn f_time_since(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 pub(super) fn f_time_to_days(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let secs = lisp_time_seconds(i, &a[0])?;
-    let tm = interp_local_tm(i, secs);
+    let tm = require_time_tm(i, interp_local_tm(i, secs))?;
     // Match GNU's signed C integer division for years before year 1;
     // Rust's `div_euclid' differs by one at negative non-leap boundaries.
     let previous_year = tm.tm_year as i128 + 1899;
@@ -1543,7 +1398,7 @@ pub(super) fn f_time_to_days(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
 
 pub(super) fn f_time_to_day_in_year(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let secs = lisp_time_seconds(i, &a[0])?;
-    let tm = interp_local_tm(i, secs);
+    let tm = require_time_tm(i, interp_local_tm(i, secs))?;
     Ok(Value::Int(tm.tm_yday as i128 + 1))
 }
 

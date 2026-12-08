@@ -374,4 +374,94 @@
        (fset 'warn original-warn))))
  '(file-error 2))
 
+(qa
+ (with-temp-buffer
+   (insert "abcdef")
+   (narrow-to-region 2 5)
+   (let ((marker (copy-marker 4))
+         (owner (current-buffer))
+         (original-warn (symbol-function 'warn)))
+     (unwind-protect
+         (progn
+           (fset 'warn #'ignore)
+           (with-temp-buffer
+             (insert "x")
+             (primitive-undo 1 (list (cons marker -90)))
+             (let ((upper (marker-position marker)))
+               (primitive-undo 1 (list (cons marker 90)))
+               (list upper (marker-position marker)
+                     (eq (marker-buffer marker) owner)))))
+       (fset 'warn original-warn))))
+ '(7 1 t))
+
+(qa
+ (with-temp-buffer
+   (insert "abcdef")
+   (let ((marker (copy-marker 4))
+         (offset (expt 2 160))
+         (original-warn (symbol-function 'warn)))
+     (unwind-protect
+         (progn
+           (fset 'warn #'ignore)
+           (list (condition-case err
+                     (primitive-undo 1 (list (cons marker offset)))
+                   (wrong-type-argument
+                    (list (cadr err) (= (nth 2 err) (- 4 offset)))))
+                 (condition-case err
+                     (primitive-undo 1 (list (cons marker 1.5)))
+                   (error (string-prefix-p "Unrecognized entry in undo list"
+                                           (cadr err))))
+                 (marker-position marker)))
+       (fset 'warn original-warn))))
+ '((integer-or-marker-p t) t 4))
+
+(qa
+ (with-temp-buffer
+   (insert "abc")
+   (let ((wrap-position (1+ (expt 2 64))))
+     (mapcar
+      (lambda (position)
+        (let ((result (condition-case err
+                          (primitive-undo 1 (list (cons "X" position)))
+                        (error (cadr err)))))
+          (list (equal result "Changes to be undone are outside visible portion of buffer")
+                (buffer-string))))
+      (list wrap-position (- wrap-position) (- (expt 2 127)) (expt 2 160)))))
+ '((t "abc") (t "abc") (t "abc") (t "abc")))
+
+(qa
+ (mapcar
+  (lambda (range)
+    (with-temp-buffer
+      (insert "abc")
+      (let ((result (condition-case err
+                        (primitive-undo 1 (list range))
+                      (error (car err)))))
+        (list result (buffer-string) (point)))))
+  (list '(4 . 2) '(99 . 2) '(2 . 0) (cons (1+ (expt 2 64)) 2)
+        (cons 2 (- (expt 2 160))) (cons 2 (expt 2 160))))
+ '((nil "a" 2)
+   (args-out-of-range "abc" 4)
+   (args-out-of-range "abc" 2)
+   (wrong-type-argument "abc" 4)
+   (args-out-of-range "abc" 2)
+   (error "abc" 4)))
+
+(qa
+ (with-temp-buffer
+   (insert "abcd")
+   (narrow-to-region 2 4)
+   (goto-char 2)
+   (let ((outside (condition-case err
+                      (primitive-undo 1 '((1 . 3)))
+                    (error (cadr err))))
+         (reversed-outside (condition-case err
+                               (primitive-undo 1 '((3 . 1)))
+                             (error (car err)))))
+     (primitive-undo 1 '((4 . 2)))
+     (widen)
+     (list outside reversed-outside (buffer-string) (point))))
+ '("Changes to be undone are outside visible portion of buffer"
+   args-out-of-range "ad" 2))
+
 (princ (qa--done))

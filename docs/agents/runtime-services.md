@@ -89,6 +89,9 @@ keeps GNU's canonical discipline and VEOF behavior. Normal exit, deletion
 and failed spawn release all owned descriptors, including separate stderr.
 Observe child exit before draining output so final bytes cannot arrive
 between an empty read and a decision to close the channel.
+Status queries can observe the child's exit before filter and sentinel
+delivery. A later wait drains output before notifying the sentinel. Explicit
+deletion discards pending output and retains the observed exit code.
 
 On macOS, `interrupt-process`, `quit-process`, and `stop-process` with a
 non-nil foreground-group argument use the PTY's configured interrupt, quit,
@@ -188,6 +191,12 @@ color capabilities to Lisp. Read the erase character from cooked termios
 at startup and again after a resume. The private-PTY fixture
 `tests/support/local_tty_suspend.py` checks those values, the initial
 Backspace mode, and the restoration of the shell's new erase setting.
+Changing the output buffer size temporarily suspends and resumes the
+device and runs both Lisp hooks. During this resize the server keeps
+emacsclient running. An asynchronous job-control stop at that point can
+arrive after the device resumes and leave a later `C-z` stuck. Each tty
+owns its output buffer. Explicit `send-string-to-terminal` writes flush
+the pending bytes in order.
 While Lisp owns the foreground tty, poll for `C-g` at quit checks and
 retain pending keys in their original order. The evaluation case in
 `tests/support/sync_process_quit.py` interrupts a running Lisp form and
@@ -593,10 +602,13 @@ Optional GNU libraries are dlopen'd at runtime (`dynlib::Library`):
 `libgnutls` (crypto + TLS sessions, `crates/runtime/src/lisp/builtins/gnutls.rs` —
 TLS I/O routed inside `crates/runtime/src/lisp/process.rs`), `liblcms2`
 (`lcms.rs`), `libdbus-1` (`dbus.rs`), kqueue file-notify
-(`filenotify.rs`). Features (`lcms2`, `gnutls`, `dbusbind`,
+(`filenotify.rs`). Features (`lcms2`, `dbusbind`,
 `file-notify`) are provided only when the library actually loads;
 `register_extlib_features` re-runs installs after the dumped
 `features` list is restored.
+The Lisp library `gnutls.el` provides the `gnutls` feature when loaded.
+`gnutls-available-p` reports capabilities of the loaded native library.
+`libgnutls-version` records its encoded version, or −1 when it is unavailable.
 
 D-Bus event flow: incoming messages are turned into `(dbus-event
 BUS TYPE SERIAL SERVICE DESTINATION PATH INTERFACE MEMBER HANDLER
@@ -1318,7 +1330,10 @@ Architecture:
   Dynamically scoped functions bind required, optional, and rest
   parameters and restore them after returning or signaling.
   Functions with unsupported instructions use the spilled bytecode.
-  Instantiated lexical closures keep their captured values in that bytecode.
+  Standalone functions with a captured lexical environment also use this
+  frontend, so a free reference reads its captured slot. The regression
+  `compiling_an_instantiated_closure_keeps_its_lexical_value` exercises the
+  compiler worker and calls the loaded function.
   A separate initializer handles late-load definitions.
   Registration checks the pending definition against the current function cell
   and leaves the pending entry available if a function setter signals.
@@ -1541,6 +1556,13 @@ normalized at scalar boundaries; marked text is previewed and committed once.
 Candidate bounds follow the grid cursor. `gui::` tests cover registration,
 commands, composition ranges and a UTF-8 file saved through the logic thread
 (#292).
+
+To exercise the system Japanese IME, send virtual key codes to the test
+process with `CGEventPostToPid` while its editor is the key window.
+A synthetic `NSEvent` carrying a prefilled string can bypass composition
+even in an AppKit `NSTextView`. With Japanese Romaji input selected, typing
+`nihonn`, Space and Return produced `日本` in both controls. Restore the
+input context's original source when the test finishes.
 
 Native menus and keyboard input use the map selected by `use-global-map`.
 The Lisp variable `global-map` holds the default map. Menu fixtures that

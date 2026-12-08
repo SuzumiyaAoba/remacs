@@ -28,6 +28,10 @@
  '("Invalid control letter ‘~’ (#o176, #x007e) in interactive calling string"))
 (qa-err-data (advice-eval-interactive-spec "i\nI") 'error
  '("Invalid control letter ‘I’ (#o111, #x0049) in interactive calling string"))
+(qa-err-data (let ((text-quoting-style 'grave))
+              (advice-eval-interactive-spec "~"))
+             'error
+             '("Invalid control letter `~' (#o176, #x007e) in interactive calling string"))
 ;; Dynamic interactive specs preserve list-error kind and error tail.
 (qa
  (let ((qa41-returned-args (list 1)))

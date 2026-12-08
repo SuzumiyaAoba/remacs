@@ -625,39 +625,6 @@ pub(super) fn f_primitive_function_p(i: &mut Interp, a: crate::lisp::Argv) -> Ev
     Ok(Value::from_bool(matches!(a[0], Value::Subr(_))))
 }
 
-pub(super) fn f_read_expression(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // (read--expression PROMPT &optional INITIAL-CONTENTS) — read a
-    // string from the minibuffer, then `read' one form from it.
-    let prompt = match a.get(0) {
-        Some(Value::Str(s)) => s
-            .try_borrow()
-            .map(|prompt| (*prompt).clone())
-            .map_err(|_| i.error("Cannot inspect a mutably borrowed read-expression prompt"))?,
-        _ => crate::lisp::text::EmacsText::default(),
-    };
-    let input = if i.minibuf_reader.is_some() {
-        // GNU read--expression → read-from-minibuffer with
-        // `read-expression-history' as HISTVAR.
-        let args = crate::lisp::eval::MinibufArgs {
-            hist: Value::Sym(i.q("read-expression-history")),
-            initial: a.get(1).cloned().unwrap_or(Value::Nil),
-            ..Default::default()
-        };
-        Value::string(i.minibuf_read(&prompt, args)?)
-    } else if i.noninteractive {
-        // GNU `read_minibuf_noninteractive' reads a line from stdin.
-        i.batch_read_line(&prompt)?
-    } else {
-        // GNU reads an answer from the minibuffer; in batch that is
-        // stdin and signals end-of-file with this message.
-        let eof = i.q("end-of-file");
-        return Err(i.signal_data(eof, vec![Value::string("Error reading from stdin")]));
-    };
-    // GNU `string_to_object': parse the line; empty input has no
-    // default here, so it signals `end-of-file'.
-    i.string_to_object(&input, &Value::Nil)
-}
-
 /// `make-closure` — GNU's `Fmake_closure': splice the runtime
 /// ENV values over the `V0..Vn' placeholder slots at the head of the
 /// prototype's constant vector (see `byte-compile-make-closure'),
@@ -917,7 +884,7 @@ mod interpreted_closure_body_tests {
     use super::*;
 
     #[test]
-    fn constructor_retains_live_body_spine_and_rejects_cycles() {
+    fn constructor_retains_live_body_spine_and_evaluates_its_prefix() {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
@@ -943,20 +910,16 @@ mod interpreted_closure_body_tests {
 
                 let result = interp
                     .eval_str(
-                        "(let* ((body (list '(setq qa-closure-cycle-side t)))\
+                        "(defvar qa-closure-cycle-side nil)
+                         (let* ((body (list '(progn (setq qa-closure-cycle-side t)\
+                                                   (throw 'qa-visited 'visited))))\
                                 (function (make-interpreted-closure nil body nil))\
                                 (qa-closure-cycle-side nil))\
                            (setcdr body body)\
-                           (condition-case err\
-                               (funcall function)\
-                             (circular-list\
-                              (list (car err) qa-closure-cycle-side))))",
+                           (list (catch 'qa-visited (funcall function)) qa-closure-cycle-side))",
                     )
                     .unwrap();
-                assert_eq!(
-                    interp.prin1_to_string(&result),
-                    "(circular-list nil)"
-                );
+                assert_eq!(interp.prin1_to_string(&result), "(visited t)");
             })
             .unwrap()
             .join()

@@ -16,9 +16,8 @@ mod source;
 
 pub use command::CommandLineLoadPath;
 use compat::{eval_gnu_subr_x, keep_live_definitions, live_definitions};
-use file::eval_file_lex_dumped;
 pub use file::{eval_file, eval_file_script};
-pub(crate) use file::{compiled_dynamic_string_bytes, eval_native_bytecode};
+pub(crate) use file::{compiled_dynamic_string_bytes, decode_doc_string_bytes, eval_native_bytecode};
 pub(crate) use history::{build_history, record_prelude_load_history};
 pub(crate) use lexical::{lexical_binding_value, lexical_cookie};
 pub(crate) use locate::{
@@ -61,6 +60,8 @@ pub(crate) enum LoadOutcome {
     Loaded(crate::lisp::text::EmacsText),
     /// No candidate matched (GNU's openp returning -2).
     Missing,
+    /// Search exhausted with at least one inaccessible candidate.
+    Denied,
     /// A directory matched: GNU's openp opens it and `Fload' then
     /// fstat's it into a file-error "Is a directory".  Kept out of the
     /// `Err' channel so `load' NOERROR can suppress just this class.
@@ -72,14 +73,18 @@ pub(crate) enum LoadOutcome {
 fn load_binary_file(
     i: &mut Interp,
     path: &crate::lisp::text::EmacsStr,
+    native: &std::path::Path,
 ) -> Result<LoadOutcome, crate::lisp::Flow> {
     let path = crate::editor::expand_file_name_str(i, path);
     let filename = Value::string(&path);
+    let native_filename = crate::lisp::text::EmacsText::from_os_str(native.as_os_str());
+    let native_argument = Value::string(&native_filename);
     let module = crate::lisp::module::is_module_file(&path);
     let effective = if module {
         path.clone()
     } else {
-        crate::lisp::builtins::comp::effective_eln_filename(i, &path)?
+        let effective = crate::lisp::builtins::comp::effective_eln_filename(i, &native_filename)?;
+        if effective == native_filename { path.clone() } else { effective }
     };
     let history = if effective == path {
         filename.clone()
@@ -106,9 +111,9 @@ fn load_binary_file(
             i.specbind(key, value)?;
         }
         if module {
-            crate::lisp::module::load(i, &filename)?;
+            crate::lisp::module::load(i, &native_argument)?;
         } else {
-            crate::lisp::builtins::comp::native_load_file(i, &filename)?;
+            crate::lisp::builtins::comp::native_load_file(i, &native_argument)?;
         }
         build_history(i, history, true)
     })();
@@ -171,8 +176,8 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
         } else {
             format!("Loading {file}...")
         };
-        // GNU Fload uses the C `message_with_string' path; it does not call
-        // the Lisp `message' function or its `set-message-function'.
+        // GNU Fload emits directly through `message_with_string'. In batch
+        // this goes to stderr without calling the display handler.
         if file.ends_with(".eln") || crate::lisp::module::is_module_file(file) {
             i.message_with_string(&msg);
         } else {
@@ -234,10 +239,11 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
     {
         return Ok(LoadOutcome::Missing);
     }
-    if let Some(Found::File(path)) = &mut found {
+    if let Some(Found::File(path, physical)) = &mut found {
         if can_elc && !i.boot_loading
             && let Some(native) = crate::lisp::builtins::comp::cached_eln_for_load(i, &name, path)?
         {
+            *physical = crate::editor::native_path(i, &native)?;
             *path = native;
         }
         let init = i.q("user-init-file");
@@ -247,8 +253,9 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
         }
     }
     let bundled = match &found {
-        Some(Found::File(path)) => path_is_bundled_source(path) && embedded(path).is_some(),
+        Some(Found::File(path, _)) => path_is_bundled_source(path) && embedded(path).is_some(),
         Some(Found::Dir(_)) => false,
+        Some(Found::Denied) => false,
         None => embedded(stem).is_some(),
     };
     let gc = i.q("gensym-counter");
@@ -268,19 +275,21 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
         && !name.ends_with(".el")
         && !name.ends_with(".elc")
         && match &found {
-            Some(Found::File(path)) => path_is_bundled_source(path),
+            Some(Found::File(path, _)) => path_is_bundled_source(path),
             Some(Found::Dir(_)) => false,
+            Some(Found::Denied) => false,
             None => true,
         };
     let gnu_subr_x = !i.boot_loading
         && ((stem == "subr-x" && !name.contains('/'))
-            || matches!(&found, Some(Found::File(path)) if path_is_bundled_source(path)
+            || matches!(&found, Some(Found::File(path, _)) if path_is_bundled_source(path)
                 && matches!(embedded_entry(path), Some(("subr-x" | "emacs-lisp-subr-x", _)))));
     let live_defs = gnu_subr_x.then(|| live_definitions(i));
     let result = match found {
         Some(Found::Dir(d)) => Ok(LoadOutcome::Dir(d)),
-        Some(Found::File(path)) if gnu_subr_x && path_is_bundled_source(&path) => {
-            let real = crate::editor::native_path(i, &path)?.with_file_name("emacs-lisp-subr-x.el");
+        Some(Found::Denied) => Ok(LoadOutcome::Denied),
+        Some(Found::File(path, native)) if gnu_subr_x && path_is_bundled_source(&path) => {
+            let real = native.with_file_name("emacs-lisp-subr-x.el");
             let file = if real.is_file() {
                 crate::lisp::text::EmacsText::from_os_str(real.as_os_str())
             } else {
@@ -289,7 +298,7 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
             announce(i, &file);
             eval_gnu_subr_x(i, &file, bundled)
         }
-        Some(Found::File(path)) => {
+        Some(Found::File(path, native)) => {
             // Boot twins stand in for GNU's dumped bytecode.  The data-only
             // shortdoc-doc twin is also used after boot, avoiding its source
             // macro's mutual dependency with shortdoc.  Other libraries keep
@@ -357,7 +366,7 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
                             );
                         }
                         announce(i, &path);
-                        eval_file_lex_dumped(i, &path, false, bundled, None)
+                        file::eval_located_file(i, &path, &native, false, bundled, None)
                             .map(|_| LoadOutcome::Loaded(path))
                     }
                 }
@@ -366,14 +375,14 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
                     announce(i, &path);
                 }
                 if can_elc && (path.ends_with(".eln") || crate::lisp::module::is_module_file(&path)) {
-                    let result = load_binary_file(i, &path);
+                    let result = load_binary_file(i, &path, &native);
                     if result.is_ok() && !nomessage && !i.noninteractive && !i.boot_loading {
                         let kind = if path.ends_with(".eln") { "native-compiled elisp" } else { "module" };
                         i.message(&format!("Loading {name} ({kind})...done"));
                     }
                     result
                 } else {
-                    eval_file_lex_dumped(i, &path, false, bundled, Some((&name, nomessage)))
+                    file::eval_located_file(i, &path, &native, false, bundled, Some((&name, nomessage)))
                         .map(|_| LoadOutcome::Loaded(path))
                 }
             }
@@ -468,6 +477,7 @@ pub(crate) fn load_library_opts_msg<N: crate::lisp::text::TextSource + ?Sized>(
                 let tag = match o {
                     LoadOutcome::Loaded(p) => format!("loaded {p}"),
                     LoadOutcome::Missing => "missing".to_string(),
+                    LoadOutcome::Denied => "permission denied".to_string(),
                     LoadOutcome::Dir(d) => format!("dir {d}"),
                 };
                 eprintln!("[load-debug] {name}: {tag} ({ms}ms)");

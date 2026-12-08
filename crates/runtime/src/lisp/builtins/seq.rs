@@ -766,6 +766,7 @@ fn f_aset(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
                 ));
             }
             items[n as usize] = args[2].clone();
+            i.note_macro_array_mutation();
             Ok(args[2].clone())
         }
         Value::Str(s) => {
@@ -812,7 +813,7 @@ fn f_aset(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             *s.try_borrow_mut()
                 .map_err(|_| i.error("Cannot modify a mutably borrowed string"))? =
                 chars.into_iter().collect();
-            i.note_string_data_change();
+            i.note_string_data_change(s);
             Ok(args[2].clone())
         }
         Value::Record(r) if super::misc::is_bool_vector(i, &args[0]) => {
@@ -2222,6 +2223,7 @@ fn f_fillarray(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             {
                 *x = args[1].clone();
             }
+            i.note_macro_array_mutation();
             Ok(args[0].clone())
         }
         Value::Record(_) if super::misc::is_char_table(i, &args[0]) => {
@@ -2297,7 +2299,7 @@ fn f_fillarray(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             }
             *st = std::iter::repeat_n(character, n).collect();
             drop(st);
-            i.note_string_data_change();
+            i.note_string_data_change(s);
             // Preserve inferred ASCII-unibyte strings even when their new
             // contents consist entirely of raw-eight-bit proxy characters.
             if multibyte {

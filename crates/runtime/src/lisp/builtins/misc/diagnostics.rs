@@ -148,17 +148,20 @@ pub fn error_message(i: &mut Interp, obj: &Value) -> crate::lisp::text::EmacsTex
 }
 
 pub(super) fn f_documentation_stringp(_i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    Ok(Value::from_bool(is_documentation_string(&args[0])))
+}
+
+pub(super) fn is_documentation_string(value: &Value) -> bool {
     // GNU VALID_DOC_STRING_P (doc.h): a string, a fixnum (position in
     // DOC file), or a lazy (FILENAME . POS) cons from an .elc reader.
-    let ok = match &args[0] {
-        Value::Str(_) | Value::Int(_) => true,
+    match value {
+        Value::Str(_) => true,
         Value::Cons(c) => {
             let b = c.borrow();
-            matches!(b.car, Value::Str(_)) && matches!(b.cdr, Value::Int(_))
+            matches!(b.car, Value::Str(_)) && b.cdr.fixnump()
         }
-        _ => false,
-    };
-    Ok(Value::from_bool(ok))
+        _ => value.fixnump(),
+    }
 }
 
 pub(super) fn f_external_debugging_output(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -194,7 +197,48 @@ pub(super) fn f_open_dribble_file(_i: &mut Interp, _a: crate::lisp::Argv) -> Eva
     Ok(Value::Nil)
 }
 
-pub(super) fn f_open_termscript(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+pub(super) fn f_open_termscript(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let terminal = i.selected_frame.clone().map_or(Value::Nil, Value::Frame);
+    let attached = crate::editor::attached_tty::index(i, &terminal);
+    if attached.is_none()
+        && crate::editor::winxtra::local_terminal(i, &terminal)
+            .and_then(|terminal| terminal.device_output.as_ref())
+            .is_none()
+    {
+        return Err(i.error("Current frame is not on a tty device"));
+    }
+    let filename = if a[0].is_nil() {
+        Value::Nil
+    } else {
+        crate::editor::f_expand_file_name(i, vec![a[0].clone()].into())?
+    };
+    let path = if filename.is_nil() {
+        None
+    } else {
+        Some(crate::editor::coded_native_path(i, &filename)?)
+    };
+
+    // Expanding a filename can call Lisp handlers. Resolve the target frame's
+    // terminal again before using an index into the live terminal list.
+    let result = if let Some(index) = crate::editor::attached_tty::index(i, &terminal) {
+        let host = i.attached_terminal_backend.as_ref()
+            .ok_or_else(|| i.error("Terminal no longer exists"))?;
+        host.set_termscript(&i.attached_terminals[index].name, path.as_deref())
+    } else {
+        let output = crate::editor::winxtra::local_terminal(i, &terminal)
+            .and_then(|terminal| terminal.device_output.as_ref())
+            .ok_or_else(|| i.error("Current frame is not on a tty device"))?;
+        (output.set_termscript)(path.as_deref())
+    };
+    result.map_err(|error| {
+        let condition = crate::editor::file_io_error_symbol(i, &error);
+        let message = crate::lifecycle::os_error_message(&error);
+        i.signal_data(condition, vec![
+            Value::string("Opening termscript"),
+            Value::string(message),
+            filename,
+        ])
+    })?;
     Ok(Value::Nil)
 }
 
@@ -369,7 +413,7 @@ pub(super) fn describe_vector(
         if !entire_map.is_nil() {
             // Flookup_key(entire_map, [k], t): GNU compares the
             // whole-map definition with this vector's definition.
-            let evs = crate::editor::seq_events(&kludge(starting));
+            let evs = crate::editor::seq_events(i, &kludge(starting));
             let tem = crate::editor::lookup_seq(i, entire_map, &evs, true)?;
             if !crate::lisp::builtins::eq_values(&tem, &defn) {
                 continue;
@@ -724,6 +768,8 @@ pub(super) fn f_command_error_default(i: &mut Interp, a: crate::lisp::Argv) -> E
         eprintln!("{msg}");
         return crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::Int(-1)].into());
     }
+    crate::editor::f_discard_input(i, vec![].into())?;
+    crate::lisp::builtins::evalfn::f_ding(i, vec![Value::Nil].into())?;
     i.message(&msg);
     Ok(Value::Nil)
 }

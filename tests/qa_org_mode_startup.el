@@ -1,4 +1,6 @@
 ;;; qa_org_mode_startup.el --- Start and fontify Org with its default parser -*- lexical-binding: t; -*-
+(require 'cl-lib)
+(require 'warnings)
 (defvar org-persist-directory)
 (defvar org-id-locations-file)
 (let* ((root (make-temp-file "qa339-profile-" t))
@@ -9,7 +11,19 @@
        (kill-emacs-hook nil))
   (unwind-protect
       (progn
-        (qa (with-temp-buffer (org-mode) major-mode) 'org-mode)
+        (qa-lex
+         (let ((original-warn (symbol-function 'warn))
+               (version-warning nil))
+           (cl-letf (((symbol-function 'warn)
+                      (lambda (format-string &rest args)
+                        (when (string-prefix-p "Org version mismatch." format-string)
+                          (setq version-warning t))
+                        (apply original-warn format-string args))))
+             (with-temp-buffer
+               (org-mode)
+               (require 'org-table)
+               (list major-mode version-warning))))
+         '(org-mode nil))
         (qa (featurep 'org-element) t)
         (qa (let ((source (symbol-file 'org-element-parse-buffer)))
               (and (stringp source)

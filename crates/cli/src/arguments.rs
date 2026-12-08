@@ -44,6 +44,7 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
     } else {
         (raw, None)
     };
+    let spelling = order::startup_long_name(spelling).unwrap_or(spelling);
     let name = match spelling {
         "--eval" | "-eval" => "--eval",
         "--execute" | "-execute" => "--execute",
@@ -71,6 +72,7 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
         }
         "--ieval" => "--ieval",
         "--batch" | "-batch" => "--batch",
+        "--terminal" | "-t" => "--terminal",
         "-daemon" | "-bg-daemon" | "--bg-daemon" | "--bg-daemo" | "--daemon" | "--daemo"
         | "--daem" | "--dae" => "--bg-daemon",
         "-fg-daemon" | "--fg-daemon" | "--fg-daemo" => "--fg-daemon",
@@ -85,6 +87,7 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
         "-nbc" | "--no-blinking-cursor" | "-no-blinking-cursor" => "--no-blinking-cursor",
         "-nw" | "--no-window-system" | "--no-windows" => "-nw",
         "--version" | "-version" => "--version",
+        "--fingerprint" | "-fingerprint" => "--fingerprint",
         "--help" | "-help" => "--help",
         _ => return None,
     };
@@ -97,6 +100,7 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
                 | "--funcall"
                 | "--directory"
                 | "--chdir"
+                | "--terminal"
                 | "--init-directory"
                 | "--dump-file"
                 | "--bg-daemon"
@@ -110,12 +114,20 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
 
 /// GNU changes directory before loading a portable image or initializing Lisp.
 pub(crate) fn take_working_directory(args: &mut Vec<String>) -> Option<String> {
-    let (index, count, directory) = arguments(args).find_map(|argument| {
-        let Argument::Option { index, name } = argument else {
+    take_startup_operand(args, "--chdir")
+}
+
+pub(crate) fn take_terminal(args: &mut Vec<String>) -> Option<String> {
+    take_startup_operand(args, "--terminal")
+}
+
+fn take_startup_operand(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let (index, count, operand) = arguments(args).find_map(|argument| {
+        let Argument::Option { index, name: spelling } = argument else {
             return None;
         };
-        let option = normalize_option(name)?;
-        if option.name != "--chdir" {
+        let option = normalize_option(spelling)?;
+        if option.name != name {
             return None;
         }
         match option.value {
@@ -124,7 +136,7 @@ pub(crate) fn take_working_directory(args: &mut Vec<String>) -> Option<String> {
         }
     })?;
     args.drain(index..index + count);
-    Some(directory)
+    Some(operand)
 }
 
 /// Whether the initial option consumes a separate argv element.
@@ -175,6 +187,7 @@ pub(crate) struct StartupOptions {
     pub batch: bool,
     pub headless: bool,
     pub version: bool,
+    pub fingerprint: bool,
     pub help: bool,
     pub module_assertions: bool,
     pub daemon: Option<DaemonOption>,
@@ -198,9 +211,10 @@ impl StartupOptions {
             match option.name {
                 "--batch" | "--script" => startup.batch = true,
                 "--version" => startup.version = true,
+                "--fingerprint" => startup.fingerprint = true,
                 "--help" => startup.help = true,
                 "--module-assertions" => startup.module_assertions = true,
-                "--ieval" | "-nw" => startup.headless = true,
+                "--ieval" | "-nw" | "--terminal" => startup.headless = true,
                 "--bg-daemon" | "--fg-daemon" if startup.daemon.is_none() => {
                     startup.daemon = Some(DaemonOption {
                         background: option.name == "--bg-daemon",
@@ -210,7 +224,7 @@ impl StartupOptions {
                 _ => {}
             }
         }
-        startup.headless |= startup.batch || startup.version || startup.help;
+        startup.headless |= startup.batch || startup.version || startup.fingerprint || startup.help;
         startup
     }
 }
@@ -316,6 +330,50 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fingerprint_option_respects_operands_and_the_file_separator() {
+        for flag in ["-fingerprint", "--fingerprint", "--fing"] {
+            let options = StartupOptions::scan(&strings(&[flag]));
+            assert!(options.fingerprint && options.headless);
+            assert!(!StartupOptions::scan(&strings(&["--eval", flag, "--", flag])).fingerprint);
+        }
+        assert!(!StartupOptions::scan(&strings(&["--fi"])).fingerprint);
+    }
+
+    #[test]
+    fn explicit_terminal_is_a_startup_operand() {
+        let mut args = strings(&[
+            "--eval", "-t", "--term=/dev/tty1", "-t", "/dev/tty2", "--", "--terminal",
+        ]);
+        assert!(StartupOptions::scan(&args).headless);
+        assert_eq!(take_terminal(&mut args).as_deref(), Some("/dev/tty1"));
+        assert_eq!(take_terminal(&mut args).as_deref(), Some("/dev/tty2"));
+        assert_eq!(take_terminal(&mut args), None);
+        assert_eq!(args, strings(&["--eval", "-t", "--", "--terminal"]));
+        assert!(!StartupOptions::scan(&args).headless);
+    }
+
+    #[test]
+    fn abbreviated_startup_options_use_the_sorted_argument_boundaries() {
+        for flag in ["--bat", "--batc", "--scr", "--hel", "--vers", "--no-window-s"] {
+            let args = strings(&["--eval", flag, "--", flag]);
+            let options = StartupOptions::scan(&args);
+            assert!(!options.headless, "{flag} is an operand or filename");
+        }
+
+        let batch = strings(&["--bat", "--eval", "noninteractive"]);
+        assert!(StartupOptions::scan(&batch).batch);
+        assert_eq!(lisp_arguments(&batch), strings(&["--eval", "noninteractive"]));
+        let script = strings(&["--scr", "script.el"]);
+        assert!(StartupOptions::scan(&script).batch);
+        assert_eq!(lisp_arguments(&script), strings(&["-scriptload", "script.el"]));
+        assert!(StartupOptions::scan(&strings(&["--hel"])).help);
+        assert!(StartupOptions::scan(&strings(&["--vers"])).version);
+        assert!(!StartupOptions::scan(&strings(&["--ver"])).version);
+        assert!(StartupOptions::scan(&strings(&["--no-window-s"])).headless);
+        assert!(!StartupOptions::scan(&strings(&["--ba"])).batch);
     }
 
     #[test]

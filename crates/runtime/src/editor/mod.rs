@@ -22,29 +22,15 @@ mod frame_hierarchy;
 pub(crate) mod frame_selection;
 use frame_selection::{f_frame_list, f_last_nonminibuffer_frame, f_visible_frame_list};
 pub mod ns_frame;
-mod sync_coding;
+pub(crate) mod sync_coding;
 pub(crate) mod tty_layout;
 pub(crate) mod window_collapse;
 mod window_layout;
 mod window_list;
 
-std::thread_local! {
-    // Native configuration identity must not be forgeable by a record tag.
-    // Weak handles neither keep snapshots alive nor allow pointer reuse.
-    static WINDOW_CONFIGURATIONS: RefCell<std::collections::HashMap<usize, std::rc::Weak<RefCell<Vec<Value>>>>> = RefCell::new(std::collections::HashMap::new());
-}
-
 pub(crate) fn window_configuration_object(value: &Value) -> bool {
-    let Value::Record(record) = value else {
-        return false;
-    };
-    WINDOW_CONFIGURATIONS.with(|objects| {
-        objects
-            .borrow()
-            .get(&(Rc::as_ptr(record) as usize))
-            .and_then(std::rc::Weak::upgrade)
-            .is_some_and(|object| Rc::ptr_eq(&object, record))
-    })
+    matches!(value, Value::Record(_))
+        && value.record_kind() == Some(crate::lisp::value::RecordKind::WindowConfiguration)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,16 +46,6 @@ pub enum HorizontalScrollBarType {
     FrameDefault,
     Disabled,
     Bottom,
-}
-
-fn register_window_configuration(value: &Value) {
-    if let Value::Record(record) = value {
-        WINDOW_CONFIGURATIONS.with(|objects| {
-            let mut objects = objects.borrow_mut();
-            objects.retain(|_, object| object.strong_count() > 0);
-            objects.insert(Rc::as_ptr(record) as usize, Rc::downgrade(record));
-        });
-    }
 }
 
 pub(crate) mod changes;
@@ -90,14 +66,18 @@ pub struct Window {
     /// Displayed buffer id (garbage on internal windows).
     pub buffer: usize,
     /// Point when this window is selected (0-based).
-    pub point: usize,
+    pub(crate) point_marker: crate::lisp::value::MarkerRef,
     /// First visible char position (0-based).
-    pub start: usize,
+    pub(crate) start_marker: crate::lisp::value::MarkerRef,
     /// End position recorded by the last redisplay for this buffer/start.
     /// The text modification tick invalidates the cached endpoint.
     pub redisplay_end: Option<(usize, u64, usize, usize)>,
+    /// Buffer and distance from its end to the last displayed endpoint.
+    /// Unlike the geometry cache, this survives changes before redisplay.
+    pub(crate) last_display_end: Option<(usize, usize)>,
     /// Glyphs displayed in the native window's mode, header, and tab lines.
     pub(crate) formatted_lines: crate::frontend::FormattedWindowLines,
+    pub(crate) tty_display_rows: (usize, Vec<crate::frontend::TtyDisplayRow>),
     /// Horizontal scroll column.
     pub hscroll: usize,
     /// Vertical scroll offset in pixels.
@@ -131,6 +111,7 @@ pub struct Window {
     pub min_hscroll: usize,
     /// Lisp dedication flag: only t refuses explicit buffer switches.
     pub dedicated: Value,
+    pub display_table: Value,
     /// Minibuffer windows are special.
     pub minibuffer: bool,
     /// Window parameters in a flat plist (GNU exposes an alist).
@@ -163,7 +144,7 @@ pub struct Window {
     /// minibuffer window.
     pub parent: Option<std::rc::Weak<RefCell<Window>>>,
     /// `window-combination-limit' flag (internal windows only).
-    pub combination_limit: bool,
+    pub combination_limit: Value,
     pub dead: bool,
     /// GNU `new_total'/`new_pixel': pending sizes set by
     /// `set-window-configuration'/resize and cleared by redisplay.
@@ -210,6 +191,7 @@ pub struct Frame {
     /// The Lisp name string, shared so mutations and text properties
     /// remain visible to frame reporting, printing, and name allocation.
     pub name: StrRef,
+    pub(crate) explicit_name: bool,
     /// Live leaf windows in display order (internal windows live in
     /// the tree hanging off `root', NOT here).
     pub windows: Vec<WindowRef>,
@@ -225,6 +207,15 @@ pub struct Frame {
     /// the shifted geometry while the *inside* edges keep the
     /// pre-shift pixel rows).
     pub menu_shift: bool,
+    pub(crate) batch_resized: bool,
+    pub(crate) batch_native_height: Option<usize>,
+    /// Text dimensions reported by the batch terminal after its size poll.
+    pub(crate) batch_reported_size: Option<(usize, usize)>,
+    /// Rows added to cell origins by batch layout before pixel origins catch up.
+    pub(crate) batch_pixel_row_offsets: (i128, i128),
+    // Horizontal splits refresh the batch root's reported origin while its
+    // descendants keep their existing rows.
+    pub(crate) batch_root_top: Option<usize>,
     /// Lines above the root window, excluded from the frame's text height.
     pub text_margin: usize,
     /// Bar layout for a frame displayed on a physical terminal.
@@ -336,15 +327,43 @@ impl Window {
         }
     }
 
+    pub fn point(&self) -> usize {
+        self.point_marker.borrow().position
+    }
+
+    pub fn set_point(&self, position: usize) {
+        self.point_marker.borrow_mut().position = position;
+    }
+
+    pub fn start(&self) -> usize {
+        self.start_marker.borrow().position
+    }
+
+    pub fn set_start(&self, position: usize) {
+        self.start_marker.borrow_mut().position = position;
+    }
+
     pub fn new(buffer: usize) -> WindowRef {
+        let position_marker = || {
+            crate::lisp::memory::allocate(
+                crate::lisp::value::Marker {
+                    buffer: None,
+                    position: 0,
+                    insertion_type: false,
+                },
+                Value::Marker,
+            )
+        };
         crate::lisp::memory::allocate(
             Window {
                 id: next_id(),
                 buffer,
-                point: 0,
-                start: 0,
+                point_marker: position_marker(),
+                start_marker: position_marker(),
                 redisplay_end: None,
+                last_display_end: None,
                 formatted_lines: Default::default(),
+                tty_display_rows: Default::default(),
                 hscroll: 0,
                 vscroll: 0,
                 top: 0,
@@ -355,6 +374,7 @@ impl Window {
                 pixelwise_height_adjustment: 0,
                 normal_size: (1.0, 1.0),
                 dedicated: Value::Nil,
+                display_table: Value::Nil,
                 minibuffer: false,
                 params: Value::Nil,
                 margins: (0, 0),
@@ -375,7 +395,7 @@ impl Window {
                 horiz: None,
                 children: Vec::new(),
                 parent: None,
-                combination_limit: false,
+                combination_limit: Value::Nil,
                 dead: false,
                 new_total: 0,
                 new_pixel: 0,
@@ -543,12 +563,18 @@ impl Frame {
                 lisp_id: 0,
                 pointer_visible: true,
                 name: Value::string_ref("F1"),
+                explicit_name: false,
                 windows: vec![main.clone()],
                 selected: main.clone(),
                 minibuffer,
                 // GNU: the lone live window IS the root window.
                 root: Some(main),
                 menu_shift: false,
+                batch_resized: false,
+                batch_native_height: None,
+                batch_reported_size: None,
+                batch_pixel_row_offsets: (0, 0),
+                batch_root_top: None,
                 text_margin: 0,
                 tty_layout: None,
                 width,
@@ -664,6 +690,111 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
     }
 }
 
+pub(super) fn batch_window_dimensions(frame: &Frame) -> Option<(usize, usize, usize)> {
+    let root = frame
+        .root
+        .as_ref()
+        .filter(|_| frame.batch_resized && frame.tty_layout.is_none())?
+        .borrow();
+    let mini_height = frame.separate_minibuffer().map_or(0, |mini| mini.borrow().height);
+    Some((root.width, root.height + mini_height, root.top))
+}
+
+pub(super) fn resize_batch_frame(
+    i: &mut Interp,
+    frame: &FrameRef,
+    width: Option<i128>,
+    height: Option<i128>,
+) -> Result<bool, Flow> {
+    if !i.noninteractive || frame_is_graphical(i, frame) {
+        return Ok(false);
+    }
+    for size in [width, height].into_iter().flatten() {
+        if i32::try_from(size).is_err() {
+            let error = i.q("args-out-of-range");
+            return Err(i.signal(error, Value::list(vec![
+                Value::Int(size), Value::Int(i32::MIN.into()), Value::Int(i32::MAX.into()),
+            ])));
+        }
+    }
+    let (root, mini, old_width, old_height) = {
+        let frame = frame.borrow();
+        let (width, height, _) =
+            batch_window_dimensions(&frame).unwrap_or((frame.width, frame.height, 0));
+        (frame.root.clone(), frame.separate_minibuffer().cloned(), width, height)
+    };
+    let Some(root) = root else { return Ok(true) };
+    let mini_height = mini.as_ref().map_or(0, |mini| mini.borrow().height);
+    let width = width.map_or(old_width, |width| {
+        width.max(window_minimum(i, &root, true, &Value::Nil, false)).max(1) as usize
+    });
+    let height = height.map_or(old_height, |height| {
+        height.max(window_minimum(i, &root, false, &Value::Nil, false) + mini_height as i128) as usize
+    });
+    let top = batch_frame_bar_rows(i, frame).unwrap_or(0);
+    let root_height = height.saturating_sub(mini_height);
+    window_layout::reflow_batch_frame(i, frame, &root, top, width, root_height)?;
+    reset_batch_window_pixel_adjustments(&root);
+    if let Some(mini) = mini {
+        reset_batch_window_pixel_adjustments(&mini);
+    }
+    let mut frame = frame.borrow_mut();
+    frame.batch_resized = true;
+    frame.batch_native_height = Some(top + height);
+    frame.batch_pixel_row_offsets = (0, 0);
+    frame.batch_root_top = None;
+    frame.menu_shift = top != 0;
+    if frame.batch_reported_size.is_some() {
+        frame.width = width;
+        frame.height = top + height;
+        frame.batch_reported_size = Some((width, height));
+    }
+    Ok(true)
+}
+
+pub(crate) fn sync_batch_terminal_frames(i: &mut Interp) -> Result<(), Flow> {
+    if !i.noninteractive {
+        return Ok(());
+    }
+    for frame in i.frames.clone() {
+        let (root, width, height, minibuffer) = {
+            let data = frame.borrow();
+            if data.dead || data.batch_reported_size.is_some() {
+                continue;
+            }
+            (data.root.clone(), data.width, data.height, data.separate_minibuffer().cloned())
+        };
+        let (Some(root), Some(rows)) = (root, batch_frame_bar_rows(i, &frame)) else { continue };
+        let text_height = height.saturating_sub(rows);
+        let mini_height = minibuffer.as_ref().map_or(0, |mini| mini.borrow().height)
+            .min(text_height.saturating_sub(1));
+        let root_height = text_height.saturating_sub(mini_height).max(1);
+        // Latch the poll before calling the Lisp window-resize planner so
+        // a nested wait cannot start the same reflow again.
+        frame.borrow_mut().batch_reported_size = Some((width, text_height));
+        if let Err(error) = window_layout::reflow_batch_frame(i, &frame, &root, rows, width, root_height) {
+            frame.borrow_mut().batch_reported_size = None;
+            return Err(error);
+        }
+        reset_batch_window_pixel_adjustments(&root);
+        if let Some(mini) = minibuffer {
+            reset_batch_window_pixel_adjustments(&mini);
+            let mut mini = mini.borrow_mut();
+            mini.top = rows + root_height;
+            mini.width = width;
+            mini.height = mini_height;
+        }
+        let mut data = frame.borrow_mut();
+        data.batch_resized = false;
+        data.batch_native_height = None;
+        data.batch_pixel_row_offsets = (0, 0);
+        data.batch_root_top = None;
+        data.text_margin = rows;
+        data.menu_shift = false;
+    }
+    Ok(())
+}
+
 /// Set up the first frame displayed on a local terminal before Lisp startup.
 pub fn initialize_local_terminal_frame(i: &mut Interp, width: usize, height: usize) {
     if let Some(frame) = i.selected_frame.clone() {
@@ -673,19 +804,26 @@ pub fn initialize_local_terminal_frame(i: &mut Interp, width: usize, height: usi
     }
 }
 
-/// The frame's batch menu-bar shift (0 or 1 rows) — derived from the
+/// The frame's materialized batch menu/tab-bar shift — derived from the
 /// minibuffer's top edge so it also applies to frames whose geometry
 /// was installed by `set-window-configuration'.
 pub(crate) fn fmenu_shift(f: &Frame) -> usize {
     if f.tty_layout.is_some() {
         return 0;
     }
+    if f.batch_resized {
+        return f.root.as_ref().map_or(0, |root| root.borrow().top);
+    }
     let mtop = f
         .minibuffer
         .as_ref()
         .map(|m| m.borrow().top)
         .unwrap_or(f.height);
-    usize::from(f.menu_shift || mtop >= f.height)
+    if f.menu_shift || mtop >= f.height {
+        f.root.as_ref().map_or(1, |root| root.borrow().top.max(1))
+    } else {
+        0
+    }
 }
 
 macro_rules! S {
@@ -880,9 +1018,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_display_buffer_other_frame,
         ""
     ),
-    S!("quit-window", 0, 2, f_quit_window, "Quit WINDOW."),
-    S!("quit-restore-window", 0, 2, f_quit_restore_window, ""),
-    S!("kill-buffer-and-window", 0, 0, f_kill_buffer_and_window, ""),
     S!("window-tree", 0, 1, f_window_tree, "Window layout tree."),
     S!(
         "window-combination-limit",
@@ -1655,20 +1790,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         "Create DIR (no parents)."
     ),
     S!(
-        "make-temp-name",
-        1,
-        1,
-        f_make_temp_name,
-        "Unique name with PREFIX."
-    ),
-    S!(
-        "make-temp-file",
-        1,
-        4,
-        f_make_temp_file,
-        "Create a new temp file."
-    ),
-    S!(
         "file-local-copy",
         1,
         1,
@@ -1741,6 +1862,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_write_region,
         "Write region to FILENAME."
     ),
+    S!("do-auto-save", 0, 2, f_do_auto_save, "Auto-save modified buffers."),
     // `write-region-annotate-functions',
     // `write-region-post-annotation-function' are plain variables in GNU;
     // `write-region-charset-for-write' does not exist there.
@@ -1757,23 +1879,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         3,
         f_set_visited_file_name,
         "Set buffer-file-name."
-    ),
-    S!(
-        "find-file-noselect",
-        1,
-        4,
-        f_find_file_noselect,
-        "Read FILENAME into a buffer."
-    ),
-    S!("find-file", 1, 2, f_find_file, "Visit FILENAME."),
-    S!("find-file-literally", 1, 1, f_find_file, ""),
-    S!("save-buffer", 0, 1, f_save_buffer, "Save current buffer."),
-    S!(
-        "write-file",
-        1,
-        2,
-        f_write_file,
-        "Write buffer to FILENAME."
     ),
     S!(
         "append-to-file",
@@ -1915,7 +2020,13 @@ pub(crate) static SUBRS: &[Subr] = &[
         f_indent_line_to,
         "Indent line to COLUMN."
     ),
-    S!("indent-to", 1, 2, f_indent_to, "Indent to COLUMN."),
+    S!(
+        "indent-to",
+        1,
+        2,
+        crate::buffer::primitives::f_indent_to,
+        "Indent to COLUMN."
+    ),
     S!(
         "indent-rigidly",
         3,
@@ -1962,7 +2073,7 @@ pub(crate) static SUBRS: &[Subr] = &[
         "minibuffer-contents-no-properties",
         0,
         0,
-        f_minibuffer_contents,
+        f_minibuffer_contents_no_properties,
         ""
     ),
     S!(
@@ -2134,13 +2245,6 @@ pub(crate) static SUBRS: &[Subr] = &[
         1,
         f_pixel_scroll_precision_mode,
         ""
-    ),
-    S!(
-        "move-to-window-line-top-bottom",
-        0,
-        1,
-        f_move_to_window_line_top_bottom,
-        "Cycle point through window top/middle/bottom."
     ),
     S!(
         "recenter-other-window",
@@ -2943,13 +3047,38 @@ fn unshow_window_buffer(i: &Interp, window: &WindowRef, selected_buffer: Option<
             !Rc::ptr_eq(last, window) && !last.borrow().dead && last.borrow().buffer == buffer_id
         });
         let mut buffer = buffer.borrow_mut();
-        buffer.last_window_start = window.borrow().start;
+        buffer.last_window_start = window.borrow().start();
         if selected_buffer != Some(buffer_id) && !another_point_owner {
-            buffer.set_point(window.borrow().point);
+            buffer.set_point(window.borrow().point());
         }
         if last.as_ref().is_some_and(|last| Rc::ptr_eq(last, window)) {
             buffer.last_selected_window = None;
         }
+    }
+}
+
+fn reset_window_buffer_margins(i: &Interp, window: &WindowRef, buffer: usize) {
+    let setting = |name| {
+        i.q_soft(name)
+            .map_or(Value::Nil, |symbol| i.symbol_value_in_buffer(symbol, buffer))
+    };
+    let width = |name| {
+        setting(name).int().map(|value| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
+    };
+    let mut window = window.borrow_mut();
+    window.margins = (
+        width("left-margin-width").unwrap_or(0),
+        width("right-margin-width").unwrap_or(0),
+    );
+    if !window.fringes.is_some_and(|(_, _, _, persistent)| persistent) {
+        let left = width("left-fringe-width");
+        let right = width("right-fringe-width");
+        let outside = setting("fringes-outside-margins").truthy();
+        window.fringes =
+            (left.is_some() || right.is_some() || outside).then_some((left, right, outside, false));
+    }
+    if window.scroll_bars.is_some_and(|(_, _, _, _, persistent)| !persistent) {
+        window.scroll_bars = None;
     }
 }
 
@@ -3019,23 +3148,23 @@ pub(crate) fn f_set_window_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
                     .collect(),
             );
         }
-        if arg(&a, 2).is_nil()
-            && wb
-                .scroll_bars
-                .is_some_and(|(_, _, _, _, persistent)| !persistent)
-        {
-            wb.scroll_bars = None;
-        }
         wb.buffer = bid;
         if old_bid != bid || arg(&a, 2).is_nil() {
-            wb.point = target_point;
+            wb.set_point(target_point);
             set_window_old_point(i, &mut wb, target_point);
-            wb.start = target_start;
+            wb.set_start(target_start);
             wb.start_request = None;
             wb.hscroll = 0;
             wb.min_hscroll = 0;
             wb.suspend_hscroll = false;
+            wb.vscroll = 0;
+            wb.preserve_vscroll = false;
+            wb.suspend_vscroll = false;
         }
+    }
+    register_window_buffer(i, &w);
+    if arg(&a, 2).is_nil() {
+        reset_window_buffer_margins(i, &w, bid);
     }
     if selected
         .as_ref()
@@ -3046,8 +3175,37 @@ pub(crate) fn f_set_window_buffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
         }
     }
     record_buffer_display(i, bid);
+    winxtra::notify_window_scroll(i, &w)?;
     // Displaying a buffer neither selects it nor promotes either MRU list.
     Ok(Value::Nil)
+}
+
+pub(crate) fn register_window_buffer(i: &Interp, window: &WindowRef) {
+    let window = window.borrow();
+    if window.dead || window.horiz.is_some() {
+        return;
+    }
+    let Some(buffer) = i.buffers.get(window.buffer) else { return };
+    let insertion_type = window_config_point_insertion_type(i, window.buffer);
+    let mut buffer = buffer.borrow_mut();
+    for (marker, insertion_type) in [
+        (&window.point_marker, insertion_type),
+        (&window.start_marker, false),
+    ] {
+        let mut state = marker.borrow_mut();
+        if state.buffer != Some(window.buffer) {
+            state.buffer = Some(window.buffer);
+            state.insertion_type = insertion_type;
+        }
+        buffer.register_marker(marker);
+    }
+}
+
+pub(crate) fn register_frame_windows(i: &Interp, frame: &FrameRef) {
+    let frame = frame.borrow();
+    for window in frame.windows.iter().chain(frame.minibuffer.iter()) {
+        register_window_buffer(i, window);
+    }
 }
 
 /// The selected window owns its buffer's live point, even when a different
@@ -3057,9 +3215,9 @@ fn window_point(i: &Interp, w: &WindowRef) -> usize {
         i.buffers
             .get(w.borrow().buffer)
             .map(|b| b.borrow().point())
-            .unwrap_or_else(|| w.borrow().point)
+            .unwrap_or_else(|| w.borrow().point())
     } else {
-        w.borrow().point
+        w.borrow().point()
     }
 }
 
@@ -3070,12 +3228,24 @@ fn f_window_point(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_set_window_point(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
-    let pos = want_int(i, &a[1])?.max(1) as usize - 1;
-    w.borrow_mut().point = pos;
-    let is_sel = sel_window(i).map(|s| s.borrow().id) == Some(w.borrow().id);
-    if is_sel {
-        if let Some(b) = i.buffers.get(w.borrow().buffer) {
-            b.borrow_mut().set_point(pos);
+    if matches!(&a[1], Value::Int(_)) && !a[1].fixnump() {
+        return Err(i.wrong_type_mut("integer-or-marker-p", &a[1]));
+    }
+    let position = want_int(i, &a[1])?;
+    let buffer_id = w.borrow().buffer;
+    let buffer = i
+        .buffers
+        .get(buffer_id)
+        .ok_or_else(|| i.error("No buffer"))?;
+    let pos = {
+        let buffer = buffer.borrow();
+        (position.clamp(buffer.begv as i128 + 1, buffer.zv as i128 + 1) - 1) as usize
+    };
+    w.borrow_mut().set_point(pos);
+    if sel_window(i).is_some_and(|selected| Rc::ptr_eq(&selected, &w)) {
+        buffer.borrow_mut().set_point(pos);
+        if matches!(&a[1], Value::Marker(marker) if marker.borrow().buffer != Some(buffer_id)) {
+            return Ok(Value::Int(position));
         }
     }
     Ok(a[1].clone())
@@ -3083,14 +3253,24 @@ fn f_set_window_point(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_window_start(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
-    Ok(Value::Int(w.borrow().start as i128 + 1))
+    Ok(Value::Int(w.borrow().start() as i128 + 1))
 }
 
 /// `window-top-line' — GNU `w->top_line': screen row of the window's
 /// top edge (0 = top of the frame's window area).
 fn f_window_top(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_of(i, &arg(&a, 0))?;
-    Ok(Value::Int(w.borrow().top as i128))
+    let top = frame_of_window(i, &w)
+        .and_then(|frame| batch_root_top(&frame.borrow(), &w))
+        .unwrap_or_else(|| w.borrow().top);
+    Ok(Value::Int(top as i128))
+}
+
+fn batch_root_top(frame: &Frame, window: &WindowRef) -> Option<usize> {
+    frame.batch_root_top.filter(|_| {
+        frame.root.as_ref().is_some_and(|root| Rc::ptr_eq(root, window))
+            && window.borrow().horiz.is_some()
+    })
 }
 /// `window-left-char' — the window's left column on screen.
 fn f_window_left_char(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -3107,21 +3287,28 @@ fn f_window_cursor_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_set_window_start(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
-    let mut pos = crate::lisp::builtins::want_int_or_mark(i, &a[1])?.max(1) as usize - 1;
+    if matches!(&a[1], Value::Int(_)) && !a[1].fixnump() {
+        return Err(i.wrong_type_mut("integer-or-marker-p", &a[1]));
+    }
+    let position = want_int(i, &a[1])?;
+    let buffer = i
+        .buffers
+        .get(w.borrow().buffer)
+        .ok_or_else(|| i.error("No buffer"))?;
+    let pos = {
+        let buffer = buffer.borrow();
+        (position.clamp(buffer.begv as i128 + 1, buffer.zv as i128 + 1) - 1) as usize
+    };
     let native = frame_of_window(i, &w).is_some_and(|frame| ns_frame::has_native_layout(&frame));
     let mut ww = w.borrow_mut();
     if native {
-        if let Some(buffer) = i.buffers.get(ww.buffer) {
-            let buffer = buffer.borrow();
-            pos = pos.clamp(buffer.begv, buffer.zv);
-        }
         if arg(&a, 2).is_nil() {
             ww.start_request = Some(WindowStartRequest::Forced);
         } else {
             ww.start_request.get_or_insert(WindowStartRequest::Optional);
         }
     }
-    ww.start = pos;
+    ww.set_start(pos);
     ww.redisplay_end = None;
     Ok(a[1].clone())
 }
@@ -3131,30 +3318,30 @@ fn f_window_end(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let update = a.get(1).is_some_and(Value::truthy);
     let (buffer, start) = {
         let ww = w.borrow();
-        (ww.buffer, ww.start)
+        (ww.buffer, ww.start())
     };
     let Some(buffer_ref) = i.buffers.get(buffer) else {
         return Ok(Value::Int(1));
     };
-    let (zv, tick) = {
+    let (zv, tick, buffer_len) = {
         let bb = buffer_ref.borrow();
-        (bb.zv, bb.text.mod_tick.get())
+        (bb.zv, bb.text.mod_tick.get(), bb.text.len())
     };
     if update {
-        if !i.noninteractive
-            && let (Some(frame), Some(selected)) = (&i.selected_frame, frame_of_window(i, &w))
-            && std::rc::Rc::ptr_eq(frame, &selected)
-        {
-            let (width, height) = {
-                let frame = frame.borrow();
-                (frame.width, frame.height)
-            };
-            let _ = crate::frontend::render_grid(i, width, height);
+        if !i.noninteractive && let Some(frame) = frame_of_window(i, &w) {
+            let end = crate::frontend::measure_window_end(i, &frame, &w);
+            return Ok(Value::Int(end as i128 + 1));
         } else {
             // Batch has no visible grid; its displayed endpoint is the
             // buffer's accessible end, matching GNU's batch redisplay.
             w.borrow_mut().redisplay_end = Some((buffer, tick, start, zv));
         }
+    }
+    if !i.noninteractive
+        && let Some((displayed_buffer, remaining)) = w.borrow().last_display_end
+        && displayed_buffer == buffer
+    {
+        return Ok(Value::Int(buffer_len.saturating_sub(remaining) as i128 + 1));
     }
     let end = w
         .borrow()
@@ -3255,20 +3442,20 @@ pub(crate) fn terminal_token(i: &mut Interp) -> Value {
     if let Some(t) = &i.terminal {
         return t.clone();
     }
-    let t = Value::record(vec![
-        Value::Sym(i.q("terminal")),
-        Value::Int(0),
-        Value::string(if i.local_terminal.is_some() {
-            "/dev/tty"
-        } else {
-            "initial_terminal"
-        }),
-    ]);
+    let name = i.local_terminal.as_ref().map_or("initial_terminal", |tty| &tty.name);
+    let t = terminal_object(i, 0, Value::string(name));
     i.terminal = Some(t.clone());
     t
 }
 
-/// Whether V is our terminal record (nil counts as the default
+fn terminal_object(i: &mut Interp, id: i128, name: Value) -> Value {
+    Value::record_with_kind(
+        vec![Value::Sym(i.q("terminal")), Value::Int(id), name],
+        crate::lisp::value::RecordKind::Terminal,
+    )
+}
+
+/// Whether V is a live terminal object (nil counts as the default
 /// terminal for predicates that accept it — callers decide).
 pub(crate) fn is_terminal(i: &Interp, v: &Value) -> bool {
     i.terminal
@@ -3291,22 +3478,14 @@ pub(crate) fn ns_terminal_name(i: &Interp) -> Option<Value> {
     terminal.borrow().get(2).cloned()
 }
 
-/// Window-specific display tables are kept with the window parameters.
 fn f_window_display_table(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let window = win_live(i, &arg(&a, 0))?;
-    let property = Value::Sym(i.q("display-table"));
-    Ok(crate::lisp::eval::plist_get_v(
-        &window.borrow().params,
-        &property,
-    ))
+    Ok(window.borrow().display_table.clone())
 }
 
 fn f_set_window_display_table(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let window = win_valid(i, &a[0])?;
-    let property = Value::Sym(i.q("display-table"));
-    let parameters =
-        crate::lisp::eval::plist_put_front(&window.borrow().params, &property, a[1].clone());
-    window.borrow_mut().params = parameters;
+    let window = win_live(i, &a[0])?;
+    window.borrow_mut().display_table = a[1].clone();
     Ok(a[1].clone())
 }
 
@@ -3566,7 +3745,7 @@ fn window_config_tree(window: &WindowRef, keys: &[Value]) -> Value {
                 .map(|child| window_config_tree(child, keys))
                 .collect(),
         ),
-        Value::from_bool(window_data.combination_limit),
+        window_data.combination_limit.clone(),
         if window_data.horiz.is_some() {
             window_config_parameters(&window_data.params, keys)
         } else {
@@ -3580,7 +3759,7 @@ struct SavedWindowTree {
     window: WindowRef,
     horizontal: Option<bool>,
     children: Vec<SavedWindowTree>,
-    combination_limit: bool,
+    combination_limit: Value,
     parameters: Value,
     normal_size: Option<(f64, f64)>,
 }
@@ -3624,7 +3803,7 @@ fn read_window_config_tree(
         window: window.clone(),
         horizontal,
         children,
-        combination_limit: fields.get(3).is_some_and(Value::truthy),
+        combination_limit: fields.get(3).cloned().unwrap_or(Value::Nil),
         parameters: fields.get(4).cloned().unwrap_or(Value::Nil),
         normal_size: fields.get(5).and_then(read_window_normal_size),
     })
@@ -3653,7 +3832,7 @@ fn restore_window_config_tree(tree: &SavedWindowTree, parent: Option<&WindowRef>
     window.parent = parent.map(Rc::downgrade);
     window.horiz = tree.horizontal;
     window.children = children;
-    window.combination_limit = tree.combination_limit;
+    window.combination_limit = tree.combination_limit.clone();
     if let Some(normal_size) = tree.normal_size {
         window.normal_size = normal_size;
     }
@@ -3672,23 +3851,20 @@ fn restore_window_config_tree(tree: &SavedWindowTree, parent: Option<&WindowRef>
     tree.window.clone()
 }
 
-fn window_configuration(i: &mut Interp) -> Value {
+fn window_configuration(i: &mut Interp, frame: &FrameRef) -> Value {
     let tag = Value::Sym(i.q("window-configuration"));
     let persistent_keys = window_config_persistent_keys(i);
-    let frame_v = i
+    let selected_frame = i
         .selected_frame
         .as_ref()
         .map(|f| Value::Frame(f.clone()))
         .unwrap_or(Value::Nil);
     let mut specs = Vec::new();
     let mut selected = Value::Nil;
-    let mut tree = Value::Nil;
-    let mut frame_size = Value::Nil;
-    let mut change_stamp = Value::Int(0);
-    if let Some(f) = i.selected_frame.as_ref() {
-        let fr = f.borrow();
-        change_stamp = Value::Int(fr.change_stamp.get() as i128);
-        tree = fr.root.as_ref().map_or(Value::Nil, |root| {
+    let (tree, frame_size, change_stamp) = {
+        let fr = frame.borrow();
+        let change_stamp = Value::Int(fr.change_stamp.get() as i128);
+        let tree = fr.root.as_ref().map_or(Value::Nil, |root| {
             window_config_tree(root, &persistent_keys)
         });
         let menu_lines = i
@@ -3697,7 +3873,7 @@ fn window_configuration(i: &mut Interp) -> Value {
                 crate::lisp::eval::plist_get_v(&fr.params, &Value::Sym(symbol)).int()
             })
             .unwrap_or(1);
-        frame_size = Value::vector(vec![
+        let frame_size = Value::vector(vec![
             Value::Int(fr.width as i128),
             Value::Int(fr.height as i128),
             Value::Int(menu_lines),
@@ -3714,9 +3890,9 @@ fn window_configuration(i: &mut Interp) -> Value {
                     i.buffers
                         .get(wb.buffer)
                         .map(|b| b.borrow().point())
-                        .unwrap_or(wb.point)
+                        .unwrap_or(wb.point())
                 } else {
-                    wb.point
+                    wb.point()
                 }
             };
             let mark = i
@@ -3730,7 +3906,7 @@ fn window_configuration(i: &mut Interp) -> Value {
                 Value::Window(w.clone()),
                 Value::Int(wb.buffer as i128),
                 window_config_marker(i, wb.buffer, point, insertion_type),
-                window_config_marker(i, wb.buffer, wb.start, false),
+                window_config_marker(i, wb.buffer, wb.start(), false),
                 Value::Int(wb.hscroll as i128),
                 Value::Int(wb.top as i128),
                 Value::Int(wb.height as i128),
@@ -3749,6 +3925,8 @@ fn window_configuration(i: &mut Interp) -> Value {
                 window_config_marker(i, wb.buffer, wb.old_point_position(), insertion_type),
                 window_normal_size_value(&wb),
                 wb.old_buffer.clone(),
+                wb.display_table.clone(),
+                i.buffer_value(wb.buffer).unwrap_or(Value::Nil),
             ]));
         }
         // GNU configs record the minibuffer window's geometry too; it
@@ -3758,8 +3936,8 @@ fn window_configuration(i: &mut Interp) -> Value {
             specs.push(Value::list(vec![
                 Value::Window(m.clone()),
                 Value::Int(mb.buffer as i128),
-                window_config_marker(i, mb.buffer, mb.point, false),
-                window_config_marker(i, mb.buffer, mb.start, false),
+                window_config_marker(i, mb.buffer, mb.point(), false),
+                window_config_marker(i, mb.buffer, mb.start(), false),
                 Value::Int(mb.hscroll as i128),
                 Value::Int(mb.top as i128),
                 Value::Int(mb.height as i128),
@@ -3778,12 +3956,14 @@ fn window_configuration(i: &mut Interp) -> Value {
                 window_config_marker(i, mb.buffer, mb.old_point_position(), false),
                 window_normal_size_value(&mb),
                 mb.old_buffer.clone(),
+                mb.display_table.clone(),
             ]));
         }
-    }
+        (tree, frame_size, change_stamp)
+    };
     let configuration = Value::record(vec![
         tag,
-        frame_v,
+        Value::Frame(frame.clone()),
         Value::list(specs),
         selected,
         // GNU save_window_data also records the current buffer;
@@ -3793,8 +3973,9 @@ fn window_configuration(i: &mut Interp) -> Value {
         tree,
         frame_size,
         change_stamp,
+        selected_frame,
     ]);
-    register_window_configuration(&configuration);
+    configuration.set_record_kind(crate::lisp::value::RecordKind::WindowConfiguration);
     configuration
 }
 
@@ -3808,6 +3989,9 @@ fn spec_int(v: &[Value], n: usize) -> i128 {
 }
 
 fn restore_window_view(i: &Interp, window: &mut Window, spec: &[Value], restore_positions: bool) {
+    if let Some(table) = spec.get(22) {
+        window.display_table = table.clone();
+    }
     if let Some(normal_size) = spec.get(20).and_then(read_window_normal_size) {
         window.normal_size = normal_size;
     }
@@ -3816,8 +4000,8 @@ fn restore_window_view(i: &Interp, window: &mut Window, spec: &[Value], restore_
         if let Some(buffer) = i.buffers.get(window.buffer) {
             let buffer = buffer.borrow();
             let clip = |n| (spec_int(spec, n).max(0) as usize).clamp(buffer.begv, buffer.zv);
-            window.point = clip(2);
-            window.start = clip(3);
+            window.set_point(clip(2));
+            window.set_start(clip(3));
             if spec.len() > 19 {
                 old_point = Some(clip(19));
             }
@@ -3882,22 +4066,27 @@ fn f_window_configuration_p(_i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
 }
 
 pub(crate) fn f_current_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Optional FRAME: frame-live-p check.
-    if let Some(v) = a.first() {
-        match v {
-            Value::Nil | Value::Frame(_) => {}
-            other => return Err(i.wrong_type_mut("frame-live-p", other)),
-        }
-    }
-    Ok(window_configuration(i))
+    let frame = frame_live(i, &arg(&a, 0))?;
+    Ok(window_configuration(i, &frame))
 }
 
 pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let tag = i.q("window-configuration");
-    let (_frame_v, specs, selected) = match window_config_parts(tag, &a[0]) {
+    let (frame_value, specs, selected) = match window_config_parts(tag, &a[0]) {
         Some(p) => p,
         None => return Err(i.wrong_type_mut("window-configuration-p", &a[0])),
     };
+    let f = frame_of(i, &frame_value)?;
+    let saved_current = window_config_curbuf(tag, &a[0]);
+    if f.borrow().dead {
+        if let Some(Value::Buffer(buffer)) = saved_current {
+            let id = buffer.borrow().id;
+            if i.buffer_live(id) {
+                i.set_current_buffer(id);
+            }
+        }
+        return Ok(Value::Nil);
+    }
     // Parse the immutable topology before changing live windows. In
     // particular, reject duplicate/cyclic nodes and mismatched leaf sets.
     let tree_value = match &a[0] {
@@ -3929,7 +4118,6 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     } else {
         None
     };
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
     let saved_change_stamp = match &a[0] {
         Value::Record(record) => record.borrow().get(7).and_then(Value::int).unwrap_or(0) as u64,
         _ => 0,
@@ -3938,7 +4126,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     // Preserve the saved current buffer's present point. If restoration
     // changes which window shows it as selected, preserve that final
     // window's own point rather than copying the old selected cursor.
-    let preserved = match window_config_curbuf(tag, &a[0]) {
+    let preserved = match &saved_current {
         Some(Value::Buffer(buffer)) if buffer.borrow().live => {
             let buffer_id = buffer.borrow().id;
             let mut point = buffer.borrow().point();
@@ -3950,7 +4138,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
                     && final_window.id != old.borrow().id
                     && (i.current_buffer != buffer_id || old.borrow().buffer == buffer_id)
                 {
-                    point = final_window.point;
+                    point = final_window.point();
                 }
             }
             Some((buffer_id, point))
@@ -3962,7 +4150,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     let old_selected = f.borrow().selected.clone();
     let selected_buffer = old_selected.borrow().buffer;
     if let Some(buffer) = i.buffers.get(selected_buffer) {
-        old_selected.borrow_mut().point = buffer.borrow().point();
+        old_selected.borrow_mut().set_point(buffer.borrow().point());
     }
     let mut outgoing = f.borrow().windows.clone();
     if let Some(minibuffer) = &f.borrow().minibuffer {
@@ -3979,6 +4167,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     // The current root extent must be measured before any window is
     // marked dead: it is the span of the live non-minibuffer windows.
     let mut cur_specs: Vec<Vec<Value>> = Vec::new();
+    let mut live_buffers = std::collections::HashMap::new();
     {
         let fr = f.borrow();
         for w in &fr.windows {
@@ -3986,6 +4175,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             if wb.dead || wb.minibuffer {
                 continue;
             }
+            live_buffers.insert(wb.id, wb.buffer);
             cur_specs.push(vec![
                 Value::Nil,
                 Value::Nil,
@@ -3999,6 +4189,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             ]);
         }
     }
+    let shown_buffers = live_buffers.values().copied().collect();
     if let Some(root) = f.borrow().root.clone() {
         // The saved topology holds its own child lists and revives the
         // saved nodes. Unsaved internal windows must become dead too.
@@ -4006,6 +4197,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     }
     let mut new_windows: Vec<WindowRef> = Vec::new();
     let mut marks: Vec<(usize, usize)> = Vec::new();
+    let mut missing = Vec::new();
     // GNU stores normalized sizes and re-lays the configuration out in
     // the frame's current root extent: map each window's edges
     // proportionally from the saved extent to the live one (identity
@@ -4032,9 +4224,15 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
         }
         Some((t, l, b, r))
     };
-    // GNU restores the minibuffer window to its saved rectangle; its
-    // top edge is the bottom of the root extent regular windows map
-    // into (persistent chrome like the tty menu row keeps the top).
+    // Batch splits can move windows past the frame's native rows.
+    // Restoration fits the saved layout in the current frame dimensions.
+    let batch_rows = if i.noninteractive { batch_frame_bar_rows(i, &f) } else { None };
+    let batch_dimensions = batch_rows.map(|_| {
+        let frame = f.borrow();
+        let (width, height, top) =
+            batch_window_dimensions(&frame).unwrap_or((frame.width, frame.height, 0));
+        (width, frame.batch_native_height.unwrap_or(height + top))
+    });
     let mut mini_top: Option<i128> = None;
     let content_specs: Vec<Vec<Value>> = specs
         .iter()
@@ -4051,10 +4249,16 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
         }
         if let Some(Value::Window(w)) = v.first() {
             let mut wb = w.borrow_mut();
-            wb.top = spec_int(&v, 5).max(0) as usize;
             wb.height = spec_int(&v, 6).max(0) as usize;
             wb.left = spec_int(&v, 7).max(0) as usize;
-            wb.width = spec_int(&v, 8).max(0) as usize;
+            if let Some((width, height)) = batch_dimensions {
+                wb.top = height.saturating_sub(wb.height);
+                wb.left = 0;
+                wb.width = width;
+            } else {
+                wb.top = spec_int(&v, 5).max(0) as usize;
+                wb.width = spec_int(&v, 8).max(0) as usize;
+            }
             wb.dedicated = v.get(9).cloned().unwrap_or(Value::Nil);
             if restore_old_buffer {
                 wb.old_buffer = v.get(21).cloned().unwrap_or(Value::Nil);
@@ -4064,17 +4268,19 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             }
             wb.dead = false;
             restore_window_view(i, &mut wb, &v, true);
-            mini_top = Some(spec_int(&v, 5));
+            mini_top = Some(wb.top as i128);
         }
     }
     let map = extent_of(&content_specs).zip(extent_of(&cur_specs)).map(
         |((st, sl, sb, sr), (ct, cl, cb, cr))| {
             let (sh, sw) = ((sb - st).max(1), (sr - sl).max(1));
-            let cb = mini_top.unwrap_or(cb);
-            let (ch, cw) = ((cb - ct).max(1), (cr - cl).max(1));
+            let origin = batch_rows.map_or(ct, |rows| rows as i128);
+            let bottom = mini_top.unwrap_or(cb);
+            let rows = (bottom - origin).max(1);
+            let cw = (cr - cl).max(1);
             move |top: i128, height: i128, left: i128, width: i128| {
-                let nt = ct + (top - st) * ch / sh;
-                let nb = ct + (top + height - st) * ch / sh;
+                let nt = origin + (top - st) * rows / sh;
+                let nb = origin + (top + height - st) * rows / sh;
                 let nl = cl + (left - sl) * cw / sw;
                 let nr = cl + (left + width - sl) * cw / sw;
                 (nt, (nb - nt).max(0), nl, (nr - nl).max(0))
@@ -4093,11 +4299,22 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             // killed since the snapshot gets replaced like
             // replace_buffer_in_windows — other-buffer, then any live
             // buffer, then a fresh *scratch*.
-            wb.buffer = if i.buffers.get(bid).map(|b| b.borrow().live).unwrap_or(false) {
+            let saved_buffer_live = i.buffer_live(bid);
+            let previous = live_buffers.get(&wb.id).copied();
+            let dedicated = v.get(9).cloned().unwrap_or(Value::Nil);
+            wb.buffer = if saved_buffer_live {
                 bid
             } else {
-                i.buffers
-                    .other(bid)
+                missing.push(Value::list(vec![
+                    Value::Window(w.clone()),
+                    v.get(23).cloned().or_else(|| i.buffer_value(bid)).unwrap_or(Value::Nil),
+                    Value::Int(spec_int(v, 3) + 1),
+                    Value::Int(spec_int(v, 2) + 1),
+                    dedicated.clone(),
+                    Value::from_bool(previous.is_some()),
+                ]));
+                previous.filter(|id| i.buffer_live(*id))
+                    .or_else(|| i.buffers.other_visible_pref(bid, &shown_buffers, false))
                     .or_else(|| i.buffers.list().first().copied())
                     .unwrap_or_else(|| i.create_buffer("*scratch*"))
             };
@@ -4125,7 +4342,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             // window's BODY height (total minus the mode-line row).
             wb.new_total = (nh - 1).max(0);
             wb.new_pixel = (nh - 1).max(0);
-            wb.dedicated = v.get(9).cloned().unwrap_or(Value::Nil);
+            wb.dedicated = if saved_buffer_live { dedicated } else { Value::Nil };
             if restore_old_buffer {
                 wb.old_buffer = v.get(21).cloned().unwrap_or(Value::Nil);
             }
@@ -4135,9 +4352,9 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             wb.prev_buffers = v.get(12).cloned().unwrap_or(Value::Nil);
             wb.next_buffers = v.get(13).cloned().unwrap_or(Value::Nil);
             wb.dead = false;
-            let saved_buffer_live = i.buffer_live(bid);
             restore_window_view(i, &mut wb, v, saved_buffer_live);
         }
+        register_window_buffer(i, &w);
         if let Some(Value::Int(m)) = v.get(14) {
             marks.push((spec_int(v, 1).max(0) as usize, (*m).max(0) as usize));
         }
@@ -4146,6 +4363,11 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     {
         let mut fr = f.borrow_mut();
         fr.windows = new_windows;
+        if let Some(rows) = batch_rows {
+            fr.text_margin = rows;
+            fr.batch_pixel_row_offsets = (0, 0);
+            fr.batch_root_top = None;
+        }
         // Detach stale leaf links, then reconstruct the saved tree
         // from the same window objects and preserved directions.
         for w in &fr.windows {
@@ -4177,6 +4399,11 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
                 }
             }
         };
+        if batch_dimensions.is_some() {
+            for window in fr.root.iter().chain(fr.separate_minibuffer()) {
+                reset_batch_window_pixel_adjustments(window);
+            }
+        }
         match &selected {
             Value::Window(w) => fr.selected = w.clone(),
             _ => {
@@ -4191,13 +4418,13 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
     if let Value::Window(w) = &selected {
         w.borrow_mut().use_time = next_use_time(i);
         let (bid, pt) = {
-            let mut wb = w.borrow_mut();
+            let wb = w.borrow();
             if let Some((buffer, point)) = preserved {
                 if wb.buffer == buffer {
-                    wb.point = point;
+                    wb.set_point(point);
                 }
             }
-            (wb.buffer, wb.point)
+            (wb.buffer, wb.point())
         };
         if let Some(b) = i.buffers.get(bid) {
             {
@@ -4213,9 +4440,15 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             b.borrow_mut().set_mark(pos);
         }
     }
+    if arg(&a, 1).is_nil() && let Value::Record(record) = &a[0] {
+        let selected_frame = record.borrow().get(8).cloned().unwrap_or(frame_value);
+        if matches!(&selected_frame, Value::Frame(frame) if !frame.borrow().dead) {
+            f_select_frame(i, vec![selected_frame, Value::t()].into())?;
+        }
+    }
     // GNU set_window_configuration's tail: the config's saved current
     // buffer becomes current again when still live (dead → leave as is).
-    if let Some(Value::Buffer(b)) = window_config_curbuf(tag, &a[0]) {
+    if let Some(Value::Buffer(b)) = saved_current {
         let bid = b.borrow().id;
         if i.buffer_live(bid) {
             i.set_current_buffer(bid);
@@ -4226,7 +4459,7 @@ pub(crate) fn f_set_window_configuration(i: &mut Interp, a: crate::lisp::Argv) -
             }
         }
     }
-    Ok(Value::Sym(sym::T))
+    finish_window_restore(i, &f, missing, true)
 }
 
 fn window_config_tree_shape_equal(left: &Value, right: &Value) -> bool {
@@ -4315,7 +4548,7 @@ pub(crate) fn window_configuration_layout_equal(left: &Value, right: &Value) -> 
         }
         // Buffer, complete geometry and margins define the visible layout.
         // GNU ignores point/start/hscroll, dedication and combination limits.
-        for field in [1, 5, 6, 7, 8, 15, 16] {
+        for field in [1, 5, 6, 7, 8, 15, 16, 22] {
             if !eq_values(
                 left.get(field).unwrap_or(&Value::Nil),
                 right.get(field).unwrap_or(&Value::Nil),
@@ -4681,41 +4914,15 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             return Err(i.error("Size of new window too small (after split)"));
         }
     }
-    // GNU batch/tty quirk: the first *vertical* split materializes the
-    // menu-bar line — the content area shifts down one row and the
-    // minibuffer window moves down with it (`frame-height' keeps
-    // reporting the old value; observed GNU -Q: 'below split gives
-    // root (0 1 80 25), minibuffer (0 25 80 26)).  A horizontal
-    // ('right/'left) split does NOT shift: GNU reports
-    // (0 0 40 24)/(40 0 80 24).
-    let graphical = frame_is_graphical(i, &f);
-    {
-        let mut ff = f.borrow_mut();
-        if !graphical && ff.tty_layout.is_none() && !ff.menu_shift && !hor {
-            let mut mtop = 0;
-            for w2 in &ff.windows {
-                let mut wb = w2.borrow_mut();
-                wb.top += 1;
-                mtop = mtop.max(wb.top + wb.height);
-            }
-            if let Some(r) = &ff.root {
-                let mut rb = r.borrow_mut();
-                if rb.horiz.is_some() {
-                    rb.top += 1;
-                    rb.height = mtop.saturating_sub(rb.top);
-                }
-            }
-            if let Some(mb) = &ff.minibuffer {
-                let top = mb.borrow().top;
-                mb.borrow_mut().top = top + 1;
-            }
-            ff.menu_shift = true;
-        }
+    let batch_rows = batch_frame_bar_rows(i, &f);
+    if !hor && let Some(rows) = batch_rows {
+        position_batch_frame_windows(&mut f.borrow_mut(), rows, true);
     }
     let reference = if internal { f.borrow().selected.clone() } else { w.clone() };
     let buf = reference.borrow().buffer;
     let point = window_point(i, &reference);
     let new = Window::new(buf);
+    register_window_buffer(i, &new);
     new.borrow_mut().change_frame = Some(f.borrow().id);
     new.borrow_mut().change_clock = Some(f.borrow().change_stamp.clone());
     record_buffer_display(i, buf);
@@ -4753,16 +4960,16 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     {
         let mut wb = w.borrow_mut();
         let mut nw = new.borrow_mut();
-        nw.point = point;
+        nw.set_point(point);
         set_window_old_point(i, &mut nw, point);
         if internal {
             let reference = reference.borrow();
-            nw.start = reference.start;
+            nw.set_start(reference.start());
             nw.margins = reference.margins;
             nw.fringes = reference.fringes;
             nw.scroll_bars = reference.scroll_bars;
         } else {
-            nw.start = wb.start;
+            nw.set_start(wb.start());
         }
         nw.left = n_geo.0;
         nw.top = n_geo.1;
@@ -4857,7 +5064,7 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         {
             let mut pb = p.borrow_mut();
             pb.normal_size = normal_size;
-            pb.combination_limit = combination_limit;
+            pb.combination_limit = Value::from_bool(combination_limit);
             pb.parent = w.borrow().parent.clone();
             if pixel_split.is_some() {
                 let mut old = w.borrow_mut();
@@ -4894,6 +5101,9 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     // above/left.
     {
         let mut frame = f.borrow_mut();
+        if hor && batch_rows.is_some() {
+            frame.batch_root_top = batch_rows;
+        }
         if let Some(root) = &frame.root {
             let mut leaves = Vec::new();
             subtree_leaves(root, &mut leaves);
@@ -4988,6 +5198,8 @@ pub(crate) fn mark_tree_dead(i: &Interp, w: &WindowRef) {
         if !wb.dead && wb.horiz.is_none() {
             wb.old_buffer = i.buffer_value(wb.buffer).unwrap_or(Value::Nil);
         }
+        wb.point_marker.borrow_mut().buffer = None;
+        wb.start_marker.borrow_mut().buffer = None;
         wb.dead = true;
         std::mem::take(&mut wb.children)
     };
@@ -4996,21 +5208,70 @@ pub(crate) fn mark_tree_dead(i: &Interp, w: &WindowRef) {
     }
 }
 
-fn materialize_menu_bar_after_root_collapse(frame: &mut Frame) {
-    if frame.ns_layout.is_some() || frame.tty_layout.is_some() || frame.menu_shift {
-        return;
+fn batch_frame_bar_rows(i: &Interp, frame: &FrameRef) -> Option<usize> {
+    if frame_is_graphical(i, frame) || frame.borrow().tty_layout.is_some() {
+        return None;
     }
-    let Some(root) = frame.root.clone() else {
-        return;
+    let (menu, tabs) = terminal_frame_bar_rows(i, frame);
+    Some(menu + tabs)
+}
+
+fn terminal_frame_bar_rows(i: &Interp, frame: &FrameRef) -> (usize, usize) {
+    let available = {
+        let frame = frame.borrow();
+        if let Some(layout) = &frame.tty_layout {
+            return layout.visible_rows(frame.height);
+        }
+        frame.height.saturating_sub(2)
     };
-    if root.borrow().horiz.is_some() {
-        return;
+    let menu = usize::from(frame_parameter_value(i, frame, "menu-bar-lines").int().unwrap_or(1) > 0);
+    let tabs = frame_parameter_positive_size(i, frame, "tab-bar-lines", 0);
+    let menu = menu.min(available);
+    (menu, tabs.min(available - menu))
+}
+
+fn position_batch_frame_windows(frame: &mut Frame, rows: usize, move_minibuffer: bool) {
+    fn shift_tree(window: &WindowRef, old_origin: usize, new_origin: usize) {
+        let children = {
+            let mut data = window.borrow_mut();
+            data.top = new_origin + data.top.saturating_sub(old_origin);
+            data.children.clone()
+        };
+        for child in children {
+            shift_tree(&child, old_origin, new_origin);
+        }
     }
-    root.borrow_mut().top += 1;
-    if let Some(minibuffer) = &frame.minibuffer {
-        minibuffer.borrow_mut().top += 1;
+    let Some(root) = &frame.root else { return };
+    frame.batch_root_top = None;
+    let (top, height) = {
+        let root = root.borrow();
+        (root.top, root.height)
+    };
+    if top != rows {
+        shift_tree(root, top, rows);
+        frame.batch_pixel_row_offsets.0 += rows as i128 - top as i128;
     }
-    frame.menu_shift = true;
+    if move_minibuffer && let Some(minibuffer) = frame.separate_minibuffer() {
+        let mut minibuffer = minibuffer.borrow_mut();
+        let new_top = rows + height;
+        let shift = new_top as i128 - minibuffer.top as i128;
+        minibuffer.top = new_top;
+        drop(minibuffer);
+        frame.batch_pixel_row_offsets.1 += shift;
+    }
+    frame.menu_shift = rows != 0;
+}
+
+fn reset_batch_window_pixel_adjustments(window: &WindowRef) {
+    let children = {
+        let mut window = window.borrow_mut();
+        window.pixelwise_width_adjustment = 0;
+        window.pixelwise_height_adjustment = 0;
+        window.children.clone()
+    };
+    for child in children {
+        reset_batch_window_pixel_adjustments(&child);
+    }
 }
 
 fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -5056,6 +5317,7 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         None
     };
     let use_mru = i.sym_is(&choice, mru) || i.sym_is(&choice, sym::UNBOUND);
+    let batch_bar_rows = batch_frame_bar_rows(i, &f);
     let mut ff = f.borrow_mut();
     if deleted.len() >= ff.windows.len() {
         return Err(i.error("Attempt to delete minibuffer or sole ordinary window"));
@@ -5182,8 +5444,10 @@ fn f_delete_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     w.borrow_mut().parent = None;
     mark_tree_dead(i, &w);
     ff.windows.retain(|window| !deleted.contains(&window.borrow().id));
-    if root_was_internal && ff.windows.len() == 1 {
-        materialize_menu_bar_after_root_collapse(&mut ff);
+    if root_was_internal && ff.windows.len() == 1 && let Some(rows) = batch_bar_rows {
+        // Deleting a single window positions the surviving root below the
+        // bars while keeping the minibuffer at its current origin.
+        position_batch_frame_windows(&mut ff, rows, false);
     }
     let fallback = sel_dead.then(|| ff.windows[del_idx % ff.windows.len()].clone());
     drop(ff);
@@ -5314,7 +5578,7 @@ pub(crate) fn f_select_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
         if let Some(old) = old_sel {
             let old_bid = old.borrow().buffer;
             if let Some(buffer) = i.buffers.get(old_bid) {
-                old.borrow_mut().point = buffer.borrow().point();
+                old.borrow_mut().set_point(buffer.borrow().point());
             }
         }
         let changed_frame = i
@@ -5336,7 +5600,7 @@ pub(crate) fn f_select_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
         i.selected_frame = Some(f);
         let (bid, point) = {
             let wb = w.borrow();
-            (wb.buffer, wb.point)
+            (wb.buffer, wb.point())
         };
         if let Some(buffer) = i.buffers.get(bid) {
             let mut buffer = buffer.borrow_mut();
@@ -5392,6 +5656,25 @@ fn f_previous_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     next_window_in_cycle(i, a, false)
 }
 
+pub(crate) fn f_window_safely_shrinkable(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let window = win_valid(i, &arg(&a, 0))?;
+    let value = Value::Window(window.clone());
+    win_live_req(i, &value)?;
+    let (left, right) = {
+        let window = window.borrow();
+        (window.left, window.left + window.width)
+    };
+    let previous = next_window_in_cycle(i, vec![value.clone()].into(), false)?;
+    if let Value::Window(previous) = previous {
+        let previous = previous.borrow();
+        if previous.left + previous.width == right {
+            return Ok(Value::t());
+        }
+    }
+    let next = next_window_in_cycle(i, vec![value].into(), true)?;
+    Ok(Value::from_bool(matches!(next, Value::Window(next) if next.borrow().left == left)))
+}
+
 fn f_walk_windows(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let fun = a[0].clone();
     let f = sel_frame(i).unwrap();
@@ -5405,37 +5688,6 @@ fn f_walk_windows(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// Live windows in cyclic display order, starting at the selected window
 /// (or the specified frame's selected window).  All current tty frames are
 /// visible; their minibuffers occur after the ordinary leaf windows.
-fn buffer_window_cycle(i: &Interp, all_frames: &Value, minibuf: bool) -> Vec<WindowRef> {
-    let frames = match all_frames {
-        Value::Frame(f) => vec![f.clone()],
-        Value::Nil => i.selected_frame.iter().cloned().collect(),
-        _ => i.frames.clone(),
-    };
-    let start = match all_frames {
-        Value::Frame(f) => Some(f.borrow().selected.clone()),
-        _ => sel_window(i),
-    };
-    let mut windows = Vec::new();
-    for f in frames {
-        let f = f.borrow();
-        if f.dead {
-            continue;
-        }
-        for w in f.windows.iter().chain(f.minibuffer.iter()) {
-            let wb = w.borrow();
-            if !wb.dead && wb.horiz.is_none() && (!wb.minibuffer || minibuf) {
-                windows.push(w.clone());
-            }
-        }
-    }
-    if let Some(start) = start {
-        if let Some(pos) = windows.iter().position(|w| Rc::ptr_eq(w, &start)) {
-            windows.rotate_left(pos);
-        }
-    }
-    windows
-}
-
 pub(crate) fn f_get_buffer_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let bid = match a.first() {
         None | Some(Value::Nil) => i.current_buffer,
@@ -5449,15 +5701,38 @@ pub(crate) fn f_get_buffer_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
     if !i.buffer_live(bid) {
         return Ok(Value::Nil);
     }
-    let windows = buffer_window_cycle(i, &arg(&a, 1), i.minibuf_level > 0);
+    let scope = arg(&a, 1);
     let selected = sel_window(i);
+    let from = match &scope {
+        Value::Frame(frame) => Some(frame.borrow().selected.clone()),
+        _ => selected.clone(),
+    };
+    let Some(from) = from else {
+        return Ok(Value::Nil);
+    };
+    let visible = i.q("visible");
+    // The single-window lookup uses the selected frame for nil, and
+    // starts on the requested frame's selected window for a frame.
+    let scope = match scope {
+        Value::Nil => Value::Sym(i.q("lambda")),
+        Value::Frame(_) | Value::Int(0) => scope,
+        Value::Sym(symbol) if symbol == visible => scope,
+        _ => Value::t(),
+    };
+    let windows = window_list::windows(i, &from, &Value::t(), &scope);
+    let active_minibuffer = i.active_minibuffer();
     let selected_frame = sel_frame(i);
     let mut best = None;
     let mut best_on_selected_frame = false;
     for w in windows {
-        if w.borrow().buffer != bid {
+        let data = w.borrow();
+        if data.buffer != bid
+            || (data.minibuffer
+                && !active_minibuffer.is_some_and(|active| Rc::ptr_eq(active, &w)))
+        {
             continue;
         }
+        drop(data);
         if selected.as_ref().is_some_and(|s| Rc::ptr_eq(s, &w)) {
             return Ok(Value::Window(w));
         }
@@ -5498,13 +5773,10 @@ fn f_get_buffer_window_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
             return Err(i.error(format!("No such buffer {}", repr)));
         }
     };
-    // MINIBUF: t → always include the minibuffer window, nil → only
-    // while the minibuffer is active, anything else → never.
-    let minibuf_ok = match a.get(1) {
-        Some(v) if v.truthy() => i.sym_is(v, crate::lisp::obarray::sym::T),
-        _ => i.minibuf_level > 0,
+    let Some(selected) = sel_window(i) else {
+        return Ok(Value::Nil);
     };
-    let windows = buffer_window_cycle(i, &arg(&a, 2), minibuf_ok);
+    let windows = window_list::windows(i, &selected, &arg(&a, 1), &arg(&a, 2));
     let indirect = a.get(3).map(|v| v.truthy()).unwrap_or(false);
     let base_id = |id: usize| {
         i.buffers
@@ -5513,20 +5785,23 @@ fn f_get_buffer_window_list(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     };
     let buf_base = base_id(bid);
     let mut out: Vec<Value> = Vec::new();
+    let mut related = Vec::new();
     for w in windows {
         let wb = w.borrow();
         if wb.buffer == bid {
             out.push(Value::Window(w.clone()));
-        } else if indirect {
+        }
+        if indirect {
             let wbase = base_id(wb.buffer);
             if buf_base == Some(wb.buffer)
                 || wbase == Some(bid)
                 || (buf_base.is_some() && buf_base == wbase)
             {
-                out.push(Value::Window(w.clone()));
+                related.push(Value::Window(w.clone()));
             }
         }
     }
+    out.extend(related);
     Ok(Value::list(out))
 }
 
@@ -5561,7 +5836,7 @@ fn f_window_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     Ok(Value::Int(w.borrow().height as i128))
 }
-fn f_window_body_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_window_body_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
     if let Some(frame) = frame_of_window(i, &w) && ns_frame::has_native_layout(&frame) {
         return native_window_body_size(i, &frame, &w, false, &arg(&a, 1));
@@ -5596,7 +5871,11 @@ fn f_window_body_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     });
     if a.get(1).is_some_and(Value::truthy) && !remapped_units {
         let frame = frame.ok_or_else(|| i.error("No frame"))?;
-        let total_pixels = (height as f64 * winxtra::window_pixel_scale_y(i, &w)).round();
+        let total_pixels = if batch_frame_bar_rows(i, &frame).is_some() {
+            winxtra::window_pixel_extent(i, &w, false)? as f64
+        } else {
+            (height as f64 * winxtra::window_pixel_scale_y(i, &w)).round()
+        };
         let decoration_pixels =
             (mode_line + header + tab).saturating_mul(frame_char_height(i, &frame)) as f64;
         let scroll_pixels = if horizontal_scroll_side.is_some() {
@@ -5690,7 +5969,11 @@ pub(crate) fn win_body_width(i: &Interp, w: &WindowRef) -> usize {
     let margin_right = margins
         .1
         .min(width_after_fringes.saturating_sub(margin_left.saturating_add(1)));
-    let divider = usize::from(frame_width.is_some_and(|width| window_left + window_width < width));
+    let divider = usize::from(if graphical {
+        frame_width.is_some_and(|width| window_left + window_width < width)
+    } else {
+        winxtra::has_window_neighbor(w, true)
+    });
     width_after_fringes
         .saturating_sub(margin_left.saturating_add(margin_right))
         .saturating_sub(divider)
@@ -5725,7 +6008,7 @@ fn window_remapped_default_char_size(i: &Interp, w: &WindowRef, horizontal: bool
         frame_char_height(i, &frame).max(1)
     };
     let Some((default_style, remapped_style)) =
-        crate::frontend::default_face_font_styles_for_window(i, &frame, w)
+        crate::frontend::window_face_font_styles(i, &frame, w, "default")
     else {
         return canonical;
     };
@@ -5815,7 +6098,19 @@ fn f_window_body_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 fn f_window_text_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_window_body_width(i, vec![arg(&a, 0), Value::Nil].into())
+    let w = win_live(i, &arg(&a, 0))?;
+    if let Some(frame) = frame_of_window(i, &w)
+        && !frame_is_graphical(i, &frame)
+    {
+        // GNU's terminal body width reserves the separator column,
+        // while its text width reports the area before that reservation.
+        let separator = usize::from(winxtra::has_window_neighbor(&w, true));
+        return Ok(Value::Int((win_body_width(i, &w) + separator) as i128));
+    }
+    f_window_body_width(
+        i,
+        vec![Value::Window(w), Value::from_bool(arg(&a, 1).truthy())].into(),
+    )
 }
 fn f_window_hscroll(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = win_live(i, &arg(&a, 0))?;
@@ -5849,19 +6144,13 @@ fn f_temp_output_buffer_reset_window_state(i: &mut Interp, a: crate::lisp::Argv)
 pub(crate) fn native_window_pixel_bounds(
     i: &mut Interp, frame: &FrameRef, window: &WindowRef, body: bool,
 ) -> Result<(i128, i128, i128, i128), Flow> {
-    let (mut left, top, mut right, mut bottom) = if body {
+    let (mut left, top, mut right, bottom) = if body {
         winxtra::inside_pixel_edges_of(i, window)?
     } else {
         winxtra::pixel_edges_of(i, &Value::Window(window.clone()))?
     };
     if body {
         (left, right) = native_window_text_edges(i, frame, window);
-        let (_, _, scroll_height, horizontal, _) =
-            winxtra::window_scroll_bar_settings(i, window);
-        if horizontal.is_some() {
-            bottom -= scroll_height.unwrap_or(0) as i128;
-        }
-        bottom = bottom.max(top);
     }
     Ok((left, top, right, bottom))
 }
@@ -5935,15 +6224,13 @@ fn native_window_edges(
 }
 
 fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU `Fwindow_edges' (window.c):
-    // decode_any_window on WINDOW (nil → selected, dead windows ok);
-    // BODY non-nil requires a LIVE window and excludes the mode line.
+    // GNU window.el normalizes WINDOW before reading its geometry.
+    // BODY requires a live leaf and excludes window decorations.
     // ABSOLUTE reads the frame's display edges — nil on a batch tty, so
-    // the arithmetic lands on `number-or-marker-p nil'.  PIXELWISE is a
-    // no-op under canonical char geometry.
+    // the arithmetic lands on `number-or-marker-p nil'.
     let body = a.get(1).map(|v| v.truthy()).unwrap_or(false);
     let w = if body {
-        win_live(i, &arg(&a, 0))?
+        win_err_live(i, &arg(&a, 0))?
     } else {
         win_err_valid(i, &arg(&a, 0))?
     };
@@ -5955,6 +6242,23 @@ fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         && ns_frame::has_native_layout(frame)
     {
         return native_window_edges(i, frame, &w, body, absolute, pixelwise);
+    }
+    if let Some(frame) = &frame && !frame_is_graphical(i, frame) {
+        if absolute {
+            return Err(i.wrong_type_mut("number-or-marker-p", &Value::Nil));
+        }
+        if body || pixelwise {
+            // The terminal body uses its display origin even when a
+            // pending layout places the window at different cell edges.
+            let (left, top, right, bottom) = if body {
+                winxtra::inside_pixel_edges_of(i, &w)?
+            } else {
+                winxtra::window_pixel_edges_in_frame(i, frame, &w)
+            };
+            return Ok(Value::list(vec![
+                Value::Int(left), Value::Int(top), Value::Int(right), Value::Int(bottom),
+            ]));
+        }
     }
     let chrome = frame
         .as_ref()
@@ -5980,16 +6284,17 @@ fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     } else {
         (0, 0, 0)
     };
+    let body_width = body.then(|| win_body_width(i, &w));
+    let reported_top = frame.as_ref().and_then(|frame| batch_root_top(&frame.borrow(), &w));
     let ww = w.borrow();
+    let top = reported_top.unwrap_or(ww.top);
     let left = if body {
         ww.left.saturating_add(ww.margins.0)
     } else {
         ww.left
     };
-    let right = if body {
-        ww.left
-            .saturating_add(ww.width)
-            .saturating_sub(ww.margins.1)
+    let right = if let Some(width) = body_width {
+        left.saturating_add(width)
     } else {
         ww.left.saturating_add(ww.width)
     };
@@ -6000,7 +6305,7 @@ fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::list(vec![
         Value::Int(left as i128),
         Value::Int(
-            ww.top
+            top
                 .saturating_add(chrome.top_rows)
                 .saturating_add(header)
                 .saturating_add(tab)
@@ -6008,7 +6313,7 @@ fn f_window_edges(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         ),
         Value::Int(right as i128),
         Value::Int(
-            ww.top
+            top
                 .saturating_add(ww.height)
                 .saturating_add(chrome.top_rows)
                 .saturating_sub(shift.saturating_add(mode_line)) as i128,
@@ -6031,6 +6336,29 @@ fn f_window_at(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     };
     for f in &frames {
         let fb = f.borrow();
+        let native = ns_frame::has_native_layout(f);
+        if native || !frame_is_graphical(i, f) {
+            let (x, y) = if native {
+                // These are relative to the frame's inner area; the
+                // window pixel rectangles exclude the internal border.
+                (
+                    x.saturating_mul(frame_char_width(i, f) as i128),
+                    y.saturating_mul(frame_char_height(i, f) as i128),
+                )
+            } else {
+                (x, y)
+            };
+            for window in fb.windows.iter().chain(fb.separate_minibuffer()) {
+                if window.borrow().dead {
+                    continue;
+                }
+                let (left, top, right, bottom) = winxtra::window_pixel_edges_in_frame(i, f, window);
+                if x >= left && x < right && y >= top && y < bottom {
+                    return Ok(Value::Window(window.clone()));
+                }
+            }
+            continue;
+        }
         let shift = fmenu_shift(&fb);
         let chrome = crate::frontend::frame_chrome_rows(i, f, fb.height);
         for w in &fb.windows {
@@ -6101,10 +6429,10 @@ fn f_recenter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             None => line.saturating_sub(text_rows / 2),
         };
         drop(bb);
-        w.borrow_mut().start = {
+        w.borrow_mut().set_start({
             let bb = b.borrow();
             bb.text.line_start(target_line)
-        };
+        });
     }
     Ok(Value::Nil)
 }
@@ -6156,6 +6484,19 @@ impl VisualRowLayout {
     }
 }
 
+fn scroll_line_rows(
+    i: &Interp,
+    buffer: &crate::buffer::Buffer,
+    window: &WindowRef,
+    line: &EmacsText,
+    start: usize,
+) -> Option<crate::frontend::WindowLineRows> {
+    crate::frontend::visual_line_rows_for_window(i, buffer.id, window, line, start)
+        .or_else(|| {
+            crate::frontend::motion_line_rows_for_window(i, buffer.id, window, line, start, start)
+        })
+}
+
 fn visual_row_layout_at(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
@@ -6168,7 +6509,7 @@ fn visual_row_layout_at(
     let line_start = buffer.text.line_start(line_number).max(buffer.begv);
     let line_end = buffer.text.line_end(line_start).min(buffer.zv);
     let line = buffer.text.substring(line_start, line_end);
-    let rows = crate::frontend::visual_line_rows_for_window(i, buffer.id, window, &line, line_start)?;
+    let rows = scroll_line_rows(i, buffer, window, &line, line_start)?;
     let offset = position.saturating_sub(line_start);
     let row = if window_start { rows.row_at_window_start(offset) } else { rows.row_at_source(offset) }?;
     Some(VisualRowLayout {
@@ -6215,13 +6556,7 @@ fn visual_previous_row_start(
         let previous_line = buffer
             .text
             .substring(previous_line_start, previous_line_end);
-        let previous_rows = crate::frontend::visual_line_rows_for_window(
-            i,
-            buffer.id,
-            window,
-            &previous_line,
-            previous_line_start,
-        )?;
+        let previous_rows = scroll_line_rows(i, buffer, window, &previous_line, previous_line_start)?;
         let previous = previous_rows.row_start(previous_rows.len().checked_sub(1)?)?;
         Some(previous_line_start.saturating_add(previous))
     } else {
@@ -6229,30 +6564,31 @@ fn visual_previous_row_start(
     }
 }
 
-fn visual_row_distance(
+fn visual_row_offset(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
     window: &WindowRef,
-    from: usize,
-    to: usize,
-) -> Option<isize> {
-    let from = visual_row_layout_at(i, buffer, window, from, true)?;
-    let to = visual_row_layout_at(i, buffer, window, to, false)?;
-    if from.line_start == to.line_start {
-        return Some(to.row as isize - from.row as isize);
+    start: &VisualRowLayout,
+    point: &VisualRowLayout,
+    limit: usize,
+) -> Option<usize> {
+    if start.line_start >= point.line_start {
+        return Some(if start.line_start == point.line_start {
+            point.row.saturating_sub(start.row)
+        } else {
+            0
+        });
     }
-    let (first, last, sign) = if from.line_start < to.line_start { (from, to, 1) }
-        else { (to, from, -1) };
-    let mut distance = first.rows.len().saturating_sub(first.row).saturating_add(last.row);
-    let mut position = first.line_end + 1;
-    while position < last.line_start {
+    let mut distance = start.rows.len().saturating_sub(start.row).saturating_add(point.row);
+    let mut position = start.line_end + 1;
+    while position < point.line_start && distance < limit {
         let end = buffer.text.line_end(position).min(buffer.zv);
         let line = buffer.text.substring(position, end);
-        let rows = crate::frontend::visual_line_rows_for_window(i, buffer.id, window, &line, position)?;
+        let rows = scroll_line_rows(i, buffer, window, &line, position)?;
         distance = distance.saturating_add(rows.len());
         position = end + 1;
     }
-    Some(isize::try_from(distance).unwrap_or(isize::MAX) * sign)
+    Some(distance.min(limit))
 }
 
 fn visual_position_at_column(
@@ -6285,6 +6621,22 @@ fn visual_position_at_column(
     line_start.saturating_add(range.end)
 }
 
+fn visual_window_last_row(
+    i: &Interp,
+    buffer: &crate::buffer::Buffer,
+    window: &WindowRef,
+    mut start: usize,
+    text_rows: usize,
+) -> (usize, bool) {
+    for _ in 1..text_rows {
+        let Some(next) = visual_next_row_start(i, buffer, window, start) else {
+            return (start, true);
+        };
+        start = next;
+    }
+    (start, visual_next_row_start(i, buffer, window, start).is_none())
+}
+
 fn window_scroll_visual(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
@@ -6297,87 +6649,157 @@ fn window_scroll_visual(
     preserve_always: bool,
     whole: bool,
 ) -> Option<(usize, Option<usize>, bool)> {
-    visual_row_layout_at(i, buffer, window, start, true)?;
-    if n == 0 {
-        return Some((start, None, false));
-    }
+    let start_layout = visual_row_layout_at(i, buffer, window, start, true)?;
+    let point_layout = visual_row_layout_at(i, buffer, window, point, false)?;
     let direction = n.signum();
-    let mut new_start = start;
+    let terminal = frame_of_window(i, window).is_some_and(|frame| !frame_is_graphical(i, &frame));
+    let tab_width = crate::frontend::buffer_setting(i, "tab-width", buffer.id)
+        .int().and_then(|width| usize::try_from(width).ok())
+        .filter(|width| *width > 0).unwrap_or(8);
+    let cell_width = frame_of_window(i, window).map_or(1, |frame| frame_char_width(i, &frame).max(1));
+    let scroll_goal = || {
+        let row = visual_row_offset(i, buffer, window, &start_layout, &point_layout, text_rows)
+            .unwrap_or(0);
+        let offset = point.saturating_sub(point_layout.line_start);
+        let pixel = point_layout.rows.visual_pixel_for_source(point_layout.row, offset)
+            .unwrap_or_else(|| vertical_display_column_for_row(
+                &point_layout.line, &point_layout.rows.ranges[point_layout.row], offset, tab_width,
+            ).saturating_mul(cell_width));
+        let hscroll = window.borrow().hscroll;
+        // GNU's terminal motion starts the first row at column zero.
+        // On later rows the left truncation marker occupies one column.
+        let origin_adjustment = if terminal && hscroll != 0 {
+            if row == 0 { hscroll } else { 1 }
+        } else {
+            0
+        };
+        (row, pixel.saturating_add(origin_adjustment.saturating_mul(cell_width)))
+    };
+    let terminal_goal = if terminal && preserve_screen_position {
+        let previous_was_scroll = match i.symbol_value(i.q_soft("last-command").unwrap_or(u32::MAX)) {
+            Value::Sym(command) => i.get_prop(command, i.q_soft("scroll-command").unwrap_or(u32::MAX)).truthy(),
+            _ => false,
+        };
+        let goal = i.terminal_scroll_goal.get()
+            .filter(|(row, _)| *row > 0 && previous_was_scroll)
+            .unwrap_or_else(scroll_goal);
+        i.terminal_scroll_goal.set(Some(goal));
+        Some(goal)
+    } else {
+        None
+    };
+    let mut origin = start;
+    let forward_page = whole && direction > 0;
+    if terminal || forward_page {
+        let (last_visible, mut end_visible) =
+            visual_window_last_row(i, buffer, window, start, text_rows);
+        let last_layout = visual_row_layout_at(i, buffer, window, last_visible, true)?;
+        if terminal
+            && (point < start
+                || point_layout.screen_order() < start_layout.screen_order()
+                || point_layout.screen_order() > last_layout.screen_order())
+        {
+            // Scroll relative to a viewport centered on point when it is offscreen.
+            origin = point_layout.line_start + point_layout.rows.row_start(point_layout.row)?;
+            for _ in 0..text_rows / 2 {
+                let Some(previous) = visual_previous_row_start(i, buffer, window, origin) else {
+                    break;
+                };
+                origin = previous;
+            }
+            if forward_page {
+                end_visible = visual_window_last_row(i, buffer, window, origin, text_rows).1;
+            }
+        }
+        if forward_page && end_visible {
+            return Some((start, None, true));
+        }
+    }
+    if n == 0 {
+        return Some((origin, None, false));
+    }
+    let mut new_start = origin;
     let mut remaining = n.unsigned_abs();
-    let mut moved = 0i128;
-    let mut hit_edge = false;
     while remaining > 0 {
         let next = if direction > 0 {
             visual_next_row_start(i, buffer, window, new_start)
         } else {
             visual_previous_row_start(i, buffer, window, new_start)
         };
+        let next = next.filter(|position| direction < 0 || *position < buffer.zv);
         let Some(next) = next else {
-            hit_edge = true;
+            // Backward scrolling can stop at point-min after a partial move.
+            if direction > 0 || new_start == origin {
+                return Some((start, None, true));
+            }
             break;
         };
         new_start = next;
-        moved = moved.saturating_add(direction);
         remaining -= 1;
     }
 
-    let mut last_visible_start = new_start;
-    for _ in 1..text_rows.max(1) {
-        let Some(next) = visual_next_row_start(i, buffer, window, last_visible_start) else {
-            break;
-        };
-        last_visible_start = next;
-    }
+    let margin = if terminal {
+        crate::frontend::effective_scroll_margin(i, buffer.id, text_rows)
+    } else {
+        0
+    };
+    let last_point_row = text_rows.saturating_sub(margin + 1);
+    let (last_visible_start, _) =
+        visual_window_last_row(i, buffer, window, new_start, last_point_row + 1);
+    let first_visible_start = (0..margin)
+        .try_fold(new_start, |position, _| {
+            visual_next_row_start(i, buffer, window, position)
+        })
+        .unwrap_or(buffer.zv);
     let last_layout = visual_row_layout_at(i, buffer, window, last_visible_start, true)?;
-    let first_layout = visual_row_layout_at(i, buffer, window, new_start, true)?;
-    let point_layout = visual_row_layout_at(i, buffer, window, point, false)?;
+    let first_layout = visual_row_layout_at(i, buffer, window, first_visible_start, true)?;
     let snapped_point = if direction > 0
-        && (point < new_start || point_layout.screen_order() < first_layout.screen_order())
+        && (point < first_visible_start || point_layout.screen_order() < first_layout.screen_order())
     {
-        let next_visible = if point >= new_start && first_layout.line_start == point_layout.line_start {
+        let next_visible = if point >= first_visible_start && first_layout.line_start == point_layout.line_start {
             first_layout.rows.first_visible_source_at_or_after(
                 first_layout.row, point - first_layout.line_start,
             ).map(|offset| first_layout.line_start + offset)
         } else {
             None
         };
-        Some(next_visible.unwrap_or(new_start))
+        Some(next_visible.unwrap_or(first_visible_start))
     } else if direction < 0 && point_layout.screen_order() > last_layout.screen_order() {
         Some(last_visible_start)
     } else {
         None
     };
     let new_point =
-        if preserve_screen_position && (whole || preserve_always || snapped_point.is_some()) {
-            let row_offset = visual_row_distance(i, buffer, window, start, point)
-                .unwrap_or(0)
-                .max(0) as usize;
+        if preserve_screen_position
+            && ((margin == 0 && (whole || preserve_always)) || snapped_point.is_some()) {
+            let (row_offset, point_pixel) = terminal_goal.unwrap_or_else(scroll_goal);
             let mut point_row_start = new_start;
-            for _ in 0..row_offset.min(text_rows.saturating_sub(1)) {
+            for _ in 0..row_offset.clamp(margin, last_point_row) {
                 let Some(next) = visual_next_row_start(i, buffer, window, point_row_start) else {
+                    if terminal && direction > 0 {
+                        return Some((new_start, Some(buffer.zv), false));
+                    }
                     break;
                 };
                 point_row_start = next;
             }
-            let tab_width = crate::frontend::buffer_setting(i, "tab-width", buffer.id)
-                .int().and_then(|width| usize::try_from(width).ok())
-                .filter(|width| *width > 0).unwrap_or(8);
-            let cell_width = frame_of_window(i, window).map_or(1, |frame| frame_char_width(i, &frame).max(1));
-            let point_offset = point.saturating_sub(point_layout.line_start);
-            let point_pixel = point_layout.rows.visual_pixel_for_source(point_layout.row, point_offset)
-                .unwrap_or_else(|| vertical_display_column_for_row(
-                    &point_layout.line, &point_layout.rows.ranges[point_layout.row], point_offset, tab_width,
-                ).saturating_mul(cell_width));
             let new_layout = visual_row_layout_at(i, buffer, window, point_row_start, true)?;
-            Some(new_layout.rows.source_at_visual_pixel(new_layout.row, point_pixel)
-                .map_or_else(|| visual_position_at_column(
-                    &new_layout.line, &new_layout.rows.ranges[new_layout.row], new_layout.line_start,
-                    point_pixel / cell_width, tab_width,
-                ), |offset| new_layout.line_start + offset))
+            if terminal && new_layout.rows.terminal_right_edge.is_some() {
+                Some(crate::buffer::extra::visual_vertical_motion(
+                    i, buffer, window, point_row_start, 0,
+                    Some(point_pixel as f64 / cell_width as f64), None,
+                )?.0)
+            } else {
+                Some(new_layout.rows.source_at_visual_pixel(new_layout.row, point_pixel)
+                    .map_or_else(|| visual_position_at_column(
+                        &new_layout.line, &new_layout.rows.ranges[new_layout.row], new_layout.line_start,
+                        point_pixel / cell_width, tab_width,
+                    ), |offset| new_layout.line_start + offset))
+            }
         } else {
             snapped_point
         };
-    Some((new_start, new_point, hit_edge))
+    Some((new_start, new_point, false))
 }
 
 fn vertical_display_column_for_row(
@@ -6403,21 +6825,18 @@ fn vertical_display_column_for_row(
 }
 
 fn window_scroll(i: &mut Interp, w: &WindowRef, n: i128, whole: bool) -> bool {
-    let (buf, selected, start, height) = {
+    let (buf, selected, start, text_rows) = {
         let sel = i
             .selected_frame
             .as_ref()
             .map(|f| std::rc::Rc::ptr_eq(w, &f.borrow().selected))
             .unwrap_or(false);
         let wb = w.borrow();
-        (wb.buffer, sel, wb.start, wb.height)
+        (wb.buffer, sel, wb.start(), crate::frontend::window_text_rows_for_lisp(i, &wb))
     };
     let Some(b) = i.buffers.get(buf) else {
         return true;
     };
-    // The window height already excludes the mini-window; only its mode
-    // line is outside the text area.
-    let text_rows = height.saturating_sub(1).max(1);
     let preserve_value = i
         .q_soft("scroll-preserve-screen-position")
         .filter(|symbol| i.bound_p(*symbol))
@@ -6433,7 +6852,7 @@ fn window_scroll(i: &mut Interp, w: &WindowRef, n: i128, whole: bool) -> bool {
         let point = if selected {
             bb.point()
         } else {
-            w.borrow().point
+            w.borrow().point()
         };
         window_scroll_visual(
             i,
@@ -6449,209 +6868,153 @@ fn window_scroll(i: &mut Interp, w: &WindowRef, n: i128, whole: bool) -> bool {
         )
     };
     if let Some((new_start, new_point, hit_edge)) = visual_scroll {
-        w.borrow_mut().start = new_start;
+        w.borrow_mut().set_start(new_start);
         if let Some(point) = new_point {
             if selected {
                 b.borrow_mut().set_point(point);
             } else {
-                w.borrow_mut().point = point;
+                w.borrow_mut().set_point(point);
             }
         }
         return !hit_edge;
     }
-    let (new_start, new_point, hit_edge) = {
+    if n == 0 && !i.noninteractive {
+        return true;
+    }
+    let (new_start, new_point) = {
         let bb = b.borrow();
-        let len = bb.text.len();
+        let len = bb.zv;
         let point = if selected {
             bb.point()
         } else {
-            w.borrow().point
+            w.borrow().point()
         };
-        let point_vpos = bb
-            .text
-            .line_of_pos(point)
-            .saturating_sub(bb.text.line_of_pos(start));
-        let point_column = point.saturating_sub(bb.text.line_start(point));
+        let point_line = bb.text.line_of_pos(point);
+        let start = start.clamp(bb.begv, len);
+        let point_vpos = point_line.saturating_sub(bb.text.line_of_pos(start));
+        let point_column = point.saturating_sub(bb.text.line_start(point_line));
+        // Batch has no displayed rows to locate point. GNU's line-based
+        // scrolling starts from a viewport centered on point in that case.
+        let start = if i.noninteractive {
+            bb.text.line_start(point_line.saturating_sub(text_rows / 2)).max(bb.begv)
+        } else {
+            start
+        };
+        let start_line = bb.text.line_of_pos(start);
+        if (n == 0 && start >= len)
+            || (!i.noninteractive && n > 0 && whole
+                && bb.text.line_of_pos(len) - start_line < text_rows)
+        {
+            return false;
+        }
         let mut new_start = start;
-        let mut hit_edge = false;
         if n > 0 {
             let mut p = start;
             for _ in 0..n {
                 let e = bb.text.line_end(p);
-                if e >= len {
-                    hit_edge = true;
-                    break;
+                if e.saturating_add(1) >= len {
+                    return false;
                 }
                 p = e + 1;
             }
             new_start = p;
         } else if n < 0 {
-            let line = bb.text.line_of_pos(start);
-            // unsigned_abs: -(i128::MIN) would overflow.
-            let steps = n.unsigned_abs() as usize;
-            if line < steps {
-                hit_edge = true;
+            if start == bb.begv {
+                return false;
             }
-            new_start = bb.text.line_start(line.saturating_sub(steps));
+            let steps = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+            new_start = bb.text.line_start(start_line.saturating_sub(steps)).max(bb.begv);
         }
-        // Start of the last visible line under new_start.
-        let mut last_vis = new_start;
-        {
-            let mut q = new_start;
-            for _ in 0..text_rows.saturating_sub(1) {
-                let e = bb.text.line_end(q);
-                if e >= len {
-                    break;
-                }
-                q = e + 1;
-                last_vis = q;
-            }
-        }
-        let snapped_point = if n > 0 && point < new_start {
-            Some(new_start)
-        } else if n < 0 && point > bb.text.line_end(last_vis) {
-            Some(last_vis)
+        let margin = if i.noninteractive {
+            crate::frontend::effective_scroll_margin(i, buf, text_rows)
         } else {
-            None
+            0
+        };
+        let last_point_row = text_rows.saturating_sub(margin + 1);
+        let new_start_line = bb.text.line_of_pos(new_start);
+        let viewport_position = |row| {
+            if row == 0 {
+                new_start
+            } else {
+                bb.text.line_start(new_start_line + row).min(len)
+            }
+        };
+        let snapped_point = match n.signum() {
+            1 => {
+                let top = viewport_position(margin);
+                (point < top).then_some(top)
+            }
+            -1 => {
+                let bottom = viewport_position(last_point_row);
+                (point > bb.text.line_end(bottom)).then_some(bottom)
+            }
+            _ => None,
         };
         let new_point =
-            if preserve_screen_position && (whole || preserve_always || snapped_point.is_some()) {
-                let mut preserved_point = new_start;
-                for _ in 0..point_vpos.min(text_rows.saturating_sub(1)) {
-                    let end = bb.text.line_end(preserved_point);
-                    if end >= len {
-                        break;
-                    }
-                    preserved_point = end + 1;
-                }
-                let end = bb.text.line_end(preserved_point);
+            if preserve_screen_position
+                && ((margin == 0 && (whole || preserve_always)) || snapped_point.is_some())
+            {
+                let preserved_point = viewport_position(point_vpos.clamp(margin, last_point_row));
+                let end = bb.text.line_end(preserved_point).min(len);
                 Some(preserved_point + point_column.min(end.saturating_sub(preserved_point)))
             } else {
                 snapped_point
             };
-        (new_start, new_point, hit_edge)
+        (new_start, new_point)
     };
-    w.borrow_mut().start = new_start;
+    w.borrow_mut().set_start(new_start);
     if let Some(p) = new_point {
         if selected {
             b.borrow_mut().set_point(p);
         } else {
-            w.borrow_mut().point = p;
+            w.borrow_mut().set_point(p);
         }
     }
-    !hit_edge
+    true
 }
 
-/// Signal `end-of-buffer'/`beginning-of-buffer' for a partial scroll
-/// when `scroll-error-top-bottom' is nil (GNU Fscroll_up semantics).
 fn scroll_edge_signal(i: &mut Interp, up: bool) -> EvalResult {
-    let setb = i.q("scroll-error-top-bottom");
-    let v = i.symbol_value(setb);
-    if v.is_nil() || matches!(v, Value::Sym(s) if s == crate::lisp::sym::UNBOUND) {
-        let sym = i.q(if up {
-            "end-of-buffer"
-        } else {
-            "beginning-of-buffer"
-        });
-        return Err(i.signal_data(sym, Vec::new()));
-    }
-    Ok(Value::Nil)
+    let condition = i.q(if up {
+        "end-of-buffer"
+    } else {
+        "beginning-of-buffer"
+    });
+    Err(i.signal_data(condition, Vec::new()))
 }
 
 /// Default scroll amount: the window's text height minus
 /// `next-screen-context-lines' (GNU `window_scroll' page default).
 fn scroll_default_lines(i: &mut Interp, w: &WindowRef) -> i128 {
     let ctx_id = i.q("next-screen-context-lines");
-    let ctx = i.symbol_value(ctx_id).int().unwrap_or(2);
-    (w.borrow().height.saturating_sub(1) as i128 - ctx).max(1)
+    let context_lines = i.symbol_value(ctx_id).int().unwrap_or(2).clamp(0, 1_000_000);
+    (crate::frontend::window_text_rows_for_lisp(i, &w.borrow()) as i128 - context_lines).max(1)
+}
+
+fn scroll_selected(i: &mut Interp, argument: &Value, direction: i128) -> EvalResult {
+    let window = sel_window(i).ok_or_else(|| i.error("No window"))?;
+    scroll_raw(i, &window, argument, direction)
 }
 
 fn f_scroll_up(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = sel_window(i).unwrap();
-    let default = scroll_default_lines(i, &w);
-    let argument = arg(&a, 0);
-    let whole = argument.is_nil()
-        || matches!(&argument, Value::Sym(symbol) if i.symbol_name(*symbol) == "-");
-    let n = scroll_arg(i, &argument, default)?;
-    if n < 0 {
-        let reverse = if whole { Value::Nil } else { Value::Int(-n) };
-        return f_scroll_down(i, crate::lisp::Argv::new(vec![reverse]));
-    }
-    // GNU window_scroll treats n==0 like a forward scroll: it
-    // "succeeds" scrolling zero lines but still signals
-    // end-of-buffer.
-    if n == 0 || !window_scroll(i, &w, n, whole) {
-        scroll_edge_signal(i, true)?;
-    }
-    Ok(Value::Nil)
+    scroll_selected(i, &arg(&a, 0), 1)
 }
 
 fn f_scroll_down(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = sel_window(i).unwrap();
-    let default = scroll_default_lines(i, &w);
-    let argument = arg(&a, 0);
-    let whole = argument.is_nil()
-        || matches!(&argument, Value::Sym(symbol) if i.symbol_name(*symbol) == "-");
-    let n = scroll_arg(i, &argument, default)?;
-    if n < 0 {
-        let reverse = if whole { Value::Nil } else { Value::Int(-n) };
-        return f_scroll_up(i, crate::lisp::Argv::new(vec![reverse]));
-    }
-    // GNU: scroll-down delegates to window_scroll with -n; a zero
-    // count is a *forward* zero-line scroll → end-of-buffer (the
-    // subr always signals when nothing moved).
-    if n == 0 {
-        scroll_edge_signal(i, true)?;
-    } else if !window_scroll(i, &w, -n, whole) {
-        scroll_edge_signal(i, false)?;
-    }
-    Ok(Value::Nil)
+    scroll_selected(i, &arg(&a, 0), -1)
+}
+
+fn scroll_line(i: &mut Interp, command: &str, argument: Value) -> EvalResult {
+    let command = Value::Sym(i.q(command));
+    let lines = if argument.is_nil() { Value::Int(1) } else { argument };
+    i.apply(&command, vec![lines])
 }
 
 fn f_scroll_up_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let n = arg(&a, 0).int().unwrap_or(1);
-    // GNU signals end-of-buffer when no scrolling is possible.
-    let w = sel_window(i).unwrap();
-    let buf = w.borrow().buffer;
-    let can = i
-        .buffers
-        .get(buf)
-        .map(|b| {
-            let bb = b.borrow();
-            let start = w.borrow().start;
-            let mut p = start;
-            for _ in 0..n.max(0) {
-                let e = bb.text.line_end(p);
-                if e >= bb.text.len() {
-                    return false;
-                }
-                p = e + 1;
-            }
-            true
-        })
-        .unwrap_or(false);
-    if !can && n != 0 {
-        return Err(i.signal_data(sym::END_OF_BUFFER, vec![]));
-    }
-    f_scroll_up(i, crate::lisp::Argv::new(vec![Value::Int(n)]))
+    scroll_line(i, "scroll-up", arg(&a, 0))
 }
+
 fn f_scroll_down_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let n = arg(&a, 0).int().unwrap_or(1);
-    let w = sel_window(i).unwrap();
-    let buf = w.borrow().buffer;
-    let can = i
-        .buffers
-        .get(buf)
-        .map(|b| {
-            let bb = b.borrow();
-            let line = bb.text.line_of_pos(w.borrow().start);
-            line >= n.max(0) as usize || n == 0
-        })
-        .unwrap_or(false);
-    if !can {
-        return Err(i.signal_data(sym::BEGINNING_OF_BUFFER, vec![]));
-    }
-    f_scroll_down(i, crate::lisp::Argv::new(vec![Value::Int(n)]))
+    scroll_line(i, "scroll-down", arg(&a, 0))
 }
 fn f_window_left(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU window.el excludes nil and parentless windows, unlike the
@@ -6668,10 +7031,10 @@ fn f_window_right(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     crate::editor::winxtra::siblings(i, &arg(&a, 0), true)
 }
 fn f_scroll_up_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_scroll_up(i, a)
+    scroll_command_cmd(i, 1, &arg(&a, 0))
 }
 fn f_scroll_down_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_scroll_down(i, a)
+    scroll_command_cmd(i, -1, &arg(&a, 0))
 }
 /// GNU `other_window_for_scrolling' (window.c): the window
 /// `scroll-other-window*' commands act on.  In order: the
@@ -6684,25 +7047,16 @@ fn f_scroll_down_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// landing back on the selected window signals
 /// (error "There is no other window") — BEFORE ARG is converted.
 fn other_scroll_neighbor(i: &mut Interp, sel: &WindowRef) -> Result<WindowRef, Flow> {
-    // Fnext_window(selected, 'lambda, 'visible): cycle the live
-    // leaf windows of all frames (remacs keeps each frame's
-    // minibuffer window out of `windows').
-    let flat: Vec<WindowRef> = i
-        .frames
-        .iter()
-        .flat_map(|f| {
-            f.borrow()
-                .windows
-                .iter()
-                .filter(|w| !w.borrow().dead && w.borrow().horiz.is_none())
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let sel_id = sel.borrow().id;
-    match flat.iter().position(|w| w.borrow().id == sel_id) {
-        Some(ix) => Ok(flat[(ix + 1) % flat.len()].clone()),
-        None => Ok(sel.clone()),
+    let next = Value::Sym(i.q("next-window"));
+    let skip_minibuffer = Value::Sym(i.q("lambda"));
+    let selection = Value::Window(sel.clone());
+    let neighbor = i.apply(&next, vec![selection.clone(), skip_minibuffer.clone(), Value::Nil])?;
+    if crate::lisp::eq_values(&neighbor, &selection) {
+        let visible = Value::Sym(i.q("visible"));
+        let neighbor = i.apply(&next, vec![selection, skip_minibuffer, visible])?;
+        win_live_req(i, &neighbor)
+    } else {
+        win_live_req(i, &neighbor)
     }
 }
 fn other_window_for_scrolling(i: &mut Interp) -> Result<WindowRef, Flow> {
@@ -6718,56 +7072,22 @@ fn other_window_for_scrolling(i: &mut Interp) -> Result<WindowRef, Flow> {
     }
     if found.is_none() {
         let owsb = i.q("other-window-scroll-buffer");
-        if let Value::Buffer(b) = i.symbol_value(owsb) {
-            let bid = b.borrow().id;
-            if i.buffer_live(bid) {
-                // get-buffer-window among live leaves on all frames,
-                // else display_buffer — batch/tty splits a window to
-                // show the buffer.
-                let mut w: Option<WindowRef> = None;
-                'outer: for f in &i.frames {
-                    for w2 in &f.borrow().windows {
-                        if !w2.borrow().dead
-                            && w2.borrow().horiz.is_none()
-                            && w2.borrow().buffer == bid
-                        {
-                            w = Some(w2.clone());
-                            break 'outer;
-                        }
-                    }
-                }
-                let w = match w {
-                    Some(w) => w,
-                    None => {
-                        let v = f_split_window(i, vec![Value::Nil].into())?;
-                        match v {
-                            Value::Window(w) => {
-                                let bval = i.buffer_value(bid).unwrap_or(Value::Nil);
-                                f_set_window_buffer(
-                                    i,
-                                    vec![Value::Window(w.clone()), bval].into(),
-                                )?;
-                                w
-                            }
-                            _ => sel.clone(),
-                        }
-                    }
-                };
-                found = Some(Value::Window(w));
-            }
+        let buffer = i.symbol_value(owsb);
+        if matches!(&buffer, Value::Buffer(buffer) if i.buffer_live(buffer.borrow().id)) {
+            let get_buffer_window = Value::Sym(i.q("get-buffer-window"));
+            let window = i.apply(&get_buffer_window, vec![buffer.clone(), Value::Nil])?;
+            found = Some(if window.is_nil() {
+                let display_buffer = Value::Sym(i.q("display-buffer"));
+                i.apply(&display_buffer, vec![buffer, Value::t()])?
+            } else {
+                window
+            });
         }
     }
     if found.is_none() {
         let owsd = i.q("other-window-scroll-default");
         let f = i.symbol_value(owsd);
-        // FUNCTIONP: a symbol with a live function binding or a
-        // non-symbol function object.
-        let callable = match &f {
-            Value::Sym(s) => i.fbound_p(*s),
-            Value::Subr(_) | Value::Lambda(_) => true,
-            _ => false,
-        };
-        if callable {
+        if i.function_p(&f) {
             found = Some(i.apply(&f, vec![])?);
         }
     }
@@ -6788,30 +7108,43 @@ fn other_window_for_scrolling(i: &mut Interp) -> Result<WindowRef, Flow> {
 /// (`whole'), a numeric ARG by that many lines in DIRECTION; a
 /// scroll that cannot complete signals `beginning-of-buffer' /
 /// `end-of-buffer' unconditionally.
-fn other_scroll_raw(i: &mut Interp, w: &WindowRef, arg: &Value, dir: i128) -> EvalResult {
-    let n = if arg.is_nil() {
-        dir
-    } else if matches!(arg, Value::Sym(s) if i.symbol_name(*s) == "-") {
-        -dir
-    } else {
-        let p = f_prefix_numeric_value(i, vec![arg.clone()].into())?;
-        p.int().unwrap_or(1) * dir
-    };
+fn scroll_raw(i: &mut Interp, w: &WindowRef, arg: &Value, dir: i128) -> EvalResult {
     let whole = arg.is_nil() || matches!(arg, Value::Sym(s) if i.symbol_name(*s) == "-");
+    let count = prefix_numeric_value(i, arg).saturating_mul(dir);
     let lines = if whole {
-        n * scroll_default_lines(i, w)
+        count.saturating_mul(scroll_default_lines(i, w))
     } else {
-        n
+        count
     };
-    if !window_scroll(i, w, lines, whole) && lines != 0 {
-        let sym = i.q(if lines > 0 {
-            "end-of-buffer"
-        } else {
-            "beginning-of-buffer"
-        });
-        return Err(i.signal_data(sym, Vec::new()));
+    if !window_scroll(i, w, lines, whole) {
+        return scroll_edge_signal(i, lines >= 0);
     }
     Ok(Value::Nil)
+}
+
+fn scroll_command_cmd(i: &mut Interp, dir: i128, arg: &Value) -> EvalResult {
+    let result = scroll_command_with_boundaries(i, dir, arg)?;
+    let setting = |name| {
+        i.q_soft(name)
+            .filter(|&symbol| i.bound_p(symbol))
+            .map_or(Value::Nil, |symbol| i.symbol_value(symbol))
+    };
+    let goal = setting("goal-column");
+    if goal.truthy() {
+        if setting("line-move-visual").truthy()
+            && setting("truncate-lines").is_nil()
+            && setting("truncate-partial-width-windows").is_nil()
+        {
+            let vertical_motion = Value::Sym(i.q("vertical-motion"));
+            i.apply(&vertical_motion, vec![Value::cons(goal, Value::Int(0))])?;
+        } else {
+            let truncate = Value::Sym(i.q("truncate"));
+            let column = i.apply(&truncate, vec![goal])?;
+            let move_to_column = Value::Sym(i.q("line-move-to-column"));
+            i.apply(&move_to_column, vec![column])?;
+        }
+    }
+    Ok(result)
 }
 
 /// GNU window.el `scroll-up-command' / `scroll-down-command'
@@ -6820,18 +7153,19 @@ fn other_scroll_raw(i: &mut Interp, w: &WindowRef, arg: &Value, dir: i128) -> Ev
 /// catches the edge signal (unless point is already at that edge)
 /// and instead moves point — ARG lines by `forward-line', or to
 /// `point-min'/`point-max' when ARG is nil.
-fn scroll_command_cmd(i: &mut Interp, dir: i128, arg: &Value) -> EvalResult {
+fn scroll_command_with_boundaries(i: &mut Interp, dir: i128, arg: &Value) -> EvalResult {
+    let scroll = Value::Sym(i.q(if dir > 0 { "scroll-up" } else { "scroll-down" }));
     let setb = i.q("scroll-error-top-bottom");
     let v = i.symbol_value(setb);
     if v.is_nil() || matches!(v, Value::Sym(s) if s == crate::lisp::sym::UNBOUND) {
-        return other_scroll_raw(i, &sel_window(i).unwrap(), arg, dir);
+        return i.apply(&scroll, vec![arg.clone()]);
     }
-    if matches!(arg, Value::Sym(s) if i.symbol_name(*s) == "-") {
-        return scroll_command_cmd(i, -dir, &Value::Nil);
-    }
-    let pv = f_prefix_numeric_value(i, vec![arg.clone()].into())?;
-    if pv.int().unwrap_or(1) < 0 {
-        return scroll_command_cmd(i, -dir, &pv);
+    let opposite = i.q(if dir > 0 { "scroll-down-command" } else { "scroll-up-command" });
+    let reverse_page = matches!(arg, Value::Sym(s) if i.symbol_name(*s) == "-");
+    let count = prefix_numeric_value(i, arg);
+    if reverse_page || count < 0 {
+        let count = if reverse_page { Value::Nil } else { Value::Int(count.saturating_abs()) };
+        return i.apply(&Value::Sym(opposite), vec![count]);
     }
     let at_edge = {
         let b = cur(i);
@@ -6845,35 +7179,33 @@ fn scroll_command_cmd(i: &mut Interp, dir: i128, arg: &Value) -> EvalResult {
     };
     if at_edge {
         // Point already at the edge: the scroll errors out.
-        return other_scroll_raw(i, &sel_window(i).unwrap(), arg, dir);
+        return i.apply(&scroll, vec![arg.clone()]);
     }
-    let w = sel_window(i).unwrap();
-    match other_scroll_raw(i, &w, arg, dir) {
-        Ok(v) => Ok(v),
-        Err(_) => {
+    let edge = i.q(if dir > 0 {
+        "end-of-buffer"
+    } else {
+        "beginning-of-buffer"
+    });
+    match i.apply(&scroll, vec![arg.clone()]) {
+        Err(Flow::Signal(signal)) if signal.is_symbol(edge) => {
             // The edge signal was caught: move point instead.
             if arg.is_nil() {
-                let b = cur(i);
-                let p = {
-                    let bb = b.borrow();
-                    let len = bb.zv.max(bb.begv).min(bb.text_len());
-                    if dir > 0 { len } else { bb.begv }
-                };
-                b.borrow_mut().set_point(p);
+                let limit = Value::Sym(i.q(if dir > 0 { "point-max" } else { "point-min" }));
+                let position = i.apply(&limit, vec![])?;
+                let go = Value::Sym(i.q("goto-char"));
+                i.apply(&go, vec![position])
             } else {
-                // `(forward-line ARG)' for scroll-up-command,
-                // `(forward-line (- ARG))' for -down — a non-number
-                // ARG signals `number-or-marker-p' via `-'.
-                let negated = match want_num_or_mark(i, arg) {
-                    Ok(n) => -n,
-                    Err(e) => return Err(e),
+                let delta = if dir > 0 {
+                    arg.clone()
+                } else {
+                    let negate = Value::Sym(i.q("-"));
+                    i.apply(&negate, vec![arg.clone()])?
                 };
-                let delta = if dir > 0 { -negated } else { negated };
-                let fl = i.q("forward-line");
-                i.apply(&Value::Sym(fl), vec![Value::Int(delta)])?;
+                let line = Value::Sym(i.q("forward-line"));
+                i.apply(&line, vec![delta])
             }
-            Ok(Value::Nil)
         }
+        result => result,
     }
 }
 
@@ -6885,26 +7217,24 @@ fn scroll_command_cmd(i: &mut Interp, dir: i128, arg: &Value) -> EvalResult {
 /// the current buffer (GNU's unwind also restores point in the
 /// original buffer through save-current-buffer).
 fn scroll_other_command(i: &mut Interp, arg: &Value, cmd_name: &str) -> EvalResult {
-    let other = other_window_for_scrolling(i)?;
-    let sel = sel_window(i).unwrap();
+    let sel = sel_window(i).ok_or_else(|| i.error("No window"))?;
     let old_buf = i.current_buffer;
-    let mut cmd = Value::Sym(i.q(cmd_name));
-    let cr = i.q("command-remapping");
-    if let Ok(r) = i.apply(&Value::Sym(cr), vec![cmd.clone()]) {
-        if !r.is_nil() {
-            cmd = r;
-        }
+    let run = (|| {
+        let target = Value::Sym(i.q("other-window-for-scrolling"));
+        let target = i.apply(&target, vec![])?;
+        f_select_window(i, vec![target, Value::t()].into())?;
+        let command = Value::Sym(i.q(cmd_name));
+        let remapping = Value::Sym(i.q("command-remapping"));
+        let mapped = i.apply(&remapping, vec![command.clone()])?;
+        let command = if mapped.is_nil() { command } else { mapped };
+        i.apply(&command, vec![arg.clone()])
+    })();
+    if !sel.borrow().dead {
+        let _ = f_select_window(i, vec![Value::Window(sel), Value::t()].into());
     }
-    f_select_window(i, vec![Value::Window(other.clone()), Value::t()].into())?;
-    let cmd_id = i.q("scroll-up-command");
-    let cmd2 = i.q("scroll-down-command");
-    let run = match &cmd {
-        Value::Sym(s) if *s == cmd_id => scroll_command_cmd(i, 1, arg),
-        Value::Sym(s) if *s == cmd2 => scroll_command_cmd(i, -1, arg),
-        f => i.apply(f, vec![arg.clone()]),
-    };
-    let _ = f_select_window(i, vec![Value::Window(sel), Value::t()].into());
-    i.set_current_buffer(old_buf);
+    if i.buffer_live(old_buf) {
+        i.set_current_buffer(old_buf);
+    }
     run
 }
 
@@ -6927,7 +7257,7 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             let point = if sel_window(i).is_some_and(|selected| Rc::ptr_eq(&selected, &w)) {
                 cur(i).borrow().point()
             } else {
-                w.borrow().point
+                w.borrow().point()
             };
             Some(point as i128 + 1)
         }
@@ -6960,6 +7290,19 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     } else {
         None
     };
+    let (buffer_id, buffer_end) = {
+        let window = w.borrow();
+        let Some(buffer) = i.buffers.get(window.buffer) else {
+            return Ok(Value::Nil);
+        };
+        let buffer = buffer.borrow();
+        if !(buffer.begv..=buffer.zv).contains(&window.start())
+            || position.is_some_and(|position| !(window.start()..=buffer.zv).contains(&position))
+        {
+            return Ok(Value::Nil);
+        }
+        (window.buffer, buffer.zv)
+    };
     let frame = frame_of_window(i, &w);
     let partially = arg(&a, 2).truthy();
     if let Some(frame) = &frame
@@ -6967,42 +7310,38 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     {
         return winxtra::native_pos_visible_in_window(i, frame, &w, position, partially);
     }
-    let buffer_id = w.borrow().buffer;
+    if let Some(position) = position {
+        let window = w.borrow();
+        let (buffer, rows) = &window.tty_display_rows;
+        if *buffer == buffer_id
+            && let Some((x, y)) = rows.iter().find_map(|row| row.coordinates_of(position))
+        {
+            return Ok(if partially {
+                Value::list(vec![
+                    Value::Int(x - (window.left + window.margins.0) as i128),
+                    Value::Int(y as i128 - window.top as i128),
+                ])
+            } else {
+                Value::t()
+            });
+        }
+    }
     let position = position.or_else(|| {
-        let last_row = w.borrow().height.saturating_sub(1);
+        let last_row = crate::frontend::window_text_rows_for_lisp(i, &w.borrow()).saturating_sub(1);
         crate::frontend::position_at_display_cell(i, &w, last_row, 0, false)
-            .or_else(|| i.buffers.get(buffer_id).map(|buffer| buffer.borrow().zv))
+            .or(Some(buffer_end))
     });
     let Some((row, column)) = position
-        .and_then(|position| crate::frontend::position_display_cell(i, &w, position, false))
+        .and_then(|position| crate::frontend::position_display_cell(i, &w, position, true))
     else {
         return Ok(Value::Nil);
     };
     if partially {
-        let (char_width, line_height) = frame
-            .as_ref()
-            .map(|frame| {
-                (
-                    frame_parameter_positive_size(i, frame, "char-width", 8),
-                    frame_char_height(i, frame).max(1),
-                )
-            })
-            .unwrap_or((8, 19));
-        let (left_margin, left_fringe_override) = {
-            let window = w.borrow();
-            (
-                window.margins.0,
-                window.fringes.and_then(|fringes| fringes.0),
-            )
-        };
-        let left_fringe = frame.as_ref().map_or(0, |frame| {
-            if frame_is_graphical(i, frame) {
-                left_fringe_override
-                    .unwrap_or_else(|| frame_parameter_positive_size(i, frame, "left-fringe", 8))
-            } else {
-                0
-            }
+        let graphical_frame = frame.as_ref().filter(|frame| frame_is_graphical(i, frame));
+        let (char_width, line_height) = graphical_frame.map_or((1, 1), |frame| {
+            (frame_char_width(i, frame).max(1), frame_char_height(i, frame).max(1))
         });
+        let numbering = crate::frontend::line_number_display_settings(i, buffer_id, win_body_width(i, &w));
         let header_rows =
             if crate::frontend::buffer_setting(i, "header-line-format", buffer_id).is_nil() {
                 0
@@ -7019,10 +7358,7 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             .saturating_add(header_rows)
             .saturating_add(tab_rows)
             .saturating_mul(line_height);
-        let y = if frame
-            .as_ref()
-            .is_some_and(|frame| frame_is_graphical(i, frame))
-        {
+        let y = if graphical_frame.is_some() {
             crate::frontend::window_text_pixel_rows(i, &w)
                 .map(|(prefix_height, row_heights)| {
                     row_heights
@@ -7035,7 +7371,7 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             default_y
         };
         Ok(Value::list(vec![
-            Value::Int(left_fringe as i128 + (left_margin as i128 + column) * char_width as i128),
+            Value::Int((numbering.gutter as i128 + column) * char_width as i128),
             Value::Int(y as i128),
         ]))
     } else {
@@ -7289,6 +7625,9 @@ pub(crate) fn frame_internal_border_width(i: &Interp, frame: &crate::editor::Fra
 }
 
 pub(crate) fn frame_pixel_width(i: &Interp, frame: &crate::editor::FrameRef) -> usize {
+    if let Some((width, _, _)) = batch_window_dimensions(&frame.borrow()) {
+        return width;
+    }
     let border = frame_internal_border_width(i, frame).saturating_mul(2);
     let fallback = frame
         .borrow()
@@ -7299,6 +7638,9 @@ pub(crate) fn frame_pixel_width(i: &Interp, frame: &crate::editor::FrameRef) -> 
 }
 
 pub(crate) fn frame_pixel_height(i: &Interp, frame: &crate::editor::FrameRef) -> usize {
+    if let Some((_, height, top)) = batch_window_dimensions(&frame.borrow()) {
+        return height + top;
+    }
     let border = frame_internal_border_width(i, frame).saturating_mul(2);
     let fallback = frame
         .borrow()
@@ -7393,14 +7735,35 @@ pub(crate) fn set_frame_invisible(i: &mut Interp, frame: &FrameRef) -> Result<()
     set_frame_visibility_value(i, frame, Value::Nil, false)
 }
 
+/// Record an observed native state without ordering the native window.
+pub(crate) fn record_native_frame_visibility(
+    i: &mut Interp,
+    frame: &FrameRef,
+    visibility: crate::frontend::FrameVisibility,
+) {
+    use crate::frontend::FrameVisibility;
+    let value = match visibility {
+        FrameVisibility::Visible => Value::t(),
+        FrameVisibility::Hidden => Value::Nil,
+        FrameVisibility::Iconified => Value::Sym(i.q("icon")),
+    };
+    record_frame_visibility_value(i, frame, value);
+}
+
+fn record_frame_visibility_value(i: &mut Interp, frame: &FrameRef, value: Value) {
+    let visibility = Value::Sym(i.q("visibility"));
+    let known = Value::Sym(i.q("remacs--visibility-known"));
+    let mut data = frame.borrow_mut();
+    let params = crate::lisp::eval::plist_put_front(&data.params, &visibility, value);
+    data.params = crate::lisp::eval::plist_put_front(&params, &known, Value::t());
+}
+
 fn set_frame_visibility_value(
     i: &mut Interp,
     frame: &FrameRef,
     value: Value,
     visible: bool,
 ) -> Result<(), Flow> {
-    let visibility_key = Value::Sym(i.q("visibility"));
-    let known_key = Value::Sym(i.q("remacs--visibility-known"));
     let parent_key = Value::Sym(i.q("parent-frame"));
     let frames = i.frames.clone();
     let mut pending = vec![(frame.clone(), value, visible)];
@@ -7410,16 +7773,7 @@ fn set_frame_visibility_value(
         if current.borrow().dead || !visited.insert(current_id) {
             continue;
         }
-        let params = crate::lisp::eval::plist_put_front(
-            &current.borrow().params,
-            &visibility_key,
-            current_value.clone(),
-        );
-        current.borrow_mut().params = crate::lisp::eval::plist_put_front(
-            &params,
-            &known_key,
-            Value::t(),
-        );
+        record_frame_visibility_value(i, &current, current_value.clone());
         if frame_is_graphical(i, &current)
             && let Some(backend) = i.frame_window_backend.clone()
         {
@@ -7629,7 +7983,7 @@ fn delete_frame_with_dependents(
             mark_tree_dead(i, root);
         }
         for w in f.windows.iter().chain(f.minibuffer.iter()) {
-            w.borrow_mut().dead = true;
+            mark_tree_dead(i, w);
         }
         f.windows.clear();
         f.root = None;
@@ -7690,6 +8044,9 @@ fn f_frame_parameter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if ps == name_parameter {
         return Ok(Value::Str(f.borrow().name.clone()));
     }
+    if ps == i.q("explicit-name") && frame_is_graphical(i, &f) {
+        return Ok(Value::from_bool(f.borrow().explicit_name));
+    }
     if ps == font_parameter {
         if !frame_is_graphical(i, &f) {
             return Ok(Value::string("tty"));
@@ -7731,6 +8088,11 @@ fn f_frame_parameter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         };
         if let Some(measured) = measured {
             return Ok(Value::Int(measured as i128));
+        }
+    }
+    if let Some((width, height)) = f_data.batch_reported_size {
+        if ps == width_parameter || ps == height_parameter {
+            return Ok(Value::Int(if ps == width_parameter { width } else { height } as i128));
         }
     }
     drop(f_data);
@@ -7795,7 +8157,7 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
         return Ok(Value::Nil);
     }
     let graphical = frame_is_graphical(i, &f);
-    let ns_size = ns_frame::reported_size(i, &f);
+    let reported_size = ns_frame::reported_size(i, &f).or(f.borrow().batch_reported_size);
     let (stored, name, w, h, tty_margin, mbuf, buffers, buried) = {
         let ff = f.borrow();
         let items = ff.params.list_to_vec().unwrap_or_default();
@@ -7828,11 +8190,11 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
             buried,
         )
     };
-    let (w, h) = ns_size.unwrap_or((w, h.saturating_sub(tty_margin.unwrap_or(0))));
+    let (w, h) = reported_size.unwrap_or((w, h.saturating_sub(tty_margin.unwrap_or(0))));
     // GNU's tty frame parameter list, in order.
     let dark = i.q("dark");
     let mono = i.q("mono");
-    let defaults: Vec<(&str, Value)> = vec![
+    let mut defaults: Vec<(&str, Value)> = vec![
         ("no-accept-focus", Value::Nil),
         ("visibility", Value::t()),
         ("tab-bar-lines", Value::Int(0)),
@@ -7852,12 +8214,16 @@ pub(crate) fn f_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
         ("display-type", Value::Sym(mono)),
         ("minibuffer", Value::from_bool(mbuf)),
     ];
+    if graphical {
+        defaults.push(("explicit-name", Value::from_bool(f.borrow().explicit_name)));
+    }
     let mut out = Vec::new();
     for (k, dv) in defaults {
         let kid = i.q(k);
         let from_store = stored.iter().find_map(|v| match v {
             _ if k == "name" || (k == "font" && !graphical)
-                || ((ns_size.is_some() || tty_margin.is_some()) && matches!(k, "width" | "height")) => None,
+                || (k == "explicit-name" && graphical)
+                || ((reported_size.is_some() || tty_margin.is_some()) && matches!(k, "width" | "height")) => None,
             Value::Cons(c) if matches!(c.borrow().car, Value::Sym(s) if s == kid) => {
                 Some(c.borrow().cdr.clone())
             }
@@ -7959,6 +8325,49 @@ fn store_frame_parameter(
     let alpha_parameter = i.q("alpha");
     let alpha_background_parameter = i.q("alpha-background");
     let key = ps.map(|ps| i.sym(ps)).unwrap_or(key);
+    if ps == Some(i.q("explicit-name")) && frame_is_graphical(i, f) {
+        return Ok(());
+    }
+    if ps == Some(name_parameter) {
+        let current = f.borrow().name.borrow().clone();
+        let graphical = frame_is_graphical(i, f);
+        let name = if value.is_nil() {
+            if graphical {
+                let invocation = i.q("invocation-name");
+                match i.symbol_value(invocation) {
+                    Value::Str(name) => name,
+                    _ => Value::string_ref("emacs"),
+                }
+            } else if automatic_frame_name(&current) {
+                f.borrow().name.clone()
+            } else {
+                Value::string_ref(next_frame_name(i))
+            }
+        } else {
+            let new_name = want_str(i, &value)?;
+            if new_name != current && automatic_frame_name(&new_name)
+                && i.frames.iter().any(|frame| {
+                    !frame.borrow().dead && *frame.borrow().name.borrow() == new_name
+                })
+            {
+                return Err(i.error_q(
+                    "Frame of the form F<num> named `%s' already exists",
+                    &[&new_name],
+                ));
+            }
+            if new_name == current {
+                f.borrow().name.clone()
+            } else {
+                let Value::Str(name) = &value else { unreachable!() };
+                name.clone()
+            }
+        };
+        let mut frame = f.borrow_mut();
+        frame.name = name;
+        frame.explicit_name = graphical && !value.is_nil();
+        frame.params = crate::lisp::eval::plist_put_front(&frame.params, &key, value);
+        return Ok(());
+    }
     if ps == i.q_soft("parent-frame") && ps.is_some() && frame_is_nextstep(i, f) {
         value = frame_hierarchy::validate_parent(i, f, value)?;
     }
@@ -7970,6 +8379,20 @@ fn store_frame_parameter(
     if let Some(bar) = bar && f.borrow().tty_layout.is_some() {
         tty_layout::set_bar_lines(i, f, bar, &value);
         return Ok(());
+    }
+    if bar.is_some() && i.noninteractive && !frame_is_graphical(i, f) {
+        let stored = crate::lisp::eval::plist_get_v(&f.borrow().params, &key);
+        if !eq_values(&stored, &value) {
+            let mut frame = f.borrow_mut();
+            frame.batch_reported_size = None;
+            // Changing the batch terminal's bars records the old native
+            // dimensions. Its next reflow will apply the new bar rows.
+            if let Some((width, height, top)) = batch_window_dimensions(&frame) {
+                frame.width = width;
+                frame.height = height + top;
+                frame.batch_native_height = Some(frame.height);
+            }
+        }
     }
     if ps == Some(tab_bar_lines_parameter) && ns_frame::has_native_layout(f) {
         ns_frame::set_tab_bar_lines(i, f, value);
@@ -8104,47 +8527,62 @@ fn store_frame_parameter(
                 f.borrow_mut().height = height;
             }
         }
-        if ps == Some(name_parameter) {
-            let current = f.borrow().name.borrow().clone();
-            let new_value = if value.is_nil() {
-                if automatic_frame_name(&current) {
-                    return Ok(());
-                }
-                Value::string(next_frame_name(i))
-            } else {
-                let new_name = want_str(i, &value)?;
-                if new_name == current {
-                    return Ok(());
-                }
-                if automatic_frame_name(&new_name)
-                    && i.frames.iter().any(|frame| {
-                        !frame.borrow().dead && *frame.borrow().name.borrow() == new_name
-                    })
-                {
-                    return Err(i.error_q(
-                        "Frame of the form F<num> named `%s' already exists",
-                        &[&new_name],
-                    ));
-                }
-                value
-            };
-            let Value::Str(name) = new_value else {
-                unreachable!()
-            };
-            f.borrow_mut().name = name;
-        }
     }
     if let (Some(parameter), Some(previous)) = (decoration, previous_layout) {
         ns_frame::decoration_changed(i, f, parameter, previous);
     }
     if ps == Some(cursor_color_parameter) {
-        if let (Some(cursor), Some(override_property)) = (
-            i.q_soft("cursor"),
-            i.q_soft("remacs--cursor-face-background-override"),
-        ) {
-            // A later frame-parameter update takes precedence over the face.
-            i.put_prop(cursor, override_property, Value::Nil);
+        set_cursor_face_override(i, f, false);
+    }
+    Ok(())
+}
+
+pub(crate) fn record_native_frame_appearance(
+    i: &mut Interp,
+    frame_id: usize,
+    appearance: &str,
+) -> Result<(), Flow> {
+    let Some(frame) = i.frames.iter().find(|frame| {
+        let frame = frame.borrow();
+        frame.id == frame_id && !frame.dead
+    }).cloned() else {
+        return Ok(());
+    };
+    let previous = crate::lisp::builtins::nsgui::ns_color_appearance_for_frame(i, &frame);
+    let key = Value::Sym(i.q("remacs--native-ns-appearance"));
+    {
+        let mut data = frame.borrow_mut();
+        data.params = crate::lisp::eval::plist_put_front(
+            &data.params, &key, Value::string(appearance),
+        );
+    }
+    if previous != crate::lisp::builtins::nsgui::ns_color_appearance_for_frame(i, &frame) {
+        recalculate_ns_appearance_faces(i, &frame)?;
+    }
+    Ok(())
+}
+
+fn recalculate_ns_appearance_faces(i: &mut Interp, frame: &FrameRef) -> Result<(), Flow> {
+    // Frame creation computes its initial faces after the display opens.
+    if i.x_display_attempted
+        && frame_is_nextstep(i, frame)
+        && ns_frame::has_native_layout(frame)
+    {
+        let refresh = i.q("frame-set-background-mode");
+        if i.fbound_p(refresh) {
+            i.apply(&Value::Sym(refresh), vec![Value::Frame(frame.clone())])?;
         }
+    }
+    Ok(())
+}
+
+fn refresh_frame_appearance_faces(
+    i: &mut Interp,
+    frame: &FrameRef,
+    previous: &Value,
+) -> Result<(), Flow> {
+    if !eq_values(previous, &frame_parameter_value(i, frame, "ns-appearance")) {
+        recalculate_ns_appearance_faces(i, frame)?;
     }
     Ok(())
 }
@@ -8163,14 +8601,30 @@ fn f_modify_frame_parameters(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             other => return Err(i.wrong_type_mut("listp", &other)),
         });
     }
+    let appearance = i.q("ns-appearance");
+    let background_mode = i.q("background-mode");
+    let appearance_changed = parameters.iter().any(|(key, _)| i.sym_is(key, appearance));
+    let background_mode_supplied = parameters.iter().any(|(key, _)| i.sym_is(key, background_mode));
+    let previous = (appearance_changed && !background_mode_supplied)
+        .then(|| frame_parameter_value(i, &f, "ns-appearance"));
     for (key, value) in parameters.into_iter().rev() {
         store_frame_parameter(i, &f, key, value)?;
     }
+    if let Some(previous) = previous {
+        refresh_frame_appearance_faces(i, &f, &previous)?;
+    }
     Ok(Value::Nil)
 }
+
 fn f_set_frame_parameter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let f = frame_live(i, &arg(&a, 0))?;
+    let appearance = i.q("ns-appearance");
+    let previous = i.sym_is(&a[1], appearance)
+        .then(|| frame_parameter_value(i, &f, "ns-appearance"));
     store_frame_parameter(i, &f, a[1].clone(), a[2].clone())?;
+    if let Some(previous) = previous {
+        refresh_frame_appearance_faces(i, &f, &previous)?;
+    }
     Ok(Value::Nil)
 }
 
@@ -8211,7 +8665,10 @@ fn f_frame_height(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let height = ns_frame::reported_size(i, &f).map_or_else(
         || {
             let f = f.borrow();
-            f.height.saturating_sub(if f.tty_layout.is_some() { f.text_margin } else { 0 })
+            f.batch_reported_size.map_or_else(
+                || f.height.saturating_sub(if f.tty_layout.is_some() { f.text_margin } else { 0 }),
+                |(_, height)| height,
+            )
         },
         |size| size.1,
     );
@@ -8400,7 +8857,7 @@ fn f_make_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // tail signals listp too — before terminal-init gets a chance
     // to error.
     let pl = arg(&a, 0);
-    let entries = crate::lisp::builtins::want_list(i, &pl)?;
+    let entries = i.proper_list_to_vec_with_error_datum(&pl, Some(&pl))?;
     // GNU batch: `make-frame' bails on terminal-init with
     // "Unknown terminal type" — no usable display exists.
     if i.noninteractive {
@@ -8575,6 +9032,7 @@ fn make_frame(
     };
     let minibuf = if native_ns { i.get_minibuffer(0) } else { minibuf };
     let f = Frame::new_with_minibuffer(buf, minibuf, width, height, &minibuffer_layout);
+    register_frame_windows(i, &f);
     if let Err(flow) = assign_lisp_frame_id(i, &f, &entries) {
         f.borrow_mut().dead = true;
         if let Some(terminal) = &terminal {
@@ -8752,32 +9210,18 @@ fn f_xw_color_values(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if !i.x_display_attempted {
         return Err(i.error("Window system is not in use or not initialized"));
     }
-    const XW: &[(&str, i128, i128, i128)] = &[
-        ("red", 65535, 9773, 0),
-        ("green", 0, 64015, 0),
-        ("blue", 1101, 12999, 65535),
-        ("cyan", 0, 64974, 65535),
-        ("magenta", 65535, 16567, 65535),
-        ("yellow", 65497, 64588, 0),
-    ];
-    // GNU Fxw_color_values: CHECK_STRING(color) — non-strings signal
-    // stringp before the palette lookup; unknown names return nil.
-    if !matches!(&a[0], Value::Str(_)) {
+    // GNU Fxw_color_values checks for a string before looking it up.
+    let Value::Str(name) = &a[0] else {
         return Err(i.wrong_type_mut("stringp", &a[0]));
-    }
-    if let Value::Str(s) = &a[0] {
-        let n = s.borrow();
-        for (name, r, g, b) in XW {
-            if n.eq_ignore_ascii_case(name) {
-                return Ok(Value::list(vec![
-                    Value::Int(*r),
-                    Value::Int(*g),
-                    Value::Int(*b),
-                ]));
-            }
-        }
-    }
-    Ok(color_rgb_list(i, &a[0]))
+    };
+    let standard = crate::lisp::builtins::nsgui::ns_standard_color_rgb(&name.borrow());
+    let display = arg(&a, 1);
+    Ok(standard.or_else(|| {
+        crate::lisp::builtins::misc::parse_graphical_color_16(i, &a[0], &display)
+    })
+        .map_or(Value::Nil, |(r, g, b)| {
+            Value::list(vec![Value::Int(r as i128), Value::Int(g as i128), Value::Int(b as i128)])
+        }))
 }
 
 fn f_fontset_info(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
@@ -10006,6 +10450,7 @@ fn f_keymap_parent(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_set_keymap_parent(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    i.menu_shortcut_index = None;
     let map = require_keymap(i, &a[0])?;
     let parent = keymap_def_noautoload(i, &a[1]);
     if !parent.is_nil() && !is_keymap(i, &parent) {
@@ -10033,7 +10478,7 @@ fn f_set_keymap_parent(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 /// One element of a key sequence.  GNU converts "Lucid-style" event
 /// lists like `(control meta ?c)' via `event-convert-list' inside
-/// `Fdefine_key'/`Flookup_key'; other elements are ints or symbols.
+/// `Fdefine_key'/`Flookup_key'; parameterized events use their event type.
 pub(crate) fn key_seq_elt(i: &mut Interp, x: &Value) -> Result<Option<i128>, Flow> {
     match x {
         Value::Int(n) => Ok(Some(*n)),
@@ -10045,12 +10490,14 @@ pub(crate) fn key_seq_elt(i: &mut Interp, x: &Value) -> Result<Option<i128>, Flo
         }
         Value::Nil => Ok(Some(reordered_event_code(i, sym::NIL)?)),
         Value::Cons(c) => {
-            // A (LO . HI) character range isn't a Lucid event list —
-            // GNU keeps it as a range key, which our i128 codes can't
-            // express; skip rather than feed it to event-convert-list.
-            if matches!(&c.borrow().car, Value::Int(_)) && matches!(&c.borrow().cdr, Value::Int(_))
-            {
-                return Ok(None);
+            if !lucid_event_list_p(i, x) {
+                let event_type = c.borrow().car.clone();
+                return match event_type {
+                    Value::Int(code) => Ok(Some(code)),
+                    Value::Sym(symbol) => Ok(Some(reordered_event_code(i, symbol)?)),
+                    Value::Nil => Ok(Some(reordered_event_code(i, sym::NIL)?)),
+                    _ => Ok(None),
+                };
             }
             match crate::lisp::builtins::misc::f_event_convert_list(i, vec![x.clone()].into())? {
                 Value::Int(n) => Ok(Some(n)),
@@ -10074,29 +10521,25 @@ fn reordered_event_code(i: &mut Interp, symbol: SymId) -> Result<i128, Flow> {
     Ok(event_code_for(&i.symbol_name(symbol)))
 }
 
+fn string_key_code(character: crate::lisp::text::EmacsChar, unibyte: bool) -> i128 {
+    let code = character.code() as i128;
+    if !unibyte {
+        return code;
+    }
+    let byte = character.byte8().map_or(code, i128::from);
+    if (0x80..0x100).contains(&byte) {
+        CHAR_META | (byte - 0x80)
+    } else {
+        byte
+    }
+}
+
 /// Parse a key sequence (string or vector) into event codes.
 pub(crate) fn key_seq(i: &mut Interp, v: &Value) -> Result<Vec<i128>, Flow> {
     match v {
         Value::Str(s) => {
-            // GNU listify_key_sequence: non-ASCII chars in a UNIBYTE
-            // string are 8-bit bytes → metafied; multibyte chars
-            // (like é) pass through at their own code.
             let unibyte = i.is_unibyte_str(s);
-            Ok(s.borrow()
-                .chars()
-                .map(|character| {
-                    let c = character.code() as i128;
-                    if (0x80..0x100).contains(&c) && unibyte {
-                        CHAR_META | (c - 0x80)
-                    } else if let Some(b) = crate::lisp::value::eight_bit_byte(character) {
-                        // Eight-bit proxy chars in unibyte strings —
-                        // a raw byte is the metafied key code.
-                        CHAR_META | (b as i128 - 0x80)
-                    } else {
-                        c
-                    }
-                })
-                .collect())
+            Ok(s.borrow().chars().map(|character| string_key_code(character, unibyte)).collect())
         }
         Value::Vec(vec) => {
             let mut out = Vec::new();
@@ -10258,6 +10701,12 @@ pub(crate) fn menu_label_def(i: &Interp, v: Value) -> Value {
 /// Meta modifier bit in GNU's event encoding (CHAR_META).
 pub(crate) const META_BIT: i128 = 1 << 27;
 
+pub(crate) fn meta_prefix_key(i: &Interp) -> i128 {
+    i.q_soft("meta-prefix-char")
+        .and_then(|symbol| i.symbol_value(symbol).int())
+        .unwrap_or(27)
+}
+
 /// GNU `access_keymap_1' on MAP — a keymap cons or a plain list of
 /// keymaps — for KEY, returning Option: `None' is Qunbound (no entry
 /// found, keep scanning), `Some(nil)' is an explicit nil binding
@@ -10280,13 +10729,19 @@ fn access_keymap(
     // such as M-left remains one symbol even though its packed code
     // now carries the same modifier bits as front-end input.
     if key < NAMED_KEY_BASE && key & META_BIT != 0 {
-        let esc_b = access_keymap(i, km, 27, t_ok, noinherit)?;
-        let esc = match &esc_b {
+        let mut prefix = meta_prefix_key(i);
+        if prefix & META_BIT != 0 {
+            prefix = 27;
+            let symbol = i.q("meta-prefix-char");
+            i.store_internal_value(symbol, Value::Int(prefix));
+        }
+        let prefix_binding = access_keymap_int(i, km, prefix, t_ok, noinherit)?;
+        let prefix_map = match &prefix_binding {
             Some(v) => keymap_def(i, v.clone())?,
             None => Value::Nil,
         };
-        if is_keymap(i, &esc) {
-            return access_keymap(i, &esc, key & !META_BIT, t_ok, noinherit);
+        if is_keymap(i, &prefix_map) {
+            return access_keymap(i, &prefix_map, key & !META_BIT, t_ok, noinherit);
         }
         return if t_ok {
             // No meta map: only the default (t) binding can match.
@@ -10295,7 +10750,7 @@ fn access_keymap(
         } else {
             // An explicit nil meta binding means nil; anything else
             // leaves the key unbound here.
-            match esc_b {
+            match prefix_binding {
                 Some(v) if v.is_nil() => Ok(Some(Value::Nil)),
                 _ => Ok(None),
             }
@@ -10549,6 +11004,36 @@ fn lookup_in_keymap_noinherit(
     Ok(access_keymap(i, km, key, accept_default, true)?.unwrap_or(Value::Nil))
 }
 
+fn translate_key_sequence(i: &mut Interp, key: &Value) -> EvalResult {
+    let description = match key {
+        Value::Vec(events) => match events.borrow().as_slice() {
+            [description @ Value::Str(_)] => description.clone(),
+            _ => return Ok(key.clone()),
+        },
+        _ => return Ok(key.clone()),
+    };
+    let valid = i.q("key-valid-p");
+    if !i.fbound_p(valid) {
+        let printed = i.prin1_to_string(key);
+        return Err(i.error(format!(
+            "`key-valid-p' is not defined, so this syntax can't be used: {printed}"
+        )));
+    }
+    if i.apply(&Value::Sym(valid), vec![description.clone()])?.is_nil() {
+        return Ok(key.clone());
+    }
+    let parse = Value::Sym(i.q("key-parse"));
+    let translated = i.apply(&parse, vec![description])?;
+    if !matches!(translated, Value::Vec(_) | Value::Str(_)) {
+        return Err(i.wrong_type_mut("arrayp", &translated));
+    }
+    if seq_events(i, &translated).is_empty() {
+        let printed = i.prin1_to_string(&translated);
+        return Err(i.error(format!("Invalid `key-parse' syntax: {printed}")));
+    }
+    Ok(translated)
+}
+
 fn f_define_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU resolves symbol map args via the function cell.
     let map = require_keymap(i, &a[0])?;
@@ -10557,24 +11042,16 @@ fn f_define_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if !matches!(a[1], Value::Str(_) | Value::Vec(_)) {
         return Err(i.wrong_type_mut("arrayp", &a[1]));
     }
-    // GNU's char-table keymaps support (LO . HI) range keys; our alist
-    // model stores them as ((LO . HI) . DEF) pairs.
-    if let Value::Vec(v) = &a[1] {
-        let vv = v.borrow();
-        if vv.len() == 1 {
-            if let Value::Cons(r) = &vv[0] {
-                let rb = r.borrow();
-                if let (Value::Int(lo), Value::Int(hi)) = (&rb.car, &rb.cdr) {
-                    let (lo, hi) = (*lo, *hi);
-                    drop(rb);
-                    drop(vv);
-                    set_range_binding(i, &map, lo, hi, a[2].clone());
-                    return Ok(a[2].clone());
-                }
-            }
-        }
+    let key = translate_key_sequence(i, &a[1])?;
+    let mut events = seq_events(i, &key);
+    let range = events.last().and_then(|event| {
+        let Value::Cons(pair) = event else { return None };
+        let pair = pair.borrow();
+        Some((pair.car.int()?, pair.cdr.int()?))
+    });
+    if range.is_some() {
+        events.pop();
     }
-    let raw_keys = key_seq(i, &a[1])?;
     // GNU Fdefine_key rewrites a vector DEF through `lispy_event' on each
     // element: `[(48)]' stores as `[48]', `[(control 48)]' as an event
     // code — so `key-description'/describer see real events, not lists.
@@ -10608,41 +11085,48 @@ fn f_define_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         _ => a[2].clone(),
     };
-    if raw_keys.is_empty() {
-        // GNU returns nil for an empty key sequence.
-        return Ok(Value::Nil);
-    }
-    // GNU Fdefine_key metizes: a character carrying the meta bit is
-    // defined through the meta-prefix (27) submap with the bit
-    // stripped — [?\M-x] means [27 ?x].
-    let mut keys = Vec::with_capacity(raw_keys.len());
-    for &k in &raw_keys {
-        if k < NAMED_KEY_BASE && k & CHAR_META != 0 {
-            keys.push(27);
-            keys.push(k & !CHAR_META);
-        } else {
-            keys.push(k);
+    let mut keys = Vec::with_capacity(events.len());
+    for event in events {
+        if matches!(event, Value::Str(_)) {
+            keys.push(event);
+        } else if let Some(code) = key_seq_elt(i, &event)? {
+            if code < NAMED_KEY_BASE && code & CHAR_META != 0 {
+                keys.push(Value::Int(meta_prefix_key(i)));
+                keys.push(Value::Int(code & !CHAR_META));
+            } else {
+                keys.push(Value::Int(code));
+            }
         }
+    }
+    if keys.is_empty() && range.is_none() {
+        return Ok(Value::Nil);
     }
     // Descend for multi-key sequences, following symbol-backed prefix
     // maps; GNU errors when an intermediate binding is not a keymap.
     let mut km = map;
-    for (n, &k) in keys[..keys.len() - 1].iter().enumerate() {
-        // GNU descends with access_keymap(c, t_ok=0, noinherit=1).
-        let next_raw = lookup_in_keymap_noinherit(i, &km, k, false)?;
+    let prefix_length = keys.len() - usize::from(range.is_none());
+    for (n, key) in keys[..prefix_length].iter().enumerate() {
+        let next_raw = if let Value::Int(code) = key {
+            lookup_in_keymap_noinherit(i, &km, *code, false)?
+        } else {
+            keymap_own_bindings(i, &km)
+                .into_iter()
+                .find(|(candidate, _)| eq_values(candidate, key))
+                .map_or(Value::Nil, |(_, binding)| binding)
+        };
         let next = keymap_def(i, next_raw)?;
         if is_keymap(i, &next) {
             km = next;
         } else if next.is_nil() {
             let sub = Value::cons(Value::Sym(i.q("keymap")), Value::Nil);
             register_builtin_keymap(i, &sub);
-            set_binding(i, &km, k, sub.clone());
+            store_key_definition(i, &km, key, sub.clone(), false);
             km = sub;
         } else {
             // GNU Fdefine_key: "Key sequence %s starts with non-prefix
             // key %s" — sequence and prefix rendered via key-description.
-            let render = |i: &mut Interp, ks: &[i128]| -> EmacsText {
-                let v = Value::vector(ks.iter().map(|&c| Value::Int(c)).collect());
+            let render = |i: &mut Interp, ks: &[Value]| -> EmacsText {
+                let v = Value::vector(ks.to_vec());
                 f_key_description(i, vec![v].into())
                     .map(|r| i.princ_to_string(&r))
                     .unwrap_or_default()
@@ -10658,10 +11142,10 @@ fn f_define_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU's optional 4th arg REMOVE removes the binding entirely
     // (parent maps show through) instead of storing nil.
     let remove = a.get(3).map(|v| v.truthy()).unwrap_or(false);
-    if remove {
-        remove_binding(i, &km, keys[keys.len() - 1]);
+    if let Some((lo, hi)) = range {
+        set_range_binding(i, &km, lo, hi, &def, remove)?;
     } else {
-        set_binding(i, &km, keys[keys.len() - 1], def.clone());
+        store_key_definition(i, &km, &keys[keys.len() - 1], def.clone(), remove);
     }
     Ok(def)
 }
@@ -10749,7 +11233,58 @@ pub(crate) fn keyelt_value(i: &mut Interp, object: &Value) -> Value {
 /// GNU `store_in_keymap' with REMOVE: delete KEY's own binding — the
 /// alist cons is dropped (a parent map's binding shows through) and
 /// char-table/vector slots reset to nil (not the `t' unbind marker).
+fn store_key_definition(i: &mut Interp, map: &Value, key: &Value, def: Value, remove: bool) {
+    if let Value::Int(code) = key {
+        if remove {
+            remove_binding(i, map, *code);
+        } else {
+            set_binding(i, map, *code, def);
+        }
+        return;
+    }
+
+    // String events are literal menu identifiers compared by Lisp identity.
+    i.menu_shortcut_index = None;
+    let mut previous = map.clone();
+    let mut tail = keymap_bindings(i, map);
+    let mut insertion = map.clone();
+    while let Value::Cons(cell) = &tail {
+        if is_keymap(i, &tail) {
+            break;
+        }
+        let (entry, next) = {
+            let cell = cell.borrow();
+            (cell.car.clone(), cell.cdr.clone())
+        };
+        if is_keymap(i, &entry)
+            || matches!(entry, Value::Vec(_))
+            || crate::lisp::builtins::misc::is_char_table(i, &entry)
+        {
+            insertion = tail.clone();
+        }
+        if let Value::Cons(binding) = entry
+            && eq_values(&binding.borrow().car, key)
+        {
+            if remove {
+                if let Value::Cons(previous) = &previous {
+                    previous.borrow_mut().cdr = next;
+                }
+            } else {
+                binding.borrow_mut().cdr = def;
+            }
+            return;
+        }
+        previous = tail;
+        tail = next;
+    }
+    if !remove && let Value::Cons(insertion) = insertion {
+        let next = insertion.borrow().cdr.clone();
+        insertion.borrow_mut().cdr = Value::cons(Value::cons(key.clone(), def), next);
+    }
+}
+
 pub(crate) fn remove_binding(i: &mut Interp, km: &Value, key: i128) {
+    i.menu_shortcut_index = None;
     if let Value::Cons(head) = km {
         let mut cur = head.borrow().cdr.clone();
         // (PREV . CUR) cons cells; we relink PREV's cdr past the hit.
@@ -10811,6 +11346,7 @@ pub(crate) fn remove_binding(i: &mut Interp, km: &Value, key: i128) {
 /// alist map means the front.  The walk stops at the parent tail:
 /// only own bindings are replaced.
 pub(crate) fn set_binding(i: &mut Interp, km: &Value, key: i128, def: Value) {
+    i.menu_shortcut_index = None;
     if let Value::Cons(head) = km {
         let t_sym = i.q("t");
         let mut ins = km.clone();
@@ -10883,69 +11419,92 @@ pub(crate) fn set_binding(i: &mut Interp, km: &Value, key: i128, def: Value) {
     }
 }
 
-/// GNU `store_in_keymap' for a (LO . HI) range key: the range is
-/// stored via `set-char-table-range' in the keymap's char-table
-/// element; when the map has none, GNU inserts a fresh char-table at
-/// the insertion point.  Our flat table covers chars 0-255 — a range
-/// that fits goes into the table; a range extending beyond stays
-/// whole as an alist `((LO . HI) . DEF)' pair that
-/// `lookup_in_keymap' reads and the iterators merge into char order.
-pub(crate) fn set_range_binding(i: &mut Interp, km: &Value, lo: i128, hi: i128, def: Value) {
-    if let Value::Cons(head) = km {
-        let t_sym = i.q("t");
-        let stored = if def.is_nil() { Value::Sym(t_sym) } else { def };
-        let mut ins = km.clone();
-        let bindings = head.borrow().cdr.clone();
-        let mut cur = bindings;
-        let mut ct_elem = None;
-        loop {
-            match cur.clone() {
-                Value::Cons(cell) => {
-                    if is_keymap(i, &cur) {
-                        break;
-                    }
-                    let (car, next) = {
-                        let b = cell.borrow();
-                        (b.car.clone(), b.cdr.clone())
-                    };
-                    if crate::lisp::builtins::misc::is_char_table(i, &car) {
-                        ins = cur.clone();
-                        ct_elem = Some(car);
-                        break;
-                    }
-                    if is_keymap(i, &car) || matches!(car, Value::Vec(_)) {
-                        ins = cur.clone();
-                    }
-                    cur = next;
+/// Store a character range in the keymap's own entries.
+fn set_range_binding(
+    i: &mut Interp,
+    km: &Value,
+    lo: i128,
+    hi: i128,
+    def: &Value,
+    remove: bool,
+) -> Result<(), Flow> {
+    use crate::lisp::builtins::misc::{CT_MAX_CHAR, ct_set_range_checked, is_char_table};
+
+    i.menu_shortcut_index = None;
+    let char_range = (0..=CT_MAX_CHAR as i128).contains(&lo);
+    if char_range && !(0..=CT_MAX_CHAR as i128).contains(&hi) {
+        return Err(i.wrong_type_mut("characterp", &Value::Int(hi)));
+    }
+    let stored = if remove {
+        Value::Nil
+    } else if def.is_nil() {
+        Value::t()
+    } else {
+        def.clone()
+    };
+    let mut insertion = km.clone();
+    let mut previous = km.clone();
+    let mut tail = keymap_bindings(i, km);
+    while let Value::Cons(cell) = tail.clone() {
+        if is_keymap(i, &tail) {
+            break;
+        }
+        let (entry, next) = {
+            let entry = cell.borrow();
+            (entry.car.clone(), entry.cdr.clone())
+        };
+        if is_char_table(i, &entry) {
+            if char_range {
+                return ct_set_range_checked(i, &entry, lo as u32, hi as u32, stored);
+            }
+            insertion = tail.clone();
+        } else if let Value::Vec(entries) = &entry {
+            if char_range {
+                let mut entries = entries.borrow_mut();
+                let end = (hi as usize + 1).min(entries.len());
+                if (lo as usize) < end {
+                    entries[lo as usize..end].fill(def.clone());
                 }
-                _ => break,
+                if hi < entries.len() as i128 {
+                    return Ok(());
+                }
+            }
+            insertion = tail.clone();
+        } else if is_keymap(i, &entry) {
+            insertion = tail.clone();
+        } else if let Value::Cons(binding) = &entry {
+            let code = binding.borrow().car.int();
+            if char_range && code.is_some_and(|code| (lo..=hi).contains(&code)) {
+                if remove {
+                    if let Value::Cons(previous) = &previous {
+                        previous.borrow_mut().cdr = next.clone();
+                    }
+                    tail = next;
+                    continue;
+                }
+                binding.borrow_mut().cdr = def.clone();
+                if lo == hi {
+                    return Ok(());
+                }
             }
         }
-        if hi <= crate::lisp::builtins::misc::CT_MAX_CHAR as i128 && lo >= 0 {
-            // GNU `store_in_keymap': ranges go through
-            // `set-char-table-range' on the map's char-table element
-            // (created at the insertion point when absent).
-            let ct = match ct_elem {
-                Some(v) => v,
-                None => {
-                    let ct = keymap_char_table(i);
-                    if let Value::Cons(ic) = &ins {
-                        let old = ic.borrow().cdr.clone();
-                        ic.borrow_mut().cdr = Value::cons(ct.clone(), old);
-                    }
-                    ct
-                }
-            };
-            crate::lisp::builtins::misc::ct_set_range(i, &ct, lo as u32, hi as u32, stored);
-            return;
-        }
-        let range = Value::cons(Value::Int(lo), Value::Int(hi));
-        let pair = Value::cons(range, stored);
-        if let Value::Cons(ic) = &ins {
-            let old = ic.borrow().cdr.clone();
-            ic.borrow_mut().cdr = Value::cons(pair, old);
-        }
+        previous = tail;
+        tail = next;
     }
+
+    if !remove && let Value::Cons(insertion) = insertion {
+        let entry = if char_range {
+            let table = keymap_char_table(i);
+            ct_set_range_checked(i, &table, lo as u32, hi as u32, stored)?;
+            table
+        } else {
+            let range = Value::cons(Value::Int(lo), Value::Int(hi));
+            Value::cons(range, stored)
+        };
+        let next = insertion.borrow().cdr.clone();
+        insertion.borrow_mut().cdr = Value::cons(entry, next);
+    }
+    Ok(())
 }
 
 fn f_lookup_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -10961,9 +11520,88 @@ fn f_lookup_key(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if !matches!(&a[1], Value::Vec(_) | Value::Str(_)) {
         return Err(i.wrong_type_mut("arrayp", &a[1]));
     }
-    let elts = seq_events(&a[1]);
+    let key = translate_key_sequence(i, &a[1])?;
+    let elts = seq_events(i, &key);
     let t_ok = a.get(2).map(|v| v.truthy()).unwrap_or(false);
-    lookup_seq(i, &map, &elts, t_ok)
+    lookup_key_with_menu_compat(i, &map, &a[1], &elts, t_ok)
+}
+
+fn is_menu_key_sequence(i: &Interp, key: &Value) -> bool {
+    matches!(key, Value::Vec(events) if events.borrow().first().is_some_and(|first| {
+        i.q_soft("menu-bar").is_some_and(|menu_bar| i.sym_is(first, menu_bar))
+    }))
+}
+
+fn lookup_key_with_menu_compat(
+    i: &mut Interp,
+    map: &Value,
+    key: &Value,
+    events: &[Value],
+    accept_default: bool,
+) -> EvalResult {
+    let mut found = lookup_seq(i, map, events, accept_default)?;
+    if menu_lookup_matched(&found) || !is_menu_key_sequence(i, key) {
+        return Ok(found);
+    }
+
+    let unicode_table = i.q("unicode-property-table-internal");
+    if !i.fbound_p(unicode_table) {
+        return Ok(found);
+    }
+    let lowercase = Value::Sym(i.q("lowercase"));
+    let table = i.apply(&Value::Sym(unicode_table), vec![lowercase])?;
+    if !crate::lisp::builtins::misc::is_char_table(i, &table) {
+        return Ok(found);
+    }
+
+    // Legacy menu definitions may use upper case or spaces in their event symbols.
+    for standard_case in [true, false] {
+        let downcase = Value::Sym(i.q("downcase"));
+        let mut normalized = events.to_vec();
+        for event in &mut normalized {
+            let Some(symbol) = i.sym_id(event) else {
+                continue;
+            };
+            let name = i.symbol_name_text(symbol);
+            let lowered: EmacsText = if standard_case && name.chars().any(|c| !c.is_ascii()) {
+                name.chars().map(|character| {
+                    crate::lisp::builtins::misc::char_table_ref(i, &table, character.code() as usize)
+                        .int()
+                        .and_then(|code| u32::try_from(code).ok())
+                        .and_then(crate::lisp::text::EmacsChar::new)
+                        .unwrap_or(character)
+                }).collect()
+            } else {
+                let value = i.apply(&downcase, vec![Value::string(name)])?;
+                crate::lisp::builtins::want_string(i, &value)?
+            };
+            *event = Value::Sym(i.intern(&lowered));
+        }
+        found = lookup_seq(i, map, &normalized, accept_default)?;
+        if menu_lookup_matched(&found) {
+            break;
+        }
+        for event in &mut normalized {
+            if let Some(symbol) = i.sym_id(event) {
+                let name = i.symbol_name_text(symbol);
+                if name.chars().any(|c| c == ' ') {
+                    let hyphenated: EmacsText = name.chars()
+                        .map(|c| if c == ' ' { '-'.into() } else { c })
+                        .collect();
+                    *event = Value::Sym(i.intern(&hyphenated));
+                }
+            }
+        }
+        found = lookup_seq(i, map, &normalized, accept_default)?;
+        if menu_lookup_matched(&found) {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+fn menu_lookup_matched(value: &Value) -> bool {
+    value.truthy() && !matches!(value, Value::Int(_) | Value::Float(_) | Value::BigInt(_))
 }
 
 /// GNU `current_minor_maps': walk `emulation-mode-map-alists' (each
@@ -11077,6 +11715,25 @@ fn f_minor_mode_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     Ok(Value::list(out))
 }
 
+fn key_binding_mouse_position(i: &Interp, key: &Value) -> Option<Value> {
+    let Value::Vec(events) = key else {
+        return None;
+    };
+    let events = events.borrow();
+    let index = usize::from(events.len() > 1 && matches!(events[0], Value::Sym(_)));
+    let event = events.get(index)?;
+    let Value::Cons(event_cell) = event else {
+        return None;
+    };
+    let head = i.sym_id(&event_cell.borrow().car)?;
+    let event_kind = i.q_soft("event-kind")?;
+    let mouse_click = i.q_soft("mouse-click")?;
+    if !i.sym_is(&i.get_prop(head, event_kind), mouse_click) {
+        return None;
+    }
+    crate::frontend::mouse_event_position(event)
+}
+
 pub(crate) fn f_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (key-binding KEY &optional accept-defaults no-remap position)
     // GNU: KEY must be an array (string or vector) — bare symbols,
@@ -11087,107 +11744,79 @@ pub(crate) fn f_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
         Value::Str(_) | Value::Vec(_) => {}
         other => return Err(i.wrong_type_mut("arrayp", other)),
     }
-    let keys = key_seq(i, &a[0])?;
     let t_ok = a.get(1).map(|v| v.truthy()).unwrap_or(false);
+    let mut position = arg(&a, 3);
+    if position.is_nil() {
+        position = key_binding_mouse_position(i, &a[0]).unwrap_or(Value::Nil);
+    }
     let am_id = i.q("current-active-maps");
-    let maps = i.apply(&Value::Sym(am_id), vec![Value::t(), arg(&a, 3)])?;
-    let mut list = maps;
-    let mut seen_maps = rustc_hash::FxHashSet::default();
-    while let Value::Cons(c) = list.clone() {
-        if !seen_maps.insert(Rc::as_ptr(&c) as usize) {
-            return Err(i.signal_data(sym::CIRCULAR_LIST, vec![list.clone()]));
-        }
-        let (km, next) = {
-            let b = c.borrow();
-            (b.car.clone(), b.cdr.clone())
-        };
-        list = next;
-        if !is_keymap(i, &km) {
-            continue;
-        }
-        let mut km = km;
-        for (n, &k) in keys.iter().enumerate() {
-            let raw = lookup_in_keymap(i, &km, k, t_ok)?;
-            let def = keymap_def(i, raw.clone())?;
-            if is_keymap(i, &def) && n + 1 < keys.len() {
-                km = def;
-                continue;
+    let maps = i.apply(&Value::Sym(am_id), vec![Value::t(), position.clone()])?;
+    // GNU treats an empty string as the root of the active maps.
+    // An empty event vector still has no binding.
+    if matches!(&a[0], Value::Str(key) if key.borrow().is_empty()) {
+        return Ok(maps);
+    }
+    let maps = collect_list_prefix(i, &maps)?;
+    let maps = Value::list(maps);
+    let key = translate_key_sequence(i, &a[0])?;
+    let has_string_event = matches!(&key, Value::Vec(events) if events.borrow().iter().any(|event| matches!(event, Value::Str(_))));
+    let binding = if is_menu_key_sequence(i, &a[0]) || has_string_event {
+        let events = seq_events(i, &key);
+        let result = lookup_key_with_menu_compat(i, &maps, &a[0], &events, t_ok)?;
+        if result.int().is_some() { Value::Nil } else { result }
+    } else {
+        let keys = key_seq(i, &key)?;
+        lookup_active_binding(i, maps, keys.into_iter(), t_ok)?
+    };
+    if let Value::Sym(command) = binding {
+        if !arg(&a, 2).truthy() {
+            let remapped = f_command_remapping(
+                i,
+                vec![Value::Sym(command), position, Value::Nil].into(),
+            )?;
+            if remapped.truthy() {
+                return Ok(remapped);
             }
-            // GNU: a non-keymap def before the last key is an overlong
-            // sequence — no binding in this map, try the next map.
-            if n + 1 == keys.len() && raw.truthy() {
-                // GNU Fkey_binding: a command's [remap CMD] entry
-                // applies unless NO-REMAP was passed; POSITION only
-                // selects which buffer's keymaps are consulted.
-                if let Value::Sym(cmd) = &raw {
-                    let noremap = a.get(2).map(|v| v.truthy()).unwrap_or(false);
-                    if !noremap {
-                        let r = f_command_remapping(
-                            i,
-                            vec![Value::Sym(*cmd), arg(&a, 3), Value::Nil].into(),
-                        )?;
-                        if r.truthy() {
-                            return Ok(r);
-                        }
-                    }
-                }
-                return Ok(raw);
-            }
+        }
+        Ok(Value::Sym(command))
+    } else {
+        Ok(binding)
+    }
+}
+
+/// Resolve each event against the active prefixes before descending to the next event.
+fn lookup_active_binding(
+    i: &mut Interp,
+    mut maps: Value,
+    keys: impl Iterator<Item = i128>,
+    accept_default: bool,
+) -> EvalResult {
+    let mut keys = keys.peekable();
+    while let Some(key) = keys.next() {
+        let binding = lookup_in_keymap(i, &maps, key, accept_default)?;
+        if keys.peek().is_none() {
+            return Ok(if matches!(binding, Value::Int(_)) { Value::Nil } else { binding });
+        }
+        let prefix = keymap_def(i, binding)?;
+        if !is_keymap(i, &prefix) {
             break;
         }
+        maps = prefix;
     }
     Ok(Value::Nil)
 }
 
 fn f_local_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let keys = key_seq(i, &a[0])?;
-    let t_ok = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let local = {
-        let b = cur(i);
-        let lb = b.borrow();
-        lb.locals
-            .get(&i.q_soft("local-keymap").unwrap_or(u32::MAX))
-            .cloned()
-            .unwrap_or(Value::Nil)
-    };
-    if is_keymap(i, &local) {
-        let mut km = local;
-        for (n, &k) in keys.iter().enumerate() {
-            let raw = lookup_in_keymap(i, &km, k, t_ok)?;
-            let def = keymap_def(i, raw.clone())?;
-            if is_keymap(i, &def) && n + 1 < keys.len() {
-                km = def;
-                continue;
-            }
-            if n + 1 == keys.len() {
-                return Ok(raw);
-            }
-            return Ok(Value::Nil);
-        }
+    let map = f_current_local_map(i, Vec::new().into())?;
+    if map.is_nil() {
+        Ok(Value::Nil)
+    } else {
+        f_lookup_key(i, vec![map, a[0].clone(), arg(&a, 1)].into())
     }
-    Ok(Value::Nil)
 }
 
 fn f_global_key_binding(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let keys = key_seq(i, &a[0])?;
-    let t_ok = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let gmap = i.current_global_map.clone();
-    if is_keymap(i, &gmap) {
-        let mut km = gmap;
-        for (n, &k) in keys.iter().enumerate() {
-            let raw = lookup_in_keymap(i, &km, k, t_ok)?;
-            let def = keymap_def(i, raw.clone())?;
-            if is_keymap(i, &def) && n + 1 < keys.len() {
-                km = def;
-                continue;
-            }
-            if n + 1 == keys.len() {
-                return Ok(raw);
-            }
-            return Ok(Value::Nil);
-        }
-    }
-    Ok(Value::Nil)
+    f_lookup_key(i, vec![i.current_global_map.clone(), a[0].clone(), arg(&a, 1)].into())
 }
 
 fn f_current_local_map(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -11320,10 +11949,13 @@ fn f_command_remapping(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     })
 }
 
-/// `command-remapping' without POSITION/keymaps — the dispatcher's
-/// GNU command_loop_1 `[remap CMD]' check.
-pub(crate) fn command_remapping_pub(i: &mut Interp, cmd: &Value) -> Result<Value, Flow> {
-    f_command_remapping(i, vec![cmd.clone(), Value::Nil, Value::Nil].into())
+/// The dispatcher's `[remap CMD]' check in the active or clicked buffer.
+pub(crate) fn command_remapping_pub(
+    i: &mut Interp,
+    cmd: &Value,
+    position: Value,
+) -> Result<Value, Flow> {
+    f_command_remapping(i, vec![cmd.clone(), position].into())
 }
 
 /// All modifier bits in GNU's event encoding (CHAR_MODIFIER_MASK).
@@ -11430,33 +12062,10 @@ fn lookup_event(i: &mut Interp, map: &Value, ev: &Value, t_ok: bool) -> Result<V
             let code = reordered_event_code(i, *s)?;
             lookup_in_keymap(i, map, code, t_ok)
         }
-        Value::Cons(c) => {
-            let (car, cdr) = {
-                let b = c.borrow();
-                (b.car.clone(), b.cdr.clone())
-            };
-            if let (Value::Int(lo), Value::Int(hi)) = (&car, &cdr) {
-                // A (LO . HI) range key: GNU's access_keymap returns
-                // the binding only when it covers the whole range —
-                // check both endpoints resolve identically.
-                let v_lo = lookup_in_keymap(i, map, *lo, t_ok)?;
-                if lo == hi {
-                    return Ok(v_lo);
-                }
-                let v_hi = lookup_in_keymap(i, map, *hi, t_ok)?;
-                return Ok(if equal_values(i, &v_lo, &v_hi)? {
-                    v_lo
-                } else {
-                    Value::Nil
-                });
-            }
-            // A Lucid-style event list like `(control meta ?c)' —
-            // convert, then look up the resulting event (GNU
-            // `Flookup_key' calls `Fevent_convert_list').
-            let conv =
-                crate::lisp::builtins::misc::f_event_convert_list(i, vec![ev.clone()].into())?;
-            lookup_event(i, map, &conv, t_ok)
-        }
+        Value::Cons(_) => match key_seq_elt(i, ev)? {
+            Some(code) => lookup_in_keymap(i, map, code, t_ok),
+            None => Ok(Value::Nil),
+        },
         Value::Str(_) => {
             for (k, d) in keymap_all_bindings(i, map) {
                 if eq_values(&k, ev) {
@@ -11499,26 +12108,14 @@ pub(crate) fn lookup_seq(
 /// The event elements of SEQ (vector, string, list, or single
 /// event) — like GNU's Faref iteration in `lookup_key_1'.  Unibyte
 /// string chars with the 8th bit become meta events.
-pub(crate) fn seq_events(v: &Value) -> Vec<Value> {
+pub(crate) fn seq_events(i: &Interp, v: &Value) -> Vec<Value> {
     match v {
-        Value::Str(s) => s
-            .borrow()
-            .chars()
-            .map(|c| {
-                let c = (c).code() as i128;
-                Value::Int(if (0x80..0x100).contains(&c) {
-                    CHAR_META | (c - 0x80)
-                } else if let Some(b) =
-                    crate::lisp::value::eight_bit_byte(char::from_u32(c as u32).unwrap_or('\u{0}'))
-                {
-                    // Eight-bit proxy chars — the byte's high bit
-                    // becomes the meta bit.
-                    CHAR_META | (b as i128 - 0x80)
-                } else {
-                    c
-                })
-            })
-            .collect(),
+        Value::Str(s) => {
+            let unibyte = i.is_unibyte_str(s);
+            s.borrow().chars()
+                .map(|character| Value::Int(string_key_code(character, unibyte)))
+                .collect()
+        }
         Value::Vec(vec) => vec.borrow().clone(),
         Value::Int(n) => vec![Value::Int(*n)],
         Value::Cons(_) => v.list_to_vec().unwrap_or_default(),
@@ -11549,8 +12146,7 @@ pub(crate) fn shadow_lookup_ad(
     remap: bool,
 ) -> Result<Value, Flow> {
     let kl = Value::list(keymaps.to_vec());
-    let elts = seq_events(seq);
-    let mut v = lookup_seq(i, &kl, &elts, accept_default)?;
+    let mut v = f_lookup_key(i, vec![kl.clone(), seq.clone(), Value::from_bool(accept_default)].into())?;
     if matches!(v, Value::Int(_)) {
         // The sequence is too long — treated as unbound.
         v = Value::Nil;
@@ -11561,6 +12157,57 @@ pub(crate) fn shadow_lookup_ad(
         }
     }
     Ok(v)
+}
+
+/// Candidate sequences for named commands while constructing one native menu.
+/// The caller still checks shadowing and remapping in the active keymaps.
+pub(crate) struct MenuShortcutIndex {
+    maps: Vec<Value>,
+    meta_prefix: i128,
+    bindings: rustc_hash::FxHashMap<SymId, Vec<Vec<Value>>>,
+}
+
+impl MenuShortcutIndex {
+    fn sequences(&self, command: SymId) -> Vec<Value> {
+        self.bindings
+            .get(&command)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(Value::vector)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod menu_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn menu_hints_follow_live_keymaps_and_do_not_share_result_vectors() {
+        let mut i = Interp::new();
+        i.preparing_native_menus = true;
+        let result = i
+            .eval_str(
+                "(let* ((map (make-sparse-keymap))
+                    (parent (make-sparse-keymap))
+                    (maps (list map)))
+               (define-key map [97] 'qa-item)
+               (aset (where-is-internal 'qa-item maps t) 0 100)
+               (and (equal (where-is-internal 'qa-item maps t) [97])
+                    (progn (define-key map [97] nil t)
+                           (define-key map [98] 'qa-item)
+                           (equal (where-is-internal 'qa-item maps t) [98]))
+                    (progn (define-key parent [99] 'qa-other)
+                           (null (where-is-internal 'qa-other maps t)))
+                    (progn (set-keymap-parent map parent)
+                           (equal (where-is-internal 'qa-other maps t) [99]))
+                    (null (where-is-internal 'qa-item (list parent) t))))",
+            )
+            .unwrap();
+        assert!(result.truthy());
+        assert!(i.menu_shortcut_index.is_some());
+    }
 }
 
 /// GNU `where_is_internal' (the static collector): for every map
@@ -11576,14 +12223,38 @@ fn where_is_collect(
     noindirect: bool,
     nomenus: bool,
 ) -> Result<Vec<Value>, Flow> {
+    let accessible = i.q("accessible-keymaps");
+    let meta_prefix = meta_prefix_key(i);
+    let indexed_command = match definition {
+        Value::Sym(command)
+            if i.preparing_native_menus
+                && nomenus
+                && !noindirect
+                && matches!(i.symbol_function(accessible), Value::Subr(subr) if subr.name == "accessible-keymaps") =>
+        {
+            Some(*command)
+        }
+        _ => None,
+    };
+    if let (Some(command), Some(index)) = (indexed_command, &i.menu_shortcut_index)
+        && index.meta_prefix == meta_prefix
+        && index.maps.len() == keymaps.len()
+        && index.maps.iter().zip(keymaps).all(|(a, b)| eq_values(a, b))
+    {
+        return Ok(index.sequences(command));
+    }
+    let mut index = indexed_command.map(|_| MenuShortcutIndex {
+        maps: keymaps.to_vec(),
+        meta_prefix,
+        bindings: Default::default(),
+    });
     let mut sequences = Vec::new();
     for km in keymaps {
         let resolved = keymap_def(i, km.clone())?;
         if !is_keymap(i, &resolved) {
             return Err(i.wrong_type_mut("keymapp", km));
         }
-        let acc_sym = i.q("accessible-keymaps");
-        let acc = i.apply(&Value::Sym(acc_sym), vec![resolved])?;
+        let acc = i.apply(&Value::Sym(accessible), vec![resolved])?;
         for entry in collect_list_prefix(i, &acc)? {
             let (this, map) = match &entry {
                 Value::Cons(c) => {
@@ -11598,7 +12269,7 @@ fn where_is_collect(
             };
             let last = elts.len().wrapping_sub(1);
             let last_is_meta =
-                matches!(elts.get(last), Some(Value::Int(n)) if *n == 27) && !elts.is_empty();
+                matches!(elts.get(last), Some(Value::Int(n)) if *n == meta_prefix);
             if nomenus
                 && matches!(elts.first(), Some(Value::Sym(s0)) if {
                     MOUSE_EVENT_BASES
@@ -11618,12 +12289,19 @@ fn where_is_collect(
                 } else {
                     menu_label_def(i, def)
                 };
-                let matched = eq_values(&binding, definition)
+                let destination = if let Some(index) = &mut index {
+                    let Some(symbol) = i.sym_id(&binding) else {
+                        continue;
+                    };
+                    index.bindings.entry(symbol).or_default()
+                } else if eq_values(&binding, definition)
                     || (matches!(definition, Value::Cons(_))
-                        && equal_values(i, &binding, definition)?);
-                if !matched {
+                        && equal_values(i, &binding, definition)?)
+                {
+                    &mut sequences
+                } else {
                     continue;
-                }
+                };
                 // A `t' default binding covers the whole key space;
                 // GNU's map_keymap reports it as the char ranges it
                 // spans — [(32 . 126)] and [(128 . 4194303)].
@@ -11632,7 +12310,7 @@ fn where_is_collect(
                         let cell = Value::cons(Value::Int(lo), Value::Int(hi));
                         let mut v = elts.clone();
                         v.push(cell);
-                        sequences.push(Value::vector(v));
+                        destination.push(v);
                     }
                     continue;
                 }
@@ -11647,11 +12325,17 @@ fn where_is_collect(
                 } else {
                     v.push(key);
                 }
-                sequences.push(Value::vector(v));
+                destination.push(v);
             }
         }
     }
-    Ok(sequences)
+    if let (Some(command), Some(index)) = (indexed_command, index) {
+        let result = index.sequences(command);
+        i.menu_shortcut_index = Some(index);
+        Ok(result)
+    } else {
+        Ok(sequences.into_iter().map(Value::vector).collect())
+    }
 }
 
 pub(crate) fn f_where_is_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -11721,38 +12405,39 @@ pub(crate) fn f_where_is_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalR
         }
     }
 
-    // An `advertised-binding' property overrides the search under
+    // A `:advertised-binding' property overrides the search under
     // firstonly — each candidate must actually resolve back to the
     // command (shadow_lookup).
-    if let Value::Sym(ds) = &definition {
-        if firstonly.truthy() {
-            let prop = i.q("advertised-binding");
-            let adv = i.get_prop(*ds, prop);
-            let mut tem = adv;
-            let mut advertised_seen = rustc_hash::FxHashSet::default();
-            loop {
-                match tem.clone() {
-                    Value::Cons(c) => {
-                        if !advertised_seen.insert(Rc::as_ptr(&c) as usize) {
-                            return Err(i.signal_data(sym::CIRCULAR_LIST, vec![tem.clone()]));
-                        }
-                        let (car, cdr) = {
-                            let b = c.borrow();
-                            (b.car.clone(), b.cdr.clone())
-                        };
-                        let v = shadow_lookup(i, &keymaps, &car, false)?;
-                        if eq_values(&v, &definition) {
-                            return Ok(car);
-                        }
-                        tem = cdr;
+    let advertised = i.q(":advertised-binding");
+    if firstonly.truthy()
+        && let Value::Sym(ds) = &definition
+        && let adv = i.get_prop(*ds, advertised)
+        && adv.truthy()
+    {
+        let mut tem = adv;
+        let mut advertised_seen = rustc_hash::FxHashSet::default();
+        loop {
+            match tem.clone() {
+                Value::Cons(c) => {
+                    if !advertised_seen.insert(Rc::as_ptr(&c) as usize) {
+                        return Err(i.signal_data(sym::CIRCULAR_LIST, vec![tem.clone()]));
                     }
-                    _ => break,
+                    let (car, cdr) = {
+                        let b = c.borrow();
+                        (b.car.clone(), b.cdr.clone())
+                    };
+                    let v = shadow_lookup(i, &keymaps, &car, false)?;
+                    if eq_values(&v, &definition) {
+                        return Ok(car);
+                    }
+                    tem = cdr;
                 }
+                _ => break,
             }
-            let v = shadow_lookup(i, &keymaps, &tem, false)?;
-            if eq_values(&v, &definition) {
-                return Ok(tem);
-            }
+        }
+        let v = shadow_lookup(i, &keymaps, &tem, false)?;
+        if eq_values(&v, &definition) {
+            return Ok(tem);
         }
     }
 
@@ -12202,19 +12887,14 @@ pub(crate) fn f_key_description(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
     // PREFIX events are described first; a bare `meta-prefix-char' (ESC,
     // 27) folds a CHAR_META bit into the *next* event instead of printing
     // as "ESC".
-    let meta = i
-        .q_soft("meta-prefix-char")
-        .and_then(|s| i.symbol_value(s).int())
-        .unwrap_or(27);
-    let meta = meta & !(1 << 27); // GNU strips the meta bit off the char
-    let meta = if meta == 0 { 27 } else { meta };
+    let meta = meta_prefix_key(i);
     let mut elts = Vec::new();
     if let Some(p) = a.get(1) {
         if !p.is_nil() {
-            elts = seq_events(p);
+            elts = seq_events(i, p);
         }
     }
-    elts.extend(seq_events(&a[0]));
+    elts.extend(seq_events(i, &a[0]));
     let mut parts: Vec<EmacsText> = Vec::new();
     let mut add_meta = false;
     for e in &elts {
@@ -12311,10 +12991,6 @@ fn describe_key_value(i: &mut Interp, ev: &Value) -> EmacsText {
         Value::Str(s) => s.borrow().clone(),
         _ => EmacsText::new(),
     }
-}
-
-pub(crate) fn describe_key_pub(k: i128) -> String {
-    describe_key(k).to_unicode_lossy()
 }
 
 pub(crate) fn describe_key(k: i128) -> EmacsText {
@@ -12865,17 +13541,16 @@ fn pop_event_list(i: &mut Interp, name: &str) -> Option<Value> {
 
 /// Re-read command events without notifying variable watchers, as keyboard.c
 /// does for its C-backed queues. Non-list values are not pending events.
-pub(crate) fn pop_unread_command_event(i: &mut Interp) -> Option<Value> {
+pub(crate) fn pop_unread_command_event(i: &mut Interp) -> Option<(Value, bool)> {
     let mut event = pop_event_list(i, "unread-command-events")?;
+    let mut record = true;
     if let Value::Cons(cell) = &event {
         let (head, tail) = {
             let cell = cell.borrow();
             (cell.car.clone(), cell.cdr.clone())
         };
-        if i.sym_is(&head, sym::T)
-            || i.sym_id(&head)
-                .is_some_and(|s| i.symbol_name(s) == "no-record")
-        {
+        record = !i.q_soft("no-record").is_some_and(|id| i.sym_is(&head, id));
+        if i.sym_is(&head, sym::T) || !record {
             event = tail;
         }
     }
@@ -12891,7 +13566,7 @@ pub(crate) fn pop_unread_command_event(i: &mut Interp) -> Option<Value> {
             event = head;
         }
     }
-    Some(event)
+    Some((event, record))
 }
 
 fn pop_input_method_event(i: &mut Interp, name: &str) -> Option<Value> {
@@ -12906,58 +13581,95 @@ fn pop_input_method_event(i: &mut Interp, name: &str) -> Option<Value> {
 }
 
 pub(crate) fn record_recent_input_event(i: &mut Interp, event: Value) {
-    // GNU's `recent-keys' defaults to the most recent 300 keyboard and
-    // mouse events.  Keyboard-macro events are intentionally omitted.
-    if i.macro_replaying {
-        return;
+    i.input_event_count = i.input_event_count.wrapping_add(1);
+    if !i.macro_replaying && !input_recording_inhibited(i) {
+        let executing = i.q("executing-kbd-macro");
+        if i.symbol_value(executing).is_nil() {
+            let counter = i.q("num-nonmacro-input-events");
+            let count = i.symbol_value(counter).int().unwrap_or(0);
+            i.store_internal_value(counter, Value::Int(count.saturating_add(1)));
+        }
+        append_recent_event(i, event);
     }
-    if i.recent_key_events.len() == 300 {
-        i.recent_key_events.remove(0);
+}
+
+pub(crate) fn input_recording_inhibited(i: &Interp) -> bool {
+    i.q_soft("inhibit--record-char")
+        .is_some_and(|symbol| i.bound_p(symbol) && i.symbol_value(symbol).truthy())
+}
+
+fn append_recent_event(i: &mut Interp, event: Value) {
+    if i.recent_key_events.len() == i.recent_key_limit {
+        i.recent_key_events.pop_front();
     }
-    i.recent_key_events.push(event);
+    i.recent_key_events.push_back(event);
 }
 
 pub(crate) fn record_recent_command(i: &mut Interp, command: Value) {
-    record_recent_input_event(i, Value::cons(Value::Nil, command));
+    append_recent_event(i, Value::cons(Value::Nil, command));
 }
 
 fn record_keyboard_event(i: &mut Interp, event: Value) -> Value {
     let symbol = i.q("last-input-event");
     i.store_internal_value(symbol, event.clone());
     record_recent_input_event(i, event.clone());
+    if i.macro_reading_input_method && !i.macro_replaying && !input_recording_inhibited(i) {
+        let defining = i.q("defining-kbd-macro");
+        if i.symbol_value(defining).truthy() {
+            i.kbd_macro_events.push(event.clone());
+        }
+    }
     event
 }
 
-pub(crate) fn pop_unread_input_event(i: &mut Interp) -> Option<Value> {
+pub(crate) fn set_keyboard_event_frame(i: &mut Interp, from_macro: bool) {
+    let frame = if from_macro {
+        Value::Sym(i.q("macro"))
+    } else if let Some(frame) = i.selected_frame.clone() {
+        Value::Frame(frame)
+    } else {
+        return;
+    };
+    let last_frame = i.q("last-event-frame");
+    i.store_internal_value(last_frame, frame);
+}
+
+fn record_frontend_keyboard_event(i: &mut Interp, event: Value) -> Value {
+    set_keyboard_event_frame(i, false);
+    i.clear_echo_for_input();
+    record_keyboard_event(i, event)
+}
+
+pub(crate) fn pop_unread_input_event(i: &mut Interp) -> Option<(Value, bool)> {
     if let Some(event) = pop_input_method_event(i, "unread-post-input-method-events") {
-        return Some(record_keyboard_event(i, event));
+        return Some((event, true));
     }
     let device = i.q("last-event-device");
     i.store_internal_value(device, Value::Nil);
-    let event = pop_unread_command_event(i)
-        .or_else(|| pop_input_method_event(i, "unread-input-method-events"));
-    if let Some(event) = event {
-        return Some(record_keyboard_event(i, event));
-    }
-    None
+    pop_unread_command_event(i)
+        .or_else(|| pop_input_method_event(i, "unread-input-method-events").map(|event| (event, true)))
 }
 
-fn pop_keyboard_event(i: &mut Interp) -> Option<Value> {
-    if let Some(event) = pop_unread_input_event(i) {
-        return Some(event);
+fn pop_keyboard_event(i: &mut Interp) -> Option<(Value, bool)> {
+    if let Some((event, record)) = pop_unread_input_event(i) {
+        if record {
+            record_keyboard_event(i, event.clone());
+        } else {
+            let last = i.q("last-input-event");
+            i.store_internal_value(last, event.clone());
+        }
+        return Some((event, record));
     }
     if i.macro_replaying {
-        if let Some(code) = i.macro_replay.pop_front() {
-            let frame = i.q("last-event-frame");
-            let macro_symbol = Value::Sym(i.q("macro"));
-            i.store_internal_value(frame, macro_symbol);
-            let event = keyboard_event_value(i, code);
-            return Some(record_keyboard_event(i, event));
+        if let Some((code, payload)) = i.pop_macro_replay_key() {
+            set_keyboard_event_frame(i, true);
+            let event = payload.unwrap_or_else(|| keyboard_event_value(i, code));
+            return Some((record_keyboard_event(i, event), true));
         }
     }
     if !i.unread_switch_frame.is_nil() {
         let event = std::mem::replace(&mut i.unread_switch_frame, Value::Nil);
-        return Some(record_keyboard_event(i, event));
+        return Some((record_keyboard_event(i, event), true));
     }
     None
 }
@@ -12977,13 +13689,13 @@ fn pop_frontend_keyboard_event(i: &mut Interp) -> Option<Value> {
     };
     let device = i.q("last-event-device");
     i.store_internal_value(device, Value::Nil);
-    Some(record_keyboard_event(i, event))
+    Some(record_frontend_keyboard_event(i, event))
 }
 
 /// `discard-input': clears pending input — without a front-end that
 /// means clearing `unread-command-events' (GNU also drops the read
 /// socket backlog, which we don't have).
-fn f_discard_input(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_discard_input(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
     let defining = kbd_var(i, "defining-kbd-macro");
     if i.symbol_value(defining).truthy() {
         f_cancel_kbd_macro_events(i, vec![].into())?;
@@ -13142,7 +13854,7 @@ fn keyboard_prompt(i: &mut Interp, prompt: &Value) -> EmacsText {
         return EmacsText::new();
     }
     let text = i.princ_to_string(prompt);
-    i.message(&text);
+    i.display_message_value(Value::string(text.clone()));
     text
 }
 
@@ -13174,7 +13886,7 @@ fn read_filtered_event(
     let deadline = event_deadline(&arg(&a, 2));
     let mut delayed = Value::Nil;
     let result = (|| loop {
-        let mut event = read_keyboard_event(i, &(prompt).to_unicode_lossy(), deadline)?;
+        let (mut event, record) = read_keyboard_event(i, &(prompt).to_unicode_lossy(), deadline)?;
         if matches!(event, Value::Buffer(_)) {
             continue;
         }
@@ -13224,24 +13936,20 @@ fn read_filtered_event(
                 event = Value::Int(crate::lisp::builtins::charset::resolve_modifier_mask(code));
             }
         }
+        if record && !deadline.numeric && i.command_key_capture_active && !event.is_nil() {
+            i.command_key_events.push(event.clone());
+        }
         return Ok(event);
     })();
     // Keep delayed events live while signal observers run, before unwinding.
     let result = i.offer_flow(result);
-    if !deadline.numeric
-        && i.command_key_capture_active
-        && let Ok(event) = &result
-        && !event.is_nil()
-    {
-        i.command_key_events.push(event.clone());
-    }
     if result.is_ok() && !delayed.is_nil() {
         i.unread_switch_frame = delayed;
     }
     result
 }
 
-fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) -> EvalResult {
+fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) -> Result<(Value, bool), Flow> {
     if let Some(event) = pop_keyboard_event(i) {
         return Ok(event);
     }
@@ -13256,7 +13964,7 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
                 return Ok(ev);
             }
             if let Some(event) = pop_frontend_keyboard_event(i) {
-                return Ok(event);
+                return Ok((event, true));
             }
             if let Some(waiter) = i.sit_for_waiter.clone() {
                 let timeout = deadline
@@ -13273,13 +13981,13 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
                     },
                 )?;
                 if let Some(event) = pop_frontend_keyboard_event(i) {
-                    return Ok(event);
+                    return Ok((event, true));
                 }
             } else if deadline
                 .end
                 .is_some_and(|end| std::time::Instant::now() >= end)
             {
-                return Ok(Value::Nil);
+                return Ok((Value::Nil, false));
             } else {
                 crate::lisp::eval::threads::pause(i, std::time::Duration::from_millis(1))?;
             }
@@ -13287,7 +13995,7 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
                 .end
                 .is_some_and(|end| std::time::Instant::now() >= end)
             {
-                return Ok(Value::Nil);
+                return Ok((Value::Nil, false));
             }
         }
     }
@@ -13295,10 +14003,10 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
         match i.minibuf_input(prompt, true)? {
             crate::lisp::eval::MinibufInput::Key(k) => {
                 let event = keyboard_event_value(i, k);
-                return Ok(record_keyboard_event(i, event));
+                return Ok((record_frontend_keyboard_event(i, event), true));
             }
             crate::lisp::eval::MinibufInput::Event(event) => {
-                return Ok(record_keyboard_event(i, event));
+                return Ok((record_frontend_keyboard_event(i, event), true));
             }
             crate::lisp::eval::MinibufInput::Call(_) => {
                 return Err(i.error("exit function in key read"));
@@ -13306,7 +14014,7 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
             crate::lisp::eval::MinibufInput::Text(t) => {
                 let n = t.chars().next().map(|c| (c).code() as i128).unwrap_or(0);
                 let event = keyboard_event_value(i, n);
-                return Ok(record_keyboard_event(i, event));
+                return Ok((record_frontend_keyboard_event(i, event), true));
             }
         }
     }
@@ -13327,7 +14035,10 @@ pub(crate) fn f_read_key_sequence_vector(i: &mut Interp, a: crate::lisp::Argv) -
 }
 
 fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) -> EvalResult {
-    use crate::frontend::{KeyTranslation, key_event_lisp_value, translate_command_sequence};
+    use crate::frontend::{
+        KeyTranslation, event_key_code, key_event_lisp_value, mouse_event_position,
+        translate_command_sequence,
+    };
 
     let prompt = arg(&a, 0);
     let prompt_text = match &prompt {
@@ -13354,22 +14065,34 @@ fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) 
     let mut events = Vec::new();
     let mut raw_events = Vec::new();
     loop {
-        let event = read_keyboard_event(i, &prompt_text, deadline)?;
+        let (event, _) = read_keyboard_event(i, &prompt_text, deadline)?;
         raw_events.push(event.clone());
         events.push(event);
         if events.iter().all(|event| matches!(event, Value::Int(_) | Value::Sym(_))) {
             let codes = key_seq(i, &Value::vector(events.clone()))?;
-            let translation = translate_command_sequence(i, &codes, &prompt)?;
+            let translation = translate_command_sequence(i, &codes, &prompt, arg(&a, 2).truthy())?;
             let pending = matches!(&translation, KeyTranslation::Prefix(_));
-            if let KeyTranslation::Sequence(keys) | KeyTranslation::Prefix(keys) = translation {
-                events = keys.into_iter().map(|key| key_event_lisp_value(i, key)).collect();
+            match translation {
+                KeyTranslation::Sequence(keys) | KeyTranslation::Prefix(keys) => {
+                    events = keys.into_iter().map(|key| key_event_lisp_value(i, key)).collect();
+                }
+                KeyTranslation::Events(translated) => events = translated,
+                KeyTranslation::Command(_) => {}
             }
             if pending || events.is_empty() {
                 continue;
             }
         }
-        let keys = Value::vector(events.clone());
-        let binding = f_key_binding(i, vec![keys, Value::t(), Value::t()].into())?;
+        let position = events.last().and_then(mouse_event_position);
+        let keys = if position.is_some() {
+            Value::vector(events.iter().filter_map(|event| event_key_code(i, event))
+                .map(Value::Int).collect())
+        } else {
+            Value::vector(events.clone())
+        };
+        let binding = f_key_binding(i, vec![
+            keys, Value::t(), Value::t(), position.unwrap_or(Value::Nil),
+        ].into())?;
         let binding = keymap_def(i, binding)?;
         if !is_keymap(i, &binding) {
             break;
@@ -13875,7 +14598,25 @@ pub(crate) fn native_path<T: TextSource + ?Sized>(
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn coded_native_path(i: &mut Interp, name: &Value) -> Result<std::path::PathBuf, Flow> {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = crate::lisp::builtins::misc::encode_file_name_bytes(i, name)?;
+    Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn coded_native_path(i: &mut Interp, name: &Value) -> Result<std::path::PathBuf, Flow> {
+    let text = crate::lisp::builtins::want_string(i, name)?;
+    native_path(i, &text)
+}
+
 fn want_filename(i: &mut Interp, v: &Value) -> Result<EmacsText, Flow> {
+    let expanded = want_filename_value(i, v)?;
+    want_str(i, &expanded)
+}
+
+pub(crate) fn want_filename_value(i: &mut Interp, v: &Value) -> EvalResult {
     // GNU `check_filename': STRINGP with no embedded NUL byte, then
     // expanded.  The predicate reported is `filenamep'.
     match v {
@@ -13884,15 +14625,15 @@ fn want_filename(i: &mut Interp, v: &Value) -> Result<EmacsText, Flow> {
             if raw.contains('\0') {
                 return Err(i.wrong_type_mut("filenamep", v));
             }
-            Ok(expand_file_name_str(i, &raw))
+            Ok(expand_file_name_value(i, v, raw, None))
         }
         other => Err(i.wrong_type_mut("stringp", other)),
     }
 }
 
-fn expand_and_dir_to_file(i: &mut Interp, original: &Value) -> EvalResult {
-    let expanded = want_filename(i, original)?;
-    let filename = file_name_argument(original, &expanded);
+pub(crate) fn expand_and_dir_to_file(i: &mut Interp, original: &Value) -> EvalResult {
+    let filename = f_expand_file_name(i, vec![original.clone()].into())?;
+    let expanded = want_str(i, &filename)?;
     if expanded.chars().count() > 1 && expanded.ends_with('/') {
         f_directory_file_name(i, vec![filename].into())
     } else {
@@ -13928,17 +14669,34 @@ pub(crate) fn file_name_argument<T: crate::lisp::text::TextSource + ?Sized>(
     })
 }
 
-fn copy_target_name<T: TextSource + ?Sized>(from: &T, to: EmacsText) -> EmacsText {
-    from.with_text(|from| {
-        if to.ends_with('/') {
-            let mut result = to.trim_end_matches('/').to_string();
-            result.push('/');
-            result.push_str(from.rsplit('/').next().unwrap_or(from));
-            result
-        } else {
-            to
-        }
-    })
+pub(crate) fn expand_file_target(
+    i: &mut Interp,
+    source: &Value,
+    destination: &Value,
+    trim_source_slashes: bool,
+) -> EvalResult {
+    let destination_text = want_str(i, destination)?;
+    if !destination_text.ends_with('/') {
+        return f_expand_file_name(i, vec![destination.clone()].into());
+    }
+    if destination_text.contains('\0') {
+        return Err(i.wrong_type_mut("filenamep", destination));
+    }
+    let source_text = want_str(i, source)?;
+    let source_text = if trim_source_slashes {
+        source_text.trim_end_matches('/')
+    } else {
+        &source_text
+    };
+    let basename = source_text.rsplit('/').next().unwrap_or(source_text);
+    let mut component = EmacsText::new();
+    if basename.starts_with('~') {
+        // Keep a basename beginning with "~" literal during expansion.
+        component.push_str("./");
+    }
+    component.push_str(basename);
+    let component = file_name_result_like(i, source, component);
+    f_expand_file_name(i, vec![component, destination.clone()].into())
 }
 
 /// Read the Lisp environment without converting its value to Unicode.
@@ -14117,7 +14875,7 @@ mod wide_path_tests {
     fn directory_helpers_and_completion_prefix_distinguish_extended_codes() {
         let literal = EmacsText::from_codes([0xf0080, b'x' as u32]).unwrap();
         let byte8 = EmacsText::from_codes([0x3fff80, b'y' as u32]).unwrap();
-        assert!(longest_common_prefix(&[literal.clone(), byte8]).is_empty());
+        assert_eq!(common_prefix_len(&literal, &byte8, literal.len(), false), 0);
         let directory = file_name_as_directory_str(&literal);
         assert_eq!(
             directory.codes().collect::<Vec<_>>(),
@@ -14157,8 +14915,9 @@ mod wide_path_tests {
         let _cleanup = Cleanup(directory.clone());
         let name = EmacsText::from_codes([0xf0080, 0xf0c80, b'x' as u32]).unwrap();
         std::fs::write(directory.join(name.to_os_string().unwrap()), b"probe").unwrap();
-        let entries =
-            directory_entry_names(&EmacsText::from_os_str(directory.as_os_str())).unwrap();
+        let entries: Vec<_> = directory_entry_names(&directory).unwrap().iter()
+            .map(|name| EmacsText::from_os_str(name))
+            .collect();
         assert!(entries.contains(&name));
         assert!(entries.iter().any(|name| name == "."));
         assert!(entries.iter().any(|name| name == ".."));
@@ -14216,14 +14975,15 @@ pub(crate) fn default_directory(i: &Interp) -> EmacsText {
     d
 }
 
-fn f_file_exists_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
+pub(crate) fn f_file_exists_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-exists-p", &[&p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &p)]);
+        return i.apply(&handler, vec![op, filename]);
     }
-    Ok(Value::from_bool(native_path(i, &p)?.exists()))
+    Ok(Value::from_bool(coded_native_path(i, &filename)?.exists()))
 }
-fn f_file_directory_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_file_directory_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     f_file_directory_p_operation(i, a, "file-directory-p")
 }
 
@@ -14236,12 +14996,16 @@ fn f_file_directory_p_operation(
     a: crate::lisp::Argv,
     operation: &str,
 ) -> EvalResult {
-    let filename = expand_and_dir_to_file(i, &a[0])?;
+    let filename = if operation == "file-directory-p" {
+        expand_and_dir_to_file(i, &a[0])?
+    } else {
+        f_expand_file_name(i, vec![a[0].clone()].into())?
+    };
     let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, operation, &[&p]) {
         return i.apply(&handler, vec![op, filename]);
     }
-    let path = native_path(i, &p)?;
+    let path = coded_native_path(i, &filename)?;
     let is_dir = path.is_dir();
     if !is_dir || operation == "file-directory-p" {
         return Ok(Value::from_bool(is_dir));
@@ -14251,9 +15015,7 @@ fn f_file_directory_p_operation(
         use std::os::unix::ffi::OsStrExt;
         let accessible = std::ffi::CString::new(path.as_os_str().as_bytes())
             .ok()
-            .is_some_and(|path| unsafe {
-                libc::access(path.as_ptr(), libc::R_OK | libc::X_OK) == 0
-            });
+            .is_some_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 });
         return Ok(Value::from_bool(accessible));
     }
     #[cfg(not(unix))]
@@ -14266,19 +15028,20 @@ fn f_file_regular_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if let Some((handler, op)) = file_handler(i, "file-regular-p", &[&p]) {
         return i.apply(&handler, vec![op, filename]);
     }
-    Ok(Value::from_bool(native_path(i, &p)?.is_file()))
+    Ok(Value::from_bool(coded_native_path(i, &filename)?.is_file()))
 }
 
 fn f_file_readable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-readable-p", &[&p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &p)]);
+        return i.apply(&handler, vec![op, filename]);
     }
     // GNU fileio.c `check_file_access': access(2) R_OK — a file whose
     // mode denies read (EACCES) is nil even though stat() succeeds,
     // and directories count as readable.  Mere existence is not
     // enough (that is what `file-exists-p' reports).
-    let path = native_path(i, &p)?;
+    let path = coded_native_path(i, &filename)?;
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -14293,12 +15056,18 @@ fn f_file_readable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     ))
 }
 fn f_file_writable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-writable-p", &[&p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &p)]);
+        return i.apply(&handler, vec![op, filename]);
     }
-    let path = native_path(i, &p)?;
-    if path.exists() {
+    let path = coded_native_path(i, &filename)?;
+    let missing = match std::fs::metadata(&path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return Ok(Value::Nil),
+    };
+    if !missing {
         // GNU uses access(2) W_OK, which also works on directories;
         // opening a directory with write access always fails.
         #[cfg(unix)]
@@ -14314,16 +15083,23 @@ fn f_file_writable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             std::fs::OpenOptions::new().write(true).open(path).is_ok(),
         ))
     } else {
-        // GNU fileio.c: for a nonexistent file, writability means the
-        // (nearest existing ancestor) directory is writable — access(2)
-        // W_OK on it, not mere existence.
+        // GNU's file-name-directory keeps a trailing slash: this name
+        // denotes the missing directory itself, not a new file in its parent.
+        if p.ends_with('/') {
+            return Ok(Value::Nil);
+        }
+        // Creating a nonexistent file requires write and search access
+        // to its immediate parent directory.
         let dir = path.parent().unwrap_or(&path);
+        if !dir.is_dir() {
+            return Ok(Value::Nil);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             if let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
                 return Ok(Value::from_bool(
-                    unsafe { libc::access(cpath.as_ptr(), libc::W_OK) } == 0,
+                    unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) } == 0,
                 ));
             }
         }
@@ -14331,34 +15107,68 @@ fn f_file_writable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 fn f_file_executable_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-executable-p", &[&p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &p)]);
+        return i.apply(&handler, vec![op, filename]);
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = std::fs::metadata(native_path(i, &p)?) {
-            return Ok(Value::from_bool(m.permissions().mode() & 0o111 != 0));
-        }
+        use std::os::unix::ffi::OsStrExt;
+        let native = coded_native_path(i, &filename)?;
+        let accessible = std::ffi::CString::new(native.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 });
+        return Ok(Value::from_bool(accessible));
     }
+    #[cfg(not(unix))]
     Ok(Value::Nil)
 }
 
-fn f_file_symlink_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
+pub(crate) fn f_file_symlink_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-symlink-p", &[&p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &p)]);
+        return i.apply(&handler, vec![op, filename]);
     }
-    match std::fs::symlink_metadata(native_path(i, &p)?) {
-        Ok(m) if m.file_type().is_symlink() => {
-            let target = std::fs::read_link(native_path(i, &p)?)
-                .map(|t| t.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            Ok(Value::string(target))
-        }
-        _ => Ok(Value::Nil),
+    let path = coded_native_path(i, &filename)?;
+    Ok(read_symlink_target(i, &path)?.unwrap_or(Value::Nil))
+}
+
+fn read_symlink_target(i: &mut Interp, path: &std::path::Path) -> Result<Option<Value>, Flow> {
+    let Ok(target) = std::fs::read_link(path) else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        crate::lisp::builtins::misc::decode_file_name_bytes(i, target.as_os_str().as_bytes())
+            .map(Some)
     }
+    #[cfg(not(unix))]
+    {
+        let _ = i;
+        Ok(Some(Value::string(EmacsText::from_os_str(target.as_os_str()))))
+    }
+}
+
+fn file_attribute_error<T: TextSource + ?Sized>(
+    i: &Interp,
+    name: &T,
+    error: &std::io::Error,
+) -> EvalResult {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    if matches!(error.kind(), NotFound | NotADirectory) {
+        return Ok(Value::Nil);
+    }
+    Err(i.signal_data(
+        sym::FILE_ERROR,
+        vec![
+            Value::string("Getting attributes"),
+            Value::string(file_error_string(error)),
+            name.with_text(|name| Value::string(name)),
+        ],
+    ))
 }
 
 fn f_file_newer_than_file_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -14375,12 +15185,20 @@ fn f_file_newer_than_file_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
     if let Some((handler, op)) = file_handler(i, "file-newer-than-file-p", &[&p1, &p2]) {
         return i.apply(&handler, vec![op, first, second]);
     }
-    let m1 = std::fs::metadata(native_path(i, &p1)?).and_then(|m| m.modified());
-    let m2 = std::fs::metadata(native_path(i, &p2)?).and_then(|m| m.modified());
-    match (m1, m2) {
-        (Ok(t1), Ok(t2)) => Ok(Value::from_bool(t1 > t2)),
-        (Ok(_), Err(_)) => Ok(Value::t()),
-        _ => Ok(Value::Nil),
+    let first_time = std::fs::metadata(coded_native_path(i, &first)?).and_then(|m| m.modified());
+    if let Err(error) = &first_time
+        && error.raw_os_error() != Some(libc::EOVERFLOW)
+    {
+        return file_attribute_error(i, &p1, error);
+    }
+    let second_time = std::fs::metadata(coded_native_path(i, &second)?).and_then(|m| m.modified());
+    match (first_time, second_time) {
+        (_, Err(error)) => {
+            file_attribute_error(i, &p2, &error)?;
+            Ok(Value::t())
+        }
+        (Err(error), _) => file_attribute_error(i, &p1, &error),
+        (Ok(first), Ok(second)) => Ok(Value::from_bool(first > second)),
     }
 }
 
@@ -14461,30 +15279,34 @@ fn f_file_attributes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         Value::Str(s) => s.borrow().clone(),
         _ => return Ok(Value::Nil),
     };
-    // GNU expands FILENAME (tilde, `$HOME', relative paths resolve
-    // against default-directory) before the lstat.
-    let p = expand_file_name_str(i, &p);
+    if p.contains('\0') {
+        return Ok(Value::Nil);
+    }
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-attributes", &[&p]) {
         // GNU omits a nil ID-FORMAT for older file name handlers.
-        let mut arguments = vec![op, file_name_argument(&a[0], &p)];
+        let mut arguments = vec![op, filename];
         let format = arg(&a, 1);
         if !format.is_nil() {
             arguments.push(format);
         }
         return i.apply(&handler, arguments);
     }
-    file_attributes_at(i, &p, &arg(&a, 1))
+    let native = coded_native_path(i, &filename)?;
+    file_attributes_at(i, &native, &p, &arg(&a, 1), true)
 }
 
 /// Read an already-resolved path without collapsing directory entries
 /// such as `alias/.' or `alias/sub/..' across a symbolic link.
 fn file_attributes_at<T: TextSource + ?Sized>(
     i: &mut Interp,
+    native: &std::path::Path,
     p: &T,
     id_format: &Value,
+    report_errors: bool,
 ) -> EvalResult {
-    let native = native_path(i, p)?;
-    match std::fs::symlink_metadata(&native) {
+    match std::fs::symlink_metadata(native) {
         Ok(m) => {
             // GNU order: type nlinks uid gid atime mtime ctime size
             // modes gidchg inode device.
@@ -14561,11 +15383,7 @@ fn file_attributes_at<T: TextSource + ?Sized>(
             let car = if m.is_dir() {
                 Value::t()
             } else if m.file_type().is_symlink() {
-                Value::string(
-                    std::fs::read_link(&native)
-                        .map(|t| EmacsText::from_os_str(t.as_os_str()))
-                        .unwrap_or_default(),
-                )
+                read_symlink_target(i, native)?.unwrap_or_else(|| Value::string(""))
             } else {
                 Value::Nil
             };
@@ -14586,74 +15404,56 @@ fn file_attributes_at<T: TextSource + ?Sized>(
                 Value::Int(dev),
             ]))
         }
+        Err(error) if report_errors => file_attribute_error(i, p, &error),
         Err(_) => Ok(Value::Nil),
     }
 }
 fn f_file_modes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
-    // GNU expand_and_dir_to_file strips trailing slashes before stat,
-    // including when FLAG asks for the symlink's own mode.
-    let p = if p.chars().all(|c| c == '/') {
-        p.as_str()
-    } else {
-        p.trim_end_matches('/')
-    };
-    if let Some((handler, op)) = file_handler(i, "file-modes", &[p]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], p), arg(&a, 1)]);
+    let filename = expand_and_dir_to_file(i, &a[0])?;
+    let p = want_str(i, &filename)?;
+    if let Some((handler, op)) = file_handler(i, "file-modes", &[&p]) {
+        return i.apply(&handler, vec![op, filename, arg(&a, 1)]);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // GNU treats every non-nil FLAG as `nofollow'.
+        let native = coded_native_path(i, &filename)?;
         let metadata = if arg(&a, 1).truthy() {
-            std::fs::symlink_metadata(native_path(i, p)?)
+            std::fs::symlink_metadata(native)
         } else {
-            std::fs::metadata(native_path(i, p)?)
+            std::fs::metadata(native)
         };
-        if let Ok(m) = metadata {
-            return Ok(Value::Int((m.permissions().mode() & 0o7777) as i128));
+        match metadata {
+            Ok(m) => Ok(Value::Int((m.permissions().mode() & 0o7777) as i128)),
+            Err(error) => file_attribute_error(i, &p, &error),
         }
     }
+    #[cfg(not(unix))]
     Ok(Value::Nil)
 }
 fn f_set_file_modes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU Fset_file_modes: CHECK_FIXNUM (mode) runs before
     // Fexpand_file_name on FILENAME, so a bogus MODE reports fixnump even
     // when FILENAME isn't a string.
-    let mode = crate::lisp::builtins::want_fixnum(i, &a[1])? as u32;
-    let p = want_filename(i, &a[0])?;
+    let mode = crate::lisp::builtins::want_fixnum(i, &a[1])?;
+    let default = i.q("default-directory");
+    let filename = f_expand_file_name(i, vec![a[0].clone(), i.symbol_value(default)].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "set-file-modes", &[&p]) {
         return i.apply(
             &handler,
-            vec![op, file_name_argument(&a[0], &p), a[1].clone(), arg(&a, 2)],
+            vec![op, filename, a[1].clone(), arg(&a, 2)],
         );
     }
-    let nofollow = match a.get(2) {
-        Some(Value::Sym(s)) => i.symbol_name(*s) == "nofollow",
-        Some(v) => v.truthy(),
-        None => false,
-    };
     #[cfg(unix)]
     {
-        let res = if nofollow {
-            // chmod on a symlink itself: fchmodat with
-            // AT_SYMLINK_NOFOLLOW.  On Linux this is a no-op (returns
-            // EINVAL); macOS supports it.
-            let c = std::ffi::CString::new(p.to_external_bytes())
-                .map_err(|_| i.signal_data(sym::FILE_ERROR, vec![Value::string("bad filename")]))?;
-            unsafe {
-                libc::fchmodat(
-                    libc::AT_FDCWD,
-                    c.as_ptr(),
-                    mode as libc::mode_t,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            }
-        } else {
-            use std::os::unix::ffi::OsStrExt;
-            let c = std::ffi::CString::new(native_path(i, &p)?.as_os_str().as_bytes())
-                .map_err(|_| i.signal_data(sym::FILE_ERROR, vec![Value::string("bad filename")]))?;
-            unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) }
+        use std::os::unix::ffi::OsStrExt;
+        let flags = if arg(&a, 2).truthy() { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+        let path = std::ffi::CString::new(coded_native_path(i, &filename)?.as_os_str().as_bytes())
+            .map_err(|_| i.signal_data(sym::FILE_ERROR, vec![Value::string("bad filename")]))?;
+        let res = unsafe {
+            libc::fchmodat(libc::AT_FDCWD, path.as_ptr(), (mode & 0o7777) as libc::mode_t, flags)
         };
         if res != 0 {
             // GNU report_file_error: ("Doing chmod" strerror FILE),
@@ -14676,7 +15476,7 @@ fn f_set_file_modes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     Ok(Value::Nil)
 }
-fn f_file_name_absolute_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_file_name_absolute_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = want_str(i, &a[0])?;
     // GNU's predicate examines the NUL-terminated filename without
     // expanding it.  A named tilde component needs a valid home;
@@ -14717,53 +15517,100 @@ pub(crate) fn expand_against_dir<N: TextSource + ?Sized, D: TextSource + ?Sized>
         })
     })
 }
+fn expand_file_name_handler(
+    i: &mut Interp,
+    name: &EmacsStr,
+    directory: &Value,
+) -> Option<(Value, Value)> {
+    let directory = match directory {
+        Value::Str(directory) => Some(directory.borrow().clone()),
+        Value::Nil => Some(default_directory(i)),
+        _ => None,
+    };
+    let mut paths = vec![name];
+    if let Some(directory) = &directory {
+        paths.push(directory);
+    }
+    file_handler(i, "expand-file-name", &paths)
+}
+
 pub(crate) fn f_expand_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let name = want_str(i, &a[0])?;
     if name.contains('\0') {
         return Err(i.wrong_type_mut("filenamep", &a[0]));
     }
-    let handler_directory = match a.get(1) {
-        Some(Value::Str(directory)) => Some(directory.borrow().clone()),
-        Some(Value::Nil) | None => Some(default_directory(i)),
-        _ => None,
-    };
-    let mut handler_paths = vec![name.as_str()];
-    if let Some(directory) = &handler_directory {
-        handler_paths.push(directory);
+    if let Some((handler, operation)) = expand_file_name_handler(i, &name, &arg(&a, 1)) {
+        return i.apply(&handler, vec![operation, a[0].clone(), arg(&a, 1)]);
     }
-    if let Some((handler, operation)) = file_handler(i, "expand-file-name", &handler_paths) {
-        return i.apply(
-            &handler,
-            vec![
-                operation,
-                a[0].clone(),
-                a.get(1).cloned().unwrap_or(Value::Nil),
-            ],
-        );
-    }
+    Ok(expand_file_name_value(i, &a[0], name, a.get(1)))
+}
+
+pub(crate) fn expand_file_name_value(
+    i: &mut Interp,
+    original: &Value,
+    name: EmacsText,
+    directory: Option<&Value>,
+) -> Value {
+    use crate::lisp::builtins::strfn::string_multibyte_p;
+
     // GNU expands DIRECTORY against `default-directory' and appends
     // NAME; an expandable `~' in NAME ignores DIRECTORY entirely, an
     // unexpandable `~user' is treated as relative to DIRECTORY.
-    let s = match expand_file_name_opt(i, &name) {
-        Some(exp) if name.starts_with('~') || name.starts_with('/') => exp,
+    let has_high_chars = |text: &EmacsStr| text.chars().any(|character| character.code() >= 128);
+    let name_multibyte = string_multibyte_p(i, original);
+    let name_has_high_chars = has_high_chars(&name);
+    let name_raw = !name_multibyte && name_has_high_chars;
+    let (s, raw, multibyte) = match expand_file_name_opt(i, &name) {
+        Some(exp) if name.starts_with('~') || name.starts_with('/') => {
+            (exp, name_raw, name_multibyte && name_has_high_chars)
+        }
         _ => {
-            let d = match a.get(1) {
-                Some(Value::Str(d)) => expand_file_name_str(i, &d.borrow()),
-                Some(Value::Nil) | None => default_directory(i),
+            let (d, directory_multibyte, directory_raw) = match directory {
+                Some(value @ Value::Str(dir)) => {
+                    let text = dir.borrow();
+                    let multibyte = string_multibyte_p(i, value);
+                    (expand_file_name_str(i, &*text), multibyte, !multibyte && has_high_chars(&text))
+                }
+                Some(Value::Nil) | None => {
+                    let dynamic = i.symbol_value(i.q_soft("default-directory").unwrap_or(0));
+                    let dir = default_directory(i);
+                    let multibyte = string_multibyte_p(i, &dynamic);
+                    let raw = !multibyte && dir.chars().any(|character| character.byte8().is_some());
+                    (dir, multibyte, raw)
+                }
                 // GNU Fexpand_file_name: a non-string non-nil directory
                 // falls back to the filesystem root, not an error.
-                Some(_) => EmacsText::from("/"),
+                Some(_) => (EmacsText::from("/"), false, false),
             };
-            if name.is_empty() {
+            let combined = if name.is_empty() {
                 // GNU returns DIRECTORY with its directory separator
                 // dropped — (expand-file-name "" "/x/") is "/x".
                 d.trim_end_matches('/').to_string()
             } else {
                 normalize_path(&directory_join(&d, &name))
-            }
+            };
+            (combined, name_raw || directory_raw,
+             directory_multibyte || (name_multibyte && name_has_high_chars))
         }
     };
-    Ok(Value::string(s))
+    if s == name {
+        return original.clone();
+    }
+    let text = if raw {
+        // Combining a raw-byte name with a multibyte component uses
+        // their underlying bytes, independently of file-name coding.
+        EmacsText::from_internal_bytes(&s.to_external_bytes(), false).unwrap()
+    } else {
+        s
+    };
+    let multibyte = !raw && (multibyte || text.chars().any(|c| c.code() > 0x7f && c.byte8().is_none()));
+    let expanded = Value::string_ref_with_kind(text, multibyte);
+    if multibyte {
+        i.mark_multibyte(&expanded);
+    } else {
+        i.mark_unibyte(&expanded);
+    }
+    Value::Str(expanded)
 }
 fn f_locate_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (locate-file-internal FILENAME PATH &optional SUFFIXES MODE)
@@ -14777,47 +15624,33 @@ fn f_locate_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let name = raw_name;
     let pred = a.get(3).cloned().unwrap_or(Value::Nil);
     let dir_ok = i.q("dir-ok");
-    let accept = |i: &mut Interp, cand: &EmacsStr| -> Result<bool, Flow> {
-        let md = std::fs::metadata(native_path(i, cand)?);
+    let accept = |i: &mut Interp, candidate: &Value| -> Result<bool, Flow> {
+        let path = coded_native_path(i, candidate)?;
+        let metadata = std::fs::metadata(&path);
         match &pred {
-            Value::Int(mask) => {
-                if md.is_err() {
-                    return Ok(false);
-                }
-                // GNU: directories are never accepted through the access
-                // mask — only a predicate returning `dir-ok' admits them.
-                if md.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+            Value::Nil | Value::Int(_) => {
+                let Ok(metadata) = metadata else { return Ok(false) };
+                if metadata.is_dir() {
                     return Ok(false);
                 }
                 #[cfg(unix)]
-                unsafe {
-                    let c = std::ffi::CString::new(cand.to_external_bytes()).unwrap_or_default();
-                    return Ok(libc::access(c.as_ptr(), *mask as i32) == 0);
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let mask = pred.int().map_or(libc::R_OK, |mask| mask as i32);
+                    let readable = std::ffi::CString::new(path.as_os_str().as_bytes())
+                        .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), mask) == 0 });
+                    Ok(readable)
                 }
-                #[allow(unreachable_code)]
+                #[cfg(not(unix))]
                 Ok(true)
             }
-            Value::Nil => {
-                // file-readable-p semantics: R_OK via access(2), and
-                // directories are skipped (no dir-ok without a predicate).
-                #[cfg(unix)]
-                unsafe {
-                    let c = std::ffi::CString::new(cand.to_external_bytes()).unwrap_or_default();
-                    return Ok(libc::access(c.as_ptr(), libc::R_OK) == 0
-                        && !md.map(|m| m.is_dir()).unwrap_or(false));
-                }
-                #[allow(unreachable_code)]
-                Ok(md.map(|m| !m.is_dir()).unwrap_or(false))
-            }
-            p => {
-                // GNU calls the predicate on every candidate, existing or
-                // not — a void/foreign function just signals (the
-                // `builtin_dirs' fallback below is gated on Nil/Int for
-                // exactly this reason).
-                let r = i.apply(&p.clone(), vec![Value::string(cand.to_string())])?;
-                Ok(match &md {
-                    Ok(m) if m.is_dir() => matches!(&r, Value::Sym(s) if *s == dir_ok),
-                    Ok(_) => r.truthy(),
+            function => {
+                // A predicate runs even for a missing candidate, and
+                // directories are accepted only if it returns dir-ok.
+                let result = i.apply(function, vec![candidate.clone()])?;
+                Ok(match metadata {
+                    Ok(m) if m.is_dir() => matches!(result, Value::Sym(s) if s == dir_ok),
+                    Ok(_) => result.truthy(),
                     Err(_) => false,
                 })
             }
@@ -14828,58 +15661,51 @@ fn f_locate_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // candidates at all (the call answers nil without consulting MODE).
     let mut suffixes = vec![];
     match a.get(2) {
-        None | Some(Value::Nil) => suffixes.push(EmacsText::new()),
+        None | Some(Value::Nil) => suffixes.push(i.empty_string(false)),
         Some(v) => match v.list_to_vec() {
             Ok(sufs) => {
                 for s in sufs {
                     // GNU signals wrong-type stringp on non-string
                     // elements, not a silent skip.
-                    suffixes.push(want_str(i, &s)?);
+                    if !matches!(s, Value::Str(_)) {
+                        return Err(i.wrong_type_mut("stringp", &s));
+                    }
+                    suffixes.push(s);
                 }
             }
             Err(_) => {}
         },
     }
-    // GNU expand_and_dir_to_file expands each candidate before testing —
-    // a leading `~' in NAME (or in a PATH dir) resolves like
-    // `expand-file-name' does.  The absolute check runs on the RAW name
-    // (`file_name_absolute_p'): expanding a relative NAME against
-    // default-directory would make it absolute and skip PATH entirely.
-    if name.starts_with('/') {
-        let name_exp = expand_file_name_str(i, &name);
-        for suf in &suffixes {
-            let mut cand = name_exp.clone();
-            cand.append(suf);
-            if accept(i, &cand)? {
-                return Ok(Value::string(cand));
+    let search = |i: &mut Interp, base: &Value| -> Result<Option<Value>, Flow> {
+        for suffix in &suffixes {
+            let candidate = if suffix.is_empty_string() {
+                base.clone()
+            } else {
+                crate::lisp::builtins::strfn::f_concat(
+                    i, vec![base.clone(), suffix.clone()].into(),
+                )?
+            };
+            if accept(i, &candidate)? {
+                return Ok(Some(candidate));
             }
         }
-        return Ok(Value::Nil);
+        Ok(None)
+    };
+    if name.starts_with('/') {
+        let base = expand_file_name_value(i, &a[0], name, None);
+        return Ok(search(i, &base)?.unwrap_or(Value::Nil));
     }
-    let paths = a
-        .get(1)
-        .and_then(|v| v.list_to_vec().ok())
-        .unwrap_or_default();
-    for dir_v in &paths {
-        let Ok(dir) = want_str(i, dir_v) else {
+    let paths = match a.get(1) {
+        None | Some(Value::Nil) => vec![Value::Nil],
+        Some(path) => path.list_to_vec().unwrap_or_default(),
+    };
+    for directory in &paths {
+        if !matches!(directory, Value::Str(_) | Value::Nil) {
             continue;
-        };
-        // GNU openp: filename = Fexpand_file_name(str, XCAR(path)) —
-        // a leading `~' or `/' in NAME resolves BEFORE the dir is
-        // consulted, and still-relative results fall back to
-        // default-directory; SUFFIXES append to the expanded basename.
-        let base = expand_against_dir(i, &name, &dir);
-        let base = if base.starts_with('/') {
-            base
-        } else {
-            expand_file_name_str(i, &base)
-        };
-        for suf in &suffixes {
-            let mut cand = base.clone();
-            cand.append(suf);
-            if accept(i, &cand)? {
-                return Ok(Value::string(cand));
-            }
+        }
+        let base = expand_file_name_value(i, &a[0], name.clone(), Some(directory));
+        if let Some(candidate) = search(i, &base)? {
+            return Ok(candidate);
         }
     }
     // Bundled libraries live in the exe-relative lisp/ dir — the same
@@ -14891,12 +15717,10 @@ fn f_locate_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // fabricates calls (e.g. void-function) GNU never made.
     if matches!(pred, Value::Nil | Value::Int(_)) {
         for dir in crate::lisp::load::builtin_dirs() {
-            for suf in &suffixes {
-                let mut cand = directory_join(&EmacsText::from_os_str(dir.as_os_str()), &name);
-                cand.append(suf);
-                if accept(i, &cand)? {
-                    return Ok(Value::string(cand));
-                }
+            let directory = Value::string(EmacsText::from_os_str(dir.as_os_str()));
+            let base = expand_file_name_value(i, &a[0], name.clone(), Some(&directory));
+            if let Some(candidate) = search(i, &base)? {
+                return Ok(candidate);
             }
         }
     }
@@ -14922,12 +15746,7 @@ fn f_file_name_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 fn f_file_name_nondirectory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = want_str(i, &a[0])?;
     if let Some((handler, operation)) = file_handler(i, "file-name-nondirectory", &[&s]) {
-        let result = i.apply(&handler, vec![operation, a[0].clone()])?;
-        return Ok(if matches!(result, Value::Str(_)) {
-            result
-        } else {
-            Value::Nil
-        });
+        return file_name_handler_string(i, handler, operation, &a[0]);
     }
     match s.rfind('/') {
         Some(idx) => Ok(file_name_result_like(i, &a[0], s[idx + 1..].to_string())),
@@ -15038,12 +15857,7 @@ fn f_file_name_base(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 fn f_file_name_as_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = want_str(i, &a[0])?;
     if let Some((handler, operation)) = file_handler(i, "file-name-as-directory", &[&s]) {
-        let result = i.apply(&handler, vec![operation, a[0].clone()])?;
-        return Ok(if matches!(result, Value::Str(_)) {
-            result
-        } else {
-            Value::Nil
-        });
+        return file_name_handler_string(i, handler, operation, &a[0]);
     }
     // GNU: an empty name means the current directory ("./").
     Ok(file_name_result_like(
@@ -15058,14 +15872,10 @@ fn f_file_name_as_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
         },
     ))
 }
-fn f_directory_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+pub(crate) fn f_directory_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let s = want_str(i, &a[0])?;
     if let Some((handler, op)) = file_handler(i, "directory-file-name", &[&s]) {
-        let handled = i.apply(&handler, vec![op, a[0].clone()])?;
-        if matches!(&handled, Value::Str(_)) {
-            return Ok(handled);
-        }
-        return Err(i.error("Invalid handler in `file-name-handler-alist'"));
+        return file_name_handler_string(i, handler, op, &a[0]);
     }
     // GNU (fileio.c): strip trailing slashes, but a name made solely
     // of slashes is already a directory name and stays unchanged
@@ -15086,6 +15896,20 @@ fn f_directory_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         &a[0],
         s.trim_end_matches('/').to_string(),
     ))
+}
+
+fn file_name_handler_string(
+    i: &mut Interp,
+    handler: Value,
+    operation: Value,
+    name: &Value,
+) -> EvalResult {
+    let result = i.apply(&handler, vec![operation, name.clone()])?;
+    if matches!(result, Value::Str(_)) {
+        Ok(result)
+    } else {
+        Err(i.error("Invalid handler in ‘file-name-handler-alist’"))
+    }
 }
 
 fn f_file_name_concat(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -15119,11 +15943,15 @@ fn f_file_name_concat(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Str(result))
 }
 fn f_file_relative_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU files.el's string algorithm, verbatim:
-    //   directory ← file-name-as-directory(expand-file-name(or dir dd))
-    //   filename  ← expand-file-name(filename)
-    //   loop until (string-prefix-p directory filename-dir) or (string-prefix-p
-    //   directory filename), walking directory up and growing ancestor "..".
+    let saved_match = i.match_data.clone();
+    let result = file_relative_name(i, a);
+    i.match_data = saved_match;
+    result
+}
+
+fn file_relative_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    use crate::lisp::builtins::strfn::{f_concat, f_substring};
+
     // Note the check order: DIRECTORY is expanded (and CHECK_STRING'd)
     // before FILENAME.
     let dir_input = match a.get(1) {
@@ -15131,26 +15959,26 @@ fn f_file_relative_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         _ => Value::string(default_directory(i)),
     };
     let dir_exp = call_file_name_lisp(i, "expand-file-name", vec![dir_input])?;
-    let dir_value = call_file_name_lisp(i, "file-name-as-directory", vec![dir_exp])?;
-    let mut dir = want_str(i, &dir_value)?;
-    let filename_value = call_file_name_lisp(i, "expand-file-name", vec![a[0].clone()])?;
-    let filename = want_str(i, &filename_value)?;
+    let mut dir = call_file_name_lisp(i, "file-name-as-directory", vec![dir_exp])?;
+    let filename = call_file_name_lisp(i, "expand-file-name", vec![a[0].clone()])?;
+    let file_remote = call_file_name_lisp(i, "file-remote-p", vec![filename.clone()])?;
+    let dir_remote = call_file_name_lisp(i, "file-remote-p", vec![dir.clone()])?;
     let fold = call_file_name_lisp(
         i,
         "file-name-case-insensitive-p",
-        vec![filename_value.clone()],
+        vec![filename.clone()],
     )?
-    .truthy();
-    let fdir_value =
-        call_file_name_lisp(i, "file-name-as-directory", vec![filename_value.clone()])?;
-    let fdir = want_str(i, &fdir_value)?;
+    .truthy()
+        || i.q_soft("read-file-name-completion-ignore-case")
+            .is_some_and(|symbol| i.symbol_value(symbol).truthy());
+    if !crate::lisp::builtins::equal_values(i, &file_remote, &dir_remote)? {
+        return Ok(filename);
+    }
+    let fdir = call_file_name_lisp(i, "file-name-as-directory", vec![filename.clone()])?;
     let mut ancestor = ".".to_string();
     while !(string_prefix_p(i, &dir, &fdir, fold)? || string_prefix_p(i, &dir, &filename, fold)?) {
-        let prefix = Value::string(&dir[..dir.len().saturating_sub(1)]);
-        dir = match call_file_name_lisp(i, "file-name-directory", vec![prefix])? {
-            Value::Str(directory) => directory.borrow().clone(),
-            _ => String::new().into(),
-        };
+        let prefix = f_substring(i, vec![dir, Value::Int(0), Value::Int(-1)].into())?;
+        dir = call_file_name_lisp(i, "file-name-directory", vec![prefix])?;
         ancestor = if ancestor == "." {
             "..".to_string()
         } else {
@@ -15158,15 +15986,12 @@ fn f_file_relative_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         };
     }
     if string_prefix_p(i, &dir, &filename, fold)? {
-        let rest = &filename[dir.len()..];
-        if ancestor == "." && !rest.is_empty() {
-            return Ok(Value::string(rest));
+        let start = want_str(i, &dir)?.len();
+        let rest = f_substring(i, vec![filename, Value::Int(start as i128)].into())?;
+        if ancestor == "." && !rest.is_empty_string() {
+            return Ok(rest);
         }
-        Ok(Value::string(format!(
-            "{}{}",
-            file_name_as_directory_str(&ancestor),
-            rest
-        )))
+        f_concat(i, vec![Value::string(file_name_as_directory_str(&ancestor)), rest].into())
     } else {
         Ok(Value::string(ancestor))
     }
@@ -15195,21 +16020,18 @@ fn file_name_directory_str<T: TextSource + ?Sized>(text: &T) -> Option<EmacsText
     })
 }
 
-/// `(string-prefix-p PREFIX STRING IGNORE-CASE)' on raw bytes; the
-/// case-fold path folds ASCII only (paths are byte strings, matching
-/// compare-strings' result for ASCII names).
 fn string_prefix_p(
     i: &mut Interp,
-    prefix: &EmacsText,
-    s: &EmacsText,
+    prefix: &Value,
+    s: &Value,
     ignore_case: bool,
 ) -> Result<bool, Flow> {
     let function = i.q("string-prefix-p");
     let result = i.apply(
         &Value::Sym(function),
         vec![
-            Value::string(prefix),
-            Value::string(s),
+            prefix.clone(),
+            s.clone(),
             Value::from_bool(ignore_case),
         ],
     )?;
@@ -15282,402 +16104,432 @@ fn f_abbreviate_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// GNU env-var substitution in filenames: `$VAR' and `${VAR}' expand to the
 /// variable's value, `$$' becomes `$', and unset variables stay literal.
 /// Values come from `process-environment' (what GNU's egetenv reads).
-fn substitute_env_vars(i: &Interp, s: &EmacsStr) -> EmacsText {
-    let mut out = EmacsText::new();
-    let mut cs = s.chars().peekable();
-    while let Some(c) = cs.next() {
-        if c != '$' {
-            out.push(c);
+fn embedded_absolute_file_name(name: &EmacsStr) -> Option<usize> {
+    for (index, (separator, next)) in name.chars().zip(name.chars().skip(1)).enumerate() {
+        if separator != '/' {
             continue;
         }
-        match cs.peek().and_then(|c| c.unicode()) {
-            Some('$') => {
-                cs.next();
-                out.push('$');
-            }
-            Some('{') => {
-                cs.next();
-                let mut var = EmacsText::new();
-                let mut closed = false;
-                while let Some(&c2) = cs.peek() {
-                    cs.next();
-                    if c2 == '}' {
-                        closed = true;
-                        break;
-                    }
-                    var.push(c2);
-                }
-                if closed {
-                    match lisp_getenv(i, &var) {
-                        Some(v) => out.push_str(&v),
-                        None => {
-                            out.push_str("${");
-                            out.push_str(&var);
-                            out.push('}');
-                        }
-                    }
-                } else {
-                    out.push_str("${");
-                    out.push_str(&var);
-                }
-            }
-            _ => {
-                let mut var = EmacsText::new();
-                while let Some(&c2) = cs.peek() {
-                    if c2.is_alphanumeric() || c2 == '_' {
-                        var.push(c2);
-                        cs.next();
-                    } else {
-                        break;
-                    }
-                }
-                if var.is_empty() {
-                    out.push('$');
-                } else {
-                    match lisp_getenv(i, &var) {
-                        Some(v) => out.push_str(&v),
-                        None => {
-                            out.push('$');
-                            out.push_str(&var);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn f_substitute_in_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let s = want_str(i, &a[0])?;
-    // GNU fileio.c drops the `/:' quotation prefix first.
-    let s = s.strip_prefix("/:").unwrap_or(&s).to_string();
-    let out = substitute_env_vars(i, &s);
-    // A `//' or `/~X' (X = `/', end of string, or a real user name)
-    // discards the text before it; the LAST such marker wins, so
-    // "x//a/~/b" yields "~/b".
-    let mut cut: Option<usize> = None;
-    let characters: Vec<_> = out.chars().collect();
-    for idx in 0..characters.len() {
-        if characters[idx] != '/' {
-            continue;
-        }
-        match characters.get(idx + 1).and_then(|c| c.unicode()) {
-            Some('/') => cut = Some(idx + 1),
+        match next.unicode() {
+            Some('/') => return Some(index + 1),
             Some('~') => {
-                let rest = &out[idx + 2..];
-                let (user, _) = match rest.find('/') {
-                    Some(p) => (&rest[..p], ()),
-                    None => (rest, ()),
-                };
+                let rest = &name[index + 2..];
+                let user = &rest[..rest.find('/').unwrap_or(rest.len())];
                 if user.is_empty() || tilde_user_home(user).is_some() {
-                    // GNU drops the '/' too: "/a/~/b" → "~/b"
-                    // (unlike "//", where the second slash stays).
-                    cut = Some(idx + 1);
+                    return Some(index + 1);
                 }
             }
             _ => {}
         }
     }
-    if let Some(idx) = cut {
-        return Ok(Value::string(out[idx..].to_string()));
+    None
+}
+
+fn f_substitute_in_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let mut name = a[0].clone();
+    loop {
+        let text = want_str(i, &name)?;
+        if let Some((handler, operation)) = file_handler(i, "substitute-in-file-name", &[&text]) {
+            return file_name_handler_string(i, handler, operation, &name);
+        }
+        if let Some(start) = embedded_absolute_file_name(&text) {
+            // An embedded absolute name can have its own handler, for
+            // example when the new name starts with the quotation prefix.
+            name = file_name_result_like(i, &name, text[start..].to_string());
+            continue;
+        }
+        let expander = i.q("substitute-env-in-file-name");
+        if !i.fbound_p(expander) {
+            return Ok(name);
+        }
+        let expanded = i.apply(&Value::Sym(expander), vec![name.clone()])?;
+        let text = want_str(i, &expanded)?;
+        if crate::lisp::eq_values(&expanded, &name) {
+            return Ok(expanded);
+        }
+        let mut suffix = text.as_str();
+        // Do not reprocess dollar escapes introduced by substitution.
+        while let Some(start) = embedded_absolute_file_name(suffix) {
+            suffix = &suffix[start..];
+        }
+        return if suffix == text.as_str() {
+            Ok(expanded)
+        } else {
+            Ok(file_name_result_like(i, &expanded, suffix.to_string()))
+        };
     }
-    Ok(Value::string(out))
 }
 
 /// Read the actual directory stream, including dot entries and its native
 /// order. std::fs::read_dir deliberately hides `.' and `..', so it cannot
 /// reproduce GNU's COUNT selection or reversed-readdir completion order.
-fn directory_entry_names<T: TextSource + ?Sized>(dir: &T) -> std::io::Result<Vec<EmacsText>> {
-    dir.with_text(|dir| {
-        #[cfg(unix)]
-        {
-            use std::ffi::{CStr, CString};
-            struct Directory(*mut libc::DIR);
-            impl Drop for Directory {
-                fn drop(&mut self) {
-                    unsafe { libc::closedir(self.0) };
-                }
+fn directory_entry_names(dir: &std::path::Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CStr, CString, OsString};
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        struct Directory(*mut libc::DIR);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                unsafe { libc::closedir(self.0) };
             }
-            let path = CString::new(dir.to_external_bytes())?;
-            let stream = unsafe { libc::opendir(path.as_ptr()) };
-            if stream.is_null() {
-                return Err(std::io::Error::last_os_error());
-            }
-            let stream = Directory(stream);
-            let mut names = Vec::new();
-            loop {
-                let entry = unsafe { libc::readdir(stream.0) };
-                if entry.is_null() {
-                    break;
-                }
-                let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-                names.push(EmacsText::from_external_bytes(name.to_bytes()));
-            }
-            Ok(names)
         }
-        #[cfg(not(unix))]
-        {
-            let entries = std::fs::read_dir(dir.to_os_string().map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Cannot encode directory name",
-                )
-            })?)?;
-            let mut names = vec![".".into(), "..".into()];
-            for entry in entries {
-                names.push(EmacsText::from_os_str(&entry?.file_name()));
-            }
-            Ok(names)
+
+        let path = CString::new(dir.as_os_str().as_bytes())?;
+        let stream = unsafe { libc::opendir(path.as_ptr()) };
+        if stream.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
+        let stream = Directory(stream);
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            names.push(OsString::from_vec(name.to_bytes().to_vec()));
+        }
+        Ok(names)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut names = vec![".".into(), "..".into()];
+        for entry in std::fs::read_dir(dir)? {
+            names.push(entry?.file_name());
+        }
+        Ok(names)
+    }
+}
+
+fn read_directory_names(
+    i: &Interp,
+    native: &std::path::Path,
+    dirname: &EmacsStr,
+) -> Result<Vec<std::ffi::OsString>, Flow> {
+    directory_entry_names(native).map_err(|error| {
+        let symbol = if error.kind() == std::io::ErrorKind::NotFound {
+            sym::FILE_MISSING
+        } else {
+            sym::FILE_ERROR
+        };
+        i.signal_data(
+            symbol,
+            vec![
+                Value::string("Opening directory"),
+                Value::string(file_error_string(&error)),
+                Value::string(dirname),
+            ],
+        )
     })
 }
 
-fn directory_names<T: TextSource + ?Sized>(
-    i: &mut Interp,
-    dir: &T,
-) -> Result<Vec<EmacsText>, Flow> {
-    dir.with_text(|dir| {
-        directory_entry_names(dir).map_err(|error| {
-            let symbol = if error.kind() == std::io::ErrorKind::NotFound {
-                sym::FILE_MISSING
-            } else {
-                sym::FILE_ERROR
-            };
-            i.signal_data(
-                symbol,
-                vec![
-                    Value::string("Opening directory"),
-                    Value::string(file_error_string(&error)),
-                    Value::string(dir),
-                ],
-            )
-        })
-    })
+fn decode_directory_entry(i: &mut Interp, native_name: &std::ffi::OsStr) -> EvalResult {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        crate::lisp::builtins::misc::decode_file_name_bytes(i, native_name.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = i;
+        Ok(Value::string(EmacsText::from_os_str(native_name)))
+    }
 }
 
 fn f_directory_files(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let dir = want_filename(i, &a[0])?;
-    // GNU Fdirectory_files validates COUNT (arg5) before MATCH:
-    // `wholenump' wins over `stringp' on a mixed-invalid call.
-    let count: Option<usize> = match a.get(4) {
+    directory_listing(i, a, false)
+}
+
+fn f_directory_files_and_attributes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    directory_listing(i, a, true)
+}
+
+fn directory_listing(i: &mut Interp, a: crate::lisp::Argv, attributes: bool) -> EvalResult {
+    let directory = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let dir = want_str(i, &directory)?;
+    let operation = if attributes { "directory-files-and-attributes" } else { "directory-files" };
+    let count_index = if attributes { 5 } else { 4 };
+    if let Some((handler, op)) = file_handler(i, operation, &[&dir]) {
+        let mut handler_args = vec![op, directory];
+        handler_args.extend((1..=count_index).map(|index| arg(&a, index)));
+        return i.apply(&handler, handler_args);
+    }
+
+    // GNU validates COUNT before checking the type of MATCH. It opens
+    // the directory before compiling the regular expression.
+    let count: Option<usize> = match a.get(count_index) {
         Some(Value::Nil) | None => None,
         Some(Value::Int(n)) if *n >= 0 => Some(*n as usize),
         Some(other) => return Err(i.wrong_type_mut("wholenump", other)),
     };
-    let full = a.get(1).map(|v| v.truthy()).unwrap_or(false);
+    let full = arg(&a, 1).truthy();
     let re_str = match a.get(2) {
         Some(v) if v.truthy() => Some(want_str(i, v)?),
         _ => None,
     };
-    let nosort = a.get(3).map(|v| v.truthy()).unwrap_or(false);
+    let nosort = arg(&a, 3).truthy();
+    let native_dir = coded_native_path(i, &directory)?;
+    let trimmed = dir.trim_end_matches('/');
+    let error_path = if trimmed.is_empty() { dir.as_str() } else { trimmed };
+    let entries = read_directory_names(i, &native_dir, error_path)?;
     let re = match &re_str {
-        Some(p) => Some(
-            crate::lisp::regexp::compile_case(p, false)
-                .map_err(|e| err_sym(i, "invalid-regexp", vec![Value::string(e.0)]))?,
+        Some(pattern) => Some(
+            crate::lisp::regexp::compile_case(pattern, false)
+                .map_err(|error| err_sym(i, "invalid-regexp", vec![Value::string(error.0)]))?,
         ),
         None => None,
     };
-    if let Some((handler, op)) = file_handler(i, "directory-files", &[&dir]) {
-        let mut handler_args = vec![op, file_name_argument(&a[0], &dir)];
-        handler_args.extend(a[1..].iter().cloned());
-        return i.apply(&handler, handler_args);
-    }
-    let base = if dir.ends_with('/') {
-        dir.clone()
-    } else {
-        file_name_as_directory_str(&dir)
-    };
-    let entries = directory_names(i, &dir)?;
-    let syn = crate::editor::re_syntax(i);
-    let matches = |name: &EmacsStr| -> bool {
-        match &re {
-            Some(r) => {
-                let chars: Vec<crate::lisp::text::EmacsChar> = name.chars().collect();
-                crate::lisp::regexp::search(
-                    r,
-                    &chars,
-                    0,
-                    &syn,
-                    &crate::editor::re_category(i),
-                    crate::lisp::regexp::NO_POINT,
-                )
-                .is_some()
-            }
-            None => true,
+    let base = Value::string(file_name_as_directory_str(&dir));
+    let syn = re_syntax(i);
+    let category = re_category(i);
+    let mut names = Vec::new();
+    for native_name in entries {
+        if count == Some(names.len()) {
+            break;
         }
-    };
-    let mut names: Vec<EmacsText> = entries
-        .into_iter()
-        .filter(|name| matches(name))
-        .map(|name| {
-            if full {
-                directory_join(&base, &name)
-            } else {
-                name
+        let decoded = decode_directory_entry(i, &native_name)?;
+        let text = want_str(i, &decoded)?;
+        if let Some(re) = &re {
+            let chars: Vec<_> = text.chars().collect();
+            if crate::lisp::regexp::search(re, &chars, 0, &syn, &category, crate::lisp::regexp::NO_POINT).is_none() {
+                continue;
             }
-        })
-        .collect();
-    // COUNT limits matching entries in stream order, before consing
-    // reverses the selection and before the optional final sort.
-    if let Some(c) = count {
-        names.truncate(c);
+        }
+        let name = if full {
+            crate::lisp::builtins::strfn::f_concat(i, vec![base.clone(), decoded].into())?
+        } else {
+            decoded
+        };
+        names.push((text, name, native_name));
     }
     if nosort {
         names.reverse();
     } else {
-        names.sort();
+        names.sort_by(|(left, _, _), (right, _, _)| left.cmp(right));
     }
-    Ok(Value::list(names.into_iter().map(Value::string).collect()))
+    let id_format = arg(&a, 4);
+    let mut result = Vec::with_capacity(names.len());
+    for (text, name, native_name) in names {
+        if attributes {
+            // Use the original directory entry, even when decoding is not reversible.
+            let path = directory_join(&dir, &text);
+            let attrs = file_attributes_at(i, &native_dir.join(native_name), &path, &id_format, false)?;
+            result.push(Value::cons(name, attrs));
+        } else {
+            result.push(name);
+        }
+    }
+    Ok(Value::list(result))
 }
 
-fn f_directory_files_and_attributes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let dir = want_filename(i, &a[0])?;
-    if let Some((handler, op)) = file_handler(i, "directory-files-and-attributes", &[&dir]) {
-        let mut handler_args = vec![op, file_name_argument(&a[0], &dir)];
-        handler_args.extend(a[1..].iter().cloned());
-        return i.apply(&handler, handler_args);
-    }
-    let files = f_directory_files(
-        i,
-        vec![a[0].clone(), arg(&a, 1), arg(&a, 2), arg(&a, 3), arg(&a, 5)].into(),
-    )?;
-    let full = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let items = files.list_to_vec().unwrap_or_default();
-    let mut out = Vec::with_capacity(items.len());
-    for n in items {
-        let attrs = match &n {
-            Value::Str(s) => {
-                let name = s.borrow().clone();
-                let path = if full {
-                    name.clone()
-                } else {
-                    directory_join(&dir, &name)
-                };
-                // The directory has already been expanded.  Keep its
-                // entry suffix for the filesystem to resolve, like
-                // GNU's directory-relative attribute lookup.
-                file_attributes_at(i, &path, &arg(&a, 4))?
-            }
-            _ => Value::Nil,
-        };
-        out.push(Value::cons(n, attrs));
-    }
-    Ok(Value::list(out))
+struct FileCompletionCandidate {
+    name: EmacsText,
+    multibyte: bool,
+    longer_than_prefix: bool,
 }
 
-/// Collect DIR's entries matching prefix FILE, GNU-style: `.` and
-/// `..' are offered as candidates too, and directories carry a
-/// trailing `/'.  Errors like GNU's directory_files: ENOENT maps to
-/// `file-missing' with ("Opening directory" strerror DIR) data.
-fn dir_completion_names<F: TextSource + ?Sized, D: TextSource + ?Sized>(
+impl FileCompletionCandidate {
+    fn value(&self, i: &mut Interp, len: usize) -> Value {
+        let text: EmacsText = self.name.chars().take(len).collect();
+        let string = Value::string_ref_with_kind(text, self.multibyte);
+        if self.multibyte {
+            i.mark_multibyte(&string);
+        } else {
+            i.mark_unibyte(&string);
+        }
+        Value::Str(string)
+    }
+}
+
+/// Collect matching directory entries in native order, including dot
+/// entries. Use encoded bytes before decoding names for Lisp callers.
+fn dir_completion_names(
     i: &mut Interp,
-    file: &F,
-    dir: &D,
-) -> Result<Vec<EmacsText>, Flow> {
-    file.with_text(|file| {
-        dir.with_text(|dir| {
-            let mut matches = Vec::new();
-            let directory = native_path(i, dir)?;
-            for mut name in directory_names(i, dir)? {
-                if !name.starts_with(file) {
-                    continue;
-                }
-                if directory.join(native_path(i, &name)?).is_dir() {
-                    name.push('/');
-                }
-                matches.push(name);
-            }
-            Ok(matches)
-        })
+    file: &crate::lisp::builtins::misc::FileNameCompletionPrefix,
+    dir: &EmacsStr,
+    ignore_case: bool,
+) -> Result<Vec<FileCompletionCandidate>, Flow> {
+    let directory = coded_native_path(i, &Value::string(dir))?;
+    let mut matches = Vec::new();
+    for native_name in read_directory_names(i, &directory, dir)? {
+        let bytes = native_name.as_encoded_bytes();
+        if bytes.len() < file.bytes.len() || (!ignore_case && !bytes.starts_with(&file.bytes)) {
+            continue;
+        }
+        let decoded = decode_directory_entry(i, &native_name)?;
+        let mut name = want_str(i, &decoded)?;
+        if (ignore_case || file.check_decoded) && !completion_prefix_p(&name, &file.text, ignore_case) {
+            continue;
+        }
+        if directory.join(&native_name).is_dir() {
+            name.push('/');
+        }
+        matches.push(FileCompletionCandidate {
+            name,
+            multibyte: crate::lisp::builtins::strfn::string_multibyte_p(i, &decoded),
+            longer_than_prefix: bytes.len() > file.bytes.len(),
+        });
+    }
+    Ok(matches)
+}
+
+fn file_completion_ignored(
+    name: &EmacsStr,
+    longer_than_prefix: bool,
+    extensions: &[EmacsText],
+    ignore_case: bool,
+) -> bool {
+    if name == "./" || name == "../" {
+        return true;
+    }
+    let directory = name.ends_with('/');
+    if !longer_than_prefix {
+        return false;
+    }
+    extensions.iter().any(|suffix| {
+        if directory && (!suffix.ends_with('/') || suffix.len() == 1) {
+            return false;
+        }
+        if ignore_case {
+            name.chars()
+                .rev()
+                .take(suffix.chars().count())
+                .flat_map(|c| c.to_lowercase())
+                .eq(suffix.chars().rev().flat_map(|c| c.to_lowercase()))
+        } else {
+            name.ends_with(suffix.as_str())
+        }
+    })
+}
+
+fn file_completion_handler(
+    i: &mut Interp,
+    operation: &str,
+    directory: &EmacsStr,
+    prefix: &Value,
+) -> Option<(Value, Value)> {
+    // The directory owns completion when both arguments have handlers.
+    file_handler(i, operation, &[directory]).or_else(|| {
+        let Value::Str(name) = prefix else {
+            return None;
+        };
+        file_handler(i, operation, &[name.borrow().as_str()])
     })
 }
 
 fn f_file_name_completion(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let dir = want_filename(i, &a[1])?;
-    let file = want_str(i, &a[0])?;
-    if let Some((handler, op)) = file_handler(i, "file-name-completion", &[&dir]) {
-        let mut handler_args = vec![op, a[0].clone(), file_name_argument(&a[1], &dir)];
-        handler_args.extend(a[2..].iter().cloned());
-        return i.apply(&handler, handler_args);
+    let directory = f_expand_file_name(i, vec![a[1].clone()].into())?;
+    let dir = want_str(i, &directory)?;
+    if let Some((handler, op)) = file_completion_handler(i, "file-name-completion", &dir, &a[0]) {
+        return i.apply(
+            &handler,
+            vec![op, a[0].clone(), directory, arg(&a, 2)],
+        );
     }
-    let mut matches = dir_completion_names(i, &file, &dir)?;
-    // GNU excludes the trivial directory entries once a real candidate
-    // exists. all-completions, in contrast, retains them unconditionally.
-    if matches.iter().any(|name| name != "./" && name != "../") {
-        matches.retain(|name| name != "./" && name != "../");
-    }
-    // GNU calls PREDICATE on each candidate with `default-directory'
-    // dynamically bound to DIRECTORY, so predicates like
-    // `file-directory-p' resolve names relative to it.
-    if let Some(pred) = a.get(2) {
-        if pred.truthy() {
-            let dd = i.q("default-directory");
-            let mark = i.specbind_depth();
-            if let Err(error) = i.specbind(dd, Value::string(dir.clone())) {
-                i.unbind_to(mark)?;
-                return Err(error);
+    let file = crate::lisp::builtins::misc::file_name_completion_prefix(i, &a[0])?;
+    let ignore_case = completion_ignore_case(i);
+    let matches = dir_completion_names(i, &file, &dir, ignore_case)?;
+    let ignored = i.q("completion-ignored-extensions");
+    let extensions: Vec<_> = i
+        .symbol_value(ignored)
+        .list_to_vec()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(cand_text)
+        .collect();
+    let predicate = arg(&a, 2);
+    let mark = i.specbind_depth();
+    let result = (|| {
+        let default_directory = i.q("default-directory");
+        i.specbind(default_directory, Value::string(&dir))?;
+        let mut include_ignored = true;
+        let mut best: Option<FileCompletionCandidate> = None;
+        let mut prefix_len = 0;
+        let mut count = 0;
+        for candidate in matches {
+            let name = &candidate.name;
+            if file_completion_ignored(name, candidate.longer_than_prefix, &extensions, ignore_case) {
+                if !include_ignored {
+                    continue;
+                }
+            } else if include_ignored {
+                // A preferred candidate discards ignored matches even if the
+                // regexp or predicate subsequently rejects that candidate.
+                include_ignored = false;
+                best = None;
+                count = 0;
             }
-            let mut kept = Vec::new();
-            let mut res: Result<(), Flow> = Ok(());
-            for name in matches {
-                match i.apply(pred, vec![Value::string(name.clone())]) {
-                    Ok(v) if v.truthy() => kept.push(name),
-                    Ok(_) => {}
-                    Err(e) => {
-                        res = Err(e);
-                        break;
-                    }
+            if !file_completion_matches_regexp(i, name, ignore_case)? {
+                continue;
+            }
+            if predicate.truthy() {
+                let value = candidate.value(i, name.len());
+                if !i.apply(&predicate, vec![value])?.truthy() {
+                    continue;
                 }
             }
-            i.unbind_to(mark)?;
-            res?;
-            matches = kept;
-        }
-    }
-    if matches.len() == 1 && matches[0] == file {
-        return Ok(Value::t());
-    }
-    // longest common prefix
-    if matches.is_empty() {
-        return Ok(Value::Nil);
-    }
-    // Only the sole exact match above returns t.  An ambiguous
-    // completion is a string even when it cannot extend FILE.
-    Ok(Value::string(longest_common_prefix(&matches)))
-}
-
-fn longest_common_prefix(xs: &[EmacsText]) -> EmacsText {
-    if xs.is_empty() {
-        return EmacsText::new();
-    }
-    let mut p = xs[0].clone();
-    for x in &xs[1..] {
-        while !x.starts_with(&p) {
-            p.pop();
-            if p.is_empty() {
-                return p;
+            count += 1;
+            if let Some(previous) = &best {
+                prefix_len = common_prefix_len(&previous.name, name, prefix_len, ignore_case);
+                if ignore_case {
+                    let exact = prefix_len == name.len();
+                    let previous_exact =
+                        prefix_len + usize::from(name.ends_with('/')) == previous.name.len();
+                    if (exact && !previous_exact)
+                        || (exact == previous_exact
+                            && name.starts_with(&file.text)
+                            && !previous.name.starts_with(&file.text))
+                    {
+                        best = Some(candidate);
+                    }
+                }
+                if !include_ignored && prefix_len <= file.text.len() && (!ignore_case || prefix_len == 0) {
+                    break;
+                }
+            } else {
+                prefix_len = name.len();
+                best = Some(candidate);
             }
         }
-    }
-    p
+        match best {
+            None => Ok(Value::Nil),
+            Some(best) if count == 1 && best.name == file.text => Ok(Value::t()),
+            Some(best) => Ok(best.value(i, prefix_len)),
+        }
+    })();
+    i.unbind_to(mark)?;
+    result
+}
+
+fn file_completion_matches_regexp(
+    i: &mut Interp,
+    name: &EmacsStr,
+    ignore_case: bool,
+) -> Result<bool, Flow> {
+    completion_match_regexps(i, name.strip_suffix('/').unwrap_or(name), ignore_case)
 }
 
 fn f_file_name_all_completions(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU checks DIRECTORY first, then FILE; nil
-    // DIRECTORY means `default-directory'.
-    let dir = want_filename(i, &a[1])?;
-    let file = want_str(i, &a[0])?;
-    if let Some((handler, op)) = file_handler(i, "file-name-all-completions", &[&dir]) {
+    let directory = f_expand_file_name(i, vec![a[1].clone()].into())?;
+    let dir = want_str(i, &directory)?;
+    if let Some((handler, op)) = file_completion_handler(i, "file-name-all-completions", &dir, &a[0]) {
         return i.apply(
             &handler,
-            vec![op, a[0].clone(), file_name_argument(&a[1], &dir)],
+            vec![op, a[0].clone(), directory],
         );
     }
-    let matches = dir_completion_names(i, &file, &dir)?;
-    Ok(Value::list(
-        matches.into_iter().rev().map(Value::string).collect(),
-    ))
+    let file = crate::lisp::builtins::misc::file_name_completion_prefix(i, &a[0])?;
+    let ignore_case = completion_ignore_case(i);
+    let matches = dir_completion_names(i, &file, &dir, ignore_case)?;
+    let mut result = Vec::new();
+    for candidate in matches {
+        if file_completion_matches_regexp(i, &candidate.name, ignore_case)? {
+            result.push(candidate.value(i, candidate.name.len()));
+        }
+    }
+    result.reverse();
+    Ok(Value::list(result))
 }
 
 pub(crate) use crate::lifecycle::os_error_message as file_error_string;
@@ -15691,6 +16543,15 @@ pub(crate) use crate::lifecycle::os_error_message as file_error_string;
 pub(crate) fn report_file_errno(
     i: &mut Interp,
     string: &str,
+    names: Vec<Value>,
+    e: &std::io::Error,
+) -> Flow {
+    report_file_errno_with_message(i, Value::string(string), names, e)
+}
+
+pub(crate) fn report_file_errno_with_message(
+    i: &mut Interp,
+    message: Value,
     names: Vec<Value>,
     e: &std::io::Error,
 ) -> Flow {
@@ -15710,7 +16571,7 @@ pub(crate) fn report_file_errno(
                 _ => sym::FILE_ERROR,
             };
             let mut d = Vec::with_capacity(names.len() + 2);
-            d.push(Value::string(string));
+            d.push(message);
             d.push(Value::string(errstring));
             d.extend(names);
             i.signal_data(s, d)
@@ -15718,218 +16579,83 @@ pub(crate) fn report_file_errno(
     }
 }
 
-/// Signal the GNU-matching error for a failed mkdir: EEXIST maps to
-/// `file-already-exists` with "File exists" data, everything else to
-/// `file-error' ("Creating directory" strerror DIR).
-fn signal_mkdir_error(i: &mut Interp, dir: &EmacsStr, e: std::io::Error) -> Flow {
-    // GNU `report_file_errno' maps errno → symbol: ENOENT is
-    // `file-missing', EACCES/EPERM are `permission-denied', EEXIST is
-    // `file-already-exists' (data "File exists" DIR); the rest stay
-    // `file-error' ("Creating directory" strerror DIR).
-    use std::io::ErrorKind::*;
-    match e.kind() {
-        AlreadyExists => {
-            let s = i.q("file-already-exists");
-            i.signal_data(
-                s,
-                vec![Value::string("File exists"), Value::string(dir.to_string())],
-            )
-        }
-        NotFound => i.signal_data(
-            sym::FILE_MISSING,
-            vec![
-                Value::string("Creating directory"),
-                Value::string(file_error_string(&e)),
-                Value::string(dir.to_string()),
-            ],
-        ),
-        PermissionDenied => {
-            let s = i.q("permission-denied");
-            i.signal_data(
-                s,
-                vec![
-                    Value::string("Creating directory"),
-                    Value::string(file_error_string(&e)),
-                    Value::string(dir.to_string()),
-                ],
-            )
-        }
-        _ => i.signal_data(
-            sym::FILE_ERROR,
-            vec![
-                Value::string("Creating directory"),
-                Value::string(file_error_string(&e)),
-                Value::string(dir.to_string()),
-            ],
-        ),
+/// Signal the GNU condition and error data for a failed mkdir.
+fn signal_mkdir_error(i: &mut Interp, dir: &EmacsStr, error: std::io::Error) -> Flow {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        let symbol = i.q("file-already-exists");
+        return i.signal_data(
+            symbol,
+            vec![Value::string("File exists"), Value::string(dir.to_string())],
+        );
     }
+
+    let symbol = file_io_error_symbol(i, &error);
+    i.signal_data(
+        symbol,
+        vec![
+            Value::string("Creating directory"),
+            Value::string(file_error_string(&error)),
+            Value::string(dir.to_string()),
+        ],
+    )
 }
 
 fn f_make_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let dir = want_filename(i, &a[0])?;
-    let parents = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    if parents {
+    let directory = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let dir = want_str(i, &directory)?;
+    if let Some((handler, op)) = file_handler(i, "make-directory", &[&dir]) {
+        return i.apply(&handler, vec![op, directory, arg(&a, 1)]);
+    }
+    let native = coded_native_path(i, &directory)?;
+    if arg(&a, 1).truthy() {
         // GNU make-directory with PARENTS returns t (not nil) when
         // the directory already exists.
-        if native_path(i, &dir)?.is_dir() {
+        if native.is_dir() {
             return Ok(Value::t());
         }
         // GNU walks from the leaf up collecting missing parents, then
         // creates them outermost-first with `make-directory-internal' —
         // a failure reports the component mkdir failed on (e.g. "/proc"
         // for "/proc/x"), not the leaf.
-        let mut comps: Vec<EmacsText> = Vec::new();
-        let mut p = dir.clone();
-        while !native_path(i, &p)?.is_dir() {
-            let parent = match native_path(i, &p)?.parent() {
-                Some(par) => EmacsText::from_os_str(par.as_os_str()),
-                None => break,
-            };
-            if parent == p {
+        let mut comps = Vec::new();
+        let mut logical = dir.clone();
+        let mut physical = native.clone();
+        while !physical.is_dir() {
+            let Some(parent) = physical.parent().map(std::path::Path::to_path_buf) else {
                 break;
-            }
-            comps.push(p.clone());
-            p = parent;
+            };
+            let Some(split) = logical.trim_end_matches('/').rfind('/') else {
+                break;
+            };
+            let logical_parent = logical[..split.max(1)].to_string();
+            comps.push((logical, physical));
+            logical = logical_parent;
+            physical = parent;
         }
-        for comp in comps.iter().rev() {
-            match std::fs::create_dir(native_path(i, comp)?) {
+        for (logical, physical) in comps.iter().rev() {
+            match std::fs::create_dir(physical) {
                 Ok(()) => {}
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        && native_path(i, comp)?.is_dir() =>
-                {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && physical.is_dir() => {
                     // mkdir EEXIST on a real dir is ignored by GNU's
                     // `files--ensure-directory' fallback.
                 }
-                Err(e) => return Err(signal_mkdir_error(i, comp, e)),
+                Err(e) => return Err(signal_mkdir_error(i, logical, e)),
             }
         }
         return Ok(Value::Nil);
     }
-    match std::fs::create_dir(native_path(i, &dir)?) {
+    match std::fs::create_dir(native) {
         Ok(()) => Ok(Value::Nil),
         Err(e) => Err(signal_mkdir_error(i, &dir, e)),
     }
 }
 fn f_make_directory_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let dir = want_filename(i, &a[0])?;
-    match std::fs::create_dir(native_path(i, &dir)?) {
+    let native = coded_native_path(i, &file_name_argument(&a[0], &dir))?;
+    match std::fs::create_dir(native) {
         Ok(()) => Ok(Value::Nil),
         Err(e) => Err(signal_mkdir_error(i, &dir, e)),
     }
-}
-
-fn temp_name_seed() -> String {
-    const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut x = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e3779b97f4a7c15)
-        ^ (std::process::id() as u64) << 32;
-    let mut out = String::with_capacity(6);
-    for _ in 0..6 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        out.push(ALPHA[(x % 62) as usize] as char);
-    }
-    out
-}
-
-fn f_make_temp_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU's make-temp-name does not expand the prefix.
-    let prefix = want_str(i, &a[0])?;
-    for _ in 0..64 {
-        let mut name = prefix.clone();
-        name.push_str(temp_name_seed());
-        if !native_path(i, &name)?.exists() {
-            return Ok(Value::string(name));
-        }
-    }
-    let mut name = prefix;
-    name.push_str(temp_name_seed());
-    Ok(Value::string(name))
-}
-
-fn f_make_temp_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    // GNU expands relative prefixes under `temporary-file-directory`,
-    // GNU's Lisp `make-temp-file' signals SEQUENCEP on a non-string
-    // prefix (its `(zerop (length prefix))' hits length first).
-    let raw = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        other => return Err(i.wrong_type_mut("sequencep", other)),
-    };
-    let temporary = i.q("temporary-file-directory");
-    let directory = i.symbol_value(temporary);
-    let prefix = if raw.is_empty() || raw == "." || raw == ".." {
-        // GNU keeps these literal prefixes instead of normalizing them.
-        let directory = f_file_name_as_directory(i, vec![directory].into())?;
-        let mut prefix = want_str(i, &directory)?;
-        prefix.append(&raw);
-        prefix
-    } else {
-        let expanded = f_expand_file_name(i, vec![a[0].clone(), directory].into())?;
-        want_str(i, &expanded)?
-    };
-    let dir_flag = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let suffix = match a.get(2) {
-        Some(v) if v.truthy() => want_str(i, v)?,
-        _ => EmacsText::new(),
-    };
-    for _ in 0..64 {
-        let mut name = prefix.clone();
-        name.push_str(temp_name_seed());
-        name.append(&suffix);
-        let native = native_path(i, &name)?;
-        let r = if dir_flag {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&native)
-                .map(|_| None)
-        } else {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&native)
-                .map(Some)
-        };
-        match r {
-            Ok(mut output) => {
-                if let Some(text) = a.get(3) {
-                    if matches!(text, Value::Str(string) if !string.borrow().is_empty()) {
-                        let bytes = temp_file_text_bytes(i, &name, text)?;
-                        if let Some(file) = &mut output {
-                            use std::io::Write;
-                            if let Err(error) = file.write_all(&bytes) {
-                                return Err(report_file_errno(
-                                    i,
-                                    "Write error",
-                                    vec![Value::string(name)],
-                                    &error,
-                                ));
-                            }
-                        } else {
-                            let _ = std::fs::write(&native, bytes);
-                        }
-                    }
-                }
-                return Ok(Value::string(name));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(i.signal_data(
-                    sym::FILE_ERROR,
-                    vec![Value::string(format!("Creating temp file: {}", e))],
-                ));
-            }
-        }
-    }
-    Err(i.signal_data(
-        sym::FILE_ERROR,
-        vec![Value::string("Creating temp file: cannot find unique name")],
-    ))
 }
 
 fn f_file_local_copy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -15942,43 +16668,76 @@ fn f_file_local_copy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_file_in_directory_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_filename(i, &a[0])?;
-    let dir = want_filename(i, &a[1])?;
-    // GNU files.el: "DIR must be an existing directory, otherwise
-    // the function returns nil."
-    if !native_path(i, &dir)?.is_dir() {
+    let file_name = want_str(i, &a[0])?;
+    if let Some((handler, op)) = file_handler(i, "file-in-directory-p", &[&file_name]) {
+        return i.apply(&handler, vec![op, a[0].clone(), a[1].clone()]);
+    }
+    let dir_name = want_str(i, &a[1])?;
+    if let Some((handler, op)) = file_handler(i, "file-in-directory-p", &[&dir_name]) {
+        return i.apply(&handler, vec![op, a[0].clone(), a[1].clone()]);
+    }
+    let directory_p = Value::Sym(i.q("file-directory-p"));
+    if i.apply(&directory_p, vec![a[1].clone()])?.is_nil() {
         return Ok(Value::Nil);
     }
-    let canon = |p: &EmacsStr| -> Result<EmacsText, Flow> {
-        Ok(std::fs::canonicalize(native_path(i, p)?)
-            .map(|path| EmacsText::from_os_str(path.as_os_str()))
-            .unwrap_or_else(|_| p.to_string()))
-    };
-    let f = canon(&file)?;
-    let d = canon(&dir)?;
-    // GNU: "a directory is considered to be a parent of itself".
-    if f == d {
-        return Ok(Value::t());
-    }
-    let d = file_name_as_directory_str(&d);
-    Ok(if f.starts_with(&d) {
-        Value::t()
+    let truename = Value::Sym(i.q("file-truename"));
+    let file = i.apply(&truename, vec![a[0].clone()])?;
+    let directory = i.apply(&truename, vec![a[1].clone()])?;
+    let file_name = want_str(i, &file)?;
+    let dir_name = want_str(i, &directory)?;
+
+    let mut root = EmacsText::from(if file_name.starts_with("//") {
+        "//"
+    } else if file_name.starts_with('/') {
+        "/"
     } else {
-        Value::Nil
-    })
+        ""
+    });
+    let mut file_parts = file_name.split('/').filter(|part| !part.is_empty());
+    let dir_parts = dir_name.split('/').filter(|part| !part.is_empty());
+    for part in dir_parts {
+        if file_parts.next() != Some(part) {
+            return Ok(Value::Nil);
+        }
+        root.push_str(part);
+        root.push('/');
+    }
+
+    // Verify the matching prefix names the directory, including when
+    // a filename handler supplied the resolved path.
+    let equal = Value::Sym(i.q("file-equal-p"));
+    i.apply(&equal, vec![Value::string(root), directory])
+}
+
+fn trash_requested(i: &Interp, option: &Value) -> bool {
+    option.truthy()
+        && i.q_soft("delete-by-moving-to-trash")
+            .is_some_and(|flag| i.symbol_value(flag).truthy())
+}
+
+fn move_file_to_trash(i: &mut Interp, filename: Value) -> EvalResult {
+    let trash = Value::Sym(i.q("move-file-to-trash"));
+    i.apply(&trash, vec![filename])
 }
 
 fn f_delete_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let dir = want_filename(i, &a[0])?;
-    // GNU files.el `delete-directory': (directory-file-name
-    // (expand-file-name DIRECTORY)) — strip any trailing slash.
-    let dir = dir.trim_end_matches('/').to_string();
-    let dir = if dir.is_empty() {
-        EmacsText::from("/")
-    } else {
-        dir
-    };
-    let recursive = a.get(1).map(|v| v.truthy()).unwrap_or(false);
+    let expanded = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let directory = f_directory_file_name(i, vec![expanded].into())?;
+    let dir = want_str(i, &directory)?;
+    if let Some((handler, op)) = file_handler(i, "delete-directory", &[&dir]) {
+        return i.apply(&handler, vec![op, directory, arg(&a, 1), arg(&a, 2)]);
+    }
+    let recursive = arg(&a, 1).truthy();
+    if trash_requested(i, &arg(&a, 2)) {
+        if !recursive {
+            let empty = Value::Sym(i.q("directory-empty-p"));
+            if i.apply(&empty, vec![directory.clone()])?.is_nil() {
+                return Err(i.error("Directory is not empty, not moving to trash"));
+            }
+        }
+        return move_file_to_trash(i, directory);
+    }
+    let native = coded_native_path(i, &directory)?;
     // GNU decides between "check the dir first" and
     // `delete-directory-internal' like this:
     //   (when (or (not recursive) (file-symlink-p dir)
@@ -15990,19 +16749,19 @@ fn f_delete_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // whole `when' and returns nil — the inner files--force never runs.
     let do_internal = if !recursive {
         true
-    } else if std::fs::symlink_metadata(native_path(i, &dir)?)
+    } else if std::fs::symlink_metadata(&native)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
         true
     } else {
-        match std::fs::read_dir(native_path(i, &dir)?) {
+        match std::fs::read_dir(&native) {
             Ok(rd) => {
                 // GNU deletes each entry via (file-directory-p && !symlink)
                 // → recursive delete-directory, else delete-file.  On a
                 // non-empty dir remove_dir_all is equivalent.
                 drop(rd);
-                match std::fs::remove_dir_all(native_path(i, &dir)?) {
+                match std::fs::remove_dir_all(&native) {
                     Ok(()) => return Ok(Value::Nil),
                     Err(e) => {
                         let s = if e.kind() == std::io::ErrorKind::NotFound {
@@ -16031,7 +16790,7 @@ fn f_delete_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     // delete-directory-internal — but under (files--force recursive ...):
     // file-missing is swallowed when RECURSIVE is non-nil.
-    match std::fs::remove_dir(native_path(i, &dir)?) {
+    match std::fs::remove_dir(&native) {
         Ok(()) => Ok(Value::Nil),
         // GNU report_file_error: ("Removing directory" strerror DIR),
         // with ENOENT mapping to `file-missing'.
@@ -16056,33 +16815,26 @@ fn f_delete_directory(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 fn f_delete_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let p = want_filename(i, &a[0])?;
     // GNU files.el delete-file: (file-directory-p) non-symlink dirs
     // signal before any syscall, carrying the UNEXPANDED filename.
-    if let Some(Value::Str(name)) = a.first() {
-        let is_dir = std::fs::metadata(native_path(i, &p)?)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let is_link = std::fs::symlink_metadata(native_path(i, &p)?)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_dir && !is_link {
-            return Err(i.signal_data(
-                sym::FILE_ERROR,
-                vec![
-                    Value::string("Removing old name: is a directory"),
-                    Value::Str(name.clone()),
-                ],
-            ));
-        }
+    if f_file_directory_p(i, vec![a[0].clone()].into())?.truthy()
+        && f_file_symlink_p(i, vec![a[0].clone()].into())?.is_nil()
+    {
+        return Err(i.signal_data(
+            sym::FILE_ERROR,
+            vec![Value::string("Removing old name: is a directory"), a[0].clone()],
+        ));
     }
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let p = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "delete-file", &[&p]) {
-        return i.apply(
-            &handler,
-            vec![op, file_name_argument(&a[0], &p), arg(&a, 1)],
-        );
+        return i.apply(&handler, vec![op, filename, arg(&a, 1)]);
     }
-    match std::fs::remove_file(native_path(i, &p)?) {
+    if trash_requested(i, &arg(&a, 1)) {
+        return move_file_to_trash(i, filename);
+    }
+    let native = coded_native_path(i, &filename)?;
+    match std::fs::remove_file(native) {
         Ok(()) => Ok(Value::Nil),
         // GNU's delete-file quietly returns nil when the file is missing.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Nil),
@@ -16103,7 +16855,7 @@ fn f_delete_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 // is missing; `delete-directory-internal' signals file-missing.
 fn f_delete_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let p = want_filename(i, &a[0])?;
-    match std::fs::remove_file(native_path(i, &p)?) {
+    match std::fs::remove_file(coded_native_path(i, &file_name_argument(&a[0], &p))?) {
         Ok(()) => Ok(Value::Nil),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Nil),
         Err(e) => Err(i.signal_data(
@@ -16119,7 +16871,7 @@ fn f_delete_file_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 
 fn f_delete_directory_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let dir = want_filename(i, &a[0])?;
-    match std::fs::remove_dir(native_path(i, &dir)?) {
+    match std::fs::remove_dir(coded_native_path(i, &file_name_argument(&a[0], &dir))?) {
         Ok(()) => Ok(Value::Nil),
         // GNU report_file_error on rmdir: ("Removing directory" strerror
         // EXPANDED-DIR); ENOENT maps to `file-missing'.
@@ -16140,124 +16892,373 @@ fn f_delete_directory_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
         }
     }
 }
+pub(crate) fn confirm_file_overwrite(
+    i: &mut Interp,
+    destination: &EmacsText,
+    option: &Value,
+    action: &str,
+) -> Result<(), Flow> {
+    if option.fixnump() {
+        let mut prompt = EmacsText::from("File ");
+        prompt.push_str(destination);
+        prompt.push_str(" already exists; ");
+        prompt.push_str(action);
+        prompt.push_str(" anyway? ");
+        let ask = Value::Sym(i.q("yes-or-no-p"));
+        if i.apply(&ask, vec![Value::string(prompt)])?.truthy() {
+            return Ok(());
+        }
+    } else if option.truthy() {
+        return Ok(());
+    }
+    let tag = i.q("file-already-exists");
+    Err(i.signal_data(
+        tag,
+        vec![Value::string("File already exists"), Value::string(destination)],
+    ))
+}
+
 fn f_rename_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let from = want_filename(i, &a[0])?;
-    let to = copy_target_name(from.trim_end_matches('/'), want_filename(i, &a[1])?);
+    let from_name = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let to_name = expand_file_target(i, &from_name, &a[1], true)?;
+    let from = want_str(i, &from_name)?;
+    let to = want_str(i, &to_name)?;
     if let Some((handler, op)) = file_handler(i, "rename-file", &[&from, &to]) {
         return i.apply(
             &handler,
             vec![
                 op,
-                file_name_argument(&a[0], &from),
-                file_name_argument(&a[1], &to),
+                from_name,
+                to_name,
                 arg(&a, 2),
             ],
         );
     }
-    // GNU checks the source FIRST: a missing FILE signals
-    // file-missing ("Renaming" strerror FILE NEWNAME) before the
-    // destination collision check runs.
-    if let Err(e) = std::fs::symlink_metadata(native_path(i, &from)?) {
-        return Err(report_file_errno(
-            i,
-            "Renaming",
-            vec![Value::string(from), Value::string(to)],
-            &e,
-        ));
-    }
-    // A dangling symlink is an existing directory entry, even though its
-    // referent is missing. Do not follow it for overwrite protection.
-    if std::fs::symlink_metadata(native_path(i, &to)?).is_ok() {
-        match a.get(2) {
-            None | Some(Value::Nil) | Some(Value::Int(_)) => {
-                let tag = i.q("file-already-exists");
-                return Err(i.signal_data(
-                    tag,
-                    vec![Value::string("File already exists"), Value::string(to)],
-                ));
+    let native_from = coded_native_path(i, &from_name)?;
+    let native_to = coded_native_path(i, &to_name)?;
+    // Check the source before reporting a destination collision.
+    let source_metadata = std::fs::symlink_metadata(&native_from).map_err(|error| {
+        report_file_errno(
+            i, "Renaming", vec![Value::string(&from), Value::string(&to)], &error,
+        )
+    })?;
+    let option = arg(&a, 2);
+    let overwrite = option.truthy() && !option.fixnump();
+    let rename = |overwrite| {
+        let result = rename_path(&native_from, &native_to, overwrite);
+        #[cfg(target_os = "macos")]
+        let result = match result {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                move_across_volumes(&native_from, &native_to, &source_metadata, overwrite)
             }
-            _ => {}
+            result => result,
+        };
+        result
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = source_metadata;
+    let result = match rename(overwrite) {
+        Err(error) if !overwrite && error.kind() == std::io::ErrorKind::AlreadyExists => {
+            confirm_file_overwrite(i, &to, &option, "rename to it")?;
+            rename(true)
+        }
+        result => result,
+    };
+    result.map_err(|error| {
+        report_file_errno(
+            i, "Renaming", vec![Value::string(from), Value::string(to)], &error,
+        )
+    })?;
+    Ok(Value::Nil)
+}
+
+#[cfg(target_os = "macos")]
+fn native_path_cstring(path: &std::path::Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+}
+
+fn rename_path(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    overwrite: bool,
+) -> std::io::Result<()> {
+    if overwrite {
+        return std::fs::rename(source, destination);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let source = native_path_cstring(source)?;
+        let destination = native_path_cstring(destination)?;
+        // Check and rename in one syscall; an intervening creator must
+        // not lose its file even when our earlier caller saw no entry.
+        if unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        std::fs::rename(source, destination)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod rename_exclusive_tests {
+    use super::{create_sibling_temp_dir, rename_path, replace_link};
+    use std::{fs, io, path::PathBuf, sync::Barrier, thread};
+
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
-    match std::fs::rename(native_path(i, &from)?, native_path(i, &to)?) {
-        Ok(()) => Ok(Value::Nil),
-        Err(e) => Err(report_file_errno(
-            i,
-            "Renaming",
-            vec![Value::string(from), Value::string(to)],
-            &e,
-        )),
+
+    #[test]
+    fn failed_replacement_keeps_the_existing_symbolic_link() {
+        use std::os::unix::fs::symlink;
+
+        let directory = Directory(
+            create_sibling_temp_dir(
+                &std::env::temp_dir().join("replace-link"),
+                ".remacs-link-test-XXXXXX",
+            )
+            .unwrap(),
+        );
+        let destination = directory.0.join("destination");
+        symlink("original", &destination).unwrap();
+        let error = replace_link(&destination, |link| {
+            symlink("replacement", link)?;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read_link(&destination).unwrap(), PathBuf::from("original"));
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
     }
+
+    #[test]
+    fn concurrent_renames_only_publish_one_source() {
+        let directory = Directory(
+            create_sibling_temp_dir(
+                &std::env::temp_dir().join("rename-exclusive"),
+                ".remacs-rename-test-XXXXXX",
+            )
+            .unwrap(),
+        );
+        let first = directory.0.join("first");
+        let second = directory.0.join("second");
+        let destination = directory.0.join("destination");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+
+        let start = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let first_move = scope.spawn(|| {
+                start.wait();
+                rename_path(&first, &destination, false)
+            });
+            start.wait();
+            let second_move = rename_path(&second, &destination, false);
+            (first_move.join().unwrap(), second_move)
+        });
+        let (winner, loser, content) = match results {
+            (Ok(()), Err(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                (&first, &second, b"first".as_slice())
+            }
+            (Err(error), Ok(())) => {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                (&second, &first, b"second".as_slice())
+            }
+            other => panic!("Expected exactly one successful rename: {other:?}"),
+        };
+        assert!(!winner.exists());
+        assert!(loser.exists());
+        assert_eq!(fs::read(destination).unwrap(), content);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn move_across_volumes(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+    original: &std::fs::Metadata,
+    overwrite: bool,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::{fs, io};
+
+    if !(original.is_file() || original.is_dir() || original.is_symlink()) {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+
+    let source_name = native_path_cstring(source)?;
+    let staging = create_sibling_temp_dir(destination, ".remacs-move-XXXXXX")?;
+    let copy = staging.join("item");
+    let result = (|| {
+        let copy_name = native_path_cstring(&copy)?;
+        let mut flags = libc::COPYFILE_METADATA | libc::COPYFILE_DATA
+            | libc::COPYFILE_EXCL | libc::COPYFILE_NOFOLLOW;
+        if original.is_dir() {
+            flags |= libc::COPYFILE_RECURSIVE;
+        }
+        if unsafe {
+            libc::copyfile(source_name.as_ptr(), copy_name.as_ptr(), std::ptr::null_mut(), flags)
+        } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let current = fs::symlink_metadata(source)?;
+        if current.dev() != original.dev()
+            || current.ino() != original.ino()
+            || current.ctime() != original.ctime()
+            || current.ctime_nsec() != original.ctime_nsec()
+        {
+            return Err(io::Error::other("Source changed while copying"));
+        }
+
+        rename_path(&copy, destination, overwrite)?;
+
+        // Publish the complete copy before removing any source data.
+        if original.is_dir() { fs::remove_dir_all(source) } else { fs::remove_file(source) }
+    })();
+    let _ = fs::remove_dir_all(staging);
+    result
 }
 
 /// `add-name-to-file' — GNU makes NEWNAME a hard link to FILE
 /// (the original name stays), with the same OK-IF-ALREADY-EXISTS
 /// rule as `rename-file'.
 fn f_add_name_to_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let from = want_filename(i, &a[0])?;
-    let to = want_filename(i, &a[1])?;
+    let from_name = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let to_name = expand_file_target(i, &from_name, &a[1], false)?;
+    let from = want_str(i, &from_name)?;
+    let to = want_str(i, &to_name)?;
+    if let Some((handler, op)) = file_handler(i, "add-name-to-file", &[&from, &to]) {
+        return i.apply(
+            &handler,
+            vec![op, from_name, to_name, arg(&a, 2)],
+        );
+    }
+    let native_from = coded_native_path(i, &from_name)?;
+    let native_to = coded_native_path(i, &to_name)?;
     // GNU checks the source FIRST (same as rename-file): a missing
     // FILE signals file-missing before the collision check.
-    if !native_path(i, &from)?.exists() {
-        return Err(i.signal_data(
-            sym::FILE_MISSING,
-            vec![
-                Value::string("Adding new name"),
-                Value::string("No such file or directory"),
-                Value::string(from),
-                Value::string(to),
-            ],
-        ));
-    }
-    if native_path(i, &to)?.exists() {
-        match a.get(2) {
-            None | Some(Value::Nil) | Some(Value::Int(_)) => {
-                let tag = i.q("file-already-exists");
-                return Err(i.signal_data(
-                    tag,
-                    vec![Value::string("File already exists"), Value::string(to)],
-                ));
-            }
-            // GNU unlinks the old name first when overwriting.
-            _ => {
-                let _ = std::fs::remove_file(native_path(i, &to)?);
-            }
+    std::fs::metadata(&native_from).map_err(|error| {
+        report_file_errno(
+            i, "Adding new name", vec![Value::string(&from), Value::string(&to)], &error,
+        )
+    })?;
+    let result = match hard_link_following_source(&native_from, &native_to) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            confirm_file_overwrite(i, &to, &arg(&a, 2), "make it a new name")?;
+            replace_link(&native_to, |link| hard_link_following_source(&native_from, link))
         }
-    }
-    match std::fs::hard_link(native_path(i, &from)?, native_path(i, &to)?) {
-        Ok(()) => Ok(Value::Nil),
-        // GNU report_file_error: ("Adding new name" strerror FILE NEWNAME),
-        // ENOENT → file-missing.
-        Err(e) => {
-            let s = if e.kind() == std::io::ErrorKind::NotFound {
-                sym::FILE_MISSING
-            } else {
-                sym::FILE_ERROR
-            };
-            Err(i.signal_data(
-                s,
-                vec![
-                    Value::string("Adding new name"),
-                    Value::string(file_error_string(&e)),
-                    Value::string(from),
-                    Value::string(to),
-                ],
-            ))
-        }
-    }
+        result => result,
+    };
+    result.map_err(|error| {
+        report_file_errno(
+            i,
+            "Adding new name",
+            vec![Value::string(from), Value::string(to)],
+            &error,
+        )
+    })?;
+    Ok(Value::Nil)
 }
+
+fn hard_link_following_source(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+        let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        // GNU follows a symlink in the source, but never the destination.
+        let status = unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::hard_link(source, destination)
+}
+
+pub(crate) fn replace_link(
+    destination: &std::path::Path,
+    create: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::fs;
+
+    // Stage on the destination volume so a failed link leaves its prior
+    // directory entry intact and a successful rename is atomic.
+    let staging = create_sibling_temp_dir(destination, ".remacs-link-XXXXXX")?;
+    let link = staging.join("link");
+    let result = create(&link).and_then(|()| match fs::rename(&link, destination) {
+        // A link can replace another file or symlink, but an existing
+        // directory is reported by the Lisp link primitives as a collision.
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+        }
+        result => result,
+    });
+    // rename(2) can succeed without consuming LINK if both names refer
+    // to the same inode.
+    let _ = fs::remove_file(&link);
+    let _ = fs::remove_dir(staging);
+    result
+}
+
+fn create_sibling_temp_dir(
+    destination: &std::path::Path,
+    template: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::{ffi::OsString, io, path::{Path, PathBuf}};
+
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let template = parent.join(template);
+    let mut name = std::ffi::CString::new(template.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        .into_bytes_with_nul();
+    if unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    name.pop();
+    Ok(PathBuf::from(OsString::from_vec(name)))
+}
+
 fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (copy-file FILENAME NEWNAME &optional OK-IF-ALREADY-EXISTS
     //   KEEP-TIME PRESERVE-UID-GID PRESERVE-PERMISSIONS)
-    let from = want_filename(i, &a[0])?;
-    let to = copy_target_name(&from, want_filename(i, &a[1])?);
+    let from_name = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let to_name = expand_file_target(i, &from_name, &a[1], false)?;
+    let from = want_str(i, &from_name)?;
+    let to = want_str(i, &to_name)?;
     if let Some((handler, op)) = file_handler(i, "copy-file", &[&from, &to]) {
         return i.apply(
             &handler,
             vec![
                 op,
-                file_name_argument(&a[0], &from),
-                file_name_argument(&a[1], &to),
+                from_name,
+                to_name,
                 arg(&a, 2),
                 arg(&a, 3),
                 arg(&a, 4),
@@ -16265,50 +17266,36 @@ fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             ],
         );
     }
+    let native_from = coded_native_path(i, &from_name)?;
+    let native_to = coded_native_path(i, &to_name)?;
     let keep_time = a.get(3).map(|v| v.truthy()).unwrap_or(false);
     let keep_uid_gid = a.get(4).map(|v| v.truthy()).unwrap_or(false);
     let preserve_permissions = a.get(5).map(|v| v.truthy()).unwrap_or(false);
-    let meta = match std::fs::metadata(native_path(i, &from)?) {
-        Ok(m) => m,
-        Err(e) => {
-            // GNU opens the input first: ("Opening input file" strerror
-            // FILE), ENOENT → file-missing.
-            let s = if e.kind() == std::io::ErrorKind::NotFound {
-                sym::FILE_MISSING
-            } else {
-                sym::FILE_ERROR
-            };
-            return Err(i.signal_data(
-                s,
-                vec![
-                    Value::string("Opening input file"),
-                    Value::string(file_error_string(&e)),
-                    Value::string(from),
-                ],
-            ));
-        }
-    };
-    // GNU rejects non-regular files with "Non-regular file".
-    if !meta.is_file() {
-        return Err(i.signal_data(
-            sym::FILE_ERROR,
-            vec![
-                Value::string("Non-regular file"),
-                Value::string(format!("{}", std::io::Error::from_raw_os_error(21))),
-                Value::string(from),
-            ],
-        ));
+    let mut input_options = std::fs::OpenOptions::new();
+    input_options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO must not block before its descriptor can be checked.
+        input_options.custom_flags(libc::O_NONBLOCK);
     }
-    // GNU opens (and truncates) the output before comparing file identities.
-    // Compare the open descriptors so aliases and renamed paths refer to the
-    // files actually opened. In particular, a self-copy still truncates the
-    // input, but reports an error instead of succeeding with an empty copy.
-    let mut input = std::fs::File::open(native_path(i, &from)?)
+    let mut input = input_options.open(&native_from)
         .map_err(|e| report_file_errno(i, "Opening input file", vec![Value::string(&from)], &e))?;
+    let meta = input.metadata().map_err(|e| {
+        report_file_errno(i, "Input file status", vec![Value::string(&from)], &e)
+    })?;
+    if !meta.is_file() {
+        let errno = if meta.is_dir() { libc::EISDIR } else { libc::EINVAL };
+        let error = std::io::Error::from_raw_os_error(errno);
+        return Err(report_file_errno(i, "Non-regular file", vec![Value::string(from)], &error));
+    }
+    // Compare the open descriptors before truncating: aliases and renamed
+    // paths must refer to the files actually opened, and a rejected
+    // self-copy must leave the source intact.
     let mut options = std::fs::OpenOptions::new();
     // O_EXCL checks directory entries, including dangling/looping links.
-    // For an existing entry GNU reopens with O_TRUNC but without O_CREAT,
-    // so overwriting a dangling link must not create its missing referent.
+    // Open existing entries without O_CREAT so overwriting a dangling
+    // link cannot create its missing referent.
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -16316,24 +17303,13 @@ fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         let mask = if keep_uid_gid { 0o700 } else { 0o777 };
         options.mode(meta.mode() & mask);
     }
-    let (mut output, already_exists) = match options.open(native_path(i, &to)?) {
+    let (mut output, already_exists) = match options.open(&native_to) {
         Ok(output) => (output, false),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            match a.get(2) {
-                // Integers request confirmation; the headless path refuses.
-                None | Some(Value::Nil) | Some(Value::Int(_)) => {
-                    let tag = i.q("file-already-exists");
-                    return Err(i.signal_data(
-                        tag,
-                        vec![Value::string("File already exists"), Value::string(to)],
-                    ));
-                }
-                _ => {}
-            }
+            confirm_file_overwrite(i, &to, &arg(&a, 2), "copy to it")?;
             let output = std::fs::OpenOptions::new()
                 .write(true)
-                .truncate(true)
-                .open(native_path(i, &to)?)
+                .open(&native_to)
                 .map_err(|e| {
                     report_file_errno(i, "Opening output file", vec![Value::string(&to)], &e)
                 })?;
@@ -16348,16 +17324,13 @@ fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             ));
         }
     };
+    let output_meta = output.metadata().map_err(|e| {
+        report_file_errno(i, "Output file status", vec![Value::string(&to)], &e)
+    })?;
     #[cfg(unix)]
     let same_file = {
         use std::os::unix::fs::MetadataExt;
-        let input_meta = input.metadata().map_err(|e| {
-            report_file_errno(i, "Input file status", vec![Value::string(&from)], &e)
-        })?;
-        let output_meta = output.metadata().map_err(|e| {
-            report_file_errno(i, "Output file status", vec![Value::string(&to)], &e)
-        })?;
-        input_meta.dev() == output_meta.dev() && input_meta.ino() == output_meta.ino()
+        meta.dev() == output_meta.dev() && meta.ino() == output_meta.ino()
     };
     #[cfg(not(unix))]
     let same_file =
@@ -16372,6 +17345,11 @@ fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 Value::string(to),
             ],
         ));
+    }
+    if already_exists && output_meta.is_file() {
+        output.set_len(0).map_err(|e| {
+            report_file_errno(i, "Opening output file", vec![Value::string(&to)], &e)
+        })?;
     }
     // fs::copy can clone file metadata on macOS, even when KEEP-TIME
     // is nil. Copy data into an open destination, as GNU does, retaining
@@ -16391,10 +17369,10 @@ fn f_copy_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             if keep_uid_gid {
                 #[cfg(unix)]
                 {
+                    use std::os::fd::AsRawFd;
                     use std::os::unix::fs::MetadataExt;
                     unsafe {
-                        let cpath = std::ffi::CString::new(to.to_external_bytes()).unwrap();
-                        libc::chown(cpath.as_ptr(), meta.uid(), meta.gid());
+                        libc::fchown(output.as_raw_fd(), meta.uid(), meta.gid());
                     }
                 }
             }
@@ -16578,11 +17556,11 @@ fn insert_file_contents_impl(i: &mut Interp, a: crate::lisp::Argv, literal: bool
         return Err(i.error("Cannot do file visiting in an indirect buffer"));
     }
     crate::buffer::primitives::check_writable(i)?;
-    let path = want_filename(i, &a[0])?;
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let path = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "insert-file-contents", &[&path]) {
         // Handlers own insertion and point placement, even for REPLACE.
         // GNU still runs the common decoding/hook tail after dispatch.
-        let filename = file_name_argument(&a[0], &path);
         let result = i.apply(
             &handler,
             vec![
@@ -16619,6 +17597,7 @@ fn insert_file_contents_impl(i: &mut Interp, a: crate::lisp::Argv, literal: bool
             let tick = bb.text.mod_tick.get();
             bb.text.save_tick.set(tick);
             bb.auto_save_tick = tick;
+            bb.auto_save_length = bb.text.len() as i64;
         }
         let count = post_insert_file_contents(i, &a, count, arg(&a, 4).truthy())?;
         return if result.is_nil() {
@@ -16644,25 +17623,25 @@ fn insert_file_contents_impl(i: &mut Interp, a: crate::lisp::Argv, literal: bool
                     let marker = crate::lisp::memory::allocate(
                         crate::lisp::value::Marker {
                             buffer: Some(saved.buffer),
-                            position: w.point,
+                            position: w.point(),
                             insertion_type: false,
                         },
                         crate::lisp::Value::Marker,
                     );
                     cur(i).borrow_mut().register_marker(&marker);
-                    positions.push((marker.clone(), w.point));
-                    windows.push((window.clone(), marker, std::cell::Cell::new(w.point)));
+                    positions.push((marker.clone(), w.point()));
+                    windows.push((window.clone(), marker, std::cell::Cell::new(w.point())));
                 }
             }
         }
     }
-    let result = insert_file_contents_inner(i, a, literal, &positions, &windows);
+    let result = insert_file_contents_inner(i, a, filename, path, literal, &positions, &windows);
     for (window, marker, last_point) in windows {
         if !window.borrow().dead
-            && window.borrow().point == last_point.get()
+            && window.borrow().point() == last_point.get()
             && marker.borrow().buffer == Some(window.borrow().buffer)
         {
-            window.borrow_mut().point = marker.borrow().position;
+            window.borrow_mut().set_point(marker.borrow().position);
         }
         marker.borrow_mut().buffer = None;
     }
@@ -16677,9 +17656,29 @@ fn insert_file_contents_impl(i: &mut Interp, a: crate::lisp::Argv, literal: bool
     result
 }
 
+fn record_insert_file_visit(
+    i: &mut Interp,
+    path: &EmacsText,
+    filename: &Value,
+    mtime: crate::buffer::VisitedFileModtime,
+    size: i128,
+) {
+    let name = i.q("buffer-file-name");
+    let b = cur(i);
+    let mut buffer = b.borrow_mut();
+    buffer.file_name = Some(path.clone());
+    buffer.locals.insert(name, filename.clone());
+    buffer.file_modtime = mtime;
+    buffer.file_modtime_size = size;
+    buffer.note_modified(false);
+    buffer.auto_save_length = buffer.text.len() as i64;
+}
+
 fn insert_file_contents_inner(
     i: &mut Interp,
     a: crate::lisp::Argv,
+    filename: Value,
+    path: EmacsText,
     literal: bool,
     saved_positions: &[(crate::lisp::value::MarkerRef, usize)],
     windows: &[(
@@ -16688,7 +17687,6 @@ fn insert_file_contents_inner(
         std::cell::Cell<usize>,
     )],
 ) -> EvalResult {
-    let path = want_filename(i, &a[0])?;
     let visit = a.get(1).map(|v| v.truthy()).unwrap_or(false);
     let beg = a.get(2).cloned().unwrap_or(Value::Nil);
     let end = a.get(3).cloned().unwrap_or(Value::Nil);
@@ -16700,19 +17698,11 @@ fn insert_file_contents_inner(
     if visit && (!beg.is_nil() || !end.is_nil()) {
         return Err(i.error("Attempt to visit less than an entire file"));
     }
+    if visit && replace.is_nil() && cur(i).borrow().text.len() > 0 {
+        return Err(i.error("Cannot do file visiting in a non-empty buffer"));
+    }
     // GNU then runs file_offset(BEG)/file_offset(END) — still before the
     // open — so `wrong-type-argument file-offset' beats any file error.
-    // A file offset must be a nonnegative integer (or integral float)
-    // that fits off_t.
-    fn check_file_offset(i: &mut Interp, v: &Value) -> Result<i128, Flow> {
-        match v {
-            Value::Int(n) if *n >= 0 && *n <= i64::MAX as i128 => Ok(*n),
-            Value::Float(f) if **f >= 0.0 && **f < (i64::MAX as f64) + 1.0 && f.fract() == 0.0 => {
-                Ok(**f as i128)
-            }
-            other => Err(i.wrong_type_mut("file-offset", other)),
-        }
-    }
     let beg_offset = if beg.is_nil() {
         0
     } else {
@@ -16725,17 +17715,29 @@ fn insert_file_contents_inner(
     };
     // GNU: END_OFFSET = max (END_OFFSET, BEG_OFFSET).
     let end_offset = end_offset.max(beg_offset);
-    let is_regular = std::fs::metadata(native_path(i, &path)?)
-        .map(|m| m.is_file())
-        .unwrap_or(true);
     // GNU opens the file (errors: "Opening input file" errno ABSNAME),
     // fstats it ("Input file status"), then reports directories with
     // "Read error" EISDIR before reading — std::fs::read would blur the
     // open vs read distinction, so do it in two steps.
-    use std::io::Read;
-    let mut fd = match std::fs::File::open(native_path(i, &path)?) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut fd = match std::fs::File::open(coded_native_path(i, &filename)?) {
         Ok(f) => f,
         Err(e) => {
+            if visit {
+                let coding = i.q("coding-system-for-read");
+                let coding = i.symbol_value(coding);
+                if coding.truthy() {
+                    crate::lisp::builtins::call_canonical_builtin(
+                        i, "check-coding-system", vec![coding.clone()],
+                    )?;
+                    let buffer_coding = i.q("buffer-file-coding-system");
+                    i.set_symbol(buffer_coding, coding)?;
+                }
+                let missing = matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR));
+                use crate::buffer::VisitedFileModtime;
+                let modtime = if missing { VisitedFileModtime::Missing } else { VisitedFileModtime::Unknown };
+                record_insert_file_visit(i, &path, &filename, modtime, -1);
+            }
             return Err(crate::editor::report_file_errno(
                 i,
                 "Opening input file",
@@ -16764,25 +17766,33 @@ fn insert_file_contents_inner(
             &std::io::Error::from_raw_os_error(libc::EISDIR),
         ));
     }
-    let raw = {
-        let mut b = Vec::new();
-        match fd.read_to_end(&mut b) {
-            Ok(_) => b,
-            Err(e) => {
-                return Err(crate::editor::report_file_errno(
-                    i,
-                    "Read error",
-                    vec![Value::string(path)],
-                    &e,
-                ));
-            }
+    let is_regular = meta.is_file();
+    let if_regular = i.q("if-regular");
+    if !is_regular {
+        let message = if visit || (replace.truthy() && !i.sym_is(&replace, if_regular)) {
+            Some("not a regular file")
+        } else if !beg.is_nil() {
+            Some("can use a start position only in a regular file")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            return Err(i.signal_data(
+                sym::FILE_ERROR,
+                vec![Value::string(message), Value::string(path)],
+            ));
         }
-    };
+    }
+    let mut bytes = Vec::new();
+    let read = (|| -> std::io::Result<usize> {
+        if beg_offset > 0 {
+            fd.seek(SeekFrom::Start(beg_offset as u64))?;
+        }
+        fd.take((end_offset - beg_offset) as u64).read_to_end(&mut bytes)
+    })();
+    read.map_err(|error| report_file_errno(i, "Read error", vec![Value::string(&path)], &error))?;
     {
-        // GNU: BEG/END are byte offsets into the file.
-        let lo = (beg_offset as usize).min(raw.len());
-        let hi = (end_offset as usize).min(raw.len());
-        let slice = &raw[lo..hi.max(lo)];
+        let slice = bytes.as_slice();
         let mut requested = i
             .q_soft("coding-system-for-read")
             .map(|symbol| i.symbol_value(symbol))
@@ -16807,12 +17817,7 @@ fn insert_file_contents_inner(
         let contents = want_str(i, &decoded)?;
         let mut n = contents.chars().count();
         let b = cur(i);
-        // GNU: REPLACE bypasses the non-empty check for VISIT.
-        let if_reg = i.q_soft("if-regular").unwrap_or(u32::MAX);
-        let do_replace = replace.truthy() && (!i.sym_is(&replace, if_reg) || is_regular);
-        if visit && !do_replace && b.borrow().text.len() > 0 {
-            return Err(i.error("Cannot do file visiting in a non-empty buffer"));
-        }
+        let do_replace = replace.truthy() && is_regular;
         crate::buffer::primitives::check_writable(i)?;
         let (inserted_at, inserted_string) = if do_replace {
             let (begv, end, old) = {
@@ -16878,6 +17883,15 @@ fn insert_file_contents_inner(
             }
             (start, inserted)
         } else {
+            if replace.truthy() {
+                let (beg, end) = {
+                    let bb = b.borrow();
+                    (bb.begv, bb.text_len())
+                };
+                if beg < end {
+                    crate::buffer::primitives::chg_delete(i, beg, end)?;
+                }
+            }
             let start = b.borrow().point();
             crate::buffer::primitives::chg_insert_pt(i, &contents, false)?;
             // GNU Finsert_file_contents leaves point BEFORE the inserted text.
@@ -16887,7 +17901,7 @@ fn insert_file_contents_inner(
         for (window, marker, last_point) in windows {
             if !window.borrow().dead && marker.borrow().buffer == Some(window.borrow().buffer) {
                 let point = marker.borrow().position;
-                window.borrow_mut().point = point;
+                window.borrow_mut().set_point(point);
                 last_point.set(point);
             }
         }
@@ -16900,30 +17914,10 @@ fn insert_file_contents_inner(
             n = converted_count.max(0) as usize;
         }
         if visit {
-            // GNU Finsert_file_contents records the visited name,
-            // truename, modtime, and default-directory.
-            let truename = crate::buffer::file_truename(&path);
-            let mut bb = b.borrow_mut();
-            bb.file_name = Some(path.clone());
-            let bft = i.q_soft("buffer-file-truename").unwrap_or(u32::MAX);
-            let bfn = i.q_soft("buffer-file-name").unwrap_or(u32::MAX);
-            bb.locals.insert(bft, Value::string(truename));
-            bb.locals.insert(bfn, Value::string(path.clone()));
-            bb.note_modified(false);
-            if let Ok(m) = std::fs::metadata(native_path(i, &path)?) {
-                bb.file_modtime_ns = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i128 * 1_000_000_000 + d.subsec_nanos() as i128)
-                    .unwrap_or(-2);
-                bb.file_modtime_size = m.len() as i128;
-            }
-            // set default-directory to file's dir
-            if let Some(dir_end) = path.rfind('/') {
-                let dd = i.q_soft("default-directory").unwrap_or(u32::MAX);
-                bb.locals.insert(dd, Value::string(&path[..=dir_end]));
-            }
+            let mtime = meta.modified().ok().map_or(
+                crate::buffer::VisitedFileModtime::Unknown, Into::into,
+            );
+            record_insert_file_visit(i, &path, &filename, mtime, meta.len() as i128);
         }
         // GNU Finsert_file_contents: record the coding system the
         // read was decoded with (`Vlast_coding_system_used'), then run
@@ -16938,7 +17932,7 @@ fn insert_file_contents_inner(
         }
         let inserted_chars = post_insert_file_contents(i, &a, n as i128, do_replace)?;
         Ok(Value::list(vec![
-            Value::string(path),
+            filename,
             Value::Int(inserted_chars),
         ]))
     }
@@ -16990,6 +17984,229 @@ fn f_insert_file_contents_literally(i: &mut Interp, a: crate::lisp::Argv) -> Eva
 }
 
 fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    write_region(i, a, false)
+}
+
+struct AutoSaveOutput(std::path::PathBuf);
+
+impl AutoSaveOutput {
+    fn create(destination: &std::path::Path) -> std::io::Result<(Self, std::fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = destination.with_file_name(format!(".remacs-autosave-{}-{number}", std::process::id()));
+            match options.open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn commit(mut self, destination: &std::path::Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, destination)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for AutoSaveOutput {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn write_auto_save_session_list(i: &mut Interp) -> EvalResult {
+    use std::io::Write;
+
+    let list_file = i.q("auto-save-list-file-name");
+    let list_file = i.symbol_value(list_file);
+    if !matches!(list_file, Value::Str(_)) {
+        return Ok(Value::Nil);
+    }
+    let path = f_expand_file_name(i, vec![list_file].into())?;
+    let native = coded_native_path(i, &path)?;
+    let auto_save_name = i.q("buffer-auto-save-file-name");
+    let visited_name = i.q("buffer-file-name");
+    let default_directory = i.q("default-directory");
+    let mut contents = EmacsText::new();
+    for id in i.buffers.list() {
+        let auto_save = i.symbol_value_in_buffer(auto_save_name, id);
+        if !matches!(auto_save, Value::Str(_)) {
+            continue;
+        }
+        let directory = i.symbol_value_in_buffer(default_directory, id);
+        let absolute = f_expand_file_name(i, vec![auto_save, directory].into())?;
+        if let Value::Str(visited) = i.symbol_value_in_buffer(visited_name, id) {
+            contents.append(&visited.borrow());
+        }
+        contents.push('\n');
+        contents.append(&want_str(i, &absolute)?);
+        contents.push('\n');
+    }
+    let bytes = contents.to_internal_bytes(true)
+        .map_err(|_| i.error("Cannot encode auto-save session list"))?;
+    let result = (|| -> std::io::Result<()> {
+        if let Some(parent) = native.parent() {
+            let mut directory = std::fs::DirBuilder::new();
+            directory.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                directory.mode(0o700);
+            }
+            directory.create(parent)?;
+        }
+        let (output, mut file) = AutoSaveOutput::create(&native)?;
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        drop(file);
+        output.commit(&native)
+    })();
+    result.map_err(|error|
+        report_file_errno(i, "Writing auto-save session list", vec![path], &error))?;
+    i.auto_save_session_list = Some(native);
+    Ok(Value::Nil)
+}
+
+pub(crate) fn update_auto_save_session_list(i: &mut Interp) -> EvalResult {
+    match write_auto_save_session_list(i) {
+        Err(Flow::Signal(signal)) => {
+            let description = i.prin1_to_string(&signal.data());
+            i.message(&format!("Auto-save session list error: {description}"));
+            Ok(Value::Nil)
+        }
+        result => result,
+    }
+}
+
+fn f_do_auto_save(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    i.auto_save_generation = i.auto_save_generation.wrapping_add(1);
+    let original = i.current_buffer;
+    let result = (|| {
+        crate::lisp::builtins::evalfn::safe_call_hook(i, "auto-save-hook")?;
+        update_auto_save_session_list(i)?;
+        let buffers = if arg(&a, 1).truthy() { vec![original] } else { i.buffers.list() };
+        let filename_symbol = i.q("buffer-auto-save-file-name");
+        let auto_save_visited = i.q("auto-save-visited-file-name");
+        let auto_save_format = i.q("buffer-auto-save-file-format");
+        let file_format = i.q("buffer-file-format");
+        let coding = i.q("coding-system-for-write");
+        let internal = Value::Sym(i.q("utf-8-emacs-unix"));
+        let silent = Value::Sym(i.q("silent"));
+        let include_deletions = i.q("auto-save-include-big-deletions");
+        let mut saved = false;
+        for id in buffers {
+            let Some(buffer) = i.buffers.get(id) else { continue };
+            let (tick, length) = {
+                let buffer = buffer.borrow();
+                let tick = buffer.text.mod_tick.get();
+                if !buffer.live || buffer.base_buffer.is_some() || !buffer.is_modified()
+                    || buffer.auto_save_tick as i64 >= tick as i64
+                    || buffer.auto_save_length < 0
+                    || buffer.auto_save_failure.is_some_and(|failure| {
+                        failure.elapsed() < std::time::Duration::from_secs(20 * 60)
+                    })
+                {
+                    continue;
+                }
+                (tick, buffer.text.len() as i64)
+            };
+            i.set_current_buffer(id);
+            let mut filename = i.symbol_value(filename_symbol);
+            if !matches!(filename, Value::Str(_)) {
+                continue;
+            }
+            let mut visiting = if i.symbol_value(auto_save_visited).truthy() {
+                let expanded = f_expand_file_name(i, vec![filename.clone()].into())?;
+                let path = want_str(i, &expanded)?;
+                buffer.borrow().file_name.as_ref() == Some(&path)
+            } else {
+                false
+            };
+            let previous_length = buffer.borrow().auto_save_length;
+            if arg(&a, 0).is_nil()
+                && i.minibuf_level == 0
+                && !i.symbol_value(include_deletions).truthy()
+                && previous_length > 5000
+                && i128::from(length) * 4 < i128::from(previous_length) * 3
+                && buffer.borrow().file_name.is_some()
+            {
+                buffer.borrow_mut().auto_save_length = -1;
+                i.message("Buffer has shrunk a lot; auto save disabled until the next save");
+                continue;
+            }
+            let depth = i.specbind_depth();
+            let formats = i.symbol_value(auto_save_format);
+            let mut use_recovery_copy = false;
+            let result = (|| {
+                if visiting
+                    && !crate::buffer::primitives::f_verify_visited_file_modtime(
+                        i, vec![Value::Buffer(buffer.clone())].into(),
+                    )?.truthy()
+                {
+                    let make_name = Value::Sym(i.q("make-auto-save-file-name"));
+                    let recovery = i.apply(&make_name, Vec::new())?;
+                    let recovery = f_expand_file_name(i, vec![recovery].into())?;
+                    if f_file_equal_p(i, vec![filename.clone(), recovery.clone()].into())?.truthy()
+                        || want_str(i, &recovery)? == want_str(i, &filename)?
+                    {
+                        return Err(i.error("Auto-save recovery file aliases the visited file"));
+                    }
+                    filename = recovery;
+                    visiting = false;
+                    use_recovery_copy = true;
+                }
+                if !visiting {
+                    i.specbind(coding, internal.clone())?;
+                }
+                if !matches!(formats, Value::Sym(sym::T)) {
+                    i.specbind(file_format, formats)?;
+                }
+                let visit = if visiting { Value::t() } else { silent.clone() };
+                write_region(i, vec![Value::Nil, Value::Nil, filename.clone(), Value::Nil, visit].into(), true)
+            })();
+            match i.unbind_to(depth).and(result) {
+                Ok(_) => {
+                    if use_recovery_copy {
+                        i.set_current_buffer(id);
+                        i.set_symbol(filename_symbol, filename.clone())?;
+                        update_auto_save_session_list(i)?;
+                    }
+                    let mut buffer = buffer.borrow_mut();
+                    buffer.auto_save_tick = tick;
+                    buffer.auto_save_length = length;
+                    buffer.auto_save_failure = None;
+                    saved = true;
+                }
+                Err(Flow::Signal(signal)) => {
+                    buffer.borrow_mut().auto_save_failure = Some(std::time::Instant::now());
+                    let description = i.prin1_to_string(&signal.data());
+                    i.message(&format!("Auto-save error for {}: {}", i.princ_to_string(&filename), description));
+                }
+                Err(flow) => return Err(flow),
+            }
+        }
+        if saved && arg(&a, 0).is_nil() && i.minibuf_level == 0 && !i.noninteractive {
+            i.message("Auto-saving...done");
+        }
+        Ok(Value::Nil)
+    })();
+    i.set_current_buffer(original);
+    result
+}
+
+fn write_region(i: &mut Interp, a: crate::lisp::Argv, auto_save: bool) -> EvalResult {
     let visit = arg(&a, 4);
     let visiting =
         matches!(&visit, Value::Str(_)) || matches!(&visit, Value::Sym(s) if *s == sym::T);
@@ -17014,11 +18231,12 @@ fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         (Value::Int(x), Value::Int(y))
     };
-    let path = want_filename(i, &a[2])?;
+    let filename = f_expand_file_name(i, vec![a[2].clone()].into())?;
+    let path = want_str(i, &filename)?;
     let mustbenew = arg(&a, 6);
     let excl = Value::Sym(i.q("excl"));
     if mustbenew.truthy() && !crate::lisp::builtins::eq_values(&mustbenew, &excl) {
-        if let Ok(meta) = std::fs::symlink_metadata(native_path(i, &path)?) {
+        if let Ok(meta) = std::fs::symlink_metadata(coded_native_path(i, &filename)?) {
             if meta.is_dir() {
                 return Err(i.signal_data(
                     sym::FILE_ERROR,
@@ -17042,9 +18260,8 @@ fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             }
         }
     }
-    let filename = file_name_argument(&a[2], &path);
     let visit_file = match &visit {
-        Value::Str(_) => file_name_argument(&visit, &want_filename(i, &visit)?),
+        Value::Str(_) => f_expand_file_name(i, vec![visit.clone()].into())?,
         _ => filename.clone(),
     };
     let lockname = if arg(&a, 5).is_nil() {
@@ -17085,6 +18302,7 @@ fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             bb.locals.insert(bfn, visit_file);
             // The handler path preserves any lock on the previous name.
             bb.text.save_tick.set(bb.text.mod_tick.get());
+            bb.auto_save_length = bb.text.len() as i64;
         }
         return Ok(result);
     }
@@ -17092,7 +18310,25 @@ fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if !matches!(&lockname, Value::Str(_)) {
         return Err(i.wrong_type_mut("stringp", &lockname));
     }
-    let text = match &start {
+    // Keep the names resolved in the calling buffer. Annotation hooks can
+    // switch buffers, including to one with a different default-directory.
+    let mut write_args = a.to_vec();
+    write_args.resize(7, Value::Nil);
+    write_args[2] = filename.clone();
+    write_args[5] = lockname;
+    let saved = i.save_restriction_state();
+    let result = (|| {
+        if start.is_nil() {
+            crate::buffer::primitives::f_widen(i, vec![].into())?;
+        }
+        write_file_string(i, &path, &filename, &visit_file, &start, &end, &write_args, auto_save)
+    })();
+    i.restore_restriction_state(saved);
+    result
+}
+
+fn write_region_text(i: &mut Interp, start: &Value, end: &Value) -> Value {
+    match start {
         Value::Str(_) => start.clone(),
         Value::Nil => {
             let len = cur(i).borrow().text.len();
@@ -17100,8 +18336,7 @@ fn f_write_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         Value::Int(x) => buffer_file_text(i, *x as usize - 1, end.int().unwrap() as usize - 1),
         _ => unreachable!(),
-    };
-    write_file_string(i, &path, &text, &a)
+    }
 }
 
 fn buffer_file_text(i: &mut Interp, start: usize, end: usize) -> Value {
@@ -17156,13 +18391,11 @@ fn choose_write_coding<T: TextSource + ?Sized>(
         let multibyte = i.q("enable-multibyte-characters");
         let mut raw = !local && !i.symbol_value(multibyte).truthy();
         let mut coding = if local { original.clone() } else { Value::Nil };
+        let filename = file_name_argument(&a[2], path);
         if coding.is_nil() {
             let finder = i.q("find-operation-coding-system");
             let lockname = if arg(a, 5).is_nil() {
-                match arg(a, 4) {
-                    Value::Str(name) => Value::string(expand_file_name_str(i, &name.borrow())),
-                    _ => Value::string(path),
-                }
+                filename.clone()
             } else {
                 arg(a, 5)
             };
@@ -17170,7 +18403,7 @@ fn choose_write_coding<T: TextSource + ?Sized>(
                 Value::Sym(i.q("write-region")),
                 start.clone(),
                 end.clone(),
-                Value::string(path),
+                filename.clone(),
                 arg(a, 3),
                 arg(a, 4),
                 lockname,
@@ -17206,7 +18439,7 @@ fn choose_write_coding<T: TextSource + ?Sized>(
             }
             let selected = i.apply(
                 &selector,
-                vec![start, end, coding, Value::Nil, Value::string(path)],
+                vec![start, end, coding, Value::Nil, filename],
             );
             {
                 let mut b = buffer.borrow_mut();
@@ -17283,27 +18516,28 @@ fn file_bytes_of_str<T: TextSource + ?Sized>(text: &T) -> Vec<u8> {
     text.with_text(EmacsStr::to_external_bytes)
 }
 
-/// GNU's `write-region' VISIT side effects: make the buffer visit
-/// NAME (buffer-file-name, truename, default-directory, modtime)
-/// and clear the modified flag.
-fn set_visit_state<T: TextSource + ?Sized>(i: &mut Interp, path: &T) {
-    path.with_text(|path| {
-        let truename = crate::buffer::file_truename(path);
-        let b = cur(i);
-        let mut bb = b.borrow_mut();
-        bb.file_name = Some(path.to_string());
-        let bfn = i.q_soft("buffer-file-name").unwrap_or(u32::MAX);
-        let bft = i.q_soft("buffer-file-truename").unwrap_or(u32::MAX);
-        bb.locals.insert(bfn, Value::string(path.to_string()));
-        bb.locals.insert(bft, Value::string(truename));
-        if let Some(dir_end) = path.rfind('/') {
-            let dd = i.q_soft("default-directory").unwrap_or(u32::MAX);
-            bb.locals
-                .insert(dd, Value::string(path[..=dir_end].to_string()));
-        }
-        update_visited_file_modtime(&mut bb, path);
-        bb.note_modified(false);
-    })
+/// Record the visited name and the written file's modtime, then clear
+/// the modified flag. Higher-level commands manage the buffer directory
+/// and truename when changing the visited file.
+fn set_visit_state(
+    i: &mut Interp,
+    path: &EmacsStr,
+    filename: &Value,
+    metadata: &std::fs::Metadata,
+) {
+    let b = cur(i);
+    let mut bb = b.borrow_mut();
+    bb.file_name = Some(path.to_string());
+    let bfn = i.q_soft("buffer-file-name").unwrap_or(u32::MAX);
+    bb.locals.insert(bfn, filename.clone());
+    bb.file_modtime = metadata
+        .modified()
+        .ok()
+        .map_or(crate::buffer::VisitedFileModtime::Unknown, Into::into);
+    bb.file_modtime_size = metadata.len() as i128;
+    bb.note_modified(false);
+    bb.auto_save_length = bb.text.len() as i64;
+    bb.auto_save_failure = None;
 }
 
 fn file_text_bytes<T: TextSource + ?Sized>(
@@ -17314,10 +18548,11 @@ fn file_text_bytes<T: TextSource + ?Sized>(
 ) -> Result<Vec<u8>, Flow> {
     path.with_text(|path| {
         let coding = choose_write_coding(i, path, arguments)?;
-        let encoded = crate::lisp::builtins::misc::f_encode_coding_string(
-            i,
-            vec![text.clone(), coding].into(),
-        )?;
+        let selective = i.q("selective-display");
+        let selective = !matches!(arguments[0], Value::Str(_))
+            && matches!(i.symbol_value(selective), Value::Sym(sym::T));
+        let encoded =
+            crate::lisp::builtins::misc::encode_file_text(i, text, coding, selective)?;
         Ok(file_bytes_of_str(&want_str(i, &encoded)?))
     })
 }
@@ -17340,97 +18575,245 @@ pub(crate) fn temp_file_text_bytes<T: TextSource + ?Sized>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WriteRegionErrorClass {
+enum FileIoErrorClass {
     FileMissing,
     PermissionDenied,
     FileError,
 }
 
-fn classify_write_region_error(error: &std::io::Error) -> WriteRegionErrorClass {
+fn classify_file_io_error(error: &std::io::Error) -> FileIoErrorClass {
     match error.raw_os_error() {
-        Some(libc::ENOENT) => WriteRegionErrorClass::FileMissing,
+        Some(libc::ENOENT) => FileIoErrorClass::FileMissing,
         // GNU fileio.c maps EACCES to `permission-denied'.  EPERM is a
         // distinct errno and remains a plain `file-error', even though
         // Rust groups both under ErrorKind::PermissionDenied.
-        Some(libc::EACCES) => WriteRegionErrorClass::PermissionDenied,
-        Some(_) => WriteRegionErrorClass::FileError,
+        Some(libc::EACCES) => FileIoErrorClass::PermissionDenied,
+        Some(_) => FileIoErrorClass::FileError,
         None => match error.kind() {
-            std::io::ErrorKind::NotFound => WriteRegionErrorClass::FileMissing,
-            std::io::ErrorKind::PermissionDenied => WriteRegionErrorClass::PermissionDenied,
-            _ => WriteRegionErrorClass::FileError,
+            std::io::ErrorKind::NotFound => FileIoErrorClass::FileMissing,
+            std::io::ErrorKind::PermissionDenied => FileIoErrorClass::PermissionDenied,
+            _ => FileIoErrorClass::FileError,
         },
     }
 }
 
+pub(crate) fn file_io_error_symbol(i: &mut Interp, error: &std::io::Error) -> SymId {
+    match classify_file_io_error(error) {
+        FileIoErrorClass::FileMissing => sym::FILE_MISSING,
+        FileIoErrorClass::PermissionDenied => i.q("permission-denied"),
+        FileIoErrorClass::FileError => sym::FILE_ERROR,
+    }
+}
+
 #[cfg(test)]
-mod write_region_error_tests {
+mod file_io_error_tests {
     use super::*;
 
     #[cfg(unix)]
     #[test]
     fn permission_condition_uses_errno_not_error_kind() {
         assert_eq!(
-            classify_write_region_error(&std::io::Error::from_raw_os_error(libc::EACCES)),
-            WriteRegionErrorClass::PermissionDenied
+            classify_file_io_error(&std::io::Error::from_raw_os_error(libc::EACCES)),
+            FileIoErrorClass::PermissionDenied
         );
         assert_eq!(
-            classify_write_region_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
-            WriteRegionErrorClass::FileError
+            classify_file_io_error(&std::io::Error::from_raw_os_error(libc::EPERM)),
+            FileIoErrorClass::FileError
         );
         assert_eq!(
-            classify_write_region_error(&std::io::Error::from_raw_os_error(libc::ENOENT)),
-            WriteRegionErrorClass::FileMissing
+            classify_file_io_error(&std::io::Error::from_raw_os_error(libc::ENOENT)),
+            FileIoErrorClass::FileMissing
         );
     }
+}
+
+/// GNU file offsets are nonnegative integers or integral floats that fit off_t.
+fn check_file_offset(i: &mut Interp, value: &Value) -> Result<i128, Flow> {
+    match value {
+        Value::Int(n) if *n >= 0 && *n <= i64::MAX as i128 => Ok(*n),
+        Value::Float(f) if **f >= 0.0 && **f < (i64::MAX as f64) && f.fract() == 0.0 => {
+            Ok(**f as i128)
+        }
+        other => Err(i.wrong_type_mut("file-offset", other)),
+    }
+}
+
+fn write_region_bytes(
+    i: &mut Interp,
+    path: &EmacsStr,
+    start: &Value,
+    end: &Value,
+    args: &[Value],
+) -> Result<(Vec<u8>, Vec<Value>), Flow> {
+    let hooks = i.q("write-region-annotate-functions");
+    let formats = i.q("buffer-file-format");
+    let original = Value::Buffer(cur(i));
+    if matches!(start, Value::Str(_))
+        || (!i.symbol_value(hooks).truthy() && !i.symbol_value(formats).truthy())
+    {
+        let text = write_region_text(i, start, end);
+        return Ok((file_text_bytes(i, path, &text, args)?, vec![original]));
+    }
+
+    let prepare = i.q("remacs--write-region-annotations");
+    let prepared = i.apply(&Value::Sym(prepare), vec![start.clone(), end.clone()])?;
+    let prepared = i.proper_list_to_vec(&prepared)?;
+    let [text, start, end, Value::Buffer(buffer), buffers] = prepared.as_slice() else {
+        return Err(i.error("Invalid write-region annotation result"));
+    };
+    let buffers = i.proper_list_to_vec(buffers)?;
+    let mut coding_args = args.to_vec();
+    coding_args[0] = start.clone();
+    coding_args[1] = end.clone();
+    let original_id = i.current_buffer;
+    let output_id = buffer.borrow().id;
+    i.set_current_buffer(output_id);
+    let encoded = file_text_bytes(i, path, text, &coding_args);
+    i.set_current_buffer(original_id);
+    Ok((encoded?, buffers))
+}
+
+fn run_write_region_post_annotations(i: &mut Interp, buffers: Vec<Value>) -> EvalResult {
+    let original = i.current_buffer;
+    let hook = i.q("write-region-post-annotation-function");
+    let result = (|| {
+        for buffer in buffers {
+            if let Value::Buffer(buffer) = buffer {
+                let id = buffer.borrow().id;
+                if i.buffers.get(id).is_some() {
+                    i.set_current_buffer(id);
+                    let function = i.symbol_value(hook);
+                    if crate::lisp::builtins::data::functionp_val(i, &function) {
+                        i.apply(&function, vec![])?;
+                    }
+                }
+            }
+        }
+        Ok(Value::Nil)
+    })();
+    i.set_current_buffer(original);
+    result
 }
 
 fn write_file_string<T: TextSource + ?Sized>(
     i: &mut Interp,
     path: &T,
-    text: &Value,
+    filename: &Value,
+    visit_file: &Value,
+    start: &Value,
+    end: &Value,
     a: &[Value],
+    auto_save: bool,
 ) -> EvalResult {
     path.with_text(|path| {
-        let native = native_path(i, path)?;
+        let native = coded_native_path(i, filename)?;
         let append = a.get(3).cloned().unwrap_or(Value::Nil);
+        let offset = match &append {
+            Value::Int(_) | Value::BigInt(_) | Value::Float(_) => {
+                Some(check_file_offset(i, &append)? as u64)
+            }
+            _ => None,
+        };
         let excl = matches!(a.get(6), Some(Value::Sym(s)) if *s == i.q("excl"));
-        if excl && native.exists() {
-            // MUSTBENEW = 'excl: fail if the file exists.
-            return Err(i.signal_data(
-                sym::FILE_ERROR,
-                vec![Value::string("File already exists"), Value::string(path)],
-            ));
+        let (bytes, annotation_buffers) = write_region_bytes(i, path, start, end, a)?;
+        let replace_auto_save = auto_save && cur(i).borrow().file_name.as_deref() != Some(path)
+            && match std::fs::symlink_metadata(&native) {
+                Ok(metadata) if metadata.is_file() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        metadata.nlink() == 1
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        true
+                    }
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                _ => false,
+            };
+        if replace_auto_save {
+            let report = |i: &mut Interp, error: &std::io::Error| {
+                report_file_errno(i, "Writing auto-save file", vec![Value::string(path)], error)
+            };
+            let (output, mut file) = AutoSaveOutput::create(&native).map_err(|error| report(i, &error))?;
+            use std::io::Write;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_data())
+                .map_err(|error| report(i, &error))?;
+            drop(file);
+            run_write_region_post_annotations(i, annotation_buffers)?;
+            output.commit(&native).map_err(|error| report(i, &error))?;
+            return Ok(Value::Nil);
         }
-        let bytes = file_text_bytes(i, path, text, a)?;
-        let r = match &append {
-            // GNU: an integer APPEND overwrites at that byte offset
-            // (the file keeps its trailing bytes; no truncation).
-            Value::Int(off) => std::fs::OpenOptions::new()
+        let lock = a[5].clone();
+        let visit = &a[4];
+        let visiting = matches!(visit, Value::Str(_) | Value::Sym(sym::T));
+        if !auto_save {
+            crate::buffer::primitives::f_lock_file(i, vec![lock.clone()].into())?;
+        }
+        let written = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options
                 .write(true)
                 .create(true)
-                .open(&native)
-                .and_then(|mut f| {
-                    use std::io::{Seek, SeekFrom, Write};
-                    f.seek(SeekFrom::Start((*off).max(0) as u64))
-                        .and_then(|_| f.write_all(&bytes))
-                }),
-            v if v.truthy() => std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&native)
-                .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes)),
-            _ => std::fs::write(&native, &bytes),
+                .create_new(excl)
+                .append(offset.is_none() && append.truthy())
+                .truncate(append.is_nil());
+            #[cfg(unix)]
+            if auto_save {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = options.open(&native).map_err(|e| {
+                report_file_errno(i, "Opening output file", vec![Value::string(path)], &e)
+            })?;
+            if let Some(offset) = offset {
+                file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                    report_file_errno(i, "Setting file position", vec![Value::string(path)], &e)
+                })?;
+            }
+            let mut r = file.write_all(&bytes);
+            let inhibit_fsync = i.q("write-region-inhibit-fsync");
+            if !i.symbol_value(inhibit_fsync).truthy() {
+                use std::os::fd::AsRawFd;
+                // GNU uses fsync; on macOS File::sync_all can request F_FULLFSYNC.
+                loop {
+                    // SAFETY: file owns the descriptor for the duration of the call.
+                    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                        break;
+                    }
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if error.raw_os_error() != Some(libc::EINVAL) {
+                        r = Err(error);
+                    }
+                    break;
+                }
+            }
+            // The path can be replaced during the post-annotation hooks.
+            let result = r.and_then(|()| visiting.then(|| file.metadata()).transpose());
+            drop(file);
+            run_write_region_post_annotations(i, annotation_buffers)?;
+            Ok::<_, Flow>(result)
+        })();
+        let unlocked = if auto_save {
+            Ok(Value::Nil)
+        } else {
+            crate::buffer::primitives::f_unlock_file(i, vec![lock].into())
         };
+        let r = written?;
+        unlocked?;
         match r {
-            Ok(()) => {
-                // GNU: writing the visited file refreshes the recorded
-                // modtime (write-region / basic-save-buffer path).
-                update_visited_file_modtime(&mut cur(i).borrow_mut(), path);
-                let visit = a.get(4).cloned().unwrap_or(Value::Nil);
-                match &visit {
+            Ok(metadata) => {
+                match (visit, metadata.as_ref()) {
                     // VISIT a string → the buffer visits THAT name.
-                    Value::Str(name) => {
-                        set_visit_state(i, &name.borrow().clone());
+                    (Value::Str(_), Some(metadata)) => {
+                        let name = want_str(i, visit_file)?;
+                        set_visit_state(i, &name, visit_file, metadata);
                         if !i.noninteractive {
                             i.message(&format!("Wrote {}", path));
                         }
@@ -17438,16 +18821,16 @@ fn write_file_string<T: TextSource + ?Sized>(
                     // GNU: only `t' makes the buffer visit FILENAME; other
                     // truthy values ('quiet, 'nomsg, 'silent, ...) just
                     // suppress the "Wrote" message without visiting.
-                    Value::Sym(s) if *s == sym::T => {
-                        set_visit_state(i, path);
-                        if !i.noninteractive {
+                    (Value::Sym(sym::T), Some(metadata)) => {
+                        set_visit_state(i, path, filename, metadata);
+                        if !i.noninteractive && !auto_save {
                             i.message(&format!("Wrote {}", path));
                         }
                     }
                     // VISIT nil → GNU still prints "Wrote file"
                     // interactively (only batch and non-nil/non-t/non-string
                     // values suppress it).
-                    Value::Nil => {
+                    (Value::Nil, _) => {
                         if !i.noninteractive {
                             i.message(&format!("Wrote {}", path));
                         }
@@ -17456,23 +18839,12 @@ fn write_file_string<T: TextSource + ?Sized>(
                 }
                 Ok(Value::Nil)
             }
-            Err(e) => {
-                // GNU report_file_error: ("Opening output file" strerror
-                // FILENAME), with the condition selected from the errno.
-                let s = match classify_write_region_error(&e) {
-                    WriteRegionErrorClass::FileMissing => sym::FILE_MISSING,
-                    WriteRegionErrorClass::PermissionDenied => i.q("permission-denied"),
-                    WriteRegionErrorClass::FileError => sym::FILE_ERROR,
-                };
-                Err(i.signal_data(
-                    s,
-                    vec![
-                        Value::string("Opening output file"),
-                        Value::string(file_error_string(&e)),
-                        Value::string(path),
-                    ],
-                ))
-            }
+            Err(e) => Err(report_file_errno(
+                i,
+                "Write error",
+                vec![Value::string(path)],
+                &e,
+            )),
         }
     })
 }
@@ -17495,13 +18867,19 @@ fn f_set_visited_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Err(i.error("An indirect buffer cannot visit a file"));
         }
     }
-    let mut fname = match &arg0 {
-        Value::Nil => None,
-        Value::Str(s) if s.borrow().is_empty() => None,
-        Value::Str(s) => Some(expand_file_name_str(i, &s.borrow())),
+    let (mut fname, truename) = match &arg0 {
+        Value::Nil => (None, None),
+        Value::Str(s) if s.borrow().is_empty() => (None, None),
+        Value::Str(_) => {
+            let expand = i.q("expand-file-name");
+            let expanded = i.apply(&Value::Sym(expand), vec![arg0.clone()])?;
+            let name = want_str(i, &expanded)?;
+            let file_truename = i.q("file-truename");
+            let resolved = i.apply(&Value::Sym(file_truename), vec![expanded])?;
+            (Some(name), Some(want_str(i, &resolved)?))
+        }
         other => return Err(i.wrong_type_mut("stringp", &other.clone())),
     };
-    let truename = fname.as_ref().map(|f| crate::buffer::file_truename(f));
     if fname.is_some() {
         let ffvt = i
             .q_soft("find-file-visit-truename")
@@ -17697,490 +19075,6 @@ fn f_set_visited_file_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-/// GNU `find-file-noselect' wildcard check: WILDCARDS arg +
-/// `find-file-wildcards' + glob chars in FILENAME.
-fn find_file_wildcards_p(i: &Interp, filename: &EmacsStr, a: &[Value]) -> bool {
-    let wildcards = a.get(3).map(|v| v.truthy()).unwrap_or(false);
-    if !wildcards {
-        return false;
-    }
-    let ffw = i
-        .q_soft("find-file-wildcards")
-        .map(|id| i.symbol_value(id).truthy())
-        .unwrap_or(true);
-    ffw && filename.chars().any(|c| c == '*' || c == '?' || c == '[')
-}
-
-fn f_find_file_noselect(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let path = want_filename(i, &a[0])?;
-    // GNU fileio.c Ffind_file_noselect dispatches through
-    // `file-name-handler-alist' FIRST (operation `find-file-noselect') —
-    // a stray ("" . handler) entry makes GNU call it and typically die
-    // with invalid-function; parity means we must call it too.
-    {
-        let op = Value::Sym(i.q("find-file-noselect"));
-        if let Some(h) = crate::buffer::extra::find_file_name_handler(i, &path, op.clone()) {
-            let mut args = vec![op];
-            args.extend(a.iter().cloned());
-            return i.apply(&h, args);
-        }
-    }
-    // GNU files.el: with WILDCARDS non-nil and `find-file-wildcards'
-    // enabled, a name containing glob metacharacters visits every
-    // match and returns a LIST of the buffers.
-    if find_file_wildcards_p(i, &path, &a) {
-        let few = i.q("file-expand-wildcards");
-        if i.fbound_p(few) {
-            let files = i.apply(
-                &Value::Sym(few),
-                vec![Value::string(path.clone()), Value::t()],
-            )?;
-            let mut bufs = Vec::new();
-            let mut fs = files;
-            loop {
-                match fs {
-                    Value::Cons(c) => {
-                        let (car, cdr) = {
-                            let b = c.borrow();
-                            (b.car.clone(), b.cdr.clone())
-                        };
-                        if let Value::Str(f) = car {
-                            let b = f_find_file_noselect(
-                                i,
-                                vec![Value::Str(f.clone()), arg(&a, 1), arg(&a, 2), Value::Nil]
-                                    .into(),
-                            )?;
-                            bufs.push(b);
-                        }
-                        fs = cdr;
-                    }
-                    _ => break,
-                }
-            }
-            return Ok(Value::list(bufs));
-        }
-    }
-    // GNU files.el `find-file-noselect': a directory argument goes to
-    // `find-directory-functions' (dired-noselect) instead of visiting
-    // it as a file — that's what makes `C-x C-f DIR RET' open Dired.
-    if native_path(i, &path)?.is_dir() {
-        let ffrd = i
-            .q_soft("find-file-run-dired")
-            .map(|id| i.symbol_value(id));
-        if ffrd.map_or(false, |v| v.truthy()) {
-            // With `find-file-visit-truename' non-nil GNU passes the
-            // abbreviated truename to the hook functions.
-            let arg = if i
-                .q_soft("find-file-visit-truename")
-                .map_or(false, |id| i.symbol_value(id).truthy())
-            {
-                let ft = i.q("file-truename");
-                let tr = if i.fbound_p(ft) {
-                    i.apply(&Value::Sym(ft), vec![Value::string(path.clone())])?
-                } else {
-                    Value::string(path.clone())
-                };
-                let ab = i.q("abbreviate-file-name");
-                if i.fbound_p(ab) {
-                    i.apply(&Value::Sym(ab), vec![tr])?
-                } else {
-                    tr
-                }
-            } else {
-                Value::string(path.clone())
-            };
-            let hook = i.q("run-hook-with-args-until-success");
-            let fdf = i.q("find-directory-functions");
-            let r = i.apply(&Value::Sym(hook), vec![Value::Sym(fdf), arg])?;
-            if r.truthy() {
-                return Ok(r);
-            }
-        }
-        return Err(i.error(format!("{} is a directory", path)));
-    }
-    // If a buffer already visits this file, return it.  GNU also
-    // recognizes the file's TRUENAME (a symlink to a visited file
-    // returns the target's buffer).  With NOWARN nil GNU re-verifies
-    // the file's modtime first: unchanged → return as-is; changed +
-    // `revert-without-query' filename match → auto-revert; changed +
-    // `query-about-changed-file' nil → message only; otherwise GNU
-    // calls `yes-or-no-p', which in batch reads EOF off /dev/null.
-    let truename = crate::buffer::file_truename(&path);
-    let get_file_buffer = Value::Sym(i.q("get-file-buffer"));
-    let mut existing = i.apply(&get_file_buffer, vec![Value::string(&path)])?;
-    let visit_truename = i.q("find-file-visit-truename");
-    let reuse_alias = i
-        .q_soft("find-file-existing-other-name")
-        .is_none_or(|option| i.symbol_value(option).truthy());
-    if !matches!(existing, Value::Buffer(_)) && (reuse_alias || i.symbol_value(visit_truename).truthy()) {
-        let (still_visits_file, _) = i.read_from_string(
-            "(lambda (buffer) (let ((file (buffer-file-name buffer))) (and file (file-exists-p file))))",
-            0,
-        )?;
-        let visiting = Value::Sym(i.q("find-buffer-visiting"));
-        existing = i.apply(&visiting, vec![Value::string(&path), still_visits_file])?;
-    }
-    if let Value::Buffer(b) = existing {
-        if !arg(&a, 1).truthy() {
-            let bv = Value::Buffer(b.clone());
-            let fresh =
-                crate::buffer::primitives::f_verify_visited_file_modtime(i, vec![bv].into())?
-                    .truthy();
-            if !fresh {
-                let bid = b.borrow().id;
-                let modified = i
-                    .buffers
-                    .get(bid)
-                    .map(|bb| bb.borrow().is_modified())
-                    .unwrap_or(false);
-                let rwq = i
-                    .q_soft("revert-without-query")
-                    .map(|id| i.symbol_value(id))
-                    .unwrap_or(Value::Nil);
-                let mut auto = false;
-                let mut l = rwq;
-                let mut seen = rustc_hash::FxHashSet::default();
-                while let Value::Cons(c) = l.clone() {
-                    if !seen.insert(Rc::as_ptr(&c) as usize) {
-                        return Err(i.signal_data(sym::CIRCULAR_LIST, vec![l.clone()]));
-                    }
-                    let (car, cdr) = {
-                        let cb = c.borrow();
-                        (cb.car.clone(), cb.cdr.clone())
-                    };
-                    if let Value::Str(re) = car {
-                        let sm = i.q("string-match");
-                        let hit = i
-                            .apply(
-                                &Value::Sym(sm),
-                                vec![Value::Str(re.clone()), Value::string(path.clone())],
-                            )?
-                            .truthy();
-                        if hit {
-                            auto = true;
-                            break;
-                        }
-                    }
-                    l = cdr;
-                }
-                if auto && !modified {
-                    // GNU: (revert-buffer t t) inside the buffer.
-                    let prev = i.current_buffer;
-                    i.set_current_buffer(bid);
-                    let rb = i.q("revert-buffer");
-                    let r = if i.fbound_p(rb) {
-                        i.apply(&Value::Sym(rb), vec![Value::t(), Value::t()])
-                    } else {
-                        Ok(Value::Nil)
-                    };
-                    i.set_current_buffer(prev);
-                    let _ = r;
-                } else {
-                    let qac = i
-                        .q_soft("query-about-changed-file")
-                        .map(|id| i.symbol_value(id))
-                        .unwrap_or(Value::t());
-                    if qac.truthy() && i.noninteractive {
-                        let s = i.q("end-of-file");
-                        return Err(i.signal_data(
-                            s,
-                            vec![Value::string("Error reading from stdin".to_string())],
-                        ));
-                    }
-                    // GNU's message-only path (`query-about-changed-file'
-                    // nil) just informs; return the buffer as-is.
-                }
-            }
-        }
-        return Ok(i.buffer_value(b.borrow().id).unwrap_or(Value::Nil));
-    }
-    let name = native_path(i, &path)?
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| (path.clone()).to_unicode_lossy());
-    // GNU files.el creates file-visiting buffers through
-    // `create-file-buffer', which invokes the uniquify advice when
-    // uniquify is loaded; fall back to a direct create otherwise.
-    let cfb = i.q("create-file-buffer");
-    let bid = if i.fbound_p(cfb) {
-        match i.apply(&Value::Sym(cfb), vec![Value::string(path.clone())])? {
-            Value::Buffer(b) => b.borrow().id,
-            _ => i.create_buffer(&name),
-        }
-    } else {
-        i.create_buffer(&name)
-    };
-    {
-        let b = i.buffers.get(bid).unwrap();
-        let mut bb = b.borrow_mut();
-        bb.file_name = Some(path.clone());
-        // GNU exposes the visited file name as the buffer-local variable
-        // `buffer-file-name' (a C field); mirror it into locals so Lisp
-        // reads work.  permanent-local marks keep it through
-        // kill-all-local-variables.
-        let bfn = i.q_soft("buffer-file-name").unwrap_or(u32::MAX);
-        let bft = i.q_soft("buffer-file-truename").unwrap_or(u32::MAX);
-        bb.locals.insert(bfn, Value::string(path.clone()));
-        bb.locals.insert(bft, Value::string(truename.clone()));
-        // Snapshot `create-lockfiles' for Buffer's C-level auto-lock
-        // (which cannot see Lisp state during modification).
-        if let Some(cl) = i.q_soft("create-lockfiles") {
-            bb.create_lockfiles = i.symbol_value(cl).truthy();
-        }
-        if let Some(dir_end) = path.rfind('/') {
-            let dd = i.q_soft("default-directory").unwrap_or(u32::MAX);
-            bb.locals
-                .insert(dd, Value::string(path[..=dir_end].to_string()));
-        }
-        bb.file_modtime_ns = -1;
-    }
-    let raw = arg(&a, 2).truthy();
-    let read = crate::buffer::primitives::chg_with_buffer(i, bid, |i| {
-        if raw {
-            let multibyte = i.q("enable-multibyte-characters");
-            i.set_buffer_local_toplevel_value(multibyte, bid, Value::Nil);
-            let literal = i.q("find-file-literally");
-            i.set_buffer_local_toplevel_value(literal, bid, Value::t());
-        }
-        insert_file_contents_impl(i, vec![Value::string(path.clone()), Value::t()].into(), raw)
-    });
-    match read {
-        Err(Flow::Signal(signal))
-            if signal.is_symbol(sym::FILE_MISSING) && !native_path(i, &path)?.exists() => {}
-        result => {
-            result?;
-        }
-    }
-    // GNU find-file-noselect -> after-find-file: pick the major mode and
-    // process file-local variables, then run find-file-hook.
-    let prev_buf = i.current_buffer;
-    i.set_current_buffer(bid);
-    let nm = i.q("normal-mode");
-    let rh = i.q("run-hooks");
-    let ffh = i.q("find-file-hook");
-    let result = (|| {
-        let visited = cur(i).borrow().file_name.clone();
-        if let Some(visited) = visited {
-            let truename = if visited == path {
-                truename
-            } else {
-                crate::buffer::file_truename(&visited)
-            };
-            let abbreviated = abbreviate_visited_name(i, &truename)?;
-            let bft = i.q("buffer-file-truename");
-            i.set_symbol(bft, Value::string(&abbreviated))?;
-            if i.symbol_value(visit_truename).truthy() {
-                let filename = expand_file_name_str(i, &abbreviated);
-                let bfn = i.q("buffer-file-name");
-                i.set_symbol(bfn, Value::string(&filename))?;
-                if let Some(end) = filename.rfind('/') {
-                    let default_directory = i.q("default-directory");
-                    i.set_symbol(default_directory, Value::string(&filename[..=end]))?;
-                }
-            }
-        }
-        if !raw {
-            i.apply(&Value::Sym(nm), vec![Value::t()])?;
-        }
-        i.apply(&Value::Sym(rh), vec![Value::Sym(ffh)])
-    })();
-    i.set_current_buffer(prev_buf);
-    result?;
-    Ok(i.buffer_value(bid).unwrap_or(Value::Nil))
-}
-
-fn f_find_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let buf = f_find_file_noselect(i, a)?;
-    if let Value::Buffer(b) = &buf {
-        let id = b.borrow().id;
-        i.set_current_buffer(id);
-        if let Some(w) = sel_window(i) {
-            w.borrow_mut().buffer = id;
-            let point = b.borrow().point();
-            set_window_old_point(i, &mut w.borrow_mut(), point);
-            record_buffer_display(i, id);
-        }
-    }
-    Ok(buf)
-}
-
-/// Refresh a buffer's recorded visited-file modtime+size after writing
-/// PATH (only when PATH is the file the buffer visits).
-fn update_visited_file_modtime<T: TextSource + ?Sized>(
-    buffer: &mut crate::buffer::Buffer,
-    path: &T,
-) {
-    path.with_text(|path| {
-        if buffer.file_name.as_deref() != Some(path) {
-            return;
-        }
-        let Ok(native) = path.to_os_string() else {
-            return;
-        };
-        if let Ok(metadata) = std::fs::metadata(native) {
-            buffer.file_modtime_ns = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|time| time.as_secs() as i128 * 1_000_000_000 + time.subsec_nanos() as i128)
-                .unwrap_or(-2);
-            buffer.file_modtime_size = metadata.len() as i128;
-        }
-    });
-}
-
-fn f_save_buffer(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let b = cur(i);
-    let path = {
-        let bb = b.borrow();
-        match &bb.file_name {
-            Some(p) => p.clone(),
-            // GNU basic-save-buffer prompts for a file name; in batch
-            // that read hits end-of-file.
-            None if i.noninteractive => {
-                let s = i.q("end-of-file");
-                return Err(i.signal_data(s, vec![Value::string("Error reading from stdin")]));
-            }
-            None => return Err(i.error("No file is associated with this buffer")),
-        }
-    };
-    // GNU basic-save-buffer: with `require-final-newline' non-nil a
-    // buffer that doesn't end in a newline gets one appended before
-    // writing (the buffer itself is extended, like save-excursion at
-    // point-max).
-    let rfn = i
-        .q_soft("require-final-newline")
-        .map(|id| i.symbol_value(id))
-        .unwrap_or(Value::Nil);
-    {
-        let bb = b.borrow();
-        let len = bb.text.len();
-        let needs_nl = len > 0 && !bb.text.substring(len - 1, len).ends_with('\n') && rfn.truthy();
-        drop(bb);
-        if needs_nl {
-            let len2 = cur(i).borrow().text.len();
-            crate::buffer::primitives::chg_insert(i, len2, "\n")?;
-        }
-    }
-    // GNU basic-save-buffer's dir-existence prompt runs before
-    // basic-save-buffer-2's writable checks: when neither FILE nor DIR
-    // exists, GNU asks "create?" — in batch the read hits EOF.
-    {
-        let fx = f_file_exists_p(i, vec![Value::string(path.clone())].into())?;
-        if !fx.truthy() {
-            let dir = native_path(i, &path)?
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let fdx = f_file_exists_p(i, vec![Value::string(dir.clone())].into())?;
-            if !fdx.truthy() {
-                let s = i.q("end-of-file");
-                return Err(i.signal_data(s, vec![Value::string("Error reading from stdin")]));
-            }
-        }
-    }
-    // GNU basic-save-buffer-2's writable checks before touching the disk:
-    //   (if (not (file-writable-p file))
-    //     (if (not (file-directory-p dir))  → "%s is not a directory" /
-    //                                       "%s: No such directory"
-    //         (not (file-exists-p file))  → "Directory %s write-protected"
-    //         (yes-or-no-p ...)           → "Attempt to save to a file
-    //                                        that you aren't allowed
-    //                                        to write"))
-    {
-        let fw = f_file_writable_p(i, vec![Value::string(path.clone())].into())?;
-        if !fw.truthy() {
-            let dir = native_path(i, &path)?
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let dirp = f_file_directory_p(i, vec![Value::string(dir.clone())].into())?;
-            if !dirp.truthy() {
-                if native_path(i, &dir)?.exists() {
-                    return Err(i.error(format!("{} is not a directory", dir)));
-                }
-                return Err(i.error(format!("{}: No such directory", dir)));
-            }
-            let fx = f_file_exists_p(i, vec![Value::string(path.clone())].into())?;
-            if !fx.truthy() {
-                return Err(i.error(format!("Directory {} write-protected", dir)));
-            }
-            // The file exists but isn't writable: GNU asks
-            // "try to save anyway?" — in batch the read hits EOF.
-            if i.noninteractive {
-                let s = i.q("end-of-file");
-                return Err(i.signal_data(s, vec![Value::string("Error reading from stdin")]));
-            }
-            return Err(i.error("Attempt to save to a file that you aren't allowed to write"));
-        }
-    }
-    let len = b.borrow().text_len();
-    let text = buffer_file_text(i, 0, len);
-    write_file_string(
-        i,
-        &path,
-        &text,
-        &[
-            Value::Nil,
-            Value::Nil,
-            Value::string(path.clone()),
-            Value::Nil,
-            Value::t(),
-        ],
-    )?;
-    let last = i.q("last-coding-system-used");
-    let used = i.symbol_value(last);
-    let buffer_coding = i.q("buffer-file-coding-system");
-    i.set_symbol(buffer_coding, used)?;
-    Ok(Value::Nil)
-}
-
-fn f_write_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU files.el `write-file':
-    //   (if (directory-name-p filename)      — name ends in "/" —
-    //       (setq filename (concat filename
-    //        (file-name-nondirectory (or buffer-file-name (buffer-name))))))
-    //   (and confirm (file-exists-p filename)
-    //        (or (y-or-n-p "File `%s' exists; overwrite? ")
-    //            (user-error "Canceled")))
-    //   → set-visited-file-name + basic-save-buffer.
-    let mut fname = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
-        Value::Nil => {
-            // GNU: nil/"" → "" signals via expand inside
-            // set-visited-file-name; nil stays "" here too.
-            (String::new()).into()
-        }
-        other => return Err(i.wrong_type_mut("stringp", &other.clone())),
-    };
-    if fname.ends_with('/') {
-        let base = {
-            let b = cur(i);
-            let bb = b.borrow();
-            bb.file_name.clone().unwrap_or_else(|| bb.name.clone())
-        };
-        let base = base.rsplit('/').next().unwrap_or(&base).to_string();
-        fname.push_str(&base);
-    }
-    let confirm = a.get(1).map(|v| v.truthy()).unwrap_or(false);
-    let expanded = expand_file_name_str(i, &fname);
-    if confirm && native_path(i, &expanded)?.exists() {
-        let msg = Value::string(format!("File `{fname}' exists; overwrite? "));
-        let yonp = i.q("y-or-n-p");
-        match i.apply(&Value::Sym(yonp), vec![msg]) {
-            Err(fl) => return Err(fl),
-            Ok(v) if !v.truthy() => {
-                let ue = i.q("user-error");
-                return Err(i.signal_data(ue, vec![Value::string("Canceled")]));
-            }
-            _ => {}
-        }
-    }
-    f_set_visited_file_name(i, vec![Value::string(fname)].into())?;
-    f_save_buffer(i, vec![].into())?;
-    Ok(Value::Nil)
-}
-
 fn f_append_to_file(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     f_write_region(
         i,
@@ -18193,36 +19087,25 @@ fn f_file_truename(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // `cond' coerces a symbol FILENAME via string= (its name), then
     // `substring' rejects it with `arrayp'; a cons/number/vector fails
     // string='s `stringp' check first.
-    let p = match &a[0] {
-        Value::Str(s) => s.borrow().clone(),
+    match &a[0] {
+        Value::Str(_) => {}
         Value::Nil | Value::Sym(_) => return Err(i.wrong_type_mut("arrayp", &a[0])),
         other => return Err(i.wrong_type_mut("stringp", other)),
-    };
-    // Resolve home/default directory while retaining components: GNU
-    // follows a symlink before interpreting a following `..'.
-    let p = {
-        let ex = expand_file_name_raw_str(i, &p);
-        if ex.is_empty() {
-            "/".to_string()
-        } else {
-            (ex).to_unicode_lossy()
-        }
-    };
-    // GNU Ffile_truename: COUNTER (arg2) is a cons whose car must be a
-    // number — listp first on non-lists, then number-or-marker-p on its
-    // car.
-    match a.get(1) {
-        None | Some(Value::Nil) => {}
-        Some(Value::Cons(c)) => {
-            let car = c.borrow().car.clone();
-            match car {
-                Value::Int(_) | Value::Float(_) | Value::Marker(_) => {}
-                other => return Err(i.wrong_type_mut("number-or-marker-p", &other)),
-            }
-        }
-        Some(other) => return Err(i.wrong_type_mut("listp", other)),
     }
-    Ok(Value::string(crate::buffer::file_truename(&p)))
+    // GNU checks handlers throughout traversal, including parent directories
+    // and targets reached after following symlinks.
+    let resolver = i.q("remacs--file-truename-with-state");
+    if !i.fbound_p(resolver) {
+        crate::lisp::load::load_library_opts_msg(
+            i,
+            "remacs-file-truename",
+            false,
+            false,
+            true,
+            true,
+        )?;
+    }
+    i.apply(&Value::Sym(resolver), a)
 }
 
 fn f_file_remote_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -18253,17 +19136,6 @@ fn f_file_remote_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 
-/// GNU `file-remote-p' with no arguments beyond FILE: the remote prefix
-/// string, or nil.  Used by `file-local-name', which strips exactly the
-/// prefix `file-remote-p' reports.
-fn remote_prefix(i: &mut Interp, file: &EmacsStr) -> EvalResult {
-    let op_sym = Value::Sym(i.q("file-remote-p"));
-    match crate::buffer::extra::find_file_name_handler(i, file, op_sym.clone()) {
-        Some(handler) => i.apply(&handler, vec![op_sym, Value::string(file)]),
-        None => Ok(Value::Nil),
-    }
-}
-
 fn f_file_equal_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // GNU's Lisp wrapper checks the first raw name for a handler before
     // it examines the second name, and forwards both original values.
@@ -18275,35 +19147,31 @@ fn f_file_equal_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     if let Some((handler, op)) = file_handler(i, "file-equal-p", &[&second]) {
         return i.apply(&handler, vec![op, a[0].clone(), a[1].clone()]);
     }
-    let f1 = want_filename(i, &a[0])?;
-    let f2 = want_filename(i, &a[1])?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (
-            std::fs::metadata(native_path(i, &f1)?),
-            std::fs::metadata(native_path(i, &f2)?),
-        ) {
-            (Ok(m1), Ok(m2)) => Ok(Value::from_bool(
-                m1.dev() == m2.dev() && m1.ino() == m2.ino(),
-            )),
-            _ => Ok(Value::Nil),
-        }
+    let truename = Value::Sym(i.q("file-truename"));
+    let attributes = Value::Sym(i.q("file-attributes"));
+    let first_name = i.apply(&truename, vec![a[0].clone()])?;
+    let first_attributes = i.apply(&attributes, vec![first_name])?;
+    if first_attributes.is_nil() {
+        return Ok(Value::Nil);
     }
-    #[cfg(not(unix))]
+    let second_name = i.apply(&truename, vec![a[1].clone()])?;
+    let second_attributes = i.apply(&attributes, vec![second_name])?;
     Ok(Value::from_bool(
-        crate::buffer::file_truename(&f1) == crate::buffer::file_truename(&f2),
+        crate::lisp::builtins::equal_values(i, &first_attributes, &second_attributes)?,
     ))
 }
 
 fn f_file_system_info(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let path = want_filename(i, &a[0])?;
+    let filename = f_expand_file_name(i, vec![a[0].clone()].into())?;
+    let path = want_str(i, &filename)?;
     if let Some((handler, op)) = file_handler(i, "file-system-info", &[&path]) {
-        return i.apply(&handler, vec![op, file_name_argument(&a[0], &path)]);
+        return i.apply(&handler, vec![op, filename]);
     }
     #[cfg(unix)]
     {
-        let c = match std::ffi::CString::new(path.to_external_bytes()) {
+        use std::os::unix::ffi::OsStrExt;
+        let native = coded_native_path(i, &filename)?;
+        let c = match std::ffi::CString::new(native.as_os_str().as_bytes()) {
             Ok(c) => c,
             Err(_) => return Ok(Value::Nil),
         };
@@ -18363,40 +19231,42 @@ fn f_unix_sync(_i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_file_name_quote(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let name = want_str(i, &a[0])?;
-    // GNU: prepend the "/:" quotation prefix unless already quoted.
-    if name.starts_with("/:") {
-        Ok(Value::string(name))
-    } else {
-        Ok(Value::string(format!("/:{name}")))
+    let top = arg(&a, 1).truthy();
+    let local = file_name_quote_local(i, &a[0], top)?;
+    if want_str(i, &local)?.starts_with("/:") {
+        return Ok(a[0].clone());
     }
+    let remote = if top { Value::Nil } else { f_file_remote_p(i, vec![a[0].clone()].into())? };
+    crate::lisp::builtins::strfn::f_concat(i, vec![remote, Value::string("/:"), local].into())
 }
 
 fn f_file_name_unquote(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let name = want_str(i, &a[0])?;
-    // GNU fileio.c: a "/:" that quotes the filesystem root itself
-    // unquotes to "/" rather than the empty string.
-    let n = match name.strip_prefix("/:") {
-        Some(rest) if rest.is_empty() => EmacsText::from("/"),
-        Some(rest) => rest.to_string(),
-        None => name,
+    let top = arg(&a, 1).truthy();
+    let local = file_name_quote_local(i, &a[0], top)?;
+    let name = want_str(i, &local)?;
+    let local = if name == "/:" {
+        Value::string("/")
+    } else if name.starts_with("/:") {
+        crate::lisp::builtins::strfn::f_substring(i, vec![local, Value::Int(2)].into())?
+    } else {
+        local
     };
-    Ok(Value::string(n))
+    let remote = if top { Value::Nil } else { f_file_remote_p(i, vec![a[0].clone()].into())? };
+    crate::lisp::builtins::strfn::f_concat(i, vec![remote, local].into())
+}
+
+fn file_name_quote_local(i: &mut Interp, name: &Value, top: bool) -> EvalResult {
+    if top {
+        Ok(name.clone())
+    } else {
+        f_file_local_name(i, vec![name.clone()].into())
+    }
 }
 
 fn f_file_local_name(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let file = want_str(i, &a[0])?;
-    // GNU files.el `file-local-name': (let ((remote (file-remote-p name)))
-    // (if remote (substring name (length remote)) name)).
-    match remote_prefix(i, &file)? {
-        Value::Str(pref) => {
-            let p = pref.borrow();
-            let plen = p.chars().count();
-            let rest: EmacsText = file.chars().skip(plen).collect();
-            Ok(Value::string(rest))
-        }
-        _ => Ok(Value::string(file)),
-    }
+    let localname = Value::Sym(i.q("localname"));
+    let local = f_file_remote_p(i, vec![a[0].clone(), localname].into())?;
+    Ok(if local.is_nil() { a[0].clone() } else { local })
 }
 
 fn f_unhandled_dir(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -18407,20 +19277,13 @@ fn f_unhandled_dir(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return i.apply(&handler, vec![operation, a[0].clone()]);
     }
     // GNU: file-name-as-directory on the (local) name.
-    if file.is_empty() {
-        Ok(Value::string("./"))
-    } else if file.ends_with('/') {
-        Ok(Value::string(file))
-    } else {
-        Ok(Value::string(format!("{file}/")))
-    }
+    Ok(file_name_result_like(i, &a[0], file_name_as_directory_str(&file)))
 }
 
 /// chmod-style symbolic MODE string → numeric mode bits: a literal port
 /// of GNU files.el's `file-modes-symbolic-to-number' +
 /// `file-modes-rights-to-number' (kept a subr so `subrp' reports t like
-/// the nativecomp GNU build).  Errors carry GNU's literal grave-quote
-/// message — `(error ...)' does not translate to curly quotes.
+/// the nativecomp GNU build).
 fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let modes = want_str(i, &a[0])?;
     let directory = a.get(2).is_some_and(Value::truthy);
@@ -18465,15 +19328,14 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 gr + gr / 0o10 + gr * 0o10
             }
             b'o' => {
-                let or_ = from & 0o1007;
+                let or_ = from & 0o0007;
                 or_ + or_ * 0o10 + or_ * 0o100
             }
             _ => unreachable!(),
         }
     }
     // file-modes-rights-to-number on a span of `([+=-][rwxXstugo]*)+'.
-    // num_rights stays i128: GNU `lognot' is infinite-precision, so a
-    // bignum FROM must survive `& !who_mask' intact.
+    // Only the permission and special mode bits can change.
     fn rights_to_number(rights: &[u8], who_mask: i64, from: i128, directory: bool) -> i128 {
         let mut num_rights = from;
         let mut p = 0usize;
@@ -18501,14 +19363,14 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     // Clause loop mirroring the GNU regexp
     // "^\\([ugoa]*\\)\\([+=-][rwxXstugo]*\\)+\\(,\\|\\)": optional who,
-    // then one or more op-groups, ending at ',' or end of string.
+    // then one or more op-groups, optionally consuming a comma.
     let b = modes.to_external_bytes();
     if b.ends_with(b",") {
-        return Err(i.error("Parse error in modes near `,'"));
+        return Err(i.error_q("Parse error in modes near `,'", &[] as &[&str]));
     }
     let end = b.len();
     let mut cstart = 0usize;
-    while cstart < end {
+    while cstart < end && b[cstart] != 0 {
         let who_start = cstart;
         let mut p = cstart;
         while p < end && matches!(b[p], b'u' | b'g' | b'o' | b'a') {
@@ -18531,34 +19393,32 @@ fn f_modes_sym2num(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 p += 1;
             }
         }
-        if p == ops_start || (p < end && b[p] != b',') {
-            // Clause match failed: the remaining MODES string is reported
-            // from where this iteration (or the next, when op-groups
-            // absorbed part of it) started.
-            let near = if p == ops_start { cstart } else { p };
-            // GNU `(error "Parse error in modes near `%s'" ...)': the
-            // args-bearing error formats with format-message, so the
-            // graves become curly quotes.
-            return Err(i.error_q("Parse error in modes near `%s'", &[&modes[near..]]));
+        if p == ops_start {
+            return Err(i.error_q("Parse error in modes near `%s'", &[&modes[cstart..]]));
         }
         if who == 0 {
             who = 0o7000 | default_file_modes();
         }
         num_modes = match &num_modes {
-            Value::Int(n) => Value::Int(rights_to_number(&b[ops_start..p], who, *n, directory)),
+            Value::Int(n) => Value::integer(rights_to_number(&b[ops_start..p], who, *n, directory)),
+            Value::BigInt(n) => {
+                use num_traits::ToPrimitive;
+                let mask = num_bigint::BigInt::from(0o7777);
+                let mode_bits = (&**n & &mask).to_i128().unwrap_or(0);
+                let new_bits = rights_to_number(&b[ops_start..p], who, mode_bits, directory);
+                Value::from_bigint((&**n & !mask) | num_bigint::BigInt::from(new_bits))
+            }
             // GNU `(or from 0)' never checks FROM: the first logand inside
             // file-modes-rights-to-number signals integerp on it.
             other => return Err(i.wrong_type_mut("integerp", other)),
         };
-        cstart = p + 1; // Skip the comma between clauses.
+        cstart = p + usize::from(b.get(p) == Some(&b','));
     }
     Ok(num_modes)
 }
 
 fn f_set_default_file_modes(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let mode = crate::lisp::builtins::want_fixnum(i, &a[0])?;
-    // GNU sets the process umask to ~MODE & 0777 and records MODE in
-    // the `default-file-modes' static (fileio.c).
+    let mode = crate::lisp::builtins::want_fixnum(i, &a[0])? & 0o777;
     #[cfg(unix)]
     unsafe {
         libc::umask((!mode & 0o777) as libc::mode_t);
@@ -18606,15 +19466,40 @@ fn f_car_less_than_car(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 /// GNU get_current_directory: use the launching buffer's directory,
 /// with the local directory (or home) supplied by a file-name handler.
 /// Validate in the parent so failures carry the original Lisp name.
-pub(crate) fn process_directory(i: &mut Interp) -> Result<EmacsText, Flow> {
+pub(crate) struct ProcessDirectory {
+    logical: EmacsText,
+    pub(crate) native: std::path::PathBuf,
+}
+
+pub(crate) fn process_directory(i: &mut Interp) -> Result<ProcessDirectory, Flow> {
     let symbol = i.q("default-directory");
     let original = i.symbol_value(symbol);
+    let logical = process_directory_name(i, &original)?;
+    let native = coded_native_path(i, &file_name_argument(&original, &logical))?;
+    use std::os::unix::ffi::OsStrExt;
+    let accessible = (|| -> std::io::Result<()> {
+        if !std::fs::metadata(&native)?.is_dir() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        let path = std::ffi::CString::new(native.as_os_str().as_bytes())?;
+        if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    accessible.map_err(|error| {
+        report_file_errno(i, "Setting current directory", vec![original], &error)
+    })?;
+    Ok(ProcessDirectory { logical, native })
+}
+
+fn process_directory_name(i: &mut Interp, original: &Value) -> Result<EmacsText, Flow> {
     let raw = want_str(i, &original)?;
     let unhandled = f_unhandled_dir(i, vec![original.clone()].into())?;
     let name = if unhandled.is_nil() {
-        EmacsText::from("~")
+        Value::string("~")
     } else {
-        want_str(i, &unhandled)?
+        unhandled
     };
     // GNU expands a relative default-directory against the directory
     // of the executable before using it as the expansion base.
@@ -18626,73 +19511,94 @@ pub(crate) fn process_directory(i: &mut Interp) -> Result<EmacsText, Flow> {
         _ => EmacsText::from(emacs_wd()),
     };
     let base = expand_against_dir(i, &raw, &invocation);
-    let directory = expand_against_dir(i, &name, &base);
+    let base = file_name_argument(original, &base);
+    let directory = f_expand_file_name(i, vec![name, base].into())?;
+    let directory = want_str(i, &directory)?;
     let directory = directory.strip_prefix("/:").unwrap_or(&directory);
-    let directory = directory.split('\0').next().unwrap_or_default().to_string();
-    let native = native_path(i, &directory)?;
-    let accessible = (|| -> std::io::Result<()> {
-        let metadata = std::fs::metadata(&native)?;
-        if !metadata.is_dir() {
-            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
-        }
-        let path = std::ffi::CString::new(directory.to_external_bytes()).unwrap();
-        if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    })();
-    accessible.map_err(|error| {
-        report_file_errno(i, "Setting current directory", vec![original], &error)
-    })?;
-    Ok(directory)
+    Ok(directory.to_owned())
 }
 
 /// Search exec-path in order, like GNU openp. A nil path/element uses
 /// the launching directory; other elements follow expand-file-name's
 /// directory rules. Only make-process bypasses the path for an absolute
 /// program (call-process still needs a list to search).
-pub(crate) fn dif_resolve_program<P: TextSource + ?Sized, D: TextSource + ?Sized>(
+pub(crate) fn dif_resolve_program<P: TextSource + ?Sized>(
     i: &mut Interp,
     prog: &P,
-    directory: &D,
+    directory: &ProcessDirectory,
     direct_absolute: bool,
-) -> Result<EmacsText, Flow> {
+) -> Result<std::path::PathBuf, Flow> {
     prog.with_text(|prog| {
-        directory.with_text(|directory| {
-            let mut path = i
-                .q_soft("exec-path")
-                .map(|symbol| i.symbol_value(symbol))
-                .unwrap_or(Value::Nil);
-            let absolute = f_file_name_absolute_p(i, vec![Value::string(prog)].into())?.truthy();
-            if path.is_nil() || (direct_absolute && absolute) {
-                path = Value::list(vec![Value::Nil]);
+        let directory = Value::string(&directory.logical);
+        let program = Value::string(prog);
+        if prog.contains('\0') {
+            return Err(i.wrong_type_mut("filenamep", &program));
+        }
+        let mut path = i
+            .q_soft("exec-path")
+            .map(|symbol| i.symbol_value(symbol))
+            .unwrap_or(Value::Nil);
+        let absolute = f_file_name_absolute_p(i, vec![program.clone()].into())?.truthy();
+        if path.is_nil() || (direct_absolute && absolute) {
+            path = Value::list(vec![Value::Nil]);
+        }
+        // Keep nil positions and dotted prefixes. Bound circular input to
+        // its distinct cons cells rather than getting stuck collecting it.
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Value::Cons(cell) = path {
+            if !seen.insert(Rc::as_ptr(&cell)) {
+                break;
             }
-            // Keep nil positions and dotted prefixes. Bound circular input to
-            // its distinct cons cells rather than getting stuck collecting it.
-            let mut entries = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            while let Value::Cons(cell) = path {
-                if !seen.insert(Rc::as_ptr(&cell)) {
-                    break;
-                }
-                let cell = cell.borrow();
-                entries.push(cell.car.clone());
-                path = cell.cdr.clone();
-            }
-            let mut last_error = std::io::Error::from_raw_os_error(libc::ENOENT);
-            for entry in entries {
-                let base = match entry {
-                    Value::Nil => directory.to_string(),
-                    Value::Str(value) => expand_against_dir(i, &value.borrow(), directory),
+            let cell = cell.borrow();
+            entries.push(cell.car.clone());
+            path = cell.cdr.clone();
+        }
+        let suffixes = i.q("exec-suffixes");
+        let suffixes = i.symbol_value(suffixes);
+        let suffixes = if suffixes.is_nil() || (direct_absolute && absolute) {
+            vec![Value::string("")]
+        } else {
+            suffixes.list_to_vec().unwrap_or_default()
+        };
+        let suffixes = suffixes
+            .into_iter()
+            .map(|suffix| want_str(i, &suffix).map(|text| (suffix, text.is_empty())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut last_error = std::io::Error::from_raw_os_error(libc::ENOENT);
+        for entry in entries {
+            let candidate = if let Some((handler, operation)) =
+                expand_file_name_handler(i, prog, &entry)
+            {
+                i.apply(&handler, vec![operation, program.clone(), entry])?
+            } else {
+                let base = match &entry {
+                    Value::Nil => directory.clone(),
+                    Value::Str(value) => {
+                        let name = value.borrow().clone();
+                        expand_file_name_value(i, &entry, name, Some(&directory))
+                    }
                     // GNU expand-file-name treats a non-string non-nil base as /.
-                    _ => EmacsText::from("/"),
+                    _ => Value::string("/"),
                 };
-                let candidate = expand_against_dir(i, prog, &base);
-                let candidate = candidate.strip_prefix("/:").unwrap_or(&candidate);
-                let candidate = candidate.split('\0').next().unwrap_or_default();
-                let native = native_path(i, candidate)?;
+                expand_file_name_value(i, &program, prog.to_owned(), Some(&base))
+            };
+            let text = want_str(i, &candidate)?;
+            let text = text.strip_prefix("/:").unwrap_or(&text);
+            let candidate = file_name_argument(&candidate, text);
+            for (suffix, empty) in &suffixes {
+                let name = if *empty {
+                    candidate.clone()
+                } else {
+                    crate::lisp::builtins::strfn::f_concat(
+                        i,
+                        vec![candidate.clone(), suffix.clone()].into(),
+                    )?
+                };
+                let native = coded_native_path(i, &name)?;
                 let accessible = (|| -> std::io::Result<()> {
-                    let path = std::ffi::CString::new(candidate.to_external_bytes()).unwrap();
+                    use std::os::unix::ffi::OsStrExt;
+                    let path = std::ffi::CString::new(native.as_os_str().as_bytes())?;
                     if unsafe {
                         libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
                     } != 0
@@ -18705,7 +19611,7 @@ pub(crate) fn dif_resolve_program<P: TextSource + ?Sized, D: TextSource + ?Sized
                     Ok(())
                 })();
                 match accessible {
-                    Ok(()) => return Ok(candidate.to_string()),
+                    Ok(()) => return Ok(native),
                     Err(error) => {
                         // A later missing entry does not erase a more specific
                         // failure, such as EACCES, EISDIR or ELOOP.
@@ -18714,17 +19620,17 @@ pub(crate) fn dif_resolve_program<P: TextSource + ?Sized, D: TextSource + ?Sized
                         }
                     }
                 }
-                if absolute {
-                    break;
-                }
             }
-            Err(report_file_errno(
-                i,
-                "Searching for program",
-                vec![Value::string(prog)],
-                &last_error,
-            ))
-        })
+            if absolute {
+                break;
+            }
+        }
+        Err(report_file_errno(
+            i,
+            "Searching for program",
+            vec![Value::string(prog)],
+            &last_error,
+        ))
     })
 }
 
@@ -18781,15 +19687,52 @@ impl SyncProcessFile {
     }
 }
 
+fn process_redirection_file_name(i: &mut Interp, name: &Value) -> EvalResult {
+    let text = want_str(i, name)?;
+    match text.strip_prefix("/:") {
+        Some(path) if path.is_empty() => Ok(Value::string("/")),
+        Some(path) => Ok(file_name_result_like(i, name, path.to_owned())),
+        None => Ok(name.clone()),
+    }
+}
+
 fn open_process_output_file(
     i: &mut Interp,
-    path: &EmacsStr,
+    path: &Value,
     operation: &str,
 ) -> Result<std::fs::File, Flow> {
-    let path = expand_file_name_str(i, path);
-    std::fs::File::create(native_path(i, &path)?).map_err(|error| {
-        report_file_errno(i, operation, vec![Value::string(path)], &error)
+    let path = process_redirection_file_name(i, path)?;
+    std::fs::File::create(coded_native_path(i, &path)?)
+        .map_err(|error| report_file_errno(i, operation, vec![path], &error))
+}
+
+fn process_destination_file(destination: &Value, file_keyword: crate::lisp::value::SymId) -> Option<Value> {
+    let Value::Cons(cell) = destination else {
+        return None;
+    };
+    let cell = cell.borrow();
+    if !matches!(&cell.car, Value::Sym(symbol) if *symbol == file_keyword) {
+        return None;
+    }
+    Some(match &cell.cdr {
+        Value::Cons(file) => file.borrow().car.clone(),
+        other => other.clone(),
     })
+}
+
+fn split_process_destination(destination: &Value, file_keyword: crate::lisp::value::SymId) -> (Value, Value) {
+    if let Value::Cons(cell) = destination {
+        let cell = cell.borrow();
+        if !matches!(&cell.car, Value::Sym(symbol) if *symbol == file_keyword) {
+            // Only an explicit second element overrides merged stderr.
+            let stderr = match &cell.cdr {
+                Value::Cons(second) => second.borrow().car.clone(),
+                _ => Value::t(),
+            };
+            return (cell.car.clone(), stderr);
+        }
+    }
+    (destination.clone(), Value::t())
 }
 
 fn sync_process_destination(
@@ -18798,30 +19741,17 @@ fn sync_process_destination(
     destination: &Value,
 ) -> Result<(Value, Option<std::io::PipeReader>), Flow> {
     let file_keyword = i.q(":file");
-    let (real_destination, stderr) = match destination {
-        Value::Cons(cell) if !matches!(&cell.borrow().car, Value::Sym(s) if *s == file_keyword) => {
-            let cell = cell.borrow();
-            // Only an explicit second element overrides the default.
-            // (DEST), (DEST . t), and other dotted tails still merge.
-            let stderr = match &cell.cdr {
-                Value::Cons(second) => second.borrow().car.clone(),
-                _ => Value::t(),
-            };
-            (cell.car.clone(), stderr)
-        }
-        other => (other.clone(), Value::t()),
+    let (mut real_destination, stderr) = split_process_destination(destination, file_keyword);
+    let stderr_file = if matches!(stderr, Value::Str(_)) {
+        Some(f_expand_file_name(i, vec![stderr.clone()].into())?)
+    } else {
+        None
     };
-    let mut real_destination = real_destination;
     let mut file_output = None;
-    if let Value::Cons(cell) = &real_destination {
-        let path = {
-            let cell = cell.borrow();
-            let path = match &cell.cdr {
-                Value::Cons(file) => file.borrow().car.clone(),
-                other => other.clone(),
-            };
-            want_str(i, &path)?
-        };
+    if let Some(path) = process_destination_file(&real_destination, file_keyword) {
+        let default = i.q("default-directory");
+        let directory = i.symbol_value(default);
+        let path = f_expand_file_name(i, vec![path, directory].into())?;
         file_output = Some(open_process_output_file(i, &path, "Opening process output file")?);
         real_destination = Value::Nil;
     }
@@ -18854,8 +19784,8 @@ fn sync_process_destination(
         Value::Nil => {
             command.stderr(Stdio::null());
         }
-        Value::Str(path) => {
-            let file = open_process_output_file(i, &path.borrow(), "Cannot redirect stderr")?;
+        Value::Str(_) => {
+            let file = open_process_output_file(i, stderr_file.as_ref().unwrap(), "Cannot redirect stderr")?;
             command.stderr(Stdio::from(file));
         }
         Value::Sym(s) if s == sym::T => {}
@@ -18883,64 +19813,31 @@ fn sync_output_buffer(i: &mut Interp, destination: &Value) -> Result<Option<usiz
 
 fn f_call_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     crate::lisp::process::synchronous::check_available(i)?;
-    let prog = want_str(i, &a[0])?;
-    // (call-process PROGRAM &optional INFILE DESTINATION DISPLAY &rest ARGS)
-    // GNU arg checks, in order: PROGRAM string; INFILE (nil-or-string);
-    // the rest ARGS (strings); then the stderr spec in DESTINATION's
-    // cdr-car; only then exec-path lookup.  DISPLAY isn't type-checked.
-    {
-        let infile = &arg(&a, 1);
-        if !matches!(infile, Value::Nil) {
-            want_str(i, infile)?;
+    // GNU opens INFILE before processing PROGRAM, DESTINATION or ARGS.
+    let infile_handle = match a.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(infile) => {
+            let symbol = i.q("default-directory");
+            let base = process_directory_name(i, &i.symbol_value(symbol))?;
+            let expanded = f_expand_file_name(i, vec![infile.clone(), Value::string(base)].into())?;
+            let name = process_redirection_file_name(i, &expanded)?;
+            let file = std::fs::File::open(coded_native_path(i, &name)?).map_err(|error| {
+                report_file_errno(i, "Opening process input file", vec![name], &error)
+            })?;
+            Some(file)
         }
-    }
+    };
+    let prog = want_str(i, &a[0])?;
     for v in a.get(4..).unwrap_or(&[]) {
         want_str(i, v)?;
     }
-    // DESTINATION check, GNU callproc.c order (before exec-path
-    // resolution): see `dest_check' for the acceptance rules.
     dest_check(i, &arg(&a, 2))?;
     let directory = process_directory(i)?;
-    // GNU callproc.c order: INFILE is opened BEFORE the exec-path
-    // search — a missing input file reports "Opening process input
-    // file" even when the program itself doesn't exist.
-    let infile_handle = if let Some(infile) = a.get(1) {
-        match infile {
-            Value::Str(f) => {
-                let f = expand_against_dir(i, &f.borrow(), &directory);
-                match std::fs::File::open(native_path(i, &f)?) {
-                    Ok(fh) => Some(fh),
-                    Err(e) => {
-                        let (sym, msg) = if e.raw_os_error() == Some(13) {
-                            ("permission-denied", "Permission denied")
-                        } else {
-                            ("file-missing", "No such file or directory")
-                        };
-                        let full = expand_file_name_str(i, &f);
-                        let sid = i.intern(sym);
-                        return Err(i.signal_data(
-                            sid,
-                            vec![
-                                Value::string("Opening process input file"),
-                                Value::string(msg),
-                                Value::string(full),
-                            ],
-                        ));
-                    }
-                }
-            }
-            // GNU: INFILE is nil-or-string only (no integer).
-            Value::Nil => None,
-            other => return Err(i.wrong_type_mut("stringp", other)),
-        }
-    } else {
-        None
-    };
     let mut coding = sync_coding::CallCoding::new(a.to_vec());
     let arguments = coding.arguments(i)?;
     let resolved = dif_resolve_program(i, &prog, &directory, false)?;
-    let mut cmd = std::process::Command::new(native_path(i, &resolved)?);
-    cmd.current_dir(native_path(i, &directory)?);
+    let mut cmd = std::process::Command::new(&resolved);
+    cmd.current_dir(&directory.native);
     crate::lisp::process::environment::apply(i, &mut cmd)?;
     cmd.args(arguments);
     let (real_dest, reader) = sync_process_destination(i, &mut cmd, &arg(&a, 2))?;
@@ -18957,7 +19854,7 @@ fn f_call_process(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         Error::Spawn(error) | Error::Wait(error) => i.signal_data(
             file_err,
             vec![
-                Value::string(format!("Running {resolved}")),
+                Value::string(format!("Running {}", resolved.display())),
                 Value::string(file_error_string(&error)),
             ],
         ),
@@ -18981,50 +19878,16 @@ fn dest_ok_tib(v: &Value) -> bool {
     }
 }
 fn dest_check(i: &mut Interp, dest: &Value) -> Result<(), Flow> {
-    let file_sym = i.q(":file");
-    match dest {
-        Value::Cons(c) => {
-            let (car_v, cadr_v) = {
-                let cb = c.borrow();
-                let cadr = match &cb.cdr {
-                    Value::Cons(cc) => cc.borrow().car.clone(),
-                    other => other.clone(),
-                };
-                (cb.car.clone(), cadr)
-            };
-            if matches!(&car_v, Value::Sym(s) if *s == file_sym) {
-                if !matches!(&cadr_v, Value::Str(_)) {
-                    return Err(i.wrong_type_mut("stringp", &cadr_v));
-                }
-            } else {
-                // REAL-DEST may itself be `(:file FILE)'.
-                let car_ok = match &car_v {
-                    Value::Cons(cc) => {
-                        let b = cc.borrow();
-                        matches!(&b.car, Value::Sym(s) if *s == file_sym)
-                            && matches!(&b.cdr, Value::Cons(ic) if matches!(&ic.borrow().car, Value::Str(_)))
-                    }
-                    other => dest_ok_tib(other),
-                };
-                if !car_ok {
-                    return Err(i.wrong_type_mut("stringp", &car_v));
-                }
-                if matches!(&c.borrow().cdr, Value::Cons(_))
-                    && !matches!(&cadr_v, Value::Nil | Value::Str(_))
-                    && !matches!(&cadr_v, Value::Sym(s) if *s == sym::T)
-                {
-                    return Err(i.wrong_type_mut("stringp", &cadr_v));
-                }
-            }
-            Ok(())
-        }
-        other => {
-            if dest_ok_tib(other) {
-                Ok(())
-            } else {
-                Err(i.wrong_type_mut("stringp", other))
-            }
-        }
+    let file_keyword = i.q(":file");
+    let (stdout, stderr) = split_process_destination(dest, file_keyword);
+    if !matches!(stderr, Value::Nil | Value::Str(_) | Value::Sym(sym::T)) {
+        return Err(i.wrong_type_mut("stringp", &stderr));
+    }
+    match process_destination_file(&stdout, file_keyword) {
+        Some(Value::Str(_)) => Ok(()),
+        Some(other) => Err(i.wrong_type_mut("stringp", &other)),
+        None if dest_ok_tib(&stdout) => Ok(()),
+        None => Err(i.wrong_type_mut("stringp", &stdout)),
     }
 }
 
@@ -19143,8 +20006,8 @@ fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let arguments = coding.arguments(i)?;
     let directory = process_directory(i)?;
     let prog = dif_resolve_program(i, &prog, &directory, false)?;
-    let mut cmd = std::process::Command::new(native_path(i, &prog)?);
-    cmd.current_dir(native_path(i, &directory)?);
+    let mut cmd = std::process::Command::new(&prog);
+    cmd.current_dir(&directory.native);
     crate::lisp::process::environment::apply(i, &mut cmd)?;
     cmd.stdin(input.as_mut()
         .and_then(|input| input.file.take())
@@ -19167,7 +20030,7 @@ fn f_call_process_region(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 vec![
                     Value::string("Searching for program"),
                     Value::string("No such file or directory"),
-                    Value::string(prog.clone()),
+                    Value::string(EmacsText::from_os_str(prog.as_os_str())),
                 ]
             } else {
                 vec![Value::string(format!("Doing exec: {}", e))]
@@ -19214,8 +20077,8 @@ fn f_shell_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let arguments = coding.arguments(i)?;
     let directory = process_directory(i)?;
     let shell = dif_resolve_program(i, &shell, &directory, false)?;
-    let mut command = std::process::Command::new(native_path(i, &shell)?);
-    command.current_dir(native_path(i, &directory)?).args(arguments);
+    let mut command = std::process::Command::new(&shell);
+    command.current_dir(&directory.native).args(arguments);
     crate::lisp::process::environment::apply(i, &mut command)?;
     command.stdin(std::process::Stdio::null());
     let (_, reader) = sync_process_destination(i, &mut command, &Value::t())?;
@@ -19804,45 +20667,6 @@ fn f_indent_line_to(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     })
 }
 
-fn f_indent_to(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let col = crate::lisp::builtins::want_fixnum(i, &a[0])?.max(0);
-    let minimum = match a.get(1) {
-        Some(v) if v.truthy() => want_int(i, v)?,
-        _ => 0,
-    };
-    let tab = crate::buffer::primitives::sane_tab_width(i);
-    let tabs_on = i
-        .symbol_value(i.q_soft("indent-tabs-mode").unwrap_or(0))
-        .truthy();
-    let b = cur(i);
-    let bb = b.borrow_mut();
-    let p = bb.point();
-    let ls = bb.text.line_start(bb.text.line_of_pos(p));
-    let fromcol = crate::buffer::primitives::rect_col_at(&bb.text, ls, p, tab);
-    let mincol = (fromcol + minimum).max(col);
-    if fromcol < mincol {
-        let mut s = String::new();
-        let mut c = fromcol;
-        if tabs_on {
-            loop {
-                let next = (c / tab + 1) * tab;
-                if next > mincol {
-                    break;
-                }
-                s.push('\t');
-                c = next;
-            }
-        }
-        while c < mincol {
-            s.push(' ');
-            c += 1;
-        }
-        drop(bb);
-        crate::buffer::primitives::chg_insert_and_inherit_pt(i, &s)?;
-    }
-    Ok(Value::Int(mincol))
-}
-
 fn f_indent_rigidly(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let len = cur(i).borrow().text.len();
     let (s, e) = region_bounds_strict(i, &a[0], &a[1], len)?;
@@ -19896,17 +20720,32 @@ fn f_indent_rigidly(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 fn f_move_beginning_of_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let n = num_or_mark(i, &arg(&a, 0))?;
     let b = cur(i);
-    let mut bb = b.borrow_mut();
-    let line = bb.text.line_of_pos(bb.point());
-    let last = bb.text.line_of_pos(bb.text.len());
-    // GNU line-move: moving past the last line stops at its
-    // beginning (forward-line fails there when there's no
-    // trailing newline); past BOB stops at point-min.
-    let target = (line as i128 + (n - 1)).clamp(0, last as i128) as usize;
-    let p = bb.text.line_start(target);
-    bb.set_point(p);
+    let (point, target) = {
+        let bb = b.borrow();
+        let point = bb.point();
+        let line = bb.text.line_of_pos(point);
+        let last = bb.text.line_of_pos(bb.zv);
+        // Moving past the last line stops at its beginning.
+        let target = (line as i128 + (n - 1)).clamp(0, last as i128) as usize;
+        (point, bb.text.line_start(target).clamp(bb.begv, bb.zv))
+    };
+    let position = crate::buffer::extra::f_constrain_to_field(
+        i,
+        vec![
+            Value::Int(target as i128 + 1),
+            Value::Int(point as i128 + 1),
+            Value::from_bool(n != 1),
+            Value::t(),
+        ]
+        .into(),
+    )?;
+    let point = crate::buffer::primitives::goto_char_set_point(
+        i,
+        &b,
+        (position.int().unwrap_or(target as i128 + 1) - 1) as usize,
+    )?;
     // GNU's Lisp defun returns `(goto-char ...)' — the new point.
-    Ok(Value::Int(bb.point() as i128 + 1))
+    Ok(Value::Int(point as i128 + 1))
 }
 
 fn f_move_end_of_line(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -19977,25 +20816,20 @@ fn f_minibufferp(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
 }
 
+fn minibuffer_contents_range(i: &mut Interp) -> Result<crate::lisp::Argv, Flow> {
+    let start = f_minibuffer_prompt_end(i, vec![].into())?;
+    let end = Value::Int(cur(i).borrow().zv as i128 + 1);
+    Ok(vec![start, end].into())
+}
+
 fn f_minibuffer_contents(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fminibuffer_contents: in a minibuffer, the text after the
-    // prompt; otherwise the whole buffer text.
-    let whole = match i.buffers.get(i.current_buffer) {
-        Some(b) => b.borrow().text.text(),
-        None => String::new().into(),
-    };
-    if !i.is_minibuffer(i.current_buffer) {
-        return Ok(Value::string(whole));
-    }
-    let pe = match f_minibuffer_prompt_end(i, vec![].into())? {
-        Value::Int(n) => (n.max(1) - 1) as usize,
-        _ => 0,
-    };
-    let b = cur(i);
-    let bb = b.borrow();
-    let e = bb.text_len();
-    let s = pe.min(e);
-    Ok(Value::string(bb.text.substring(s, e)))
+    let range = minibuffer_contents_range(i)?;
+    crate::buffer::primitives::f_buffer_substring(i, range)
+}
+
+fn f_minibuffer_contents_no_properties(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
+    let range = minibuffer_contents_range(i)?;
+    crate::buffer::primitives::f_buffer_substring_no_properties(i, range)
 }
 
 fn f_delete_minibuffer_contents(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -20004,19 +20838,8 @@ fn f_delete_minibuffer_contents(i: &mut Interp, _a: crate::lisp::Argv) -> EvalRe
     // even outside a minibuffer (`minibuffer-prompt-end' answers
     // point-min there), and inside one erases only past the prompt since
     // the prompt text carries `read-only'.
-    let start = match f_minibuffer_prompt_end(i, vec![].into()) {
-        Ok(Value::Int(p)) => (p - 1).max(0) as usize,
-        _ => 0,
-    };
-    let tlen = cur(i).borrow().text.len();
-    if start < tlen {
-        crate::buffer::primitives::chg_delete(i, start, tlen)?;
-    }
-    let pt = cur(i).borrow().point;
-    if pt > start {
-        cur(i).borrow_mut().set_point(start);
-    }
-    Ok(Value::Nil)
+    let range = minibuffer_contents_range(i)?;
+    crate::buffer::primitives::f_delete_region(i, range)
 }
 
 fn f_minibuffer_depth(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
@@ -20282,6 +21105,27 @@ fn ac_i(i: &mut Interp, k: &str, n: i128) -> Value {
     ac(i, k, Value::Int(n))
 }
 
+fn window_state_dimensions(
+    i: &mut Interp,
+    window: &WindowRef,
+    pixelwise: bool,
+) -> Result<[i128; 2], Flow> {
+    let mut dimensions = [0; 2];
+    for (index, horizontal) in [true, false].into_iter().enumerate() {
+        let size = winxtra::f_window_size(
+            i,
+            vec![
+                Value::Window(window.clone()),
+                Value::from_bool(horizontal),
+                Value::from_bool(pixelwise),
+            ]
+            .into(),
+        )?;
+        dimensions[index] = want_int(i, &size)?;
+    }
+    Ok(dimensions)
+}
+
 /// `window--state-get-1' node body: returns the list ITEMS — TAG,
 /// optional `(last . t)', size slots, slots, then children for
 /// internal windows.  The caller prepends the min-size header.
@@ -20291,17 +21135,17 @@ fn win_state_items(
     writable: bool,
     last: bool,
 ) -> Result<Vec<Value>, Flow> {
-    let (horiz, ww, wh, climit, params, kids) = {
+    let (horiz, climit, params, kids) = {
         let wb = w.borrow();
         (
             wb.horiz,
-            wb.width,
-            wb.height,
-            wb.combination_limit,
+            wb.combination_limit.clone(),
             wb.params.clone(),
             wb.children.clone(),
         )
     };
+    let [ww, wh] = window_state_dimensions(i, w, false)?;
+    let [pw, ph] = window_state_dimensions(i, w, true)?;
     let (nh, nw) = w.borrow().normal_size;
     let mut items = match horiz {
         Some(hor) => {
@@ -20311,45 +21155,36 @@ fn win_state_items(
                 items.push(ac(i, "last", Value::t()));
             }
             items.extend([
-                ac_i(i, "pixel-width", ww as i128),
-                ac_i(i, "pixel-height", wh as i128),
-                ac_i(i, "total-width", ww as i128),
-                ac_i(i, "total-height", wh as i128),
+                ac_i(i, "pixel-width", pw),
+                ac_i(i, "pixel-height", ph),
+                ac_i(i, "total-width", ww),
+                ac_i(i, "total-height", wh),
                 ac(i, "normal-height", Value::float(nh)),
                 ac(i, "normal-width", Value::float(nw)),
-                ac(i, "combination-limit", Value::from_bool(climit)),
+                ac(i, "combination-limit", climit),
             ]);
             items
         }
         None => {
-            let (bufid, point, start, selected, ml, mr) = {
+            let (bufid, point, start, selected) = {
                 let point = window_point(i, w) + 1;
-                let sel = sel_window(i).map(|s| s.borrow().id) == Some(w.borrow().id);
-                (
-                    w.borrow().buffer,
-                    point,
-                    w.borrow().start + 1,
-                    sel,
-                    w.borrow().margins.0 as i128,
-                    w.borrow().margins.1 as i128,
-                )
+                let data = w.borrow();
+                let selected = sel_window(i).is_some_and(|window| Rc::ptr_eq(&window, w));
+                (data.buffer, point, data.start() + 1, selected)
             };
-            let _ = (ml, mr);
             let mut items = vec![Value::Sym(i.q("leaf"))];
             if last {
                 items.push(ac(i, "last", Value::t()));
             }
             items.extend([
-                ac_i(i, "pixel-width", ww as i128),
-                ac_i(i, "pixel-height", wh as i128),
-                ac_i(i, "total-width", ww as i128),
-                ac_i(i, "total-height", wh as i128),
+                ac_i(i, "pixel-width", pw),
+                ac_i(i, "pixel-height", ph),
+                ac_i(i, "total-width", ww),
+                ac_i(i, "total-height", wh),
                 ac(i, "normal-height", Value::float(nh)),
                 ac(i, "normal-width", Value::float(nw)),
             ]);
-            items.push(leaf_buffer_state(
-                i, w, writable, bufid, point, start, selected, ml, mr,
-            ));
+            items.push(leaf_buffer_state(i, w, writable, bufid, point, start, selected)?);
             items
         }
     };
@@ -20392,7 +21227,115 @@ fn win_state_items(
             items.push(Value::list(std::mem::take(&mut child)));
         }
     }
+    if horiz.is_none() {
+        let (next, prev) = window_state_histories(i, w, writable)?;
+        if !next.is_nil() {
+            items.push(ac(i, "next-buffers", next));
+        }
+        if !prev.is_nil() {
+            items.push(ac(i, "prev-buffers", prev));
+        }
+    }
     Ok(items)
+}
+
+fn window_state_buffer_name(i: &mut Interp, buffer: &Value) -> EvalResult {
+    let normalize = i.q("window-state-normalize-buffer-name");
+    let function = i.q("window--state-normalize-buffer-name");
+    if i.symbol_value(normalize).truthy() && i.fbound_p(function) {
+        return i.apply(&Value::Sym(function), vec![buffer.clone()]);
+    }
+    Ok(match buffer {
+        Value::Buffer(buffer) => Value::string(buffer.borrow().name.clone()),
+        _ => Value::Nil,
+    })
+}
+
+fn window_state_histories(
+    i: &mut Interp,
+    window: &WindowRef,
+    writable: bool,
+) -> Result<(Value, Value), Flow> {
+    let (next, prev) = {
+        let window = window.borrow();
+        (window.next_buffers.clone(), window.prev_buffers.clone())
+    };
+    let is_live = |value: &Value| matches!(value, Value::Buffer(buffer) if buffer.borrow().live);
+    let mut next_history = Vec::new();
+    for buffer in next.list_to_vec().unwrap_or_default().into_iter().filter(is_live) {
+        next_history.push(if writable { window_state_buffer_name(i, &buffer)? } else { buffer });
+    }
+
+    let position = |value: Value| match value {
+        Value::Marker(marker) if marker.borrow().buffer.is_some() => {
+            Value::Int(marker.borrow().position as i128 + 1)
+        }
+        _ => Value::Nil,
+    };
+    let mut previous_history = Vec::new();
+    for entry in prev.list_to_vec().unwrap_or_default() {
+        let Ok(fields) = entry.list_to_vec() else { continue };
+        let Some(buffer) = fields.first().filter(|buffer| is_live(buffer)) else { continue };
+        previous_history.push(if writable {
+            Value::list(vec![
+                window_state_buffer_name(i, buffer)?,
+                position(arg(&fields, 1)),
+                position(arg(&fields, 2)),
+            ])
+        } else {
+            entry
+        });
+    }
+    Ok((Value::list(next_history), Value::list(previous_history)))
+}
+
+fn restore_window_state_histories(
+    i: &mut Interp,
+    window: &WindowRef,
+    items: &[Value],
+) -> Result<(), Flow> {
+    let entries = |name| match state_assq(i, items, name) {
+        Some(Value::Cons(cell)) => cell.borrow().cdr.list_to_vec().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let (next, prev) = (entries("next-buffers"), entries("prev-buffers"));
+    let live_buffer_id = |i: &Interp, value: &Value| {
+        i.buffer_id_of(value).filter(|id| i.buffer_live(*id))
+    };
+    let next = next
+        .iter()
+        .filter_map(|entry| live_buffer_id(i, entry).and_then(|id| i.buffer_value(id)))
+        .collect();
+    let marker = |i: &mut Interp, buffer, position: Value| match position {
+        Value::Marker(_) => Ok(position),
+        Value::Nil => {
+            let make_marker = Value::Sym(i.q("make-marker"));
+            i.apply(&make_marker, Vec::new())
+        }
+        value => {
+            let position = want_int(i, &value)?.saturating_sub(1).max(0);
+            let position = usize::try_from(position).unwrap_or(usize::MAX);
+            Ok(window_config_marker(i, buffer, position, false))
+        }
+    };
+    let mut previous = Vec::new();
+    for entry in prev {
+        let Ok(fields) = entry.list_to_vec() else {
+            continue;
+        };
+        let Some(buffer) = fields.first().and_then(|v| live_buffer_id(i, v)) else {
+            continue;
+        };
+        let start = marker(i, buffer, arg(&fields, 1))?;
+        let point = marker(i, buffer, arg(&fields, 2))?;
+        if let Some(buffer) = i.buffer_value(buffer) {
+            previous.push(Value::list(vec![buffer, start, point]));
+        }
+    }
+    let mut window = window.borrow_mut();
+    window.next_buffers = Value::list(next);
+    window.prev_buffers = Value::list(previous);
+    Ok(())
 }
 
 fn window_state_parameter_persistent(
@@ -20453,74 +21396,106 @@ fn leaf_buffer_state(
     point: usize,
     start: usize,
     selected: bool,
-    ml: i128,
-    mr: i128,
-) -> Value {
+) -> EvalResult {
+    let buf = i.buffer_value(bufid).unwrap_or(Value::Nil);
     let (buf_obj, point_obj, start_obj) = if writable {
-        let name = i
-            .buffers
-            .get(bufid)
-            .map(|b| b.borrow().name.clone())
-            .unwrap_or_default();
         (
-            Value::string(name),
+            window_state_buffer_name(i, &buf)?,
             Value::Int(point as i128),
             Value::Int(start as i128),
         )
     } else {
-        let buf = i
-            .buffers
-            .get(bufid)
-            .map(|b| Value::Buffer(b.clone()))
-            .unwrap_or(Value::Nil);
         (
             buf,
             // Markers hold 0-based positions internally.
-            crate::buffer::primitives::new_marker_at(i, bufid, point.saturating_sub(1)),
+            window_config_marker(
+                i,
+                bufid,
+                point.saturating_sub(1),
+                window_config_point_insertion_type(i, bufid),
+            ),
             crate::buffer::primitives::new_marker_at(i, bufid, start.saturating_sub(1)),
         )
     };
+    let window = || vec![Value::Window(w.clone())].into();
+    let hscroll = f_window_hscroll(i, window())?;
+    let fringes = winxtra::f_window_fringes(i, window())?;
+    let margins = f_window_margins(i, window())?;
+    let scroll_bars = winxtra::f_window_scroll_bars(i, window())?;
+    let vscroll = winxtra::f_window_vscroll(i, window())?;
     let buf_state = Value::list(vec![
         buf_obj,
         ac(i, "selected", Value::from_bool(selected)),
-        ac_i(i, "hscroll", 0),
-        Value::list(vec![
-            Value::Sym(i.q("fringes")),
-            Value::Int(0),
-            Value::Int(0),
-            Value::Nil,
-            Value::Nil,
-        ]),
-        {
-            // (margins [LEFT [RIGHT]]) — nonzero widths only.
-            let mut m = vec![Value::Sym(i.q("margins"))];
-            if ml > 0 || mr > 0 {
-                m.push(Value::Int(ml));
-            }
-            if mr > 0 {
-                m.push(Value::Int(mr));
-            }
-            if m.len() == 1 {
-                m.push(Value::Nil);
-            }
-            Value::list(m)
-        },
-        Value::list(vec![
-            Value::Sym(i.q("scroll-bars")),
-            Value::Nil,
-            Value::Int(0),
-            Value::t(),
-            Value::Nil,
-            Value::Int(0),
-            Value::t(),
-            Value::Nil,
-        ]),
-        ac_i(i, "vscroll", 0),
+        ac(i, "hscroll", hscroll),
+        ac(i, "fringes", fringes),
+        ac(i, "margins", margins),
+        ac(i, "scroll-bars", scroll_bars),
+        ac(i, "vscroll", vscroll),
         ac(i, "dedicated", w.borrow().dedicated.clone()),
         ac(i, "point", point_obj),
         ac(i, "start", start_obj),
     ]);
-    Value::cons(Value::Sym(i.q("buffer")), buf_state)
+    Ok(Value::cons(Value::Sym(i.q("buffer")), buf_state))
+}
+
+/// Restore saved display settings and positions once the window has a frame.
+fn restore_window_state_view(
+    i: &mut Interp,
+    window: &WindowRef,
+    state: &[Value],
+) -> Result<(), Flow> {
+    let slot = |i: &Interp, name| match state_assq(i, state, name) {
+        Some(Value::Cons(cell)) => Some(cell.borrow().cdr.clone()),
+        _ => None,
+    };
+    let window = Value::Window(window.clone());
+    if let Some(hscroll) = slot(i, "hscroll") {
+        f_set_window_hscroll(i, vec![window.clone(), hscroll].into())?;
+    }
+    if let Some(fringes) = slot(i, "fringes") {
+        let fringes = crate::lisp::builtins::want_list(i, &fringes)?;
+        let mut arguments = vec![window.clone()];
+        arguments.extend((0..4).map(|index| arg(&fringes, index)));
+        winxtra::f_set_window_fringes(i, arguments.into())?;
+    }
+    if let Some(Value::Cons(margins)) = slot(i, "margins") {
+        let (left, right) = {
+            let margins = margins.borrow();
+            let right = match &margins.cdr {
+                // Older Remacs states serialized both widths as a list.
+                Value::Cons(cell) => cell.borrow().car.clone(),
+                value => value.clone(),
+            };
+            (margins.car.clone(), right)
+        };
+        winxtra::f_set_window_margins(i, vec![window.clone(), left, right].into())?;
+    }
+    if let Some(bars) = slot(i, "scroll-bars") {
+        let bars = crate::lisp::builtins::want_list(i, &bars)?;
+        // GNU records both pixel and cell dimensions. Restore the pixel
+        // dimensions, bar types, and persistence flag.
+        let mut arguments = vec![window.clone()];
+        arguments.extend([0, 2, 3, 5, 6].into_iter().map(|index| arg(&bars, index)));
+        winxtra::f_set_window_scroll_bars(i, arguments.into())?;
+    }
+    if let Some(vscroll) = slot(i, "vscroll") {
+        winxtra::f_set_window_vscroll(i, vec![window.clone(), vscroll].into())?;
+    }
+
+    // In-memory states hold markers that follow edits. Writable states
+    // hold character positions. As in window.el, a detached or invalid
+    // position does not prevent the rest of the state from being restored.
+    if let Some(start) = slot(i, "start")
+        && f_set_window_start(i, vec![window.clone(), start, Value::t()].into()).is_err()
+    {
+        return Ok(());
+    }
+    if let Some(point) = slot(i, "point")
+        && let Ok(position) = crate::lisp::builtins::want_int_or_mark(i, &point)
+    {
+        f_set_window_point(i, vec![window, Value::Int(position)].into())?;
+    }
+    Ok(())
 }
 
 /// `window-state-get' — serializes the frame's window tree (or the
@@ -20591,9 +21566,93 @@ fn state_float(v: &Value) -> Option<f64> {
     }
 }
 
+fn window_state_children<'a>(i: &Interp, slots: &'a [Value]) -> impl Iterator<Item = Vec<Value>> + 'a {
+    let tags = [i.q_soft("leaf"), i.q_soft("vc"), i.q_soft("hc")];
+    slots.iter().filter_map(move |value| {
+        let Value::Cons(cell) = value else { return None };
+        let Value::Sym(tag) = cell.borrow().car else { return None };
+        tags.contains(&Some(tag)).then(|| value.list_to_vec().ok()).flatten()
+    })
+}
+
+fn window_state_safe_extent(i: &Interp, node: &[Value], horizontal: bool, minimum: usize) -> usize {
+    let tag = &node[0];
+    if i.q_soft("leaf").is_some_and(|leaf| i.sym_is(tag, leaf)) {
+        return minimum;
+    }
+    let along_axis = i.q_soft(if horizontal { "hc" } else { "vc" })
+        .is_some_and(|axis| i.sym_is(tag, axis));
+    let children = window_state_children(i, &node[1..])
+        .map(|child| window_state_safe_extent(i, &child, horizontal, minimum));
+    if along_axis {
+        children.fold(0usize, usize::saturating_add)
+    } else {
+        children.max().unwrap_or(minimum)
+    }
+}
+
+fn window_state_child_extents(
+    i: &mut Interp,
+    children: &[Vec<Value>],
+    horizontal: bool,
+    extent: usize,
+    exact: bool,
+    pixel_unit: Option<usize>,
+) -> Result<Vec<usize>, Flow> {
+    if exact {
+        let key = match (pixel_unit.is_some(), horizontal) {
+            (true, true) => "pixel-width",
+            (true, false) => "pixel-height",
+            (false, true) => "total-width",
+            (false, false) => "total-height",
+        };
+        let sizes: Option<Vec<_>> = children.iter().map(|child| {
+            usize::try_from(window_state_slot(i, &child[1..], key).int()?).ok()
+        }).collect();
+        if let Some(sizes) = sizes
+            && sizes.iter().all(|size| *size > 0)
+            && sizes.iter().try_fold(0usize, |sum, size| sum.checked_add(*size)) == Some(extent)
+        {
+            return Ok(sizes);
+        }
+    }
+
+    let minimum = i.q(if horizontal { "window-safe-min-width" } else { "window-safe-min-height" });
+    let minimum = i.symbol_value(minimum).int().unwrap_or(if horizontal { 2 } else { 1 });
+    let minimum = usize::try_from(minimum.max(1)).unwrap_or(usize::MAX)
+        .saturating_mul(pixel_unit.unwrap_or(1));
+    let minimums: Vec<_> = children.iter().map(|child| {
+        window_state_safe_extent(i, child, horizontal, minimum)
+    }).collect();
+    let mut reserved = minimums.iter().fold(0usize, |sum, size| sum.saturating_add(*size));
+    if reserved > extent {
+        return Err(i.error("Cannot resize window to accommodate state"));
+    }
+
+    let key = if horizontal { "normal-width" } else { "normal-height" };
+    let equal = 1.0 / children.len().max(1) as f64;
+    let mut remaining = extent;
+    let mut sizes = Vec::with_capacity(children.len());
+    for (index, (child, minimum)) in children.iter().zip(minimums).enumerate() {
+        reserved -= minimum;
+        let size = if index + 1 == children.len() {
+            remaining
+        } else {
+            let fraction = state_float(&window_state_slot(i, &child[1..], key))
+                .filter(|fraction| fraction.is_finite() && *fraction > 0.0)
+                .unwrap_or(equal);
+            ((extent as f64 * fraction).round_ties_even() as usize)
+                .clamp(minimum, remaining - reserved)
+        };
+        sizes.push(size);
+        remaining -= size;
+    }
+    Ok(sizes)
+}
+
 /// Materialize one `window-state' node as a fresh window covering
-/// (L,T,W,H) and return it.  Child node lists get their share of the
-/// axis via their recorded normal size (equal split when absent).
+/// (L,T,W,H). Reuse saved extents when possible, or round saved
+/// fractions within the safe extent of each remaining subtree.
 fn win_state_materialize(
     i: &mut Interp,
     f: &FrameRef,
@@ -20602,7 +21661,9 @@ fn win_state_materialize(
     t: usize,
     wd: usize,
     h: usize,
+    exact: bool,
     selected: &mut Option<WindowRef>,
+    display_states: &mut Vec<(WindowRef, Vec<Value>)>,
 ) -> Result<WindowRef, Flow> {
     let tag = items
         .first()
@@ -20614,51 +21675,18 @@ fn win_state_materialize(
         let node = Window::new_internal(horiz, l, t, wd, h);
         node.borrow_mut().change_frame = Some(f.borrow().id);
         node.borrow_mut().change_clock = Some(f.borrow().change_stamp.clone());
-        // Children are the trailing elements that are `leaf'/`vc'/
-        // `hc' lists; a `(last . t)' marker rides on the final child.
-        let child_states: Vec<Vec<Value>> = items[1..]
-            .iter()
-            .filter(|v| {
-                list_car_is(i, v, "leaf") || list_car_is(i, v, "vc") || list_car_is(i, v, "hc")
-            })
-            .filter_map(|v| v.list_to_vec().ok())
-            .collect();
-        let n = child_states.len();
-        // Each child's share of the axis comes from its normal size
-        // (fraction of the parent); missing entries split evenly.
-        let fracs: Vec<f64> = child_states
-            .iter()
-            .map(|cs| {
-                let name = if horiz {
-                    "normal-width"
-                } else {
-                    "normal-height"
-                };
-                state_assq(i, &cs[1.min(cs.len())..], name)
-                    .and_then(|e| match e {
-                        Value::Cons(c) => state_float(&c.borrow().cdr),
-                        _ => None,
-                    })
-                    .unwrap_or(1.0 / n.max(1) as f64)
-            })
-            .collect();
-        let fsum: f64 = fracs.iter().sum();
+        let child_states: Vec<_> = window_state_children(i, &items[1..]).collect();
         let axis = if horiz { wd } else { h };
+        let child_extents = window_state_child_extents(i, &child_states, horiz, axis, exact, None)?;
         let mut pos = if horiz { l } else { t };
-        let end = pos + axis;
-        let mut kids: Vec<WindowRef> = Vec::new();
-        for (idx, cs) in child_states.iter().enumerate() {
-            let size = if idx + 1 == n {
-                end.saturating_sub(pos)
-            } else {
-                ((axis as f64 * fracs[idx] / fsum.max(f64::EPSILON)) as usize).max(1)
-            };
+        let mut kids = Vec::new();
+        for (cs, size) in child_states.iter().zip(child_extents) {
             let (cl, ct, cw, ch) = if horiz {
                 (pos, t, size, h)
             } else {
                 (l, pos, wd, size)
             };
-            let child = win_state_materialize(i, f, cs, cl, ct, cw, ch, selected)?;
+            let child = win_state_materialize(i, f, cs, cl, ct, cw, ch, exact, selected, display_states)?;
             let normal = size as f64 / axis.max(1) as f64;
             child.borrow_mut().normal_size = if horiz { (1.0, normal) } else { (normal, 1.0) };
             child.borrow_mut().parent = Some(Rc::downgrade(&node));
@@ -20668,44 +21696,26 @@ fn win_state_materialize(
         node.borrow_mut().children = kids;
         if let Some(cl) = state_assq(i, &items[1..], "combination-limit") {
             if let Value::Cons(c) = cl {
-                node.borrow_mut().combination_limit = c.borrow().cdr.truthy();
+                node.borrow_mut().combination_limit = c.borrow().cdr.clone();
             }
         }
         restore_window_state_parameters(i, &node, &items[1..])?;
         let _ = f;
         Ok(node)
     } else {
-        // Leaf: create a window on the recorded buffer.
-        let bufid = state_assq(i, &items[1..], "buffer")
-            .and_then(|e| match e {
-                Value::Cons(c) => {
-                    let b = c.borrow();
-                    match b.cdr.clone() {
-                        Value::Cons(lst) => Some(lst.borrow().car.clone()),
-                        other => Some(other),
-                    }
-                }
-                _ => None,
-            })
-            .and_then(|bobj| match bobj {
-                Value::Buffer(b) => Some(b.borrow().id),
-                Value::Str(s) => i
-                    .buffers
-                    .by_name(&s.borrow())
-                    .or_else(|| Some(i.create_buffer(&s.borrow()))),
-                _ => None,
-            })
-            .unwrap_or(i.current_buffer);
+        let state = window_state_buffer(i, &items[1..]);
+        let saved_buffer = window_state_live_buffer(i, &arg(&state, 0));
+        let bufid = saved_buffer.unwrap_or(i.current_buffer);
         let w = Window::new(bufid);
+        register_window_buffer(i, &w);
         w.borrow_mut().change_frame = Some(f.borrow().id);
         w.borrow_mut().change_clock = Some(f.borrow().change_stamp.clone());
         let point = i
             .buffers
             .get(bufid)
             .map_or(0, |buffer| buffer.borrow().point());
-        w.borrow_mut().point = point;
+        w.borrow_mut().set_point(point);
         set_window_old_point(i, &mut w.borrow_mut(), point);
-        record_buffer_display(i, bufid);
         {
             let mut wb = w.borrow_mut();
             wb.left = l;
@@ -20713,153 +21723,292 @@ fn win_state_materialize(
             wb.width = wd;
             wb.height = h;
         }
-        // Point/start/dedicated/parameters.
-        let bs = state_assq(i, &items[1..], "buffer").cloned();
-        if let Some(Value::Cons(c)) = &bs {
-            let state: Vec<Value> = c.borrow().cdr.list_to_vec().unwrap_or_default();
-            let int_slot = |i: &Interp, name: &str| -> Option<i128> {
-                state_assq(i, &state, name).and_then(|e| match e {
-                    Value::Cons(c) => c.borrow().cdr.int(),
-                    _ => None,
-                })
-            };
-            if let Some(p) = int_slot(i, "point") {
-                w.borrow_mut().point = (p.max(1) - 1) as usize;
-            }
-            if let Some(s) = int_slot(i, "start") {
-                w.borrow_mut().start = (s.max(1) - 1) as usize;
-            }
-            if state_assq(i, &state, "selected")
-                .and_then(|e| match e {
-                    Value::Cons(c) => Some(c.borrow().cdr.truthy()),
-                    _ => None,
-                })
-                .unwrap_or(false)
-            {
-                *selected = Some(w.clone());
-            }
-            if let Some(Value::Cons(d)) = state_assq(i, &state, "dedicated") {
-                w.borrow_mut().dedicated = d.borrow().cdr.clone();
-            }
+        if saved_buffer.is_some()
+            && window_state_slot(i, &state, "selected").truthy()
+        {
+            *selected = Some(w.clone());
         }
         restore_window_state_parameters(i, &w, &items[1..])?;
+        if !state.is_empty() {
+            display_states.push((w.clone(), items[1..].to_vec()));
+        }
         Ok(w)
     }
 }
 
-/// `window-state-put' — GNU's window.el protocol: a `leaf' state is
-/// applied onto a leaf WINDOW in place; a composite state, or a leaf
-/// state replacing an internal WINDOW, installs a fresh subtree.
-fn f_window_state_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU window.el order:
-    // `(window-live-p window)' gate first — nil WINDOW resolves to the
-    // selected window via `window-normalize-window', a non-window/dead
-    // one is the plain "N is not a valid window" error.  THEN the state
-    // argument's `assq' reads signal `wrong-type-argument listp'.
-    let w = match arg(&a, 1) {
-        Value::Nil => sel_window(i).ok_or_else(|| i.error("No window"))?,
-        Value::Window(w) => {
-            if w.borrow().dead {
-                let shown = i.princ_to_string(&arg(&a, 1));
-                return Err(i.error(format!("{shown} is not a valid window")));
-            }
-            w
-        }
-        other => {
-            let shown = i.princ_to_string(&other);
-            return Err(i.error(format!("{shown} is not a valid window")));
-        }
-    };
-    if !matches!(a[0], Value::Cons(_) | Value::Nil) {
-        return Err(i.wrong_type_mut("listp", &a[0]));
+fn window_state_slot(i: &Interp, items: &[Value], name: &str) -> Value {
+    match state_assq(i, items, name) {
+        Some(Value::Cons(cell)) => cell.borrow().cdr.clone(),
+        _ => Value::Nil,
     }
-    // A well-formed state is a list (HEADER TAG . SLOTS); a short list
-    // dies on GNU's number-or-marker check.
-    let items = match a[0].list_to_vec() {
-        Ok(v) if v.len() >= 2 => v,
-        _ => return Err(i.wrong_type_mut("number-or-marker-p", &Value::Nil)),
+}
+
+fn window_state_buffer(i: &Interp, items: &[Value]) -> Vec<Value> {
+    window_state_slot(i, items, "buffer")
+        .list_to_vec()
+        .unwrap_or_default()
+}
+
+fn window_state_live_buffer(i: &Interp, buffer: &Value) -> Option<usize> {
+    i.buffer_id_of(buffer).filter(|id| i.buffer_live(*id))
+}
+
+fn restore_window_state_leaf(
+    i: &mut Interp,
+    window: &WindowRef,
+    items: &[Value],
+    missing: &mut Vec<Value>,
+) -> Result<(), Flow> {
+    let state = window_state_buffer(i, items);
+    let Some((saved_buffer, state)) = state.split_first() else {
+        return Ok(());
     };
+    let dedicated = window_state_slot(i, state, "dedicated");
+    if window_state_live_buffer(i, saved_buffer).is_some() {
+        f_set_window_buffer(i, vec![Value::Window(window.clone()), saved_buffer.clone()].into())?;
+        restore_window_state_histories(i, window, items)?;
+        restore_window_state_view(i, window, state)?;
+        window.borrow_mut().dedicated = dedicated;
+    } else if !window.borrow().minibuffer {
+        window.borrow_mut().dedicated = Value::Nil;
+        let previous = Value::Sym(i.q("switch-to-prev-buffer"));
+        i.apply(&previous, vec![Value::Window(window.clone())])?;
+        let saved_position = |name| match window_state_slot(i, state, name) {
+            Value::Marker(marker) => Value::Int(marker.borrow().position as i128 + 1),
+            value => value,
+        };
+        missing.push(Value::list(vec![
+            Value::Window(window.clone()),
+            saved_buffer.clone(),
+            saved_position("start"),
+            saved_position("point"),
+            dedicated,
+            Value::Nil,
+        ]));
+    }
+    Ok(())
+}
+
+fn finish_window_restore(
+    i: &mut Interp,
+    frame: &FrameRef,
+    missing: Vec<Value>,
+    configuration: bool,
+) -> EvalResult {
+    let option = i.q("window-restore-killed-buffer-windows");
+    let policy = i.symbol_value(option);
+    let dedicated = i.q("dedicated");
+    let delete = i.q("delete");
+    let config_policy = configuration && (i.sym_is(&policy, dedicated) || i.sym_is(&policy, delete));
+    if !config_policy && crate::lisp::builtins::data::functionp_checked(i, &policy)? {
+        let reason = Value::Sym(i.q(if configuration { "configuration" } else { "state" }));
+        i.apply(
+            &policy,
+            vec![Value::Frame(frame.clone()), Value::list(missing.into_iter().rev().collect()), reason],
+        )?;
+    } else {
+        let dedicated_only = i.sym_is(&policy, dedicated) || (configuration && policy.is_nil());
+        let delete_missing = !configuration && (policy.is_nil() || i.sym_is(&policy, delete));
+        let deletable = Value::Sym(i.q("window-deletable-p"));
+        let delete_window = Value::Sym(i.q("delete-window"));
+        for entry in missing.into_iter().rev() {
+            let fields = entry.list_to_vec().unwrap_or_default();
+            if configuration && arg(&fields, 5).truthy() {
+                continue;
+            }
+            if !(delete_missing || (dedicated_only && arg(&fields, 4).truthy())) {
+                continue;
+            }
+            let Value::Window(window) = arg(&fields, 0) else {
+                continue;
+            };
+            if !window.borrow().dead
+                && matches!(i.apply(&deletable, vec![Value::Window(window.clone())])?, Value::Sym(sym::T))
+            {
+                i.apply(&delete_window, vec![Value::Window(window)])?;
+            }
+        }
+    }
+    Ok(Value::from_bool(configuration))
+}
+
+// Resolve the pixel geometry after the cell tree is attached to its frame.
+fn restore_window_state_pixels(
+    i: &mut Interp,
+    frame: &FrameRef,
+    window: &WindowRef,
+    slots: &[Value],
+    exact: bool,
+) -> Result<(), Flow> {
+    let (axis, children) = {
+        let window = window.borrow();
+        (window.horiz, window.children.clone())
+    };
+    let Some(horizontal) = axis else { return Ok(()) };
+    let states: Vec<_> = window_state_children(i, slots).collect();
+    let extent = winxtra::window_pixel_extent(i, window, horizontal)?.max(0) as usize;
+    let cell_size = if horizontal {
+        frame_char_width(i, frame)
+    } else {
+        frame_char_height(i, frame)
+    };
+    let sizes = window_state_child_extents(
+        i, &states, horizontal, extent, exact, Some(cell_size.max(1)),
+    )?;
+    for (child, wanted) in children.iter().zip(sizes) {
+        let delta = wanted as i128 - winxtra::window_pixel_extent(i, child, horizontal)?;
+        let mut child = child.borrow_mut();
+        if horizontal {
+            child.pixelwise_width_adjustment += delta;
+        } else {
+            child.pixelwise_height_adjustment += delta;
+        }
+    }
+    for (window, state) in children.iter().zip(states) {
+        restore_window_state_pixels(i, frame, window, &state[1..], exact)?;
+    }
+    Ok(())
+}
+
+fn validate_window_state_size(
+    i: &mut Interp,
+    window: &WindowRef,
+    items: &[Value],
+    ignore: &Value,
+) -> Result<(bool, Option<bool>), Flow> {
+    let slots = &items[2..];
+    let saved_cells = [
+        window_state_slot(i, slots, "total-width"),
+        window_state_slot(i, slots, "total-height"),
+    ];
+    let saved_pixels = [
+        window_state_slot(i, slots, "pixel-width"),
+        window_state_slot(i, slots, "pixel-height"),
+    ];
+    let cells = window_state_dimensions(i, window, false)?;
+    let pixels = window_state_dimensions(i, window, true)?;
+    let matches_dimensions = |saved: &[Value; 2], actual: [i128; 2]| {
+        saved.iter().zip(actual).all(|(value, size)| value.int() == Some(size))
+    };
+    // Old Remacs states stored cell counts in the pixel slots. The same
+    // layout is used by states saved on a terminal with one-pixel cells.
+    let approximate_pixels = frame_of_window(i, window).is_some_and(|frame| {
+        frame_is_graphical(i, &frame) && !ns_frame::has_native_layout(&frame)
+    });
+    let legacy_cells = pixels != cells && saved_pixels.iter().zip(&saved_cells)
+        .all(|(pixel, cell)| pixel.int() == cell.int());
+    let pixelwise = !approximate_pixels && !legacy_cells && saved_pixels.iter().all(Value::truthy);
+    let exact_cells = matches_dimensions(&saved_cells, cells);
+    let exact_pixels = pixelwise && matches_dimensions(&saved_pixels, pixels);
+    let pixel_layout = (pixelwise && pixels != cells).then_some(exact_pixels);
+    if exact_cells || exact_pixels {
+        return Ok((exact_cells, pixel_layout));
+    }
+
+    let header = items[0].list_to_vec().unwrap_or_default();
+    let available = if pixelwise { pixels } else { cells };
+    let fits = |i: &mut Interp, suffix: &str| -> Result<bool, Flow> {
+        let prefix = if pixelwise { "min-pixel" } else { "min" };
+        for (axis, available) in ["width", "height"].into_iter().zip(available) {
+            let name = format!("{prefix}-{axis}{suffix}");
+            let minimum = window_state_slot(i, &header, &name);
+            let minimum = crate::lisp::builtins::want_int_or_mark(i, &minimum)?;
+            if minimum > available {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if fits(i, "")? {
+        return Ok((false, pixel_layout));
+    }
+    if ignore.truthy() {
+        let safe = i.q("safe");
+        if fits(i, "-ignore")? || (i.sym_is(ignore, safe) && fits(i, "-safe")?) {
+            return Ok((false, pixel_layout));
+        }
+    }
+    let window = i.princ_to_string(&Value::Window(window.clone()));
+    Err(i.error(format!("Window {window} too small to accommodate state")))
+}
+
+/// window.el replaces an omitted or internal target before inspecting STATE.
+/// A caller supplying a live window keeps its identity for a leaf state.
+fn f_window_state_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let root = arg(&a, 1);
+    let mut w = win_err_valid(i, &root)?;
+    let parsed = match &a[0] {
+        state @ (Value::Cons(_) | Value::Nil) => match state.list_to_vec() {
+            Ok(items) if items.len() >= 2 => Ok(items),
+            _ => Err(i.wrong_type_mut("number-or-marker-p", &Value::Nil)),
+        },
+        other => Err(i.wrong_type_mut("listp", other)),
+    };
+    let (exact, pixel_layout) = if let Ok(items) = &parsed {
+        let target = if root.is_nil() {
+            frame_of_window(i, &w)
+                .and_then(|frame| frame.borrow().root.clone())
+                .unwrap_or_else(|| w.clone())
+        } else {
+            w.clone()
+        };
+        validate_window_state_size(i, &target, items, &arg(&a, 2))?
+    } else {
+        (false, None)
+    };
+    if root.is_nil() || w.borrow().horiz.is_some() {
+        let keep = if root.is_nil() {
+            Value::Window(w)
+        } else {
+            let side = i.q("window-side");
+            let mut leaves = Vec::new();
+            subtree_leaves(&w, &mut leaves);
+            leaves.into_iter()
+                .find(|leaf| crate::lisp::eval::plist_get(&leaf.borrow().params, side).is_nil())
+                .map_or(Value::Nil, Value::Window)
+        };
+        window_collapse::f_delete_other_windows_internal(i, vec![keep.clone(), root].into())?;
+        let width = i.q("window-safe-min-width");
+        let size = i.symbol_value(width);
+        let split = Value::Sym(i.q("split-window"));
+        let replacement = i.apply(&split, vec![keep.clone(), size, Value::Sym(sym::T)])?;
+        let delete = Value::Sym(i.q("delete-window"));
+        i.apply(&delete, vec![keep])?;
+        w = win_live(i, &replacement)?;
+    }
+    w.borrow_mut().dedicated = Value::Nil;
+    let items = parsed?;
     let tag = i
         .sym_id(&items[1])
         .map(|s| i.symbol_name(s))
         .unwrap_or_default();
-    let target_is_internal = w.borrow().horiz.is_some();
-    if tag == "leaf" && !target_is_internal {
-        // Apply the leaf spec onto W in place: display its buffer,
-        // restore point/start/params.
-        if let Some(bs) = state_assq(i, &items[2..], "buffer").cloned() {
-            if let Value::Cons(c) = &bs {
-                let (bobj, state) = {
-                    let cb = c.borrow();
-                    let lst = cb.cdr.clone();
-                    let bobj = match &lst {
-                        Value::Cons(head) => Some(head.borrow().car.clone()),
-                        _ => None,
-                    };
-                    (bobj, lst.list_to_vec().unwrap_or_default())
-                };
-                if let Some(bobj) = bobj {
-                    let bid = match &bobj {
-                        Value::Buffer(b) => Some(b.borrow().id),
-                        Value::Str(s) => i.buffers.by_name(&s.borrow()),
-                        _ => None,
-                    };
-                    if let Some(bid) = bid {
-                        let point = i
-                            .buffers
-                            .get(bid)
-                            .map_or(0, |buffer| buffer.borrow().point());
-                        w.borrow_mut().buffer = bid;
-                        set_window_old_point(i, &mut w.borrow_mut(), point);
-                        record_buffer_display(i, bid);
-                    }
-                }
-                for e in &state {
-                    if let Value::Cons(slot) = e {
-                        let (name, val) = {
-                            let sb = slot.borrow();
-                            (sb.car.clone(), sb.cdr.clone())
-                        };
-                        if let Value::Sym(s) = &name {
-                            match (i.symbol_name(*s).as_str(), val.int()) {
-                                ("point", Some(p)) => {
-                                    w.borrow_mut().point = (p.max(1) - 1) as usize;
-                                }
-                                ("start", Some(s2)) => {
-                                    w.borrow_mut().start = (s2.max(1) - 1) as usize;
-                                }
-                                ("dedicated", _) => {
-                                    w.borrow_mut().dedicated = val.clone();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let Some(f) = frame_of_window(i, &w).or_else(|| sel_frame(i)) else {
+        return Err(i.error("No frame"));
+    };
+    let mut missing = Vec::new();
+    if tag == "leaf" {
+        let state = window_state_buffer(i, &items[2..]);
+        let select = window_state_slot(i, &state, "selected").truthy()
+            && window_state_live_buffer(i, &arg(&state, 0)).is_some();
         restore_window_state_parameters(i, &w, &items[2..])?;
-        if sel_window(i)
-            .as_ref()
-            .is_some_and(|selected| Rc::ptr_eq(selected, &w))
-        {
+        restore_window_state_leaf(i, &w, &items[2..], &mut missing)?;
+        if select {
+            f_select_window(i, vec![Value::Window(w)].into())?;
+        } else if sel_window(i).is_some_and(|selected| Rc::ptr_eq(&selected, &w)) {
             let (buffer_id, point) = {
                 let window = w.borrow();
-                (window.buffer, window.point)
+                (window.buffer, window.point())
             };
             if let Some(buffer) = i.buffers.get(buffer_id) {
                 buffer.borrow_mut().set_point(point);
             }
         }
-        return Ok(Value::Nil);
+        return finish_window_restore(i, &f, missing, false);
     }
     if tag != "leaf" && tag != "vc" && tag != "hc" {
         return Err(i.error("Invalid window state"));
     }
-    // Rebuild: replace W with a fresh leaf or internal subtree.
-    let Some(f) = frame_of_window(i, &w).or_else(|| sel_frame(i)) else {
-        return Err(i.error("No frame"));
-    };
+    // Replace W with the rebuilt subtree.
     let (wl, wt, ww, wh) = {
         let wb = w.borrow();
         (wb.left, wb.top, wb.width, wb.height)
@@ -20867,8 +22016,17 @@ fn f_window_state_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let par = w_parent(&w);
     let sel_was_w = f.borrow().selected.borrow().id == w.borrow().id;
     let mut selected: Option<WindowRef> = None;
-    let node = win_state_materialize(i, &f, &items[1..], wl, wt, ww, wh, &mut selected)?;
-    node.borrow_mut().normal_size = w.borrow().normal_size;
+    let mut display_states = Vec::new();
+    let node = win_state_materialize(
+        i, &f, &items[1..], wl, wt, ww, wh, exact, &mut selected, &mut display_states,
+    )?;
+    {
+        let old = w.borrow();
+        let mut new = node.borrow_mut();
+        new.normal_size = old.normal_size;
+        new.pixelwise_width_adjustment = old.pixelwise_width_adjustment;
+        new.pixelwise_height_adjustment = old.pixelwise_height_adjustment;
+    }
     // Splice the new node into the tree where W sat.
     match &par {
         Some(p) => {
@@ -20894,55 +22052,64 @@ fn f_window_state_put(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     {
         let mut fb = f.borrow_mut();
         fb.windows = leaves;
-        if let Some(s) = &selected {
-            fb.selected = s.clone();
-        } else if sel_was_w {
-            if let Some(first) = fb.windows.first() {
-                fb.selected = first.clone();
-            }
+        // Keep a live frame selection while applying state. Preserve an
+        // unaffected selection until the explicit selection below.
+        if sel_was_w
+            && let Some(window) = selected.as_ref().or_else(|| fb.windows.first())
+        {
+            fb.selected = window.clone();
         }
     }
-    if let Some(s) = &selected {
-        let bid = s.borrow().buffer;
-        if let Some(b) = i.buffers.get(bid) {
-            b.borrow_mut().set_point(s.borrow().point);
-            i.set_current_buffer(bid);
-        }
+    if let Some(exact_pixels) = pixel_layout {
+        restore_window_state_pixels(i, &f, &node, &items[2..], exact_pixels)?;
     }
-    Ok(Value::Nil)
+    for (window, slots) in display_states {
+        restore_window_state_leaf(i, &window, &slots, &mut missing)?;
+    }
+    if let Some(window) = selected {
+        f_select_window(i, vec![Value::Window(window)].into())?;
+    }
+    finish_window_restore(i, &f, missing, false)
 }
 
 /// `Snarf-documentation' — opens FILE inside `doc-directory'; GNU
 /// signals file-missing when the doc file is absent.
 fn f_snarf_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    use std::io::Read;
+
     let name = match &a[0] {
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
     let dir_sym = i.q("doc-directory");
-    let dir = match i.symbol_value(dir_sym) {
+    let mut path = match i.symbol_value(dir_sym) {
         Value::Str(s) => s.borrow().clone(),
-        _ => String::new().into(),
+        other => return Err(i.wrong_type_mut("stringp", &other)),
     };
-    let path = if name.starts_with('/') {
-        name
-    } else {
-        format!("{dir}{name}").into()
-    };
-    if native_path(i, &path)?.exists() {
-        // Real doc-file parsing is not wired up; an existing file
-        // still yields nil rather than a doc string here.
-        return Ok(Value::Nil);
-    }
-    let s = i.q("file-missing");
-    Err(i.signal_data(
-        s,
-        vec![
-            Value::string("Opening doc string file"),
-            Value::string("No such file or directory"),
-            Value::string(path),
-        ],
-    ))
+    path.append(&name);
+    let native = coded_native_path(i, &Value::string(path.clone()))?;
+    let mut file = std::fs::File::open(&native).map_err(|error| {
+        let symbol = file_io_error_symbol(i, &error);
+        i.signal_data(
+            symbol,
+            vec![
+                Value::string("Opening doc string file"),
+                Value::string(file_error_string(&error)),
+                Value::string(path.clone()),
+            ],
+        )
+    })?;
+    crate::lisp::builtins::misc::ensure_subr_doc_offsets(i);
+    let active_file = i.q("internal-doc-file-name");
+    i.store_internal_value(active_file, a[0].clone());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| {
+        i.signal_data(
+            sym::ERROR,
+            vec![Value::string("DOC file invalid at position 0")],
+        )
+    })?;
+    crate::lisp::builtins::misc::snarf_doc(i, &bytes)
 }
 
 fn f_minibuffer_message(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -21034,7 +22201,7 @@ fn read_number_prompt(i: &mut Interp, prompt: &Value, default: &Value) -> EmacsT
 fn minibuf_or(
     i: &mut Interp,
     prompt: &Value,
-    args: crate::lisp::eval::MinibufArgs,
+    mut args: crate::lisp::eval::MinibufArgs,
 ) -> Result<Option<Value>, Flow> {
     // GNU `read_minibuf_noninteractive'/`read_minibuf' CHECK_STRINGs
     // the prompt outright — nil is NOT accepted.
@@ -21042,6 +22209,9 @@ fn minibuf_or(
         Value::Str(s) => s.borrow().clone(),
         other => return Err(i.wrong_type_mut("stringp", other)),
     };
+    if !args.keymap.is_nil() {
+        args.keymap = require_keymap(i, &args.keymap)?;
+    }
     if i.minibuf_reader.is_none() {
         i.check_minibuffer_initial_contents(&args.initial)?;
     }
@@ -21052,7 +22222,7 @@ fn minibuf_or(
     if i.minibuf_reader.is_none() {
         return Err(batch_eof(i));
     }
-    Ok(Some(Value::string(i.minibuf_read(&p, args)?)))
+    Ok(Some(i.minibuf_read_value(&p, args)?))
 }
 
 fn f_read_from_minibuffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -21063,6 +22233,7 @@ fn f_read_from_minibuffer(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         defalt: arg(&a, 5),
         initial: arg(&a, 1),
         keymap: arg(&a, 2),
+        inherit_input_method: arg(&a, 6).truthy(),
     };
     if let Some(s) = minibuf_or(i, &a[0], args)? {
         if !arg(&a, 3).is_nil() {
@@ -21990,6 +23161,7 @@ fn f_read_string(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         initial: arg(&a, 1),
         hist: arg(&a, 2),
         defalt: d.clone(),
+        inherit_input_method: arg(&a, 4).truthy(),
         ..Default::default()
     };
     if let Some(s) = minibuf_or(i, &a[0], args)? {
@@ -22306,10 +23478,11 @@ fn f_call_interactively(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
             return Err(i.wrong_type_mut("vectorp", k));
         }
     }
-    i.call_interactively_with_keys(&a[0], &arg(&a, 2))
+    i.call_interactively_with_record(&a[0], &arg(&a, 2), arg(&a, 1).truthy())
 }
 
 fn f_execute_extended_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
+    let prefix = a[0].clone();
     // GNU: COMMAND-NAME (interactively from `read-extended-command')
     // skips the "M-x " prompt.
     let supplied = a.get(1).and_then(|v| match v {
@@ -22324,7 +23497,12 @@ fn f_execute_extended_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
             // with `commandp' + must-match (TAB works, junk rejected);
             // batch reads the name from stdin like every minibuffer read.
             let rec = i.q("read-extended-command");
-            match i.apply(&Value::Sym(rec), vec![])? {
+            let current_prefix = i.q("current-prefix-arg");
+            let mark = i.specbind_depth();
+            i.specbind(current_prefix, prefix.clone())?;
+            let result = i.apply(&Value::Sym(rec), vec![]);
+            i.unbind_to(mark)?;
+            match result? {
                 Value::Str(s) => s.borrow().clone(),
                 v => i.princ_to_string(&v),
             }
@@ -22338,10 +23516,30 @@ fn f_execute_extended_command(i: &mut Interp, a: crate::lisp::Argv) -> EvalResul
     // (callint.c `commandp' failure message, not "M-x ... undefined").
     // `error_q' applies text-quoting-style to the grave quotes like GNU's
     // doprnt does — the file name argument stays verbatim.
-    if !i.fbound_p(sym) || !f_commandp(i, vec![Value::Sym(sym), Value::t()].into())?.truthy() {
+    if !i.fbound_p(sym) || !f_commandp(i, vec![Value::Sym(sym)].into())?.truthy() {
         return Err(i.error_q("`%s' is not a valid command name", &[&name]));
     }
-    i.command_execute(&Value::Sym(sym))
+    // Treat M-x NAME RET as a binding for the selected command.
+    i.command_key_events = std::iter::once(Value::Int(CHAR_META | 'x' as i128))
+        .chain(name.chars().map(|ch| Value::Int(i128::from(ch.code()))))
+        .chain(std::iter::once(Value::Int(13)))
+        .collect();
+    i.command_key_start = 0;
+    for name in ["this-command", "real-this-command"] {
+        let variable = i.q(name);
+        i.store_internal_value(variable, Value::Sym(sym));
+    }
+    let pending_prefix = i.q("prefix-arg");
+    let command_execute = i.q("command-execute");
+    let record = i.q("record");
+    let mark = i.specbind_depth();
+    i.specbind(pending_prefix, prefix)?;
+    let result = i.apply(
+        &Value::Sym(command_execute),
+        vec![Value::Sym(sym), Value::Sym(record)],
+    );
+    i.unbind_to(mark)?;
+    result
 }
 
 // ---------- keyboard macros ----------
@@ -22350,70 +23548,34 @@ fn kbd_var(i: &mut Interp, name: &str) -> SymId {
     i.q(name)
 }
 
-/// GNU's `make_event_array`: string when every event is a character,
-/// vector otherwise.
-fn macro_events_value(events: &[Value]) -> Value {
-    // GNU's `make_event_array`: nil count → empty vector; all
-    // characters → string; otherwise a vector.
-    if events.is_empty() {
-        return Value::vector(Vec::new());
-    }
-    if events
-        .iter()
-        .all(|e| matches!(e, Value::Int(n) if *n >= 0 && *n < 0x400000))
-    {
-        let s: crate::lisp::text::EmacsText = events
-            .iter()
-            .filter_map(|e| match e {
-                Value::Int(n) => crate::lisp::text::EmacsChar::new(*n as u32),
-                _ => None,
-            })
-            .collect();
-        Value::string(s)
-    } else {
-        Value::vector(events.to_vec())
-    }
-}
-
 #[cfg(test)]
 mod wide_macro_event_tests {
     use super::*;
     #[test]
     fn recorded_characters_keep_full_emacs_codes() {
         let codes = [0, 65, 0xf0080, 0xd800, 0x1a0000, 0x3fff80, 0x3fffff];
-        let events: Vec<_> = codes.into_iter().map(Value::Int).collect();
-        let Value::Str(text) = macro_events_value(&events) else {
-            panic!("character macro must be a string")
+        let mut interp = Interp::vacant();
+        interp.noninteractive = false;
+        interp.kbd_macro_events = codes.into_iter().map(Value::Int).collect();
+        let Value::Vec(events) = end_kbd_macro_recording(&mut interp) else {
+            panic!("recorded macro must be a vector")
         };
         assert_eq!(
-            text.borrow()
-                .chars()
-                .map(|c| c.code() as i128)
-                .collect::<Vec<_>>(),
+            events.borrow().iter().filter_map(Value::int).collect::<Vec<_>>(),
             codes
         );
     }
-    #[test]
-    fn empty_and_non_character_macros_remain_vectors() {
-        let Value::Vec(empty) = macro_events_value(&[]) else {
-            panic!("empty macro must be a vector")
-        };
-        assert!(empty.borrow().is_empty());
-        let Value::Vec(events) = macro_events_value(&[Value::Int(0xd800), Value::Int(0x400000)])
-        else {
-            panic!("non-character macro must be a vector")
-        };
-        assert!(matches!(events.borrow()[0], Value::Int(0xd800)));
-        assert!(matches!(events.borrow()[1], Value::Int(0x400000)));
-    }
 }
 
-fn macro_events(v: &Value) -> Vec<Value> {
+fn macro_events(i: &Interp, v: &Value) -> Vec<Value> {
     match v {
         Value::Str(s) => s
             .borrow()
             .chars()
-            .map(|c| Value::Int(c.code() as i128))
+            // String-form macros retain the legacy encoding of Meta in
+            // character codes 128–255, even for multibyte strings.
+            // Raw byte characters inside multibyte strings stay raw.
+            .map(|c| Value::Int(string_key_code(c, c.byte8().is_none() || i.is_unibyte_str(s))))
             .collect(),
         Value::Vec(v) => v.borrow().clone(),
         _ => Vec::new(),
@@ -22421,11 +23583,12 @@ fn macro_events(v: &Value) -> Vec<Value> {
 }
 
 /// Decode characters, named events and native menu's (menu-bar) prefix.
-fn macro_event_codes(i: &mut Interp, value: &Value) -> Result<Vec<i128>, Flow> {
+pub(crate) fn macro_event_codes(i: &mut Interp, value: &Value) -> Result<Vec<(i128, Option<Value>)>, Flow> {
     let mut codes = Vec::new();
-    for event in macro_events(value) {
+    for event in macro_events(i, value) {
         if let Some(code) = key_seq_elt(i, &event)? {
-            codes.push(code);
+            let payload = crate::frontend::mouse_event_position(&event).map(|_| event);
+            codes.push((code, payload));
         }
     }
     Ok(codes)
@@ -22436,24 +23599,25 @@ fn f_defining_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // continues the last macro; `defining-kbd-macro` the variable holds
     // the state.
     let defining = kbd_var(i, "defining-kbd-macro");
+    if i.symbol_value(defining).truthy() {
+        return Err(i.error("Already defining kbd macro"));
+    }
     if a[0].truthy() {
-        if !i.symbol_value(defining).truthy() {
-            // Seed from `last-kbd-macro`; GNU errors arrayp on nil.
-            let lk = i.q("last-kbd-macro");
-            let last = i.symbol_value(lk);
-            match &last {
-                Value::Str(_) | Value::Vec(_) => {
-                    i.kbd_macro_events = macro_events(&last);
-                }
-                other => return Err(i.wrong_type_mut("arrayp", other)),
-            }
-            i.message("Appending to kbd macro...");
+        let lk = i.q("last-kbd-macro");
+        let last = i.symbol_value(lk);
+        if !matches!(&last, Value::Str(_) | Value::Vec(_)) {
+            return Err(i.wrong_type_mut("arrayp", &last));
         }
+        // Replay before entering recording mode. A failed replay leaves
+        // the previous macro intact and does not start a new recording.
+        if !arg(&a, 1).truthy() {
+            f_execute_kbd_macro(i, vec![last.clone()].into())?;
+        }
+        i.kbd_macro_events = macro_events(i, &last);
+        i.message("Appending to kbd macro...");
     } else {
         i.kbd_macro_events.clear();
-        if !i.symbol_value(defining).truthy() {
-            i.message("Defining kbd macro...");
-        }
+        i.message("Defining kbd macro...");
     }
     i.kbd_macro_mark = i.kbd_macro_events.len();
     i.store_internal_value(defining, Value::t());
@@ -22501,7 +23665,7 @@ fn end_kbd_macro_recording(i: &mut Interp) -> Value {
         events.clear();
     }
     i.kbd_macro_mark = 0;
-    let last = macro_events_value(&events);
+    let last = Value::vector(events);
     let lk = i.q("last-kbd-macro");
     i.store_internal_value(lk, last.clone());
     last
@@ -22524,11 +23688,6 @@ fn f_cancel_kbd_macro_events(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResul
     i.kbd_macro_events.truncate(i.kbd_macro_mark);
     Ok(Value::Nil)
 }
-/// `command-execute' routes keyboard-macro strings/vectors here
-/// (GNU `command_execute' → `Fexecute_kbd_macro').
-pub(crate) fn f_execute_kbd_macro_pub(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    f_execute_kbd_macro(i, a)
-}
 fn f_execute_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // (execute-kbd-macro MACRO &optional COUNT LOOPFUNC)
     // GNU macros.c Fexecute_kbd_macro: MACRO is resolved through
@@ -22547,6 +23706,7 @@ fn f_execute_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         return Err(i.error("Keyboard macros must be strings or vectors"));
     }
     let events = macro_event_codes(i, &final_v)?;
+    let events_generation = i.macro_array_mutation_generation;
     let loopfunc = arg(&a, 2);
     // The buffer shown in the currently selected window is made current.
     let sw = i.q("selected-window");
@@ -22565,93 +23725,68 @@ fn f_execute_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let rtc = i.q("real-this-command");
     let saved_macro = i.symbol_value(ek);
     let saved_index = i.symbol_value(eki);
+    let saved_position = i.macro_replay_position;
+    let saved_source = i.macro_replay_source.take();
+    let saved_generation = i.macro_replay_generation;
     let saved_real_command = i.symbol_value(rtc);
     let saved_strict = i.macro_strict;
     i.macro_strict = true;
-    let mut repeat: i128 = count;
-    let mut iterations: i128 = 0;
-    // When this call itself runs during a macro drain, its events must go
-    // *before* the outer call's still-queued events (GNU's macro stack).
-    // `outer_rest' is the count of events that existed at call entry; our
-    // insertions go ahead of them at index (len - outer_rest), and the
-    // drain stops after our own events are consumed.
+    let mut repeat = count;
+    // Keep the caller's pending events behind this macro's events.
     let outer_rest = if i.macro_replaying {
         i.macro_replay.len()
     } else {
         0
     };
-    loop {
-        // GNU do/while: at least one iteration is attempted even when
-        // COUNT is 0 (the "until error" case) or negative.
-        // GNU updates these C-backed variables directly, without invoking
-        // Lisp variable watchers.
-        i.store_internal_value(ek, final_v.clone());
-        i.store_internal_value(eki, Value::Int(0));
-        i.store_internal_value(pa, Value::Nil);
-        if !loopfunc.is_nil() {
-            let cont = i.apply(&loopfunc, vec![]);
-            match cont {
-                Ok(v) if v.is_nil() => break,
-                Ok(_) => {}
-                Err(e) => {
-                    i.macro_strict = saved_strict;
-                    i.store_internal_value(ek, saved_macro);
-                    i.store_internal_value(eki, saved_index);
-                    i.store_internal_value(rtc, saved_real_command);
-                    return Err(e);
+    let result = (|| {
+        loop {
+            // GNU starts an iteration even when the requested count is
+            // nonpositive. Those counts continue until a stop or error.
+            i.store_internal_value(ek, final_v.clone());
+            i.store_internal_value(eki, Value::Int(0));
+            i.macro_replay_position = 0;
+            i.macro_replay_source = Some(final_v.clone());
+            i.macro_replay_generation = events_generation;
+            i.store_internal_value(pa, Value::Nil);
+            if !loopfunc.is_nil() && i.apply(&loopfunc, vec![])?.is_nil() {
+                break;
+            }
+
+            let insertion = i.macro_replay.len().saturating_sub(outer_rest);
+            for (offset, event) in events.iter().enumerate() {
+                i.macro_replay.insert(insertion + offset, event.clone());
+            }
+            crate::frontend::replay_macro_events(i, outer_rest);
+            if let Some(flow) = i.macro_pending_flow.take() {
+                return Err(flow);
+            }
+            if i.quit_editor {
+                break;
+            }
+            // Empty macros execute no commands that would otherwise poll
+            // for a terminal quit, so check at each iteration boundary.
+            i.with_local_terminal_quit_poll(true, Interp::maybe_quit)?;
+            if repeat > 0 {
+                repeat -= 1;
+                if repeat == 0 {
+                    break;
                 }
             }
-        }
-        if i.macro_replaying {
-            // Nested call inside a drain: insert ahead of the outer
-            // events left in the queue.
-            let pos = i.macro_replay.len() - outer_rest;
-            for (off, k) in events.iter().enumerate() {
-                i.macro_replay.insert(pos + off, *k);
-            }
-        } else {
-            for k in &events {
-                i.macro_replay.push_back(*k);
+            if !matches!(i.symbol_value(ek), Value::Str(_) | Value::Vec(_)) {
+                break;
             }
         }
-        let stop = if i.macro_replaying { outer_rest } else { 0 };
-        crate::frontend::replay_macro_events(i, stop);
-        if let Some(f) = i.macro_pending_flow.take() {
-            i.macro_strict = saved_strict;
-            i.store_internal_value(ek, saved_macro);
-            i.store_internal_value(eki, saved_index);
-            i.store_internal_value(rtc, saved_real_command);
-            return Err(f);
-        }
-        if i.quit_editor {
-            i.macro_strict = saved_strict;
-            i.store_internal_value(ek, saved_macro);
-            i.store_internal_value(eki, saved_index);
-            i.store_internal_value(rtc, saved_real_command);
-            return Ok(Value::Nil);
-        }
-        iterations += 1;
-        // Safety cap: GNU's repeat-0 loop is unbounded; cap at a level no
-        // legitimate macro replay approaches so a non-terminating macro
-        // cannot wedge the caller forever.
-        if iterations > 4_000_000 {
-            break;
-        }
-        repeat -= 1;
-        // GNU: `while (--repeat && (STRINGP || VECTORP (executing-kbd-macro)))'.
-        if repeat == 0 {
-            break;
-        }
-        let cur = i.symbol_value(ek);
-        if !matches!(cur, Value::Str(_) | Value::Vec(_)) {
-            break;
-        }
-    }
+        Ok(Value::Nil)
+    })();
     i.macro_strict = saved_strict;
     i.store_internal_value(ek, saved_macro);
     i.store_internal_value(eki, saved_index);
+    i.macro_replay_position = saved_position;
+    i.macro_replay_source = saved_source;
+    i.macro_replay_generation = saved_generation;
     i.store_internal_value(rtc, saved_real_command);
-    Ok(Value::Nil)
+    crate::lisp::builtins::evalfn::call_hook(i, "kbd-macro-termination-hook")?;
+    result
 }
 
 fn f_call_last_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -23042,24 +24177,48 @@ pub(crate) fn word_boundary_p(i: &mut Interp, left: EmacsChar, right: EmacsChar)
         crate::lisp::builtins::misc::char_table_ref(i, &category_table, left.code() as usize);
     let right_set =
         crate::lisp::builtins::misc::char_table_ref(i, &category_table, right.code() as usize);
-    if !crate::lisp::builtins::misc::is_bool_vector(i, &left_set)
-        || !crate::lisp::builtins::misc::is_bool_vector(i, &right_set)
-    {
+    word_boundary_from_sets(default, &rules, &left_set, &right_set)
+}
+
+fn word_boundary_from_sets(
+    default: bool,
+    rules: &Value,
+    left_set: &Value,
+    right_set: &Value,
+) -> bool {
+    let bits = |set: &Value| {
+        if set.record_kind() != Some(crate::lisp::value::RecordKind::BoolVector) {
+            return None;
+        }
+        let Value::Record(record) = set else {
+            return None;
+        };
+        match record.try_borrow().ok()?.get(1) {
+            Some(Value::Vec(bits)) => Some(bits.clone()),
+            _ => None,
+        }
+    };
+    let (Some(left_bits), Some(right_bits)) = (bits(left_set), bits(right_set)) else {
         return default;
-    }
-    let left_bits = crate::lisp::builtins::misc::bool_vec_of(i, &left_set).unwrap_or_default();
-    let right_bits = crate::lisp::builtins::misc::bool_vec_of(i, &right_set).unwrap_or_default();
+    };
+    let (Ok(left_bits), Ok(right_bits)) = (left_bits.try_borrow(), right_bits.try_borrow()) else {
+        return default;
+    };
+    let matches_category = |category: &Value, own: &[Value], other: &[Value]| {
+        category.is_nil() || matches!(category, Value::Int(code)
+            if usize::try_from(*code).is_ok_and(|index|
+                matches!(own.get(index), Some(Value::Int(bit)) if *bit != 0)
+                    && matches!(other.get(index), Some(Value::Int(0)))))
+    };
     for rule in rules.list_to_vec().unwrap_or_default() {
         let Value::Cons(pair) = rule else { continue };
         let (left_category, right_category) = {
             let pair = pair.borrow();
             (pair.car.clone(), pair.cdr.clone())
         };
-        let left_matches = left_category.is_nil()
-            || matches!(left_category, Value::Int(c) if c >= 0 && (c as usize) < left_bits.len() && left_bits[c as usize] && !right_bits[c as usize]);
-        let right_matches = right_category.is_nil()
-            || matches!(right_category, Value::Int(c) if c >= 0 && (c as usize) < right_bits.len() && !left_bits[c as usize] && right_bits[c as usize]);
-        if left_matches && right_matches {
+        if matches_category(&left_category, &left_bits, &right_bits)
+            && matches_category(&right_category, &right_bits, &left_bits)
+        {
             return !default;
         }
     }
@@ -23168,6 +24327,11 @@ pub(crate) fn re_syntax(i: &Interp) -> RegexSyntax {
         .unwrap_or(Value::Nil);
     let snapshot_extra =
         |slot| case_extra(&down, slot).and_then(|table| CharTableSnapshot::new(i, &table));
+    let cell = |name| i.q_soft(name).map_or(Value::Nil, |id| i.symbol_value(id));
+    let word_categories = i.current_buffer_ref()
+        .and_then(|buffer| buffer.try_borrow().ok().and_then(|b| b.category_table.clone()))
+        .or_else(|| i.standard_category_table.clone())
+        .and_then(|table| CharTableSnapshot::new(i, &table));
     RegexSyntax {
         properties: Vec::new(),
         syntax: syntax_table_entries(i),
@@ -23175,6 +24339,10 @@ pub(crate) fn re_syntax(i: &Interp) -> RegexSyntax {
         up: snapshot_extra(0),
         canon: snapshot_extra(1),
         equiv: snapshot_extra(2),
+        word_scripts: CharTableSnapshot::new(i, &cell("char-script-table")),
+        word_categories,
+        word_combining: cell("word-combining-categories"),
+        word_separating: cell("word-separating-categories"),
         category: i
             .q_soft("unicode-category-table")
             .and_then(|id| CharTableSnapshot::new(i, &i.symbol_value(id))),
@@ -23194,6 +24362,10 @@ pub(crate) struct RegexSyntax {
     canon: Option<crate::lisp::builtins::misc::CharTableSnapshot>,
     equiv: Option<crate::lisp::builtins::misc::CharTableSnapshot>,
     category: Option<crate::lisp::builtins::misc::CharTableSnapshot>,
+    word_scripts: Option<crate::lisp::builtins::misc::CharTableSnapshot>,
+    word_categories: Option<crate::lisp::builtins::misc::CharTableSnapshot>,
+    word_combining: Value,
+    word_separating: Value,
 }
 
 fn regex_syntax_properties(
@@ -23381,6 +24553,21 @@ impl crate::lisp::regexp::Syntax for RegexSyntax {
             };
         }
         self.code(c)
+    }
+
+    fn separates_words(&self, left: EmacsChar, right: EmacsChar) -> bool {
+        let Some(scripts) = &self.word_scripts else {
+            return false;
+        };
+        let default = !crate::lisp::builtins::eq_values(
+            &scripts.get(left.code()),
+            &scripts.get(right.code()),
+        );
+        let Some(categories) = &self.word_categories else {
+            return default;
+        };
+        let rules = if default { &self.word_combining } else { &self.word_separating };
+        word_boundary_from_sets(default, rules, &categories.get(left.code()), &categories.get(right.code()))
     }
 
     fn posix(&self, name: &str, c: crate::lisp::value::EmacsChar, fold: bool) -> bool {
@@ -24591,10 +25778,13 @@ fn documentation_reference(i: &mut Interp, reference: &Value) -> EvalResult {
         if *offset == 0 {
             return Ok(Value::Nil);
         }
-        return Ok(offset
+        let Some(offset) = offset
             .checked_abs()
             .and_then(|n| usize::try_from(n).ok())
-            .and_then(|n| crate::lisp::builtins::misc::doc_text_at(i, n))
+        else {
+            return Ok(Value::Nil);
+        };
+        return Ok(crate::lisp::builtins::misc::doc_text_at(i, offset)?
             .map(Value::string)
             .unwrap_or(Value::Nil));
     }
@@ -24684,41 +25874,65 @@ fn documentation_reference(i: &mut Interp, reference: &Value) -> EvalResult {
     Ok(Value::string(text))
 }
 
+fn lookup_documentation(
+    i: &mut Interp,
+    mut lookup: impl FnMut(&mut Interp) -> EvalResult,
+    evaluate_property: bool,
+) -> EvalResult {
+    let reload = i.q("documentation-dynamic-reload");
+    let mut try_reload = i.symbol_value(reload).truthy();
+    loop {
+        let reference = lookup(i)?;
+        if matches!(reference, Value::Int(0)) {
+            return Ok(Value::Nil);
+        }
+        if reference.fixnump()
+            || matches!(&reference, Value::Cons(pair) if pair.borrow().cdr.fixnump())
+        {
+            let doc = documentation_reference(i, &reference)?;
+            if !doc.is_nil() || !try_reload {
+                return Ok(doc);
+            }
+            try_reload = false;
+            if let Value::Cons(pair) = reference {
+                let file = pair.borrow().car.clone();
+                let saved_match = i.match_data.clone();
+                let result = crate::lisp::builtins::evalfn::f_load(
+                    i,
+                    vec![file, Value::t(), Value::t(), Value::t()].into(),
+                );
+                i.match_data = saved_match;
+                result?;
+            } else {
+                let filename = i.q("internal-doc-file-name");
+                f_snarf_documentation(i, vec![i.symbol_value(filename)].into())?;
+            }
+        } else {
+            return if evaluate_property && !matches!(reference, Value::Nil | Value::Str(_)) {
+                i.eval(&reference)
+            } else {
+                Ok(reference)
+            };
+        }
+    }
+}
+
 fn f_documentation_property(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let sid = want_sym(i, &a[0])?;
     // GNU doc.c uses Fget: only SYMBOL is type-checked; PROP is an
     // arbitrary eq-comparable key, just as with get and put.
     let prop = &a[1];
-    let mut tem = crate::lisp::eval::plist_get_v(&i.obarray.symbol(sid).plist, prop);
     let vd = i.q("variable-documentation");
-    if tem.is_nil() && i.sym_id(prop) == Some(vd) {
-        // GNU doc.c: a variable with no doc of its own falls through
-        // to its `variable-alias' target's property.
-        let ind = i.var_alias_target(sid);
-        if ind != sid {
-            tem = i.get_prop(ind, vd);
+    let mut tem = lookup_documentation(i, |i| {
+        let value = crate::lisp::eval::plist_get_v(&i.obarray.symbol(sid).plist, prop);
+        if value.is_nil() && i.sym_id(prop) == Some(vd) {
+            let ind = i.var_alias_target(sid);
+            if ind != sid {
+                return Ok(i.get_prop(ind, vd));
+            }
         }
-    }
-    // GNU: fixnum 0 counts as no doc.
-    if matches!(&tem, Value::Int(n) if *n == 0) {
-        tem = Value::Nil;
-    }
-    // References share the same lookup as function values; other
-    // property objects are evaluated as documentation forms.
-    match &tem {
-        Value::Int(_) if tem.fixnump() => {
-            tem = documentation_reference(i, &tem)?;
-        }
-        Value::Cons(pair) if pair.borrow().cdr.fixnump() => {
-            tem = documentation_reference(i, &tem)?;
-        }
-        // A non-string non-offset doc property is an eval form in GNU.
-        Value::Nil | Value::Str(_) => {}
-        other => {
-            let form = other.clone();
-            tem = i.eval(&form)?;
-        }
-    }
+        Ok(value)
+    }, true)?;
     // RAW nil passes strings through `substitute-command-keys'.
     let raw = a.get(2).map(|v| v.truthy()).unwrap_or(false);
     if !raw {
@@ -24734,14 +25948,20 @@ fn f_documentation_property(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
 
 /// Raw lambda/autoload/keymap values and specialized function objects
 /// use the same function-documentation protocol as GNU doc.c.
-fn documentation_function_value(i: &mut Interp, function: &Value, raw: &Value) -> EvalResult {
+fn documentation_function_value(
+    i: &mut Interp,
+    source: &Value,
+    function: Value,
+    raw: &Value,
+) -> EvalResult {
     let getter = Value::Sym(i.q("function-documentation"));
-    let doc = i.apply(&getter, vec![function.clone()])?;
-    let doc = match &doc {
-        Value::Int(_) if doc.fixnump() => documentation_reference(i, &doc)?,
-        Value::Cons(pair) if pair.borrow().cdr.fixnump() => documentation_reference(i, &doc)?,
-        _ => doc,
-    };
+    let mut initial = Some(function);
+    let doc = lookup_documentation(i, |i| {
+        let function = initial.take().unwrap_or_else(|| {
+            crate::lisp::builtins::data::macro_inner(i, i.indirect_function_value(source))
+        });
+        i.apply(&getter, vec![function])
+    }, false)?;
     if raw.truthy() {
         Ok(doc)
     } else {
@@ -24791,7 +26011,7 @@ fn f_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // a macro's docstring lives on the inner function.
     let f = crate::lisp::builtins::data::macro_inner(i, f);
     match f.as_lambda() {
-        Some(l) if l.is_bytecode() => documentation_function_value(i, &f, &arg(&a, 1)),
+        Some(l) if l.is_bytecode() => documentation_function_value(i, &a[0], f, &arg(&a, 1)),
         Some(l) => match &l.doc {
             Some(d) => {
                 // RAW non-nil returns the docstring verbatim.  Otherwise
@@ -24859,32 +26079,37 @@ fn f_documentation(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 }
                 Ok(Value::string(t))
             }
-            None => documentation_function_value(i, &f, &arg(&a, 1)),
+            None => documentation_function_value(i, &a[0], f, &arg(&a, 1)),
         },
         None => match &f {
             Value::Subr(s) => {
                 if let Some(documentation) = crate::lisp::builtins::comp::native_documentation(s) {
                     return Ok(documentation);
                 }
-                if let Some(t) = crate::lisp::builtins::misc::doc_text(i, &format!("F{}", s.name)) {
+                let Some(initial_offset) = crate::lisp::builtins::misc::doc_offset(i, s.name) else {
+                    return Ok(if s.doc.is_empty() { Value::Nil } else { Value::string(s.doc) });
+                };
+                let mut initial_offset = Some(initial_offset);
+                let doc = lookup_documentation(i, |i| {
+                    Ok(initial_offset.take()
+                        .or_else(|| crate::lisp::builtins::misc::doc_offset(i, s.name))
+                        .map_or(Value::Nil, |offset| Value::Int(offset as i128)))
+                }, false)?;
+                if let Value::Str(t) = &doc {
                     // `documentation' applies substitute-quotes:
                     // `...' -> ‘...’ unless text-quoting-style is
                     // 'grave/'straight.
                     // RAW non-nil returns the docstring verbatim.
                     if !matches!(arg(&a, 1), Value::Nil) {
-                        return Ok(Value::string(t));
+                        return Ok(doc);
                     }
                     return Ok(Value::string(
-                        crate::lisp::builtins::evalfn::translate_message_quotes(i, &t),
+                        crate::lisp::builtins::evalfn::translate_message_quotes(i, &*t.borrow()),
                     ));
                 }
-                if s.doc.is_empty() {
-                    Ok(Value::Nil)
-                } else {
-                    Ok(Value::string(s.doc))
-                }
+                Ok(doc)
             }
-            _ => documentation_function_value(i, &f, &arg(&a, 1)),
+            _ => documentation_function_value(i, &a[0], f, &arg(&a, 1)),
         },
     }
 }
@@ -24917,70 +26142,20 @@ fn f_apropos_internal(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     Ok(Value::list(out))
 }
 
-/// Look up a key sequence (as Int event codes) in the active maps:
-/// local map, then the global map. Returns the bound value, or None.
+/// Command-loop lookup uses the same overriding, text-property and mode
+/// maps as `current-active-maps` with OLP set.
 pub(crate) fn lookup_command_in_maps(
     i: &mut Interp,
     keys: &[Value],
 ) -> Result<Option<Value>, Flow> {
-    let codes: Vec<i128> = keys.iter().filter_map(|v| v.int()).collect();
-    let local = {
-        let Some(b) = i.current_buffer_ref() else {
-            return Ok(None);
-        };
-        let lb = b.borrow();
-        lb.locals
-            .get(&i.q_soft("local-keymap").unwrap_or(u32::MAX))
-            .cloned()
-            .unwrap_or(Value::Nil)
+    let position = cur(i).borrow().point() as i128 + 1;
+    let maps = crate::lisp::builtins::misc::active_maps_at(i, true, position)?;
+    let Some(codes) = keys.iter().map(Value::int).collect::<Option<Vec<_>>>() else {
+        return Ok(None);
     };
-    // GNU's active-map order: minor modes, local map, global.
-    let mut map_list = Vec::new();
-    if let Ok(minors) = current_minor_maps(i) {
-        map_list.extend(minors.into_iter().map(|(_, m)| m));
-    }
-    map_list.push(local);
-    map_list.push(i.current_global_map.clone());
-    for km_v in map_list {
-        if !is_keymap(i, &km_v) {
-            continue;
-        }
-        let mut km = km_v;
-        let mut last_def = Value::Nil;
-        let mut prefix_only = false;
-        for &k in &codes {
-            let raw = match lookup_in_keymap(i, &km, k, true) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
-            let def = match keymap_def(i, raw.clone()) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
-            if is_keymap(i, &def) {
-                km = def;
-                prefix_only = true;
-                last_def = Value::Nil;
-            } else {
-                last_def = raw;
-                prefix_only = false;
-                break;
-            }
-        }
-        if prefix_only {
-            return Ok(Some(km));
-        }
-        if last_def.truthy() {
-            // GNU get_keyelt: unwrap menu-item bindings and apply
-            // `:filter'; a nil filter result hides the binding so the
-            // next map in the list is consulted.
-            let resolved = keyelt_command(i, &last_def)?;
-            if resolved.truthy() {
-                return Ok(Some(resolved));
-            }
-        }
-    }
-    Ok(None)
+    let binding = lookup_active_binding(i, Value::list(maps), codes.into_iter(), true)?;
+    let definition = keymap_def(i, binding)?;
+    Ok(definition.truthy().then_some(definition))
 }
 
 // ---------- faces (minimal tty model) ----------
@@ -25738,9 +26913,11 @@ fn sync_scroll_bar_color(
         ":background" => "scroll-bar-background",
         _ => return Ok(()),
     };
-    if !matches!(value, Value::Str(_)) {
-        return Ok(());
-    }
+    let parameter_value = match value {
+        Value::Str(_) => value.clone(),
+        Value::Sym(symbol) if i.symbol_name(*symbol) == "unspecified" => Value::Nil,
+        _ => return Ok(()),
+    };
     // GNU realizes the graphical scrollbar face through these parameters.
     // FRAME=t only changes defaults, while FRAME=0 visits all live frames.
     let frames: Vec<FrameRef> = match frame {
@@ -25753,7 +26930,7 @@ fn sync_scroll_bar_color(
     for frame in frames {
         let live = !frame.borrow().dead;
         if live && frame_is_graphical(i, &frame) {
-            store_frame_parameter(i, &frame, key.clone(), value.clone())?;
+            store_frame_parameter(i, &frame, key.clone(), parameter_value.clone())?;
         }
     }
     Ok(())
@@ -25917,26 +27094,36 @@ fn f_internal_set_lisp_face_attribute(i: &mut Interp, a: crate::lisp::Argv) -> E
         value = Value::Int(1);
     }
     check_face_value(i, &name, &attr, &value)?;
+    let mut scope = arg(&a, 3);
+    let native_font = i.font_family_list_backend.is_some()
+        && builtin_face_name(i, name) == Some("default")
+        && fonts::is_face_font_attribute(&attr);
+    if scope.is_nil() && native_font
+        && let Some(frame) = i.selected_frame.clone()
+    {
+        scope = Value::Frame(frame);
+    }
+    let key = i.intern(&attr);
+    store_face_attribute(i, name, key, &attr, &value, &scope, true)?;
     if to_t || zero {
         face_register_global(i, &name);
-        if !i.face_t_table.iter().any(|(n, _)| *n == name) {
-            i.face_t_table.push((name.clone(), Value::Nil));
-        }
-        let kw = i.intern(&attr);
-        if let Some((_, plist)) = i.face_t_table.iter_mut().find(|(n, _)| *n == name) {
-            *plist = crate::lisp::eval::plist_put(plist, kw, value.clone());
-        }
-        face_global_update(i, &name, &attr, value.clone());
-    }
-    if !to_t {
-        set_face_attr_for_scope(i, &name, &attr, value.clone(), &arg(&a, 3));
-        sync_scroll_bar_color(i, &name, &attr, &value, &arg(&a, 3))?;
-        realize_default_face_font(i, name, &attr, &arg(&a, 3))?;
-    }
-    if i.symbol_name(name) == "cursor" && attr == ":background" {
-        if let Some(cursor) = i.q_soft("cursor") {
-            let override_property = i.q("remacs--cursor-face-background-override");
-            i.put_prop(cursor, override_property, Value::t());
+        // Opening a font can also set its family, size and styles. Reflect
+        // each resolved property in the Lisp-visible default face vector.
+        if native_font {
+            if let Some((_, defaults)) = i.face_t_table.iter().find(|(face, _)| *face == name) {
+                let defaults = defaults.clone();
+                for attribute in FACE_ATTRIBUTES.iter().copied()
+                    .filter(|attribute| fonts::is_face_font_attribute(attribute))
+                {
+                    if let Some(stored) = i.q_soft(attribute)
+                        .and_then(|key| crate::lisp::eval::plist_lookup(&defaults, key))
+                    {
+                        face_global_update(i, &name, attribute, stored);
+                    }
+                }
+            }
+        } else {
+            face_global_update(i, &name, &attr, value.clone());
         }
     }
     Ok(Value::Sym(face))
@@ -25976,7 +27163,6 @@ pub(crate) fn set_face_attributes(
     // FRAME (2nd arg) t → new-frame defaults; 0 → defaults AND the
     // spec layer (all frames); anything else → spec only.
     let to_t = matches!(&a[1], Value::Sym(s) if *s == sym::T);
-    let zero = matches!(&a[1], Value::Int(0));
     for kv in a[2..].chunks(2) {
         if let (Some(k), Some(v)) = (i.sym_id(&kv[0]), kv.get(1)) {
             let attr = i.symbol_name(k);
@@ -26005,80 +27191,139 @@ pub(crate) fn set_face_attributes(
                 v = Value::Int(1);
             }
             check_face_value(i, &name, &attr, &v)?;
-            let default_font_attribute = realize_font
+            let scope = if a[1].is_nil()
+                && realize_font
                 && builtin_face_name(i, name) == Some("default")
-                && fonts::is_face_font_attribute(&attr);
-            let default_face_font = default_font_attribute && attr == ":font";
-            let update_defaults = to_t || zero || (default_font_attribute && a[1].is_nil());
-            let mut opened_fonts = Vec::new();
-            let mut future_font = None;
-            if default_face_font && !matches!(v, Value::Sym(_)) {
-                let has_font_backend = i.font_family_list_backend.is_some();
-                let frames = native_default_face_frames(i, &a[1]);
-                if !to_t && has_font_backend && frames.is_empty() {
-                    continue;
-                }
-                if (to_t && has_font_backend || !frames.is_empty())
-                    && !matches!(v, Value::Str(_))
-                    && font_kind(i, &v).is_none()
-                {
-                    return Err(face_value_err(i, "Invalid font or font-spec", &v));
-                }
-                if update_defaults && has_font_backend {
-                    // GNU resolves a new-frame font against the selected
-                    // graphical frame. During early init there is no such frame.
-                    if let Some(frame) = i.selected_frame.clone().filter(ns_frame::has_native_layout) {
-                        let defaults = i
-                            .face_t_table
-                            .iter()
-                            .find(|(face, _)| *face == name)
-                            .map_or(Value::Nil, |(_, defaults)| defaults.clone());
-                        future_font =
-                            Some(fonts::prepare_future_default_face_font(i, &frame, &v, &defaults)?);
-                    } else if to_t {
-                        continue;
-                    }
-                }
-                for frame in frames {
-                    let opened = fonts::prepare_default_face_font(i, &frame, &v)?;
-                    opened_fonts.push((frame, opened));
+                && fonts::is_face_font_attribute(&attr)
+            {
+                Value::Int(0)
+            } else {
+                a[1].clone()
+            };
+            store_face_attribute(i, name, k, &attr, &v, &scope, realize_font)?;
+        }
+    }
+    Ok(Value::Nil)
+}
+
+fn set_cursor_face_override(i: &mut Interp, frame: &FrameRef, active: bool) {
+    let key = Value::Sym(i.q("remacs--cursor-face-background-override"));
+    let mut frame = frame.borrow_mut();
+    frame.params = if active {
+        crate::lisp::eval::plist_put_front(&frame.params, &key, Value::t())
+    } else {
+        crate::lisp::eval::plist_remove_v(&frame.params, &key)
+    };
+}
+
+/// Store a validated attribute. Resolve native fonts for every target before
+/// publishing the new face defaults or changing live frame metrics.
+fn store_face_attribute(
+    i: &mut Interp,
+    name: SymId,
+    attribute_key: SymId,
+    attr: &str,
+    value: &Value,
+    scope: &Value,
+    realize_font: bool,
+) -> Result<(), Flow> {
+    let to_t = matches!(scope, Value::Sym(s) if *s == sym::T);
+    let zero = matches!(scope, Value::Int(0));
+    let default_font_attribute = realize_font
+        && builtin_face_name(i, name) == Some("default")
+        && fonts::is_face_font_attribute(attr);
+    let default_face_font = default_font_attribute && attr == ":font";
+    let update_defaults = to_t || zero;
+    let mut opened_fonts = Vec::new();
+    let mut future_font = None;
+    if default_face_font && !matches!(value, Value::Sym(_)) {
+        let has_font_backend = i.font_family_list_backend.is_some();
+        let frames = native_default_face_frames(i, scope);
+        if !to_t && has_font_backend && frames.is_empty() {
+            // A graphical backend without NS layout keeps the portable
+            // font value. A text terminal has no default font to install.
+            let portable = |frame: &FrameRef| {
+                !frame.borrow().dead && frame_is_graphical(i, frame) && !frame_is_nextstep(i, frame)
+            };
+            let graphical = match scope {
+                Value::Frame(frame) => portable(frame),
+                _ => i.frames.iter().any(portable),
+            };
+            if !graphical {
+                return Ok(());
+            }
+        }
+        if (to_t && has_font_backend || !frames.is_empty())
+            && !matches!(value, Value::Str(_))
+            && font_kind(i, value).is_none()
+        {
+            return Err(face_value_err(i, "Invalid font or font-spec", value));
+        }
+        if update_defaults && has_font_backend {
+            // GNU resolves a new-frame font against the selected
+            // graphical frame. During early init there is no such frame.
+            if let Some(frame) = i.selected_frame.clone().filter(ns_frame::has_native_layout) {
+                let defaults = i
+                    .face_t_table
+                    .iter()
+                    .find(|(face, _)| *face == name)
+                    .map_or(Value::Nil, |(_, defaults)| defaults.clone());
+                future_font =
+                    Some(fonts::prepare_future_default_face_font(i, &frame, value, &defaults)?);
+            } else if to_t {
+                return Ok(());
+            }
+        }
+        for frame in frames {
+            let opened = fonts::prepare_default_face_font(i, &frame, value)?;
+            opened_fonts.push((frame, opened));
+        }
+    }
+    if update_defaults {
+        let index = i.face_t_table.iter().position(|(face, _)| *face == name);
+        let defaults = index.map_or(Value::Nil, |index| i.face_t_table[index].1.clone());
+        let defaults = if let Some(opened) = future_font {
+            fonts::store_future_face_font(i, defaults, opened, value)
+        } else {
+            let defaults = if default_font_attribute && !default_face_font {
+                fonts::clear_future_face_font_property(i, defaults, attr)?
+            } else {
+                defaults
+            };
+            crate::lisp::eval::plist_put(&defaults, attribute_key, value.clone())
+        };
+        if let Some(index) = index {
+            i.face_t_table[index].1 = defaults;
+        } else {
+            i.face_t_table.push((name, defaults));
+        }
+    }
+    if !to_t {
+        set_face_attr_for_scope(i, &name, attr, value.clone(), scope);
+        sync_scroll_bar_color(i, &name, attr, value, scope)?;
+        if builtin_face_name(i, name) == Some("cursor") && attr == ":background" {
+            let frames = match scope {
+                Value::Frame(frame) => vec![frame.clone()],
+                Value::Nil | Value::Int(0) => i.frames.clone(),
+                _ => Vec::new(),
+            };
+            for frame in frames {
+                if !frame.borrow().dead {
+                    set_cursor_face_override(i, &frame, matches!(value, Value::Str(_)));
                 }
             }
-            if update_defaults {
-                let index = i.face_t_table.iter().position(|(face, _)| *face == name);
-                let defaults = index.map_or(Value::Nil, |index| i.face_t_table[index].1.clone());
-                let defaults = if let Some(opened) = future_font {
-                    fonts::store_future_face_font(i, defaults, opened, &v)
-                } else {
-                    let defaults = if default_font_attribute && !default_face_font {
-                        fonts::clear_future_face_font_property(i, defaults, &attr)?
-                    } else {
-                        defaults
-                    };
-                    crate::lisp::eval::plist_put(&defaults, k, v.clone())
-                };
-                if let Some(index) = index {
-                    i.face_t_table[index].1 = defaults;
-                } else {
-                    i.face_t_table.push((name, defaults));
-                }
-            }
-            if !to_t {
-                set_face_attr_for_scope(i, &name, &attr, v.clone(), &a[1]);
-                sync_scroll_bar_color(i, &name, &attr, &v, &a[1])?;
-                if realize_font {
-                    if opened_fonts.is_empty() {
-                        realize_default_face_font(i, name, &attr, &a[1])?;
-                    } else {
-                        for (frame, opened) in opened_fonts {
-                            fonts::apply_default_face_font(i, &frame, opened, &v, true);
-                        }
-                    }
+        }
+        if realize_font {
+            if opened_fonts.is_empty() {
+                realize_default_face_font(i, name, attr, scope)?;
+            } else {
+                for (frame, opened) in opened_fonts {
+                    fonts::apply_default_face_font(i, &frame, opened, value, true);
                 }
             }
         }
     }
-    Ok(Value::Nil)
+    Ok(())
 }
 
 /// GNU xfaces.c `check_face_attr' — per-attribute value validation
@@ -26625,209 +27870,38 @@ fn f_split_window_horizontally(i: &mut Interp, a: crate::lisp::Argv) -> EvalResu
 }
 
 fn f_switch_to_buffer_other_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU window.el: nil BUFFER-OR-NAME switches to `other-buffer'.
-    let target = if a[0].is_nil() {
-        match crate::buffer::primitives::other_buffer_visible(i, usize::MAX) {
-            Some(id) => i.buffer_value(id).unwrap_or(Value::Nil),
-            None => Value::Nil,
-        }
-    } else {
-        a[0].clone()
-    };
-    let bid = match i.buffer_id_of(&target) {
-        Some(id) => id,
-        None => {
-            // GNU `get-buffer-create' path: non-string names signal stringp.
-            let name = match &target {
-                Value::Str(s) => s.borrow().clone(),
-                other => return Err(i.wrong_type_mut("stringp", other)),
-            };
-            i.create_buffer(&name)
-        }
-    };
-    // GNU decode_live_buffer: a dead buffer object signals
-    // "Invalid buffer" before any window work.
-    if !i.buffer_live(bid) {
-        return Err(i.error("Invalid buffer"));
-    }
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-    // Pick or make another window.
-    let sel = sel_window(i).ok_or_else(|| i.error("No window"))?;
-    let target = if f
-        .borrow()
-        .windows
-        .iter()
-        .filter(|w| !w.borrow().dead)
-        .count()
-        > 1
-    {
-        window_cycle(i, 1, &sel).unwrap_or_else(|| sel.clone())
-    } else {
-        match f_split_window(i, vec![Value::Nil, Value::Nil].into())? {
-            Value::Window(w) => w,
-            _ => sel.clone(),
-        }
-    };
-    let buffer = i.buffer_value(bid).unwrap_or(Value::Nil);
-    f_set_window_buffer(
-        i,
-        vec![Value::Window(target.clone()), buffer.clone()].into(),
-    )?;
-    f_select_window(i, vec![Value::Window(target), arg(&a, 1)].into())?;
-    Ok(buffer)
+    let mark = i.specbind_depth();
+    let pop_up_windows = i.q("pop-up-windows");
+    i.specbind(pop_up_windows, Value::t())?;
+    let pop = Value::Sym(i.q("pop-to-buffer"));
+    let result = i.apply(&pop, vec![a[0].clone(), Value::t(), arg(&a, 1)]);
+    i.unbind_to(mark).and(result)
 }
 
 fn f_switch_to_buffer_other_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU validates the buffer arg (stringp on non-string non-buffer) before
-    // the different-frame refusal.
-    match &arg(&a, 0) {
-        Value::Nil | Value::Str(_) | Value::Buffer(_) => {}
-        other => return Err(i.wrong_type_mut("stringp", other)),
-    }
-    Err(i.error("Unknown terminal type"))
+    let action = i.q("display-buffer--other-frame-action");
+    let action = i.symbol_value(action);
+    let pop = Value::Sym(i.q("pop-to-buffer"));
+    i.apply(&pop, vec![a[0].clone(), action, arg(&a, 1)])
 }
+
 fn f_display_buffer_other_frame(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: display-buffer requires an existing buffer — `nil' and
-    // non-string values fail `stringp', a name with no live buffer
-    // signals `Invalid buffer', and a real buffer reaches make-frame's
-    // batch-terminal error `Unknown terminal type'.
-    match &arg(&a, 0) {
-        Value::Str(_) | Value::Buffer(_) => {}
-        other => return Err(i.wrong_type_mut("stringp", other)),
-    }
-    let exists = match &arg(&a, 0) {
-        Value::Str(s) => i.buffers.by_name(&s.borrow().clone()).is_some(),
-        Value::Buffer(_) => true,
-        _ => false,
-    };
-    if exists {
-        Err(i.error("Unknown terminal type"))
-    } else {
-        Err(i.error("Invalid buffer"))
-    }
-}
-
-fn f_quit_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    let w = win_err_valid(i, &arg(&a, 1))?;
-    let kill = arg(&a, 0).truthy();
-    if kill {
-        // GNU quit_window: errors from kill-buffer propagate — a vetoed
-        // kill signals instead of silently keeping the window's buffer.
-        let bid = w.borrow().buffer;
-        crate::buffer::primitives::kill_buffer_keep_current(i, bid)?;
-        // GNU kill_buffer → replace_buffer_in_windows also syncs the
-        // selected window's *new* buffer into current-buffer even when
-        // the killed buffer wasn't current (the temp-buffer case in
-        // `exit-splash-screen': cur=temp, window showed scratch —
-        // scratch killed, window picks *scratch*<2>/next, cur follows).
-        let f0 = sel_frame(i);
-        if let Some(f0) = f0 {
-            if f0.borrow().selected.borrow().id == w.borrow().id {
-                let now = w.borrow().buffer;
-                if i.buffer_live(now) {
-                    i.set_current_buffer(now);
-                }
-            }
-        }
-    }
-    // The replacement policy may already have deleted a dedicated window.
-    if w.borrow().dead {
-        return Ok(Value::from_bool(kill));
-    }
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-    // GNU counts only *ordinary* windows: the minibuffer window never
-    // makes this "one of many", so a lone text window quits in place.
-    let live = f
-        .borrow()
-        .windows
-        .iter()
-        .filter(|x| !x.borrow().dead && !x.borrow().minibuffer)
-        .count();
-    if live > 1 {
-        f_delete_window(i, vec![a.get(1).cloned().unwrap_or(Value::Nil)].into())?;
-    } else {
-        // Sole window: GNU `switch_to_prev_or_next_buffer' — but ONLY on
-        // the bury path.  When KILL ran, kill_buffer's
-        // replace_buffer_in_windows already installed each window's own
-        // prev-buffer/other-buffer pick and synced current_buffer.
-        if !kill {
-            let cur = w.borrow().buffer;
-            let mut pick = crate::buffer::primitives::window_prev_live(i, &w, cur);
-            if pick.is_none() {
-                pick = crate::buffer::primitives::other_buffer_visible(i, cur);
-            }
-            if let Some(other) = pick {
-                w.borrow_mut().buffer = other;
-                let point = i
-                    .buffers
-                    .get(other)
-                    .map_or(0, |buffer| buffer.borrow().point());
-                set_window_old_point(i, &mut w.borrow_mut(), point);
-                record_buffer_display(i, other);
-                // GNU `set-window-buffer-start-and-point': sync current
-                // only when the selected window was showing the current
-                // buffer (`and selected current').  Blindly selecting on
-                // selection alone stole `current-buffer' from a window
-                // showing a different buffer (qa_window /
-                // quit-window prev-buffer divergence).
-                if f.borrow().selected.borrow().id == w.borrow().id && i.current_buffer == cur {
-                    i.set_current_buffer(other);
-                }
-            }
-        }
-    }
-    // GNU's return value: t when the buffer was killed, nil when the
-    // window merely switched buffers or was deleted.
-    Ok(Value::from_bool(kill))
-}
-
-fn f_quit_restore_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // (quit-restore-window &optional WINDOW BURY-OR-KILL)
-    let w = win_err_live(i, &arg(&a, 0))?;
-    let bok = arg(&a, 1);
-    let bok_name = i.sym_id(&bok).map(|s| i.symbol_name(s)).unwrap_or_default();
-    // `killing' means kill-buffer will perform teardown after this call.
-    let kill = bok.truthy() && !matches!(bok_name.as_str(), "bury" | "append" | "killing");
-    f_quit_window(i, vec![Value::from_bool(kill), Value::Window(w)].into())?;
-    // GNU Fquit_restore_window (window.c) returns Qnil unconditionally —
-    // unlike `quit-window', the kill/bury outcome isn't the return value.
-    Ok(Value::Nil)
-}
-
-fn f_kill_buffer_and_window(i: &mut Interp, _a: crate::lisp::Argv) -> EvalResult {
-    let f = sel_frame(i).ok_or_else(|| i.error("No frame"))?;
-    let live = f
-        .borrow()
-        .windows
-        .iter()
-        .filter(|x| !x.borrow().dead && !x.borrow().minibuffer)
-        .count();
-    if live <= 1 {
-        return Err(i.error("Attempt to delete minibuffer or sole ordinary window"));
-    }
-    let original_window = f.borrow().selected.clone();
-    let bid = i.current_buffer;
-    crate::buffer::primitives::kill_buffer_keep_current(i, bid)?;
-    if !original_window.borrow().dead {
-        f_delete_window(i, vec![Value::Window(original_window)].into())?;
-    }
-    let next = crate::buffer::primitives::other_buffer_visible(i, bid)
-        .or_else(|| i.buffers.list().first().copied())
-        .unwrap_or_else(|| i.create_buffer("*scratch*"));
-    i.set_current_buffer(next);
-    Ok(Value::Nil)
+    let action = i.q("display-buffer--other-frame-action");
+    let action = i.symbol_value(action);
+    let display = Value::Sym(i.q("display-buffer"));
+    i.apply(&display, vec![a[0].clone(), action, Value::t()])
 }
 
 /// `window-tree' node: (VERTICAL-P EDGES CHILD...) for internal
 /// windows — VERTICAL-P t means children are stacked — or the window
 /// object itself for leaves.
-fn window_tree_node(w: &WindowRef) -> Value {
+fn window_tree_node(w: &WindowRef, reported_top: Option<usize>) -> Value {
     let (horiz, l, t, wd, h, kids) = {
         let wb = w.borrow();
         (
             wb.horiz,
             wb.left,
-            wb.top,
+            reported_top.unwrap_or(wb.top),
             wb.width,
             wb.height,
             wb.children.clone(),
@@ -26847,7 +27921,7 @@ fn window_tree_node(w: &WindowRef) -> Value {
                 ]),
             ];
             for k in kids {
-                node.push(window_tree_node(&k));
+                node.push(window_tree_node(&k, None));
             }
             Value::list(node)
         }
@@ -26865,7 +27939,7 @@ fn f_window_tree(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let ff = f.borrow();
     let mut top: Vec<Value> = Vec::new();
     if let Some(r) = &ff.root {
-        top.push(window_tree_node(r));
+        top.push(window_tree_node(r, batch_root_top(&ff, r)));
     }
     if let Some(mb) = &ff.minibuffer {
         top.push(Value::Window(mb.clone()));
@@ -26874,18 +27948,11 @@ fn f_window_tree(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_window_combination_limit(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU: valid only on internal windows; leaves → plain error.
-    let w = match arg(&a, 0) {
-        Value::Nil => sel_window(i).ok_or_else(|| i.error("No window"))?,
-        Value::Window(w) => w,
-        other => return Err(i.wrong_type_mut("window-valid-p", &other)),
-    };
-    let wb = w.borrow();
-    if wb.horiz.is_some() && !wb.dead {
-        Ok(Value::from_bool(wb.combination_limit))
-    } else {
-        Err(i.error("Combination limit is meaningful for internal windows only"))
+    let window = win_valid(i, &arg(&a, 0))?;
+    if window.borrow().horiz.is_none() {
+        return Err(i.error("Combination limit is meaningful for internal windows only"));
     }
+    Ok(window.borrow().combination_limit.clone())
 }
 
 fn f_scroll_other_window_down(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -27037,12 +28104,13 @@ fn f_completing_read_default(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             defalt: arg(&a, 6),
             initial,
             keymap,
+            inherit_input_method: arg(&a, 7).truthy(),
         };
-        i.minibuf_read(&prompt, args)
+        i.minibuf_read_value(&prompt, args)
     })();
     i.unbind_to(mark)?;
     let input = input_r?;
-    Ok(completing_read_result(Value::string(input), arg(&a, 6)))
+    Ok(completing_read_result(input, arg(&a, 6)))
 }
 
 fn completing_read_result(input: Value, default: Value) -> Value {
@@ -27116,15 +28184,21 @@ fn f_read_passwd(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         return Ok(line);
     }
-    let input = if i.minibuf_reader.is_some() {
-        i.minibuf_line(&prompt)?
-    } else {
+    if i.minibuf_reader.is_none() {
         return Err(batch_eof(i));
-    };
-    if input.is_empty() && !arg(&a, 2).is_nil() {
-        return Ok(arg(&a, 2));
     }
-    Ok(Value::string(input))
+    // The Lisp password reader installs the masking, recording inhibition,
+    // no-history mode, and cleanup for its interactive minibuffer.
+    let read_passwd = i.q("read-passwd");
+    let bootstrap_reader = i.symbol_function(read_passwd);
+    let require = i.q("require");
+    let auth_source = i.q("auth-source");
+    i.apply(&Value::Sym(require), vec![Value::Sym(auth_source)])?;
+    let password_reader = i.symbol_function(read_passwd);
+    if crate::lisp::eq_values(&bootstrap_reader, &password_reader) {
+        return Err(i.error("The password minibuffer implementation did not load"));
+    }
+    i.apply(&password_reader, a)
 }
 
 fn f_read_kbd_macro(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
@@ -27350,51 +28424,6 @@ fn f_pixel_scroll_precision_mode(i: &mut Interp, a: crate::lisp::Argv) -> EvalRe
 
 // ---------- command loop / terminal misc ----------
 
-fn f_move_to_window_line_top_bottom(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // Cycle point through center → bottom → top window lines on repeat.
-    let me = i.q("move-to-window-line-top-bottom");
-    let this_id = i.q("this-command");
-    let last_id = i.q("last-command");
-    let this = i.symbol_value(this_id);
-    let last = i.symbol_value(last_id);
-    let repeated =
-        matches!(last, Value::Sym(s) if s == me) && matches!(this, Value::Sym(s) if s == me);
-    if repeated {
-        i.mtwlb_phase = (i.mtwlb_phase + 1) % 3;
-    } else {
-        i.mtwlb_phase = 0;
-    }
-    let arg_n = a.first().and_then(|v| v.int()).unwrap_or(0);
-    let w = sel_window(i).unwrap();
-    let (buf, start, height) = {
-        let wb = w.borrow();
-        (wb.buffer, wb.start, wb.height)
-    };
-    if let Some(b) = i.buffers.get(buf) {
-        let bb = b.borrow();
-        let start_line = bb.text.line_of_pos(start);
-        // phase: 0 center, 1 bottom, 2 top.
-        let frac_num = match i.mtwlb_phase {
-            0 => height / 2,
-            1 => height.saturating_sub(2),
-            _ => 0,
-        };
-        let mut target_line = (start_line + frac_num) as i128 + arg_n;
-        if target_line < 0 {
-            target_line = 0;
-        }
-        let p = bb.text.line_start(target_line as usize);
-        let tlen = bb.text_len();
-        drop(bb);
-        if let Some(b2) = i.buffers.get(buf) {
-            b2.borrow_mut().set_point(p.min(tlen));
-        }
-        w.borrow_mut().point = i.buffers.get(buf).map(|x| x.borrow().point).unwrap_or(0);
-    }
-    // GNU returns the number of lines point moved within the window.
-    Ok(Value::Int(arg_n.max(0)))
-}
-
 fn f_recenter_other_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     // Scroll other window so its point line is centered. GNU signals
     // "There is no other window" on a single-window frame.
@@ -27406,7 +28435,7 @@ fn f_recenter_other_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let arg_n = a.first().and_then(|v| v.int()).unwrap_or(-1);
     let (buf, height, win_point) = {
         let wb = other.borrow();
-        (wb.buffer, wb.height, wb.point)
+        (wb.buffer, wb.height, wb.point())
     };
     if let Some(b) = i.buffers.get(buf) {
         let bb = b.borrow();
@@ -27420,7 +28449,7 @@ fn f_recenter_other_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         let start_line = pl.saturating_sub(delta);
         let p = bb.text.line_start(start_line);
         drop(bb);
-        other.borrow_mut().start = p;
+        other.borrow_mut().set_start(p);
     }
     Ok(Value::Nil)
 }
@@ -27541,6 +28570,14 @@ pub fn install_primitives(i: &mut Interp) {
         let id = i.intern(s.name);
         i.fset(id, Value::Subr(s));
     }
+    let scroll_command = i.q("scroll-command");
+    for name in [
+        "scroll-up", "scroll-down", "scroll-up-command", "scroll-down-command",
+        "scroll-up-line", "scroll-down-line",
+    ] {
+        let command = i.q(name);
+        i.put_prop(command, scroll_command, Value::t());
+    }
     // Initial frame with one window showing *scratch* + a minibuffer.
     let scratch = i.buffers.by_name("*scratch*").unwrap_or(i.current_buffer);
     let mb = i
@@ -27549,6 +28586,7 @@ pub fn install_primitives(i: &mut Interp) {
         .or_else(|| i.buffers.by_name(" *Minibuf-0*"))
         .unwrap_or_else(|| i.create_buffer(" *Minibuf-0*"));
     let frame = Frame::new_tty(scratch, mb, 80, 25);
+    register_frame_windows(i, &frame);
     assign_new_lisp_frame_id(i, &frame);
     let initial_windows: Vec<_> = {
         let frame = frame.borrow();
@@ -27567,6 +28605,9 @@ pub fn install_primitives(i: &mut Interp) {
     frame.borrow().selected.borrow_mut().use_time = next_use_time(i);
     record_buffer_display(i, scratch);
     // Wire the frame's window buffer linkage.
+    if i.noninteractive {
+        i.batch_initial_window = Some(frame.borrow().selected.clone());
+    }
     i.selected_frame = Some(frame.clone());
     i.old_selected_frame = Some(frame.clone());
     i.last_nonminibuffer_frame = Some(frame.clone());
@@ -28004,6 +29045,181 @@ mod word_boundary_symbol_tests {
                     EmacsChar::from('a'),
                     EmacsChar::from('b')
                 ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod batch_tab_bar_geometry_tests {
+    use crate::lisp::Interp;
+
+    #[test]
+    fn batch_wait_updates_reported_frame_height() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(tab-bar-mode 1)
+                     (split-window-below)
+                     (set-window-configuration (current-window-configuration))
+                     (let ((initial (frame-height))
+                           (edges (window-pixel-edges (frame-root-window))))
+                       (sleep-for 0)
+                       (let ((before-poll (frame-height)))
+                         (accept-process-output nil 0)
+                         (list initial before-poll (frame-height) (frame-total-lines)
+                               (frame-parameter nil 'height) (frame-native-height)
+                               (equal edges (window-pixel-edges (frame-root-window))))))",
+                ).unwrap();
+                assert_eq!(interp.prin1_to_string(&geometry), "(25 25 23 25 23 25 t)");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_pending_totals_keep_pixel_geometry() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(split-window-below)
+                     (tab-bar-mode 1)
+                     (let* ((root (frame-root-window))
+                            (first (selected-window))
+                            (second (next-window))
+                            (mini (minibuffer-window))
+                            (windows (list root first second mini))
+                            (pixels (mapcar #'window-pixel-edges windows)))
+                       (window--pixel-to-total)
+                       (let ((converted (mapcar #'window-edges windows)))
+                         (set-window-new-total root 23)
+                         (set-window-new-total first 8)
+                         (set-window-new-total second 15)
+                         (set-window-new-total mini 1)
+                         (window-resize-apply-total)
+                         (list converted (mapcar #'window-edges windows)
+                               (equal pixels (mapcar #'window-pixel-edges windows))
+                               (window-text-height first) (window-body-height first t))))",
+                ).unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&geometry),
+                    "(((0 2 80 26) (0 2 80 14) (0 14 80 26) (0 26 80 27)) ((0 2 80 25) (0 2 80 10) (0 10 80 25) (0 25 80 26)) t 11 11)"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_configuration_restores_horizontal_split_at_bar_origin() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(tab-bar-mode 1)
+                     (split-window-right)
+                     (let ((before (frame-text-lines)))
+                       (set-window-configuration (current-window-configuration))
+                       (list before (frame-height) (frame-text-lines) (frame-text-height)
+                             (window-pixel-edges (frame-root-window))
+                             (mapcar #'window-pixel-edges (window-list nil t))))",
+                ).unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&geometry),
+                    "(25 25 23 23 (0 2 80 24) ((0 2 40 24) (40 2 80 24) (0 24 80 25)))"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_split_refreshes_existing_bar_rows() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(split-window-below)
+                     (delete-other-windows)
+                     (let ((saved (current-window-configuration)))
+                       (tab-bar-mode 1)
+                       (split-window-right)
+                       (let ((with-tab (list (window-edges (frame-root-window))
+                                             (window-edges)
+                                             (window-edges (minibuffer-window)))))
+                         (delete-other-windows)
+                         (tab-bar-mode -1)
+                         (split-window-below)
+                         (list with-tab
+                               (list (window-edges (frame-root-window))
+                                     (window-edges (minibuffer-window)))
+                               (progn (set-window-configuration saved)
+                                      (list (window-edges) (window-edges (minibuffer-window)))))))",
+                ).unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&geometry),
+                    "(((0 2 80 26) (0 1 40 25) (0 25 80 26)) ((0 1 80 25) (0 25 80 26)) ((0 1 80 24) (0 24 80 25)))"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_tab_switch_restores_root_to_saved_minibuffer_edge() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(tab-bar-mode 1)
+                     (display-buffer-in-new-tab (get-buffer-create \"new tab\") nil)
+                     (let ((before (list (window-edges) (window-edges (minibuffer-window)))))
+                       (tab-bar-switch-to-prev-tab)
+                       (list before (list (window-edges) (window-edges (minibuffer-window)))))",
+                ).unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&geometry),
+                    "(((0 2 80 26) (0 24 80 25)) ((0 2 80 24) (0 24 80 25)))"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn batch_vertical_split_materializes_both_bar_rows() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let mut interp = Interp::new_with_noninteractive(true);
+                let geometry = interp.eval_str(
+                    "(tab-bar-mode 1)
+                     (split-window-below)
+                     (let ((split (list (window-edges) (window-inside-edges)
+                                        (window-top-line (minibuffer-window)))))
+                       (set-window-configuration (current-window-configuration))
+                       (delete-other-windows)
+                       (list split (window-pixel-edges) (window-pixel-edges (minibuffer-window))
+                             (window-text-height) (window-body-height nil t)))",
+                ).unwrap();
+                assert_eq!(
+                    interp.prin1_to_string(&geometry),
+                    "(((0 2 80 14) (0 0 80 11) 26) (0 2 80 24) (0 24 80 25) 21 21)"
+                );
             })
             .unwrap()
             .join()

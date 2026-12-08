@@ -4,7 +4,7 @@ use common::*;
 use remacs::lisp::process::ProcIo;
 use remacs::lisp::{Interp, Value};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -60,6 +60,16 @@ fn fd(process: &Value) -> RawFd {
         ProcIo::LocalListen(listener, _) => listener.as_raw_fd(),
         _ => panic!("connected or connecting stream"),
     }
+}
+
+fn socket_option_enabled(fd: RawFd, level: libc::c_int, option: libc::c_int) -> bool {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(fd, level, option, (&mut value as *mut libc::c_int).cast(), &mut len)
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    value != 0
 }
 
 fn accept<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> T {
@@ -200,6 +210,119 @@ fn reuse_descriptor(source: RawFd, target: RawFd) -> Option<OwnedFd> {
     // serialized. Force reuse instead of depending on allocator behavior.
     assert_eq!(unsafe { libc::dup2(source, target) }, target);
     Some(unsafe { OwnedFd::from_raw_fd(target) })
+}
+
+#[test]
+fn stream_clients_apply_creation_options() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    on_big_stack(|| {
+        let (mut i, _) = interp();
+        i.noninteractive = true;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for address in [
+            format!(r#":host "127.0.0.1" :service {port}"#),
+            format!(":remote [127 0 0 1 {port}]"),
+        ] {
+            for nowait in ["nil", "t"] {
+                let process = eval(&mut i, &format!(
+                    r#"(setq qa-client
+                         (make-network-process :name "client-options" {address} :nowait {nowait}
+                                               :keepalive t :nodelay t :noquery t))"#
+                ));
+                assert!(socket_option_enabled(fd(&process), libc::SOL_SOCKET, libc::SO_KEEPALIVE));
+                assert!(socket_option_enabled(fd(&process), libc::IPPROTO_TCP, libc::TCP_NODELAY));
+                drop(accept(|| listener.accept()));
+                eval(&mut i, "(delete-process qa-client)");
+            }
+        }
+        // Listen on the other loopback family to force localhost fallback
+        // when the resolver supplies both families.
+        let addresses: Vec<_> = ("localhost", 0).to_socket_addrs().unwrap().collect();
+        if let Some(first) = addresses.first()
+            && let Some(second) = addresses.iter().find(|addr| addr.is_ipv6() != first.is_ipv6())
+            && let Ok(listener) = TcpListener::bind(second)
+        {
+            listener.set_nonblocking(true).unwrap();
+            let destination = listener.local_addr().unwrap();
+            let process = eval(&mut i, &format!(
+                r#"(setq qa-client
+                     (make-network-process :name "client-fallback" :host "localhost" :service {}
+                                           :nowait t :nodelay t :keepalive t :noquery t :sentinel #'ignore))"#,
+                destination.port()
+            ));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while printed(&mut i, "(process-status qa-client)") == "connect" {
+                assert!(Instant::now() < deadline, "fallback did not finish");
+                eval(&mut i, "(accept-process-output nil 0.01)");
+            }
+            let Value::Process(client) = &process else { unreachable!() };
+            let client = client.borrow();
+            let ProcIo::Net(socket) = &client.io else { panic!("expected TCP connection") };
+            assert_eq!(socket.peer_addr().unwrap(), destination);
+            assert!(socket_option_enabled(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY));
+            assert!(socket_option_enabled(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_KEEPALIVE));
+            drop(accept(|| listener.accept()));
+        }
+        let directory = OwnedDirectory::new();
+        let path = directory.0.join("owned.sock");
+        for nowait in ["nil", "t"] {
+            let error = printed(&mut i, &format!(
+                r#"(condition-case err
+                    (make-network-process :name "local-options" :remote {:?}
+                                          :nowait {nowait} :nodelay t :noquery t)
+                    (file-error (list (car err) (nth 1 err) (nth 3 err) (nth 4 err))))"#,
+                path.to_str().unwrap()
+            ));
+            assert_eq!(error, r#"(file-error "Cannot set network option" :nodelay t)"#);
+        }
+    });
+}
+
+#[test]
+fn stream_listeners_apply_creation_options() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    on_big_stack(|| {
+        let (mut i, _) = interp();
+        i.noninteractive = true;
+        for (address, options, reuse) in [
+            (r#":host "127.0.0.1" :service 0"#, "", true),
+            (r#":host "127.0.0.1" :service 0"#, ":reuseaddr nil", false),
+            (":local [127 0 0 1 0]", ":reuseaddr nil", false),
+        ] {
+            let process = eval(
+                &mut i,
+                &format!(
+                    r#"(make-network-process :name "socket-options" :server 3
+                    {address} {options} :nodelay t :noquery t :sentinel #'ignore)"#
+                ),
+            );
+            for (level, option, expected) in [
+                (libc::SOL_SOCKET, libc::SO_REUSEADDR, reuse),
+                (libc::IPPROTO_TCP, libc::TCP_NODELAY, true),
+            ] {
+                assert_eq!(
+                    socket_option_enabled(fd(&process), level, option), expected,
+                    "level {level}, option {option}"
+                );
+            }
+        }
+        let directory = OwnedDirectory::new();
+        let path = directory.0.join("owned.sock");
+        let error = printed(
+            &mut i,
+            &format!(
+                r#"(condition-case err
+                    (make-network-process :name "local-options" :server t :local {:?}
+                                          :nodelay t :noquery t)
+                    (file-error (list (car err) (nth 1 err) (nth 3 err) (nth 4 err))))"#,
+                path.to_str().unwrap()
+            ),
+        );
+        assert_eq!(error, r#"(file-error "Cannot set network option" :nodelay t)"#);
+        assert!(!path.exists(), "option errors must precede bind");
+    });
 }
 
 #[test]

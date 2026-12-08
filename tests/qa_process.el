@@ -198,10 +198,31 @@
   (qa (eq (get-process "qa-sp") p) t)
   (qa (and (memq p (process-list)) t) t)
   (signal-process p 'KILL))
-;; process-status is the CACHED status: 'run while alive
+;; A live child reports run.
 (let ((p (start-process "qa-sp2" nil "sleep" "5")))
   (qa (process-status p) 'run)
   (signal-process p 'KILL))
+
+;; Observing an exit must neither pump the filter nor invoke the sentinel.
+(defun qa-process-exit-before-notify (remove)
+  (let* ((output "") (events nil)
+         (p (make-process :name "qa-early-exit" :connection-type 'pipe
+                          :command '("/bin/sh" "-c" "printf data; exit 23")
+                          :filter (lambda (_ text) (setq output (concat output text)))
+                          :sentinel (lambda (_ text) (push text events)) :noquery t))
+         (deadline (+ (float-time) 2)))
+    (unwind-protect
+        (progn
+          (while (and (/= (process-exit-status p) 23) (< (float-time) deadline)))
+          (let ((before (list (process-status p) (process-exit-status p) output events)))
+            (if remove (delete-process p) (accept-process-output p 1))
+            (delete-process p)
+            (list before (process-status p) (process-exit-status p) output events)))
+      (delete-process p))))
+(qa (qa-process-exit-before-notify nil)
+    '((exit 23 "" nil) exit 23 "data" ("exited abnormally with code 23\n")))
+(qa (qa-process-exit-before-notify t)
+    '((exit 23 "" nil) exit 23 "" ("exited abnormally with code 23\n")))
 ;; exited process: after the event is observed, status/exit-status update
 (let ((p (start-process "qa-sp3" nil "true")))
   (accept-process-output p 1)
@@ -579,5 +600,169 @@
             '("O\n" "E\n")))
     (kill-buffer ob)
     (kill-buffer eb)))
+
+(when (eq system-type 'darwin)
+  (qa-lex
+   (mapcar
+    (lambda (signal)
+      (let ((event nil))
+        (let ((child (make-process :name "qa-signal-event" :connection-type 'pipe
+                                   :command (list "/bin/sh" "-c" (concat "kill -" signal " $$"))
+                                   :sentinel (lambda (process message)
+                                               (setq event (list (process-status process)
+                                                                 (process-exit-status process)
+                                                                 message))))))
+          (let ((deadline (+ (float-time) 3)))
+            (while (and (null event) (< (float-time) deadline))
+              (accept-process-output child 0.01))))
+        event))
+    '("TERM" "USR1" "ALRM"))
+   '((signal 15 "terminated: 15\n")
+     (signal 30 "user defined signal 1: 30\n")
+     (signal 14 "alarm clock: 14\n"))))
+
+(when (eq system-type 'darwin)
+  (qa-lex
+   (let (events)
+     (let ((child (make-process :name "qa-stop-resume" :command '("/bin/sleep" "20")
+                                :connection-type 'pipe
+                                :sentinel (lambda (process event)
+                                            (push (list (process-status process)
+                                                        (process-exit-status process)
+                                                        event)
+                                                  events)))))
+       (unwind-protect
+           (progn
+             (signal-process child 'STOP)
+             (let ((deadline (+ (float-time) 3)))
+               (while (and (null events) (< (float-time) deadline))
+                 (accept-process-output child 0.02)))
+             (continue-process child)
+             (nreverse (copy-sequence events)))
+         (delete-process child))))
+   '((stop 17 "suspended (signal): 17\n") (run 0 "run"))))
+
+(qa-lex
+ (let ((pipe (make-pipe-process :name "qa-stop-pipe" :noquery t :sentinel #'ignore)))
+   (unwind-protect
+       (let ((states
+              (mapcar (lambda (operation)
+                        (list (eq (funcall operation pipe) pipe)
+                              (process-status pipe) (process-command pipe)))
+                      '(stop-process stop-process continue-process continue-process))))
+         (stop-process pipe)
+         (delete-process pipe)
+         (append states
+                 (mapcar (lambda (operation)
+                           (funcall operation pipe)
+                           (list (process-status pipe) (process-command pipe)))
+                         '(stop-process continue-process))))
+     (delete-process pipe)))
+ '((t stop t) (t stop t) (t open nil) (t open nil) (closed t) (closed nil)))
+
+(when (eq system-type 'darwin)
+  (qa-lex
+   (mapcar
+    (lambda (constructor)
+      (let* ((events nil)
+             (process
+              (funcall constructor :name "qa-deleted-process"
+                       :sentinel (lambda (p event)
+                                   (push (list (process-status p)
+                                               (process-exit-status p) event)
+                                         events)))))
+        (delete-process process)
+        (delete-process process)
+        (list (process-status process) (process-exit-status process) events)))
+    '(make-pipe-process make-process))
+   '((closed 0 ((closed 0 "finished\n")))
+     (signal 9 ((signal 9 "killed: 9\n"))))))
+
+(qa-lex
+ (let* ((events nil)
+        (process (make-process :name "qa-placeholder"
+                               :sentinel (lambda (_ message) (push message events))))
+        (pipe (make-pipe-process :name "qa-placeholder-pipe" :sentinel #'ignore)))
+   (unwind-protect
+       (list (process-id process) (process-id pipe) (process-running-child-p process)
+             (mapcar (lambda (operation) (eq (funcall operation process) process))
+                     '(stop-process continue-process interrupt-process kill-process))
+             (process-status process) (copy-sequence events)
+             (progn
+               (delete-process process)
+               (condition-case err (continue-process process)
+                 (error err))))
+     (delete-process process)
+     (delete-process pipe)))
+ '(-2 nil 0 (t t t t) run ("run") (error "Process qa-placeholder is not active")))
+
+(qa-lex
+ (let ((buffer (generate-new-buffer " *qa-lookup-process*"))
+       (delete-exited-processes nil)
+       (events nil)
+       first second finished)
+   (unwind-protect
+       (let ((sentinel (lambda (process _event) (push (process-name process) events))))
+         (setq first (make-process :name "qa-buffer-first" :buffer buffer :sentinel sentinel))
+         (setq second (make-process :name "qa-buffer-second" :buffer buffer :sentinel sentinel))
+         (continue-process buffer)
+         (continue-process (buffer-name buffer))
+         (with-current-buffer buffer (continue-process nil))
+         (let ((live (process-name (get-buffer-process buffer)))
+               (selected (nreverse (copy-sequence events))))
+           (setq finished (make-process :name "qa-buffer-finished" :buffer buffer
+                                       :command '("/bin/sh" "-c" "exit 0") :sentinel #'ignore))
+           (let ((deadline (+ (float-time) 3)))
+             (while (and (process-live-p finished) (< (float-time) deadline))
+               (accept-process-output finished 0.01)))
+           (list live selected (eq finished (get-buffer-process buffer))
+                 (process-status buffer))))
+     (when finished (delete-process finished))
+     (when second (delete-process second))
+     (when first (delete-process first))
+     (kill-buffer buffer)))
+ '("qa-buffer-second" ("qa-buffer-second" "qa-buffer-second" "qa-buffer-second")
+   t exit))
+
+(qa-lex
+ (let ((menu (generate-new-buffer " *qa-process-menu*"))
+       (delete-exited-processes nil)
+       visible hidden exited)
+   (unwind-protect
+       (progn
+         (setq visible (make-process :name "qa-menu-visible" :sentinel #'ignore))
+         (setq hidden (make-process :name "qa-menu-hidden" :noquery t :sentinel #'ignore))
+         (setq exited (make-process :name "qa-menu-exited" :sentinel #'ignore
+                                    :command '("/bin/sh" "-c" "exit 0")))
+         (let ((deadline (+ (float-time) 3)))
+           (while (and (process-live-p exited) (< (float-time) deadline))
+             (accept-process-output exited 0.01)))
+         (let ((result (list-processes t menu)))
+           (with-current-buffer menu
+             (let ((names (mapcar (lambda (row) (process-name (car row))) tabulated-list-entries)))
+               (list result major-mode
+                     (not (null (member "qa-menu-visible" names)))
+                     (member "qa-menu-hidden" names)
+                     (get-process "qa-menu-exited")
+                     (lookup-key (current-local-map) "d")
+                     (progn
+                       (list-processes nil menu)
+                       (not (null (assq hidden tabulated-list-entries)))))))))
+     (dolist (process (list visible hidden exited))
+       (when process (delete-process process)))
+     (kill-buffer menu)))
+ '(nil process-menu-mode t nil nil process-menu-delete-process t))
+
+(qa-lex
+ (let ((pipe (make-pipe-process :name "qa-pipe-contact" :noquery t :sentinel #'ignore)))
+   (unwind-protect
+       (list (process-contact pipe)
+             (process-contact pipe :name)
+             (plist-get (process-contact pipe t) :name)
+             (process-contact pipe :command)
+             (process-contact pipe 42)
+             (process-contact pipe '(:name)))
+     (delete-process pipe)))
+ '(t "qa-pipe-contact" "qa-pipe-contact" nil nil nil))
 
 (princ (qa--done))

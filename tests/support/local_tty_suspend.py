@@ -23,8 +23,19 @@ HOOKS = r'''
              (list (terminal-name terminal) (tty-type terminal) (controlling-tty-p terminal)
                    (tty-display-pixel-width (selected-frame)) (tty-display-pixel-height)
                    tty-erase-char (terminal-parameter terminal 'normal-erase-is-backspace)
-                   (tty-display-color-cells terminal) (display-color-p)))
-     nil (getenv "QA_SUSPEND_HOOKS") nil 'silent))
+                   (tty-display-color-cells terminal) (display-color-cells terminal) (display-color-p)))
+     nil (getenv "QA_SUSPEND_HOOKS") nil 'silent)
+    (let* ((events nil)
+           (suspend-tty-functions (list (lambda (term) (push (eq term terminal) events))))
+           (resume-tty-functions (list (lambda (term) (push (eq term terminal) events)))))
+      (write-region
+       (format "output %S\n"
+               (list (tty--output-buffer-size)
+                     (tty--set-output-buffer-size 1536 terminal)
+                     (tty--output-buffer-size (selected-frame))
+                     (tty--set-output-buffer-size 0)
+                     (tty--output-buffer-size terminal) events))
+       nil (getenv "QA_SUSPEND_HOOKS") t 'silent)))
   (add-hook 'suspend-hook
     (lambda ()
       (write-region "suspend\n" nil (getenv "QA_SUSPEND_HOOKS") t 'silent)))
@@ -34,7 +45,18 @@ HOOKS = r'''
                             (list (frame-total-lines) (frame-total-cols)
                                   (tty-display-pixel-height) (tty-display-pixel-width)
                                   tty-erase-char))
-                    nil (getenv "QA_SUSPEND_HOOKS") t 'silent))))
+                    nil (getenv "QA_SUSPEND_HOOKS") t 'silent)))
+  (global-set-key (kbd "C-c r")
+    (lambda () (interactive)
+      (let ((resume-tty-functions
+             (list (lambda (_)
+                     (write-region
+                      (format "explicit resume %S\n" (list (frame-total-lines) (frame-total-cols)))
+                      nil (getenv "QA_SUSPEND_HOOKS") t 'silent)))))
+        (suspend-tty)
+        (write-region "explicit stop\n" nil (getenv "QA_SUSPEND_HOOKS") t 'silent)
+        (sleep-for 1)
+        (resume-tty)))))
 '''
 
 
@@ -127,7 +149,8 @@ def check(binary):
                 return False
 
             wait_for(first_screen, "first editor screen", 42)
-            initial = 'initial ("/dev/tty" "xterm-256color" t 80 24 8 1 16777216 t)\n'
+            initial = 'initial ("/dev/tty" "xterm-256color" t 80 24 8 1 16777216 16777216 t)\n'
+            initial += "output (0 nil 1536 nil 0 (t t t t))\n"
             assert hooks.read_text() == initial, hooks.read_text()
             assert not termios.tcgetattr(slave)[3] & cooked
             os.write(master, b"\x1a")
@@ -146,6 +169,12 @@ def check(binary):
             wait_for(lambda: b"local-terminal" in capture, "editor after foregrounding")
             wait_for(lambda: "resume" in hooks.read_text(), "resume hook")
             assert hooks.read_text() == initial + "suspend\nresume (28 87 28 87 127)\n", hooks.read_text()
+            assert not termios.tcgetattr(slave)[3] & cooked
+            os.write(master, b"\x03r")
+            wait_for(lambda: "explicit stop" in hooks.read_text(), "explicit suspend")
+            resize(26, 89)
+            wait_for(lambda: "explicit resume" in hooks.read_text(), "explicit resume hook")
+            assert hooks.read_text().endswith("explicit stop\nexplicit resume (26 89)\n")
             assert not termios.tcgetattr(slave)[3] & cooked
             os.write(master, b"\x18\x03")
             wait_for(lambda: worker.poll() is not None, "ordinary editor exit")
