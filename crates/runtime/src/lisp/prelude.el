@@ -2082,9 +2082,20 @@ it marks the next ARG paragraphs after the ones already marked."
   (recenter arg))
 
 (defun quoted-insert (arg)
-  "Read next input character and insert it ARG times."
+  "Read the next character or character code and insert it ARG times.
+Numeric input uses `read-quoted-char-radix'."
   (interactive "*p")
-  (insert-char (read-char) arg))
+  (let ((char (let (translation-table-for-input input-method-function)
+                (if (or (not overwrite-mode)
+                        (eq overwrite-mode 'overwrite-mode-binary))
+                    (read-quoted-char)
+                  (read-char)))))
+    (unless (characterp char)
+      (user-error "%s is not a valid character" (key-description (vector char))))
+    (when (and (> arg 0) (eq overwrite-mode 'overwrite-mode-binary))
+      (delete-char arg))
+    (dotimes (_ arg)
+      (insert-and-inherit char))))
 
 ;Remacs: GNU indent.el command dispatch, including completion and regions.
 (defun indent-for-tab-command (&optional arg)
@@ -5594,6 +5605,7 @@ after saving the buffers."
     (define-key map "\C-q" 'isearch-quote-char)
     (define-key map "\C-w" 'isearch-yank-word-or-char)
     (define-key map "\C-y" 'isearch-yank-kill)
+    (define-key map [xterm-paste] 'isearch-xterm-paste)
     (define-key map "\M-\C-w" 'isearch-yank-symbol-or-char)
     (define-key map "\M-\C-y" 'isearch-yank-char)
     (define-key map "\M-\C-z" 'isearch-yank-until-char)
@@ -25081,6 +25093,23 @@ See `event-start' for a description of the value returned."
 ;; the first mode definition below resolves it.
 
 
+;; `delay-mode-hooks' is a plain defvar in GNU (verified: not buffer-local),
+;; but it is `permanent-local': kill-all-local-variables must preserve the
+;; buffer-local binding installed by the `delay-mode-hooks' macro.
+(defvar delay-mode-hooks nil
+  "If non-nil, `run-mode-hooks' should delay running the hooks.")
+(put 'delay-mode-hooks 'permanent-local t)
+(defmacro delay-mode-hooks (&rest body)
+  "Execute BODY, but delay any `run-mode-hooks'.
+These hooks will be executed by the first following call to
+`run-mode-hooks' that occurs outside any `delay-mode-hooks' form.
+Affects only hooks run in the current buffer."
+  (declare (debug t) (indent 0))
+  `(progn
+     (make-local-variable 'delay-mode-hooks)
+     (let ((delay-mode-hooks t))
+       ,@body)))
+
 (defmacro define-derived-mode (variant parent name &optional docstring
                                        &rest body)
   "Define VARIANT as a major mode derived from PARENT (subset).
@@ -25161,24 +25190,25 @@ when it still points at `standard-syntax-table', and
        (defun ,variant ()
          ,@(when docstring (list docstring))
          ,@(when interactive '((interactive)))
-         ;; GNU runs the parent first; the kill-all-local-variables at
-         ;; the chain's root (fundamental-mode) resets locals.
-         ,@(if parent
-               `((when (fboundp ',parent) (,parent)))
-               '((kill-all-local-variables)))
-        (setq major-mode ',variant
-               mode-name ,name)
-         ;; GNU derived.el merges the parent syntax table whenever
-         ;; the mode declares one — independent of a parent mode.
-         ,@(when declare-syntax
-             `((let ((parent (char-table-parent ,syntax-sym)))
-                 (unless (and parent
-                            (not (eq parent (standard-syntax-table))))
-                   (set-char-table-parent ,syntax-sym (syntax-table))))))
-         (use-local-map ,map-sym)
-         ,@(when declare-syntax `((set-syntax-table ,syntax-sym)))
-         ,@(when abbrev `((setq local-abbrev-table ,abbrev)))
-         ,@body
+         (delay-mode-hooks
+           ;; GNU runs the parent first; the kill-all-local-variables at
+           ;; the chain's root (fundamental-mode) resets locals.
+           ,@(if parent
+                 `((when (fboundp ',parent) (,parent)))
+                 '((kill-all-local-variables)))
+          (setq major-mode ',variant
+                 mode-name ,name)
+           ;; GNU derived.el merges the parent syntax table whenever
+           ;; the mode declares one — independent of a parent mode.
+           ,@(when declare-syntax
+               `((let ((parent (char-table-parent ,syntax-sym)))
+                   (unless (and parent
+                              (not (eq parent (standard-syntax-table))))
+                     (set-char-table-parent ,syntax-sym (syntax-table))))))
+           (use-local-map ,map-sym)
+           ,@(when declare-syntax `((set-syntax-table ,syntax-sym)))
+           ,@(when abbrev `((setq local-abbrev-table ,abbrev)))
+           ,@body)
          ,@(when after-hook
              `((push (lambda () ,after-hook)
                      delayed-after-hook-functions)))
@@ -33708,12 +33738,6 @@ constraints do not force a specific format."
   :version "27.1")
 
 ;; subr.el: mode-hook machinery (verbatim GNU).
-;; `delay-mode-hooks' is a plain defvar in GNU (verified: not buffer-local),
-;; but it is `permanent-local': kill-all-local-variables must preserve the
-;; buffer-local binding installed by the `delay-mode-hooks' macro.
-(defvar delay-mode-hooks nil
-  "If non-nil, `run-mode-hooks' should delay running the hooks.")
-(put 'delay-mode-hooks 'permanent-local t)
 (defvar-local delayed-mode-hooks nil
   "List of delayed mode hooks waiting to be run.")
 (defvar-local delayed-after-hook-functions nil
@@ -33758,16 +33782,6 @@ running their FOO-mode-hook."
                     (setq delayed-after-hook-functions nil)))
       (funcall fun))))
 
-(defmacro delay-mode-hooks (&rest body)
-  "Execute BODY, but delay any `run-mode-hooks'.
-These hooks will be executed by the first following call to
-`run-mode-hooks' that occurs outside any `delay-mode-hooks' form.
-Affects only hooks run in the current buffer."
-  (declare (debug t) (indent 0))
-  `(progn
-     (make-local-variable 'delay-mode-hooks)
-     (let ((delay-mode-hooks t))
-       ,@body)))
 
 (defvar local-enable-local-variables t
   "Like `enable-local-variables', except for major mode in a -*- line.

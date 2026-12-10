@@ -1208,7 +1208,7 @@ pub(super) fn native_pos_visible_in_window(
         let Some(end) = i.buffers.get(buffer_id).map(|buffer| buffer.borrow().zv) else {
             return Ok(Value::Nil);
         };
-        crate::frontend::position_at_display_cell(i, window, last_row, 0, false).unwrap_or(end)
+        crate::frontend::position_at_display_cell(i, window, last_row, Some(0), false).unwrap_or(end)
     };
     let displayed_glyph = text_geometry.as_ref().and_then(|geometry| {
         let rows = &geometry.glyph_positions;
@@ -2854,7 +2854,7 @@ fn native_window_posn(
         // A divider can lie below the displayed glyph rows. The event still
         // reports the corresponding position produced by the display iterator.
         let clip_to_text_area = y < geometry.body.bounds.3;
-        crate::frontend::position_at_display_cell(i, window, row, buffer_column, clip_to_text_area)
+        crate::frontend::position_at_display_cell(i, window, row, Some(buffer_column), clip_to_text_area)
             .or_else(|| i.buffers.get(buffer_id).map(|buffer| buffer.borrow().zv))
     };
     let position_value = |position: Option<usize>| {
@@ -3307,7 +3307,7 @@ fn posn_at_xy_graphical(
                 line_height,
             )
         };
-    let position = if let Some(position) = crate::frontend::position_at_display_cell(i, window, row, column, true) {
+    let position = if let Some(position) = crate::frontend::position_at_display_cell(i, window, row, Some(column), true) {
         position
     } else {
         let (_, window_top, _, _) = pixel_edges_of(i, &Value::Window(window.clone()))?;
@@ -3502,32 +3502,59 @@ fn f_posn_at_xy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let row = y.max(0);
     let has_border = has_window_neighbor(&w, true);
     let right_margin = width - i128::from(has_border) - margins.1 as i128;
+    let last_text_column = (right_margin - 1).max(margins.0 as i128);
     let (area, relative_x, relative_y, column) = if has_border && x == width - 1 {
         (Some("vertical-line"), x, window_y, 0)
     } else if x < margins.0 as i128 {
         (Some("left-margin"), x, y, 0)
     } else if x >= right_margin {
-        (Some("right-margin"), x, y, right_margin - margins.0 as i128)
+        (Some("right-margin"), x, y, last_text_column - margins.0 as i128)
     } else {
         let column = x - margins.0 as i128;
         (None, column, y, column)
     };
     let buf = w.borrow().buffer;
+    let body_width = super::win_body_width(i, &w);
+    let numbering = crate::frontend::line_number_display_settings(i, buf, body_width);
+    let gutter = if numbering.offset == 0 {
+        numbering.gutter
+    } else {
+        crate::frontend::position_at_display_cell(i, &w, row as usize, None, false)
+            .map_or(numbering.gutter, |start| {
+                crate::frontend::line_number_gutter_at_position(i, &w, buf, start)
+            })
+    };
+    // The left truncation glyph precedes line numbers. The number cells
+    // point to the first text glyph immediately after the gutter.
+    let has_left_marker = gutter != 0 && w.borrow().hscroll > 0;
+    let first_text_column = gutter as i128 + i128::from(has_left_marker);
+    let text_column = if column == 0 || area == Some("left-margin") {
+        0
+    } else {
+        (column - gutter as i128).max(i128::from(has_left_marker))
+    };
     let rendered = {
         let window = w.borrow();
         let (buffer, rows) = &window.tty_display_rows;
-        if area.is_none() && *buffer == buf {
-            rows.iter().find_map(|row| row.position_at((top + window_y) as usize, (left + x) as usize))
+        if *buffer == buf && (area.is_none() || area == Some("right-margin")) {
+            let hit_column = if area.is_none() { x } else { last_text_column };
+            rows.iter().find_map(|row| {
+                row.position_at((top + window_y) as usize, (left + hit_column) as usize)
+            })
         } else {
             None
         }
     };
     let displayed_position = rendered.map(|(position, _, _)| position).or_else(|| {
-        crate::frontend::position_at_display_cell(i, &w, row as usize, column.max(0) as usize, false)
+        crate::frontend::position_at_display_cell(i, &w, row as usize, Some(text_column as usize), false)
     });
-    let string = rendered.and_then(|(_, object, _)| object)
-        .and_then(|object| crate::frontend::mouse_object_value(i, buf, object))
-        .unwrap_or(Value::Nil);
+    let string = if area.is_none() {
+        rendered.and_then(|(_, object, _)| object)
+            .and_then(|object| crate::frontend::mouse_object_value(i, buf, object))
+            .unwrap_or(Value::Nil)
+    } else {
+        Value::Nil
+    };
     let b = i
         .buffers
         .get(buf)
@@ -3539,7 +3566,7 @@ fn f_posn_at_xy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let bol = bb.text.line_start(row_c);
     let eol = bb.text.line_end(bol);
     let len = eol - bol;
-    let xu = column.max(0) as usize;
+    let xu = text_column as usize;
     // GNU's tty iterator stops at the first char at or right of X —
     // past EOL it lands on the newline/EOL char, and a Y beyond the
     // buffer's last line lands at the last line's EOL.
@@ -3554,6 +3581,9 @@ fn f_posn_at_xy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         Some("left-margin") => ((x, y), x, 0, 0, 1),
         Some("right-margin") => ((x, y), x - right_margin, 0, 0, 1),
         Some("vertical-line") => ((0, window_y), 0, window_y, 1, 0),
+        _ if (1..first_text_column).contains(&column) => {
+            ((column, y), column - first_text_column, 0, 1, 0)
+        }
         _ if at_line_end && string.is_nil() => {
             let cached_end = {
                 let window = w.borrow();
@@ -3566,10 +3596,7 @@ fn f_posn_at_xy(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
                 (column - left - margins.0 as i128, row as i128 - top - text_top)
             }).or_else(|| {
                 let (row, column) = crate::frontend::position_display_cell(i, &w, pos0, true)?;
-                let numbering = crate::frontend::line_number_display_settings(
-                    i, buf, super::win_body_width(i, &w),
-                );
-                Some((column + numbering.gutter as i128, row as i128))
+                Some((column + gutter as i128, row as i128))
             });
             let (end_x, end_y) = end.unwrap_or((len as i128, row_c as i128));
             let dx = if rendered.is_some_and(|(_, _, rtl)| rtl) {
@@ -4460,10 +4487,22 @@ fn f_tty_colors(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 }
 
 pub(crate) fn tty_color_cells(i: &Interp, terminal: &Value) -> usize {
-    if let Some(index) = attached_tty::index(i, terminal) {
+    let attached = attached_tty::index(i, terminal);
+    let physical = if let Some(index) = attached {
         i.attached_terminals[index].color_cells
     } else {
         local_terminal(i, terminal).map_or(0, |tty| tty.color_cells)
+    };
+    match terminal {
+        Value::Frame(frame) => super::terminal_frame_color_cells(i, frame, physical),
+        _ => {
+            let frame = if let Some(index) = attached {
+                attached_tty::foreground_frame(i, &i.attached_terminals[index])
+            } else {
+                i.selected_frame.as_ref()
+            };
+            frame.map_or(physical, |frame| super::terminal_frame_color_cells(i, frame, physical))
+        }
     }
 }
 
@@ -5856,7 +5895,7 @@ fn previous_display_row_start_and_height(
         |(_, row_heights)| {
             let mut candidate = None;
             for (row, height) in row_heights.into_iter().enumerate() {
-                let Some(row_start) = crate::frontend::position_at_display_cell(i, window, row, 0, true)
+                let Some(row_start) = crate::frontend::position_at_display_cell(i, window, row, Some(0), true)
                 else {
                     break;
                 };
@@ -6474,7 +6513,7 @@ pub(crate) fn apply_window_start_requests(i: &mut Interp, windows: &[WindowRef])
             window.change_start = Some(window.start());
         } else if request == super::WindowStartRequest::Forced {
             let middle = ((text_height.max(0) / 2 + vscroll) / geometry.line_height) as usize;
-            let point = crate::frontend::position_at_display_cell(i, window, middle, 0, true)
+            let point = crate::frontend::position_at_display_cell(i, window, middle, Some(0), true)
                 .unwrap_or_else(|| buffer.borrow().zv);
             if selected {
                 buffer.borrow_mut().set_point(point);
@@ -6577,12 +6616,6 @@ fn fontified_interval_end(
 
 fn run_window_fontification_functions(i: &mut Interp, window: &WindowRef) -> Result<(), Flow> {
     let buffer_id = window.borrow().buffer;
-    let Some((mut position, end)) = crate::frontend::visible_fontification_range(i, window) else {
-        return Ok(());
-    };
-    if position >= end {
-        return Ok(());
-    }
     let Some(fontification_functions) = i
         .q_soft("fontification-functions")
         .filter(|symbol| i.bound_p(*symbol))
@@ -6600,55 +6633,70 @@ fn run_window_fontification_functions(i: &mut Interp, window: &WindowRef) -> Res
         return Ok(());
     };
 
+    let ranges = crate::frontend::visible_fontification_ranges(i, window);
+    if ranges.is_empty() {
+        return Ok(());
+    }
+
     let previous_buffer = i.current_buffer;
     i.set_current_buffer(buffer_id);
     let mark = i.specbind_depth();
     let inhibit_redisplay = i.q("inhibit-redisplay");
     let result = (|| {
         i.specbind(inhibit_redisplay, Value::t())?;
-        while position < end {
-            if window.borrow().dead || !i.buffer_live(buffer_id) {
-                break;
-            }
-            let buffer = i
-                .buffers
-                .get(buffer_id)
-                .ok_or_else(|| i.error("Fontification buffer is no longer live"))?;
-            let fontified_value = {
-                let buffer = buffer.borrow();
-                crate::buffer::primitives::prop_at_bb(i, &buffer, position, fontified)
-            };
-            if fontified_value.truthy() {
-                position = fontified_interval_end(i, buffer_id, position, end, fontified)
-                    .unwrap_or(position.saturating_add(1))
-                    .max(position.saturating_add(1));
-                continue;
-            }
-            crate::lisp::builtins::evalfn::f_run_hook_with_args(
-                i,
-                vec![
-                    Value::Sym(fontification_functions),
-                    Value::Int(position as i128 + 1),
-                ]
-                .into(),
-            )?;
-            if i.buffer_live(buffer_id) {
-                i.set_current_buffer(buffer_id);
-            }
-            let buffer = i
-                .buffers
-                .get(buffer_id)
-                .ok_or_else(|| i.error("Fontification buffer is no longer live"))?;
-            let fontified_value = {
-                let buffer = buffer.borrow();
-                crate::buffer::primitives::prop_at_bb(i, &buffer, position, fontified)
-            };
-            if fontified_value.truthy() {
-                position = fontified_interval_end(i, buffer_id, position, end, fontified)
-                    .unwrap_or(position.saturating_add(1))
-                    .max(position.saturating_add(1));
-            } else {
-                position = position.saturating_add(1);
+        'ranges: for range in ranges {
+            let end = range.end;
+            let mut position = range.start;
+            while position < end {
+                if window.borrow().dead || !i.buffer_live(buffer_id) {
+                    break 'ranges;
+                }
+                if let Some(hidden_end) =
+                    crate::frontend::hidden_text_end(i, window, buffer_id, position)
+                {
+                    position = hidden_end.min(end);
+                    continue;
+                }
+                let buffer = i
+                    .buffers
+                    .get(buffer_id)
+                    .ok_or_else(|| i.error("Fontification buffer is no longer live"))?;
+                let fontified_value = {
+                    let buffer = buffer.borrow();
+                    crate::buffer::primitives::prop_at_bb(i, &buffer, position, fontified)
+                };
+                if fontified_value.truthy() {
+                    position = fontified_interval_end(i, buffer_id, position, end, fontified)
+                        .unwrap_or(position.saturating_add(1))
+                        .max(position.saturating_add(1));
+                    continue;
+                }
+                crate::lisp::builtins::evalfn::f_run_hook_with_args(
+                    i,
+                    vec![
+                        Value::Sym(fontification_functions),
+                        Value::Int(position as i128 + 1),
+                    ]
+                    .into(),
+                )?;
+                if i.buffer_live(buffer_id) {
+                    i.set_current_buffer(buffer_id);
+                }
+                let buffer = i
+                    .buffers
+                    .get(buffer_id)
+                    .ok_or_else(|| i.error("Fontification buffer is no longer live"))?;
+                let fontified_value = {
+                    let buffer = buffer.borrow();
+                    crate::buffer::primitives::prop_at_bb(i, &buffer, position, fontified)
+                };
+                if fontified_value.truthy() {
+                    position = fontified_interval_end(i, buffer_id, position, end, fontified)
+                        .unwrap_or(position.saturating_add(1))
+                        .max(position.saturating_add(1));
+                } else {
+                    position = position.saturating_add(1);
+                }
             }
         }
         Ok(())

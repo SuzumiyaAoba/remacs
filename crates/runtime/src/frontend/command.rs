@@ -53,18 +53,20 @@ pub(super) fn sync_mouse_absolute_pixel_position<T: KeyIo>(
 pub(super) fn sync_nested_frame_geometry<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
-) -> Result<(), crate::lisp::Flow> {
-    sync_frontend_window_sizes(i, term.borrow().size());
-    run_frontend_changes(term, i)?;
-    Ok(())
+) -> Result<bool, crate::lisp::Flow> {
+    let size = term.borrow().size();
+    let resized = sync_frontend_window_sizes(i, size);
+    run_frontend_changes(term, i).map(|changed| resized || changed)
 }
 
-fn sync_frontend_window_sizes(i: &Interp, (width, height): (usize, usize)) {
-    if let Some(frame) = i.selected_frame.as_ref()
-        && !crate::editor::attached_tty::has_frame(i, frame)
-        && crate::editor::ns_frame::requested_viewport(frame).is_none()
+fn sync_frontend_window_sizes(i: &mut Interp, (width, height): (usize, usize)) -> bool {
+    if let Some(frame) = i.selected_frame.clone()
+        && !crate::editor::attached_tty::has_frame(i, &frame)
+        && crate::editor::ns_frame::requested_viewport(&frame).is_none()
     {
-        crate::editor::tty_layout::sync_physical_size(frame, (width, height));
+        crate::editor::tty_layout::sync_physical_size(i, &frame, (width, height))
+    } else {
+        false
     }
 }
 
@@ -111,9 +113,9 @@ fn run_frontend_changes<T: KeyIo>(
     term: &std::rc::Rc<std::cell::RefCell<T>>,
     i: &mut Interp,
 ) -> Result<bool, crate::lisp::Flow> {
-    crate::editor::attached_tty::sync_sizes(i);
+    let resized = crate::editor::attached_tty::sync_sizes(i);
     sync_frame_pixel_geometry(term, i);
-    crate::editor::changes::run(i)
+    crate::editor::changes::run(i).map(|changed| resized || changed)
 }
 
 /// A batch startup can reach the command loop when a replacement for
@@ -164,7 +166,7 @@ fn run_headless_commands(
         crate::lisp::builtins::evalfn::safe_call_hook(i, "post-command-hook")?;
         loop {
             if daemon {
-                check_daemon_shutdown(i)?;
+                check_shutdown_signal(i)?;
             }
             crate::lisp::eval::threads::yield_now(i)?;
             crate::lisp::builtins::evalfn::thread_wait_events(i)?;
@@ -185,7 +187,7 @@ fn run_headless_commands(
                     &mut arg_mode,
                     None,
                     Some(&mut flow),
-                    None,
+                    CommandInput::Key,
                     record,
                 )
                 .map_err(|error| i.error(&error.to_string()))?;
@@ -217,9 +219,26 @@ fn run_headless_commands(
     result
 }
 
-fn check_daemon_shutdown(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
+pub fn check_shutdown_signal(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
+    if i.local_terminal_shutting_down {
+        return Ok(());
+    }
     if let Some(signal) = crate::lifecycle::daemon::take_shutdown_signal() {
-        crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::Int(signal.into())].into())?;
+        if i.local_terminal.is_some() && !crate::lifecycle::daemon::is_active() {
+            crate::lisp::builtins::evalfn::kill_emacs_after_terminal_signal(i, signal)?;
+        } else {
+            crate::lisp::builtins::evalfn::f_kill_emacs(i, vec![Value::Int(signal.into())].into())?;
+        }
+    }
+    Ok(())
+}
+
+/// The device can report EOF before the controlling terminal's SIGHUP
+/// reaches the signal handler. Treat that disconnect as the same shutdown.
+#[cfg(unix)]
+pub fn shutdown_disconnected_terminal(i: &mut Interp) -> Result<(), crate::lisp::Flow> {
+    if i.local_terminal.is_some() && !i.quit_editor && !i.local_terminal_shutting_down {
+        crate::lisp::builtins::evalfn::kill_emacs_after_terminal_signal(i, libc::SIGHUP)?;
     }
     Ok(())
 }
@@ -339,15 +358,28 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = remaining.min(Duration::from_millis(20));
-            let polled = t
-                .borrow_mut()
-                .poll_input(timeout)
-                .map_err(|error| interp.error(format!("sit-for input: {error}")))?;
+            let (ready, polled) = {
+                let mut frontend = t.borrow_mut();
+                if interp.raw_terminal_input {
+                    frontend.poll_raw_terminal_input(timeout).map(|event| (false, event))
+                } else if interp.read_terminal_character {
+                    frontend.poll_terminal_character(timeout).map(|event| (false, event))
+                } else if options.read_input {
+                    frontend.poll_input(timeout).map(|event| (false, event))
+                } else {
+                    frontend.poll_wait_input(timeout)
+                }
+            }.map_err(|error| interp.error(format!("sit-for input: {error}")))?;
             apply_frame_selection(&t, interp);
             sync_mouse_absolute_pixel_position(&t, interp);
             dispatch_pending_frame_moves(&t, interp)?;
+            let resized = sync_frontend_window_sizes(interp, t.borrow().size());
+            render_needed |= options.redisplay && resized;
             if let Some(input) = polled {
                 interp.pending_frontend_input.push_back(input);
+                return Ok(true);
+            }
+            if ready {
                 return Ok(true);
             }
             if options.redisplay && t.borrow_mut().take_render_request() {
@@ -361,13 +393,17 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
 
     let t = term.clone();
     i.frontend_input_pending_reader = Some(std::rc::Rc::new(move |interp| {
-        let input = {
+        let (ready, input) = {
             let Ok(mut frontend) = t.try_borrow_mut() else {
                 return Ok(false);
             };
-            frontend
-                .poll_input(Duration::ZERO)
-                .map_err(|error| interp.error(format!("input-pending-p input: {error}")))?
+            if interp.raw_terminal_input {
+                frontend.poll_raw_terminal_input(Duration::ZERO).map(|event| (false, event))
+            } else if interp.read_terminal_character {
+                frontend.poll_terminal_character(Duration::ZERO).map(|event| (false, event))
+            } else {
+                frontend.poll_wait_input(Duration::ZERO)
+            }.map_err(|error| interp.error(format!("input-pending-p input: {error}")))?
         };
         apply_frame_selection(&t, interp);
         sync_mouse_absolute_pixel_position(&t, interp);
@@ -376,7 +412,7 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
             interp.pending_frontend_input.push_back(input);
             Ok(true)
         } else {
-            Ok(false)
+            Ok(ready)
         }
     }));
 
@@ -400,6 +436,7 @@ pub fn install_minibuf_reader<T: KeyIo + 'static>(
             drop(frontend);
             let explicit = matches!(request, RedisplayRequest::Explicit);
             if explicit {
+                sync_frontend_window_sizes(interp, t.borrow().size());
                 super::prepare_native_menus(interp)?;
                 run_frontend_changes(&t, interp)?;
             }
@@ -446,23 +483,48 @@ fn terminal_popup_binding(
     i: &mut Interp,
     keys: &mut Vec<i128>,
     code: i128,
+    queued_event: Option<Value>,
 ) -> Result<Option<&'static str>, Flow> {
-    keys.push(crate::editor::translate_keyboard_input_code(i, code));
-    let binding = match translate_command_sequence(i, keys, &Value::Nil, false)? {
-        KeyTranslation::Prefix(_) => return Ok(None),
-        KeyTranslation::Events(_) => None,
-        KeyTranslation::Command(command) => Some(command),
-        KeyTranslation::Sequence(sequence) => {
-            let map = i.q("tty-menu-navigation-map");
-            let map = i.symbol_value(map);
-            let binding = crate::editor::lookup_keymap_sequence(i, &map, &sequence)?;
-            if binding.as_ref().is_some_and(|binding| crate::editor::is_keymap(i, binding)) {
-                return Ok(None);
-            }
-            binding
+    let translation = match queued_event {
+        Some(event @ Value::Cons(_)) => KeyTranslation::Events(vec![event]),
+        _ => {
+            keys.push(crate::editor::translate_keyboard_input_code(i, code));
+            translate_command_sequence(i, keys, &Value::Nil, false)?
         }
     };
+    let map = i.q("tty-menu-navigation-map");
+    let map = i.symbol_value(map);
+    let (binding, events) = match translation {
+        KeyTranslation::Prefix(_) => return Ok(None),
+        KeyTranslation::Events(events) => {
+            let mut sequence = Vec::new();
+            for event in &events {
+                if let Some(key) = event_key_code(i, event) {
+                    sequence.extend(mouse_event_area(i, event));
+                    sequence.push(key);
+                }
+            }
+            (crate::editor::lookup_keymap_sequence(i, &map, &sequence)?, events)
+        }
+        KeyTranslation::Command(command) => {
+            let events = keys.iter().map(|&key| key_event_lisp_value(i, key)).collect();
+            (Some(command), events)
+        }
+        KeyTranslation::Sequence(sequence) => {
+            let binding = crate::editor::lookup_keymap_sequence(i, &map, &sequence)?;
+            let events = sequence.into_iter().map(|key| key_event_lisp_value(i, key)).collect();
+            (binding, events)
+        }
+    };
+    if binding.as_ref().is_some_and(|binding| crate::editor::is_keymap(i, binding)) {
+        return Ok(None);
+    }
     keys.clear();
+    if let Some(event) = events.last() {
+        let last_nonmenu_event = i.q("last-nonmenu-event");
+        i.store_internal_value(last_nonmenu_event, event.clone());
+    }
+    i.command_key_events.extend(events);
     let Some(Value::Sym(symbol)) = binding else {
         return Ok(None);
     };
@@ -488,6 +550,7 @@ fn popup_loop<T: KeyIo>(
     let frame = i.frames.iter().find(|frame| frame.borrow().id == menu.position.frame_id).cloned();
     let tty = frame.as_ref().is_some_and(|frame| frame.borrow().tty_layout.is_some());
     let mut tty_keys = Vec::new();
+    let mut tty_read_input = false;
     let mut render_needed = true;
     let mut scroll_remainders = std::collections::HashMap::<Option<usize>, f32>::new();
     loop {
@@ -509,12 +572,50 @@ fn popup_loop<T: KeyIo>(
                 .map_err(|error| i.error(format!("popup menu: {error}")))?;
             render_needed = false;
         }
-        let input = term
-            .borrow_mut()
-            .poll_key_or_mouse(Duration::from_millis(50))
-            .map_err(|error| i.error(format!("popup menu input: {error}")))?;
+        // The terminal's mouse translator can queue a follow-up event, for
+        // example the wheel event after a synthetic button-down event.
+        let queued = if tty {
+            let unread = pop_unread_key_event(i).map(|(key, event, record)| (key, Some(event), record));
+            let queued = unread.or_else(|| {
+                i.macro_replaying
+                    .then(|| i.pop_macro_replay_key())
+                    .flatten()
+                    .map(|(key, event)| (key, event, true))
+            });
+            if i.macro_replaying && queued.is_none() {
+                return Ok(None);
+            }
+            queued
+        } else {
+            None
+        };
+        let input = if let Some((key, _, _)) = &queued {
+            Some(InputEvent::Key(*key))
+        } else if let Some(input) = i.pending_frontend_input.pop_front() {
+            Some(input)
+        } else {
+            term.borrow_mut()
+                .poll_key_or_mouse(Duration::from_millis(50))
+                .map_err(|error| i.error(format!("popup menu input: {error}")))?
+        };
         dispatch_pending_system_sleep(term, i);
+        if tty {
+            render_needed |= sync_nested_frame_geometry(term, i)?;
+        }
         i.maybe_quit()?;
+        if tty && let Some(InputEvent::Key(code)) = &input {
+            let event = queued.as_ref().and_then(|(_, event, _)| event.clone())
+                .unwrap_or_else(|| key_event_lisp_value(i, *code));
+            let last_input = i.q("last-input-event");
+            i.store_internal_value(last_input, event.clone());
+            if !std::mem::replace(&mut tty_read_input, true) {
+                i.command_raw_key_events.clear();
+            }
+            i.command_raw_key_events.push(event.clone());
+            if queued.as_ref().is_none_or(|(_, _, record)| *record) {
+                crate::editor::record_recent_input_event(i, event);
+            }
+        }
         match input {
             Some(InputEvent::SystemSleep { sleeping }) => {
                 if let Err(flow) = dispatch_system_sleep_event(i, sleeping) {
@@ -568,7 +669,20 @@ fn popup_loop<T: KeyIo>(
             Some(InputEvent::Key(7)) => return Err(Flow::Quit),
             Some(InputEvent::Key(code)) => {
                 let name = if tty {
-                    terminal_popup_binding(i, &mut tty_keys, code)?.map(str::to_owned)
+                    let defining = i.q("defining-kbd-macro");
+                    let recording = queued.is_none()
+                        && !crate::editor::input_recording_inhibited(i)
+                        && i.symbol_value(defining).truthy();
+                    if recording {
+                        i.kbd_macro_events.push(Value::Int(code));
+                    }
+                    // Lisp input decoders can read more bytes belonging to
+                    // this menu key; include them in the same macro.
+                    let previous = std::mem::replace(&mut i.macro_reading_input_method, recording);
+                    let event = queued.and_then(|(_, event, _)| event);
+                    let binding = terminal_popup_binding(i, &mut tty_keys, code, event);
+                    i.macro_reading_input_method = previous;
+                    binding?.map(str::to_owned)
                 } else {
                     match code {
                         13 | 10 => Some("enter".to_owned()),
@@ -754,7 +868,7 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
     let input_key_counter = i.q("num-input-keys");
     let mut echo_command_count = i.symbol_value(input_key_counter).int();
     loop {
-        if let Err(flow) = check_daemon_shutdown(i) {
+        if let Err(flow) = check_shutdown_signal(i) {
             report_flow(i, flow);
             if i.quit_editor {
                 break;
@@ -765,7 +879,7 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
         if current_size != frontend_size || current_frame_id != frontend_frame_id {
             frontend_size = current_size;
             frontend_frame_id = current_frame_id;
-            sync_frontend_window_sizes(i, frontend_size);
+            render_needed |= sync_frontend_window_sizes(i, frontend_size);
         }
         let event_activity = match crate::lisp::eval::threads::yield_now(i).and_then(|ran_thread| {
             crate::lisp::builtins::evalfn::thread_wait_events(i)
@@ -934,11 +1048,8 @@ fn run_editor_input_loop<T: KeyIo + 'static>(
             )?,
             InputEvent::Text(text) => dispatch_text(&term, i, &text, &mut keys, &mut arg_mode)?,
             InputEvent::TerminalPaste { bytes, .. } => {
-                match terminal_paste_event(i, bytes) {
-                    Ok(event) => {
-                        let key = crate::editor::event_code_for("xterm-paste");
-                        dispatch_unread_event(&term, i, key, &event, &mut keys, &mut arg_mode, true)?;
-                    }
+                match terminal_paste_event(i, &bytes) {
+                    Ok(event) => dispatch_terminal_paste(&term, i, &bytes, &event, &mut keys, &mut arg_mode)?,
                     Err(flow) => report_flow(i, flow),
                 }
             }
@@ -1179,12 +1290,12 @@ fn select_input_frame(i: &mut Interp, frame_id: usize) -> bool {
     true
 }
 
-fn terminal_paste_text(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Flow> {
+fn terminal_paste_text(i: &mut Interp, bytes: &[u8]) -> Result<Value, Flow> {
     // xterm--pasted-text converts CR to LF before decoding the terminal's
     // byte stream, without changing last-coding-system-used.
     let raw = bytes
-        .into_iter()
-        .map(|byte| char::from(if byte == b'\r' { b'\n' } else { byte }))
+        .iter()
+        .map(|&byte| char::from(if byte == b'\r' { b'\n' } else { byte }))
         .collect::<String>();
     let raw = Value::string(raw);
     if let Value::Str(string) = &raw {
@@ -1200,9 +1311,48 @@ fn terminal_paste_text(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Flow> {
     i.unbind_to(depth).and(text)
 }
 
-fn terminal_paste_event(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Flow> {
+fn terminal_paste_event(i: &mut Interp, bytes: &[u8]) -> Result<Value, Flow> {
     let text = terminal_paste_text(i, bytes)?;
     Ok(Value::list(vec![Value::Sym(i.q("xterm-paste")), text]))
+}
+
+const TERMINAL_PASTE_START: &[u8] = b"\x1b[200~";
+const TERMINAL_PASTE_END: &[u8] = b"\x1b[201~";
+
+fn record_terminal_paste(i: &mut Interp, bytes: &[u8]) {
+    crate::editor::set_keyboard_event_frame(i, false);
+    i.clear_echo_for_input();
+    let defining = i.q("defining-kbd-macro");
+    let recording_macro = i.symbol_value(defining).truthy()
+        && !i.macro_replaying
+        && !crate::editor::input_recording_inhibited(i);
+    // The terminal adapter has already removed the delimiters. GNU records
+    // the complete byte sequence in input history and in keyboard macros.
+    for &byte in TERMINAL_PASTE_START.iter().chain(bytes).chain(TERMINAL_PASTE_END) {
+        let raw_event = Value::Int(i128::from(byte));
+        crate::editor::record_recent_input_event(i, raw_event.clone());
+        if recording_macro {
+            i.kbd_macro_events.push(raw_event);
+        }
+    }
+    let last_input = i.q("last-input-event");
+    i.store_internal_value(last_input, Value::Int(i128::from(b'~')));
+}
+
+fn dispatch_terminal_paste<T: KeyIo>(
+    term: &std::rc::Rc<std::cell::RefCell<T>>,
+    i: &mut Interp,
+    bytes: &[u8],
+    event: &Value,
+    keys: &mut Vec<i128>,
+    arg_mode: &mut bool,
+) -> io::Result<()> {
+    record_terminal_paste(i, bytes);
+    let key = crate::editor::event_code_for("xterm-paste");
+    let mut hook = |i: &mut Interp, back: bool, re: bool| isearch_loop(term, i, back, re);
+    dispatch_key_core_inner(
+        i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::TerminalPaste(event), false,
+    )
 }
 
 /// Apply the frame selected by a native window before dispatching its event.
@@ -1898,7 +2048,7 @@ pub fn dispatch_key_core(
     arg_mode: &mut bool,
     isearch: Option<&mut dyn FnMut(&mut Interp, bool, bool) -> io::Result<()>>,
 ) -> io::Result<()> {
-    dispatch_key_core_inner(i, key, keys, arg_mode, isearch, None, None, true)
+    dispatch_key_core_inner(i, key, keys, arg_mode, isearch, None, CommandInput::Key, true)
 }
 
 pub(crate) fn key_event_lisp_value(i: &mut Interp, code: i128) -> Value {
@@ -1914,6 +2064,12 @@ pub(crate) fn key_event_lisp_value(i: &mut Interp, code: i128) -> Value {
         .unwrap_or(Value::Int(code))
 }
 
+enum CommandInput<'a> {
+    Key,
+    Event(&'a Value),
+    TerminalPaste(&'a Value),
+}
+
 fn dispatch_key_core_inner(
     i: &mut Interp,
     key: i128,
@@ -1921,9 +2077,14 @@ fn dispatch_key_core_inner(
     arg_mode: &mut bool,
     mut isearch: Option<&mut dyn FnMut(&mut Interp, bool, bool) -> io::Result<()>>,
     mut command_flow: Option<&mut Option<crate::lisp::Flow>>,
-    command_event: Option<&Value>,
+    command_input: CommandInput<'_>,
     record: bool,
 ) -> io::Result<()> {
+    let (command_event, terminal_paste) = match command_input {
+        CommandInput::Key => (None, false),
+        CommandInput::Event(event) => (Some(event), false),
+        CommandInput::TerminalPaste(event) => (Some(event), true),
+    };
     if i.macro_replaying || (record && command_event.is_none()) {
         crate::editor::set_keyboard_event_frame(i, i.macro_replaying);
     }
@@ -1936,8 +2097,18 @@ fn dispatch_key_core_inner(
     let input_event = command_event
         .cloned()
         .unwrap_or_else(|| key_event_lisp_value(i, key));
+    // Menu selections preserve the input event that opened the menu.
+    if command_event.is_none() && !matches!(input_event, Value::Cons(_)) {
+        let last_nonmenu_event = i.q("last-nonmenu-event");
+        i.store_internal_value(last_nonmenu_event, input_event.clone());
+    }
     let last_input_event = i.q("last-input-event");
-    i.store_internal_value(last_input_event, input_event.clone());
+    let last_input = if terminal_paste {
+        Value::Int(i128::from(TERMINAL_PASTE_END[TERMINAL_PASTE_END.len() - 1]))
+    } else {
+        input_event.clone()
+    };
+    i.store_internal_value(last_input_event, last_input);
     if record && command_event.is_none() {
         crate::editor::record_recent_input_event(i, input_event.clone());
     }
@@ -1946,7 +2117,9 @@ fn dispatch_key_core_inner(
     if record && !i.macro_replaying && !crate::editor::input_recording_inhibited(i) {
         let defining = i.q("defining-kbd-macro");
         if i.symbol_value(defining).truthy() {
-            let recorded = if mouse_event_position(&input_event).is_some() {
+            let recorded = if mouse_event_position(&input_event).is_some()
+                || (key == crate::editor::event_code_for("xterm-paste") && command_event.is_some())
+            {
                 input_event.clone()
             } else {
                 Value::Int(key)
@@ -1975,7 +2148,15 @@ fn dispatch_key_core_inner(
                 .map(|code| key_event_lisp_value(i, code))
                 .collect();
         }
-        i.command_raw_key_events.push(input_event.clone());
+        if terminal_paste {
+            // Paste translation reads the payload and closing marker with a
+            // timeout, so only the opening marker is part of the raw keys.
+            i.command_raw_key_events.extend(
+                TERMINAL_PASTE_START.iter().map(|&byte| Value::Int(i128::from(byte))),
+            );
+        } else {
+            i.command_raw_key_events.push(input_event.clone());
+        }
         let seq = Value::vector(keys.iter().map(|k| Value::Int(*k)).collect());
         // Look up the key sequence and retain the translated sequence
         // separately from the raw events used to produce it.
@@ -2049,7 +2230,7 @@ fn dispatch_key_core_inner(
                 let position = i.command_key_events.last()
                     .and_then(mouse_event_position).unwrap_or(Value::Nil);
                 let cmd = match &raw_cmd {
-                    Value::Sym(_) => crate::editor::command_remapping_pub(i, &raw_cmd, position)
+                    Value::Sym(_) => crate::editor::command_remapping_pub(i, &raw_cmd, position.clone())
                         .ok()
                         .filter(|v| v.truthy())
                         .unwrap_or_else(|| raw_cmd.clone()),
@@ -2059,6 +2240,12 @@ fn dispatch_key_core_inner(
                 keys.clear();
                 let lce = i.q("last-command-event");
                 let command_input = i.command_key_events.last().cloned().unwrap_or(input_event);
+                // Terminal mouse events may be produced by a Lisp input
+                // decoder, after the raw keyboard bytes have been read.
+                if position.truthy() {
+                    let last_nonmenu_event = i.q("last-nonmenu-event");
+                    i.store_internal_value(last_nonmenu_event, command_input.clone());
+                }
                 i.store_internal_value(lce, command_input);
                 let this_cmd = i.q("this-command");
                 let prev = i.symbol_value(this_cmd);
@@ -2815,7 +3002,7 @@ fn dispatch_mouse_movement_event(
     }
     let last_input = i.q("last-input-event");
     i.store_internal_value(last_input, event.clone());
-    dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event), true)
+    dispatch_key_core_inner(i, key, keys, arg_mode, None, None, CommandInput::Event(&event), true)
 }
 
 fn remember_gui_mouse_position(
@@ -2940,7 +3127,7 @@ fn dispatch_gui_window_autoselect(
         arg_mode,
         None,
         None,
-        Some(&event),
+        CommandInput::Event(&event),
         true,
     )
 }
@@ -3165,12 +3352,12 @@ fn dispatch_unread_event<T: KeyIo>(
 ) -> io::Result<()> {
     let mut hook = |i: &mut Interp, back: bool, re: bool| isearch_loop(term, i, back, re);
     if matches!(event, Value::Int(_) | Value::Sym(_)) {
-        return dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, None, record);
+        return dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::Key, record);
     }
     if record {
         crate::editor::record_recent_input_event(i, event.clone());
     }
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(event), record)
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::Event(event), record)
 }
 
 fn dispatch_mouse<T: KeyIo>(
@@ -3285,7 +3472,7 @@ fn dispatch_mouse<T: KeyIo>(
 
     let mut hook = |i: &mut Interp, back: bool, re: bool| isearch_loop(term, i, back, re);
     let result =
-        dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true);
+        dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::Event(&event), true);
     i.gui_mouse_position = old_mouse_position;
     result
 }
@@ -3386,7 +3573,7 @@ fn dispatch_touch_end<T: KeyIo>(
             None => {}
         }
     }
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true)
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::Event(&event), true)
 }
 
 fn dispatch_mouse_wheel<T: KeyIo>(
@@ -3460,7 +3647,7 @@ fn dispatch_mouse_wheel<T: KeyIo>(
             None => {}
         }
     }
-    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, Some(&event), true)
+    dispatch_key_core_inner(i, key, keys, arg_mode, Some(&mut hook), None, CommandInput::Event(&event), true)
 }
 
 fn dispatch_mouse_down(
@@ -3499,7 +3686,7 @@ fn dispatch_mouse_down(
     let binding = lookup_command_at_event(i, &sequence, &event);
     if !matches!(binding, LookupResult::None) {
         keys.extend(area);
-        dispatch_key_core_inner(i, key, keys, arg_mode, None, None, Some(&event), true)?;
+        dispatch_key_core_inner(i, key, keys, arg_mode, None, None, CommandInput::Event(&event), true)?;
     }
     Ok(())
 }
@@ -4669,6 +4856,7 @@ fn dispatch_text_through_input_method(
     i.command_key_start = 0;
 
     for character in text.chars() {
+        let previous_message = i.echo_message_value();
         if !i.macro_replaying {
             crate::editor::set_keyboard_event_frame(i, false);
             i.clear_echo_for_input();
@@ -4687,7 +4875,7 @@ fn dispatch_text_through_input_method(
             i.kbd_macro_events.push(event.clone());
         }
         let previous = std::mem::replace(&mut i.macro_reading_input_method, record);
-        let result = i.apply(function, vec![event]);
+        let result = crate::editor::call_input_method(i, function, event, previous_message, false);
         i.macro_reading_input_method = previous;
         let output = match result {
             Ok(output) => output,
@@ -4708,7 +4896,19 @@ fn dispatch_text_through_input_method(
                 return Ok(());
             }
         };
-        for event in events {
+        let mut events = events.into_iter();
+        let Some(first) = events.next() else {
+            continue;
+        };
+        if let Err(flow) = crate::editor::queue_post_input_method_events(i, Value::list(events.collect())) {
+            report_flow(i, flow);
+            return Ok(());
+        }
+        // A command invoked by the first event can read subsequent events
+        // itself, so expose the tail before dispatching the first one.
+        let mut next = Some(first);
+        let mut record = false;
+        while let Some(event) = next {
             let codes = match crate::editor::key_seq(i, &Value::vector(vec![event.clone()])) {
                 Ok(codes) => codes,
                 Err(flow) => {
@@ -4717,8 +4917,16 @@ fn dispatch_text_through_input_method(
                 }
             };
             for code in codes {
-                dispatch_key_core_inner(i, code, keys, arg_mode, None, None, Some(&event), false)?;
+                if record {
+                    crate::editor::record_recent_input_event(i, event.clone());
+                }
+                dispatch_key_core_inner(i, code, keys, arg_mode, None, None, CommandInput::Event(&event), false)?;
+                if i.minibuf_exited || i.minibuf_exit_fn.is_some() || i.minibuf_pending_flow.is_some() {
+                    return Ok(());
+                }
             }
+            next = crate::editor::pop_post_input_method_event(i);
+            record = true;
         }
     }
     if keys.is_empty() {
@@ -4853,23 +5061,24 @@ fn input_method_for_key(
     key: i128,
     keys: &[i128],
 ) -> Option<(char, Value)> {
-    if !keys.is_empty() {
+    if !keys.is_empty() || !crate::editor::input_method_accepts_character(key) {
         return None;
     }
-    let character = char::from_u32(u32::try_from(key).ok()?)?;
-    if character.is_control() {
-        return None;
-    }
+    let character = char::from_u32(key as u32)?;
     Some((character, active_input_method(i)?))
 }
 
 fn active_input_method(i: &Interp) -> Option<Value> {
-    let method = i.q_soft("current-input-method")?;
-    if !i.bound_p(method) || !i.symbol_value(method).truthy() {
-        return None;
-    }
     let function = i.q_soft("input-method-function")?;
     let function = i.symbol_value(function);
+    // The default method simply returns the original key. An explicitly
+    // installed function can operate without a registered method name.
+    if i.q_soft("list").is_some_and(|list| i.sym_is(&function, list))
+        && !i.q_soft("current-input-method")
+            .is_some_and(|method| i.bound_p(method) && i.symbol_value(method).truthy())
+    {
+        return None;
+    }
     function.truthy().then_some(function)
 }
 
@@ -4970,6 +5179,11 @@ fn translation_map_binding(
                                 event_payloads.push((translated.len() + sequence.len(), event.clone()));
                                 sequence.push(code);
                             } else if let Some(code) = crate::editor::key_seq_elt(i, event)? {
+                                if code == crate::editor::event_code_for("xterm-paste")
+                                    && matches!(event, Value::Cons(_))
+                                {
+                                    event_payloads.push((translated.len() + sequence.len(), event.clone()));
+                                }
                                 sequence.push(code);
                             }
                         }
@@ -5156,7 +5370,35 @@ fn lookup_command_with_sequence(
             let codes: Vec<_> = events.iter().filter_map(|event| event_key_code(i, event)).collect();
             let sequence = Value::vector(codes.iter().copied().map(Value::Int).collect());
             let binding = match events.last() {
-                Some(event) => lookup_command_at_event_with_remap(i, &sequence, event, remap_mouse),
+                Some(event) => {
+                    let binding = lookup_command_at_event_with_remap(i, &sequence, event, remap_mouse);
+                    if matches!(binding, LookupResult::None)
+                        && mouse_event_position(event).is_some()
+                        && let Some(name) = codes.last().and_then(|&code| crate::editor::key_name_for(code))
+                        && let Some((prefix, button)) = name.split_once("mouse-")
+                        && let Some(modifier) = ["double-", "triple-"]
+                            .into_iter()
+                            .find(|modifier| prefix.contains(modifier))
+                    {
+                        // Try simpler bindings while keeping the original
+                        // event and its click count for Lisp.
+                        let fallbacks: &[&str] = if modifier == "triple-" {
+                            &["double-", ""]
+                        } else {
+                            &[""]
+                        };
+                        fallbacks.iter().find_map(|replacement| {
+                            let prefix = prefix.replacen(modifier, replacement, 1);
+                            let key = crate::editor::event_code_for(&format!("{prefix}mouse-{button}"));
+                            let fallback = Value::vector(codes[..codes.len() - 1].iter().copied()
+                                .chain(std::iter::once(key)).map(Value::Int).collect());
+                            let binding = lookup_command_at_event_with_remap(i, &fallback, event, remap_mouse);
+                            (!matches!(binding, LookupResult::None)).then_some(binding)
+                        }).unwrap_or(LookupResult::None)
+                    } else {
+                        binding
+                    }
+                }
                 None => LookupResult::None,
             };
             (binding, codes, Some(events))
@@ -5237,6 +5479,8 @@ fn minibuf_loop<T: KeyIo>(
     // `pre-command-hook'/`post-command-hook' run per command (what
     // icomplete & friends hang on), and `exit-minibuffer' throws
     // `exit' to end the read.
+    let attached_frame = i.selected_frame.clone()
+        .filter(|frame| crate::editor::attached_tty::has_frame(i, frame));
     let mut keys: Vec<i128> = Vec::new();
     let mut arg_mode = false;
     let mut render_needed = true;
@@ -5302,19 +5546,30 @@ fn minibuf_loop<T: KeyIo>(
         // Propagate io errors — swallowing them as None spins an
         // infinite poll loop on a dead input source.
         let macro_key = i.macro_replaying.then(|| i.pop_macro_replay_key()).flatten();
+        let from_macro = macro_key.is_some();
         let mut macro_payload = None;
         let polled = if let Some((key, payload)) = macro_key {
             macro_payload = payload;
             Ok(Some(InputEvent::Key(key)))
         } else if let Some(input) = i.pending_frontend_input.pop_front() {
             Ok(Some(input))
+        } else if single && i.raw_terminal_input {
+            term.borrow_mut().poll_raw_terminal_input(Duration::from_millis(50))
+        } else if single && i.read_terminal_character {
+            term.borrow_mut().poll_terminal_character(Duration::from_millis(50))
         } else {
             term.borrow_mut().poll_input(Duration::from_millis(50))
         };
         apply_frame_selection(term, i);
+        if attached_frame.as_ref().is_some_and(|frame| frame.borrow().dead) {
+            if let Ok(Some(input)) = polled {
+                i.pending_frontend_input.push_front(input);
+            }
+            return Err(Flow::Quit);
+        }
         sync_mouse_absolute_pixel_position(term, i);
         dispatch_pending_frame_moves(term, i)?;
-        sync_nested_frame_geometry(term, i)?;
+        render_needed |= sync_nested_frame_geometry(term, i)?;
         let input = match polled {
             Ok(Some(input)) => input,
             Ok(None) => continue,
@@ -5329,6 +5584,9 @@ fn minibuf_loop<T: KeyIo>(
         };
         match input {
             InputEvent::Key(code) if single => {
+                if !from_macro {
+                    crate::editor::check_terminal_read_quit(i, code)?;
+                }
                 return Ok(macro_payload.map_or(MinibufInput::Key(code), MinibufInput::Event));
             }
             InputEvent::Text(text) | InputEvent::ReplaceText { text, .. } if single => {
@@ -5423,12 +5681,11 @@ fn minibuf_loop<T: KeyIo>(
                 if frame_id.is_some_and(|frame_id| !select_input_frame(i, frame_id)) {
                     continue;
                 }
-                let event = terminal_paste_event(i, bytes)?;
+                let event = terminal_paste_event(i, &bytes)?;
                 if single {
                     return Ok(MinibufInput::Event(event));
                 }
-                let key = crate::editor::event_code_for("xterm-paste");
-                dispatch_unread_event(term, i, key, &event, &mut keys, &mut arg_mode, true)
+                dispatch_terminal_paste(term, i, &bytes, &event, &mut keys, &mut arg_mode)
                     .map_err(|error| i.error(format!("minibuffer input: {error}")))?;
             }
             InputEvent::PopupMenuSelection { .. }
@@ -5883,11 +6140,16 @@ mod image_map_mouse_tests {
             interp.popup_menu_reader = Some(std::rc::Rc::new(move |interp, menu| {
                 assert_eq!((menu.position.x, menu.position.y), (57, 8));
                 let index = menu.entries.iter().position(|entry| entry.label == "Close").unwrap();
-                let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo([
+                interp.pending_frontend_input.extend([
                     InputEvent::Mouse(click),
                     InputEvent::PopupMenuSelection { menu_id: menu.id, index: Some(index) },
+                ]);
+                let term = std::rc::Rc::new(std::cell::RefCell::new(NoopKeyIo([
+                    InputEvent::Key(27),
                 ].into())));
-                popup_loop(&term, interp, &menu)
+                let selection = popup_loop(&term, interp, &menu);
+                assert!(matches!(term.borrow().0.front(), Some(InputEvent::Key(27))));
+                selection
             }));
             dispatch_mouse_down(&mut interp, click, &mut Vec::new(), &mut false).unwrap();
             let result = interp.eval_str("(mapcar (lambda (tab) (alist-get 'name tab)) (tab-bar-tabs))")

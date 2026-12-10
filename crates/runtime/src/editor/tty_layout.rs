@@ -1,4 +1,4 @@
-use super::{FrameRef, frame_of, reflow_frame_windows};
+use super::{FrameRef, frame_of, reflow_frame_windows, reflow_frame_windows_with};
 use crate::lisp::{Argv, EvalResult, Interp, Value};
 use std::{cell::Cell, rc::Rc};
 
@@ -38,7 +38,9 @@ pub(crate) struct Layout {
     pub(crate) tab_lines: usize,
     pub(crate) menu: Vec<MenuItem>,
     pub(crate) device: Rc<DeviceGeometry>,
-    physical_size: (usize, usize),
+    pub(crate) resize_deferred: bool,
+    pub(crate) resizing_minibuffer: bool,
+    pub(crate) physical_size: (usize, usize),
 }
 
 impl Layout {
@@ -78,6 +80,8 @@ pub(crate) fn initialize(
         tab_lines: 0,
         menu: Vec::new(),
         device,
+        resize_deferred: false,
+        resizing_minibuffer: false,
         physical_size,
     });
     for (bar, shown) in [(Bar::Menu, show_menu), (Bar::Tab, show_tabs)] {
@@ -88,14 +92,39 @@ pub(crate) fn initialize(
     }
 }
 
-pub(crate) fn sync_physical_size(frame: &FrameRef, physical: (usize, usize)) {
-    if let Some(layout) = &mut frame.borrow_mut().tty_layout {
-        layout.device.display_size(physical);
-        if std::mem::replace(&mut layout.physical_size, physical) == physical {
-            return;
+pub(crate) fn sync_physical_size(i: &mut Interp, frame: &FrameRef, physical: (usize, usize)) -> bool {
+    let previous_width = {
+        let mut frame = frame.borrow_mut();
+        if let Some(layout) = &mut frame.tty_layout {
+            layout.device.display_size(physical);
+            let previous = std::mem::replace(&mut layout.physical_size, physical);
+            if previous == physical {
+                return false;
+            }
+            previous.0
+        } else {
+            if (frame.width, frame.height) == physical {
+                return false;
+            }
+            frame.width
         }
+    };
+    reflow_frame_windows_with(frame, physical.0, physical.1, Some(i));
+    if frame.borrow().tty_layout.is_some()
+        && i.selected_frame.as_ref().is_some_and(|selected| Rc::ptr_eq(selected, frame))
+        && let Some(minibuffer) = i.active_minibuffer()
+    {
+        if physical.0 > previous_width {
+            let mut window = minibuffer.borrow_mut();
+            if !window.suspend_hscroll {
+                // Reconsider the automatic offset with the extra columns.
+                // Explicitly requested minimum scrolling still applies.
+                window.hscroll = window.min_hscroll;
+            }
+        }
+        crate::frontend::update_tty_echo_area_after_resize(i);
     }
-    reflow_frame_windows(frame, physical.0, physical.1);
+    true
 }
 
 pub(crate) fn resize(

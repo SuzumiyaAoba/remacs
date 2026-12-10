@@ -1261,6 +1261,20 @@ pub trait KeyIo {
     fn poll_input(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
         self.poll_key(dur).map(|key| key.map(InputEvent::Key))
     }
+    /// Read an event before terminal character and escape decoding.
+    /// Frontends that only have logical events keep their normal behavior.
+    fn poll_raw_terminal_input(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
+        self.poll_input(dur)
+    }
+    /// Decode terminal characters while leaving command sequences as keys.
+    fn poll_terminal_character(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
+        self.poll_input(dur)
+    }
+    /// Wait for input, reporting undecoded terminal input separately from
+    /// any already available frontend event.
+    fn poll_wait_input(&mut self, dur: Duration) -> io::Result<(bool, Option<InputEvent>)> {
+        self.poll_input(dur).map(|event| (false, event))
+    }
     /// Poll keyboard and click events in a nested search loop. Front-ends
     /// retain their key-polling policy for other events, such as deferring
     /// operating-system file-open requests until the outer command loop.
@@ -1435,8 +1449,10 @@ pub(crate) mod mode_line;
 pub(crate) use mode_line::{FormattedLine, FormattedLineGlyph, FormattedWindowLines};
 pub(crate) use mode_line::format_for_lisp as format_mode_line;
 mod command;
+#[cfg(unix)]
+pub use command::shutdown_disconnected_terminal;
 mod render;
-pub(crate) use render::update_tty_echo_area;
+pub(crate) use render::{update_tty_echo_area, update_tty_echo_area_after_resize};
 mod popup;
 mod menus;
 mod menu_commands;
@@ -1456,7 +1472,8 @@ pub(crate) use command::{
 };
 pub use command::{
     batch_command_error, dispatch_key_core, install_minibuf_reader, nonblocking_sleep,
-    replay_macro_events, run_batch_editor, run_daemon_editor, run_editor_with, run_editor_with_shared,
+    check_shutdown_signal, replay_macro_events, run_batch_editor, run_daemon_editor, run_editor_with,
+    run_editor_with_shared,
 };
 pub use render::{
     BoxStyle, BoxStyleKind, CellColor, CellStyle, UnderlineStyle, Grid, GridBottomDivider, GridCursor,
@@ -1515,9 +1532,11 @@ pub(crate) use render::visual_line_ranges_for_window;
 pub(crate) use render::{
     WindowLineRows, normalize_visual_window_start, rtl_vertical_motion_offset, visual_line_rows_for_window,
 };
-pub(crate) use render::{buffer_setting, buffer_tab_width, line_number_display_settings};
+pub(crate) use render::{
+    buffer_setting, buffer_tab_width, line_number_display_settings, line_number_gutter_at_position,
+};
 pub(crate) use render::line_face_style;
-pub(crate) use render::visible_fontification_range;
+pub(crate) use render::{hidden_text_end, visible_fontification_ranges};
 pub(crate) use render::automatic_composition::{
     prepare_motion as prepare_motion_automatic_compositions,
     prepare_window as prepare_window_automatic_compositions,

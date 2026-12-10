@@ -750,7 +750,7 @@ fn terminal_frame_resize_retains_logical_geometry_until_physical_resize() {
         .unwrap();
 
     let frame = i.selected_frame.as_ref().unwrap().clone();
-    crate::editor::tty_layout::sync_physical_size(&frame, (16, 12));
+    crate::editor::tty_layout::sync_physical_size(&mut i, &frame, (16, 12));
     let sizes = "(list (frame-width) (frame-height) (frame-total-lines)
                        (window-total-width (frame-root-window))
                        (window-total-height (frame-root-window))
@@ -759,7 +759,7 @@ fn terminal_frame_resize_retains_logical_geometry_until_physical_resize() {
     let current = i.eval_str(sizes).unwrap();
     assert_eq!(i.prin1_to_string(&current), "(10 7 8 10 6 10 13 8)");
 
-    crate::editor::tty_layout::sync_physical_size(&frame, (24, 16));
+    crate::editor::tty_layout::sync_physical_size(&mut i, &frame, (24, 16));
     let current = i.eval_str(sizes).unwrap();
     assert_eq!(i.prin1_to_string(&current), "(24 15 16 24 14 24 24 16)");
 }

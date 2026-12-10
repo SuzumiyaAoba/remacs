@@ -361,6 +361,9 @@ impl Interp {
     /// GNU maybe_quit/process_quit_flag. Clear the flag without watchers
     /// before invoking a quit observer, throwing to input's tag, or exiting.
     pub(crate) fn maybe_quit(&mut self) -> Result<(), Flow> {
+        if self.current_thread == 0 && self.local_terminal.is_some() {
+            crate::frontend::check_shutdown_signal(self)?;
+        }
         if self
             .quit_request
             .as_ref()

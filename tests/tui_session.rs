@@ -730,6 +730,35 @@ fn tui_isearch_highlights_matches() {
     })
 }
 
+#[test]
+fn tui_isearch_honors_abort_bound_to_a_function_key() {
+    run_on_big_stack(|| {
+        let mut i = Interp::new();
+        i.eval_str(
+            "(with-current-buffer \"*scratch*\"
+               (erase-buffer)
+               (insert \"かなかな かな\")
+               (goto-char (point-max)))
+             (define-key input-decode-map \"\\e[19~\" [f8])
+             (define-key isearch-mode-map [f8] #'isearch-abort)
+             (setq qa-match-updates 0)
+             (add-hook 'isearch-update-post-hook
+                       (lambda () (when (equal isearch-string \"かな\")
+                                    (setq qa-match-updates (1+ qa-match-updates)))))
+             (add-hook 'isearch-mode-end-hook
+                       (lambda () (setq qa-abort (list (point) isearch-mode-end-hook-quit))))",
+        )
+        .unwrap();
+        let mut script = vec![18];
+        keys(&mut script, "かな");
+        keys(&mut script, "\x1b[19~");
+        script.extend([C_X, 3]);
+        run(script, &mut i);
+        let result = i.eval_str("(list qa-abort qa-match-updates)").unwrap();
+        assert_eq!(i.prin1_to_string(&result), "((8 t) 1)");
+    });
+}
+
 /// Text-property and anonymous-list faces paint their cells too —
 /// `render_grid' resolves the `face' prop the same way overlay
 /// faces resolve.
@@ -941,7 +970,7 @@ fn tui_command_loop_dispatches_all_unread_input_queues() {
 
         run(vec![C_X, 3], &mut i);
         let text = i
-            .eval_str("(with-current-buffer \"*scratch*\" (buffer-string))")
+            .eval_str("(with-current-buffer \"*scratch*\" (buffer-substring-no-properties (point-min) (point-max)))")
             .expect("read the scratch buffer");
         assert_eq!(i.prin1_to_string(&text).to_unicode_lossy(), "\"cab\"");
     })

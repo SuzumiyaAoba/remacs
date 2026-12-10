@@ -995,8 +995,8 @@ pub(super) fn f_popup_menu(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         }
         break 'norm Some(pos.clone()); // (t position)
     };
-    let position = if let Some(p) = decoded {
-        decode_popup_position(i, &p)?
+    let position = if let Some(p) = &decoded {
+        decode_popup_position(i, p)?
     } else {
         current_popup_position(i)
     };
@@ -1014,7 +1014,9 @@ pub(super) fn f_popup_menu(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
         _ => return Ok(Value::Nil),
     }
     if let Some(position) = position {
-        return crate::frontend::show_popup_menu(i, &a[0], position);
+        return crate::frontend::show_popup_menu(
+            i, &a[0], position, &decoded.unwrap_or_else(Value::t),
+        );
     }
     Ok(Value::Nil)
 }

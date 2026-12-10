@@ -546,7 +546,15 @@ impl Device {
     }
 
     fn set_termscript(&mut self, path: Option<&std::path::Path>) -> io::Result<()> {
-        self.termscript = None;
+        // Pending writes belong to the current recording state, even when
+        // the PTY was temporarily full when the bytes were sent.
+        self.finish_redisplay(Instant::now() + TERMINAL_WRITE_WAIT)?;
+        if !self.output.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "terminal output is still pending",
+            ));
+        }
         self.termscript = path.map(File::create).transpose()?;
         Ok(())
     }
@@ -584,6 +592,13 @@ impl Device {
         }
     }
 
+    fn input_ready(&mut self) -> io::Result<bool> {
+        if !self.pending_input.is_empty() || self.input.has_buffered_bytes() {
+            return Ok(true);
+        }
+        self.fill_input()
+    }
+
     fn update_paste_mode(&mut self, bytes: &[u8]) {
         if let Some(enabled) = bytes.windows(8).rev().find_map(|code| match code {
             b"\x1b[?2004h" => Some(true),
@@ -594,12 +609,16 @@ impl Device {
         }
     }
 
-    fn next_input(&mut self, no_more_input: bool) -> Option<input::Input> {
+    fn next_input(&mut self, no_more_input: bool, capture_raw: bool, decode_paste: bool) -> Option<input::Input> {
+        if !decode_paste {
+            return self.input.next_character(self.keyboard_decoder.as_ref());
+        }
         self.input.next(
             no_more_input,
             &self.raw_escape_prefixes,
             self.paste_enabled,
             self.keyboard_decoder.as_ref(),
+            capture_raw,
         )
     }
 
@@ -607,7 +626,7 @@ impl Device {
         match coding {
             TerminalCoding::Keyboard(decoder) => {
                 self.keyboard_decoder = decoder;
-                self.input.reset_charset();
+                self.input.reset_charset(&mut self.pending_input);
             }
             TerminalCoding::Display(encoder) => {
                 self.terminal_encoder = encoder;
@@ -631,20 +650,31 @@ impl Device {
         }
     }
 
-    fn read_input(&mut self) -> io::Result<Option<input::Input>> {
+    fn read_input(&mut self, mode: InputPoll) -> io::Result<Option<input::Input>> {
+        let decode_paste = matches!(mode, InputPoll::Decoded);
+        if !decode_paste {
+            self.input.restore_pending_bytes(&mut self.pending_input);
+        }
+        if matches!(mode, InputPoll::Raw) {
+            if let Some(input) = self.input.next_raw() {
+                return Ok(Some(input));
+            }
+            self.fill_input()?;
+            return Ok(self.input.next_raw());
+        }
         if let Some(input) = self
             .pending_input
             .pop_front()
-            .or_else(|| self.next_input(false))
+            .or_else(|| self.next_input(false, false, decode_paste))
         {
             return Ok(Some(input));
         }
         let read = self.fill_input()?;
-        Ok(self.next_input(!read))
+        Ok(self.next_input(!read, false, decode_paste))
     }
 
     fn scan_quit(&mut self, no_more_input: bool, discard_pending: bool) -> bool {
-        while let Some(input) = self.next_input(no_more_input) {
+        while let Some(input) = self.next_input(no_more_input, true, true) {
             match input {
                 input::Input::Key { quit: true, .. } => {
                     if discard_pending {
@@ -759,8 +789,17 @@ fn tty_size(file: &File, fallback: (usize, usize)) -> (usize, usize) {
 
 pub enum DeviceEvent {
     Input { frame: usize, event: InputEvent },
+    InputReady,
     Redraw,
     Closed { frame: usize },
+}
+
+#[derive(Clone, Copy)]
+enum InputPoll {
+    Decoded,
+    Raw,
+    Character,
+    Ready,
 }
 
 pub struct Devices {
@@ -822,7 +861,7 @@ impl AttachedTerminalBackend for Devices {
             .borrow()
             .iter()
             .find(|device| device.name == name)
-            .map(|device| device.size)
+            .map(|device| screen_size(&device.file, device.size))
     }
 
     fn set_suspended(&self, name: &str, suspended: bool) -> io::Result<()> {
@@ -958,10 +997,26 @@ impl Devices {
     }
 
     pub fn poll(&self) -> Option<DeviceEvent> {
+        self.poll_with_mode(InputPoll::Decoded)
+    }
+
+    pub fn poll_raw(&self) -> Option<DeviceEvent> {
+        self.poll_with_mode(InputPoll::Raw)
+    }
+
+    pub fn poll_character(&self) -> Option<DeviceEvent> {
+        self.poll_with_mode(InputPoll::Character)
+    }
+
+    pub fn poll_ready(&self) -> Option<DeviceEvent> {
+        self.poll_with_mode(InputPoll::Ready)
+    }
+
+    fn poll_with_mode(&self, mode: InputPoll) -> Option<DeviceEvent> {
         let mut devices = self.devices.borrow_mut();
         for _ in 0..devices.len() {
             let device = devices.front_mut().unwrap();
-            let event = Self::poll_device(device);
+            let event = Self::poll_device(device, mode);
             devices.rotate_left(1);
             if event.is_some() {
                 return event;
@@ -970,7 +1025,7 @@ impl Devices {
         None
     }
 
-    fn poll_device(device: &mut Device) -> Option<DeviceEvent> {
+    fn poll_device(device: &mut Device, mode: InputPoll) -> Option<DeviceEvent> {
         if device.failed {
             return device
                 .frame
@@ -989,18 +1044,23 @@ impl Devices {
             return Some(DeviceEvent::Redraw);
         }
         let frame = device.frame?;
-        match device.flush().and_then(|()| device.read_input()) {
-            Ok(Some(input)) => {
+        let result = device.flush().and_then(|()| {
+            if matches!(mode, InputPoll::Ready) {
+                return device.input_ready().map(|ready| ready.then_some(DeviceEvent::InputReady));
+            }
+            device.read_input(mode).map(|input| input.map(|input| {
                 let event = match input {
                     input::Input::Key { code, .. } => InputEvent::Key(code),
-                    input::Input::Paste(bytes) => InputEvent::TerminalPaste {
+                    input::Input::Paste { bytes, .. } => InputEvent::TerminalPaste {
                         frame_id: Some(frame),
                         bytes,
                     },
                 };
-                Some(DeviceEvent::Input { frame, event })
-            }
-            Ok(None) => None,
+                DeviceEvent::Input { frame, event }
+            }))
+        });
+        match result {
+            Ok(event) => event,
             Err(_) => {
                 device.failed = true;
                 device.frame = None;
@@ -1023,8 +1083,10 @@ impl Devices {
             if render::draw_grid(
                 &mut bytes,
                 &grid,
-                device.size,
-                device.capabilities.color_cells,
+                screen_size(&device.file, device.size),
+                remacs_runtime::editor::terminal_frame_color_cells(
+                    i, frame, device.capabilities.color_cells,
+                ),
                 device.capabilities.decorations(),
             ).is_ok() {
                 device.next_screen = Some(device.display_bytes(bytes));
@@ -1089,6 +1151,42 @@ impl DaemonIo {
     pub(crate) fn restore_devices(&self) {
         self.devices.devices.borrow_mut().clear();
     }
+
+    fn poll_with_mode(&mut self, wait: Duration, mode: InputPoll) -> Option<DeviceEvent> {
+        let start = Instant::now();
+        loop {
+            match self.devices.poll_with_mode(mode) {
+                Some(event @ DeviceEvent::Input { frame, .. }) => {
+                    self.frame = Some(frame);
+                    return Some(event);
+                }
+                Some(DeviceEvent::InputReady) => return Some(DeviceEvent::InputReady),
+                Some(DeviceEvent::Closed { frame }) => self.closed = Some(frame),
+                Some(DeviceEvent::Redraw) => self.redraw = true,
+                None => {}
+            }
+            if self.closed.is_some() || self.redraw || start.elapsed() >= wait {
+                return None;
+            }
+            let remaining = wait.saturating_sub(start.elapsed());
+            let delay = if self.devices.is_empty() {
+                remaining
+            } else {
+                remaining.min(Duration::from_millis(8))
+            };
+            std::thread::sleep(delay);
+        }
+    }
+
+    fn read_input(&mut self, wait: Duration, mode: InputPoll) -> Option<InputEvent> {
+        if let Some(key) = self.pending.pop() {
+            return Some(InputEvent::Key(key));
+        }
+        match self.poll_with_mode(wait, mode) {
+            Some(DeviceEvent::Input { event, .. }) => Some(event),
+            _ => None,
+        }
+    }
 }
 
 impl KeyIo for DaemonIo {
@@ -1104,31 +1202,21 @@ impl KeyIo for DaemonIo {
     }
 
     fn poll_input(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
-        if let Some(key) = self.pending.pop() {
-            return Ok(Some(InputEvent::Key(key)));
-        }
-        let start = Instant::now();
-        loop {
-            match self.devices.poll() {
-                Some(DeviceEvent::Input { frame, event }) => {
-                    self.frame = Some(frame);
-                    return Ok(Some(event));
-                }
-                Some(DeviceEvent::Closed { frame }) => self.closed = Some(frame),
-                Some(DeviceEvent::Redraw) => self.redraw = true,
-                None => {}
-            }
-            if self.closed.is_some() || self.redraw || start.elapsed() >= wait {
-                return Ok(None);
-            }
-            let remaining = wait.saturating_sub(start.elapsed());
-            let delay = if self.devices.is_empty() {
-                remaining
-            } else {
-                remaining.min(Duration::from_millis(8))
-            };
-            std::thread::sleep(delay);
-        }
+        Ok(self.read_input(wait, InputPoll::Decoded))
+    }
+
+    fn poll_raw_terminal_input(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
+        Ok(self.read_input(wait, InputPoll::Raw))
+    }
+
+    fn poll_terminal_character(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
+        Ok(self.read_input(wait, InputPoll::Character))
+    }
+
+    fn poll_wait_input(&mut self, wait: Duration) -> io::Result<(bool, Option<InputEvent>)> {
+        let ready = !self.pending.is_empty()
+            || matches!(self.poll_with_mode(wait, InputPoll::Ready), Some(DeviceEvent::InputReady));
+        Ok((ready, None))
     }
 
     fn unread(&mut self, key: i128) {

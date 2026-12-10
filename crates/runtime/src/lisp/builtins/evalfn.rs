@@ -4706,14 +4706,7 @@ fn f_access_file(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
 }
 
 fn f_current_message(i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
-    if i.echo_message.is_empty() {
-        return Ok(Value::Nil);
-    }
-    let message = Value::string(i.echo_message.clone());
-    if let Value::Str(string) = &message {
-        i.set_str_props(string, i.echo_message_props.clone());
-    }
-    Ok(message)
+    Ok(i.echo_message_value())
 }
 fn f_eval_buffer(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
     // (eval-buffer &optional BUFFER ...) — GNU lread.c:
@@ -5422,6 +5415,13 @@ fn sleep_firing_timers(i: &mut Interp, secs: f64) -> EvalResult {
     crate::editor::sync_batch_terminal_frames(i)?;
     loop {
         crate::lisp::eval::threads::yield_now(i)?;
+        if let Some(frame) = i.selected_frame.clone()
+            && let Some(terminal) = crate::editor::winxtra::local_terminal(i, &Value::Nil)
+        {
+            let physical_size = (terminal.size)();
+            crate::editor::tty_layout::sync_physical_size(i, &frame, physical_size);
+        }
+        crate::editor::attached_tty::sync_sizes(i);
         timer_check(i)?;
         // GNU's wait also drains subprocess output (filters/buffers/
         // sentinels) — sit-for/sleep-for both pump.
@@ -5481,6 +5481,7 @@ fn f_sit_for(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
             SitForOptions {
                 process_timers: secs > 0.0,
                 redisplay: !arg(&args, 1).truthy(),
+                read_input: false,
             },
         )?;
         return Ok(Value::from_bool(!input_pending));
@@ -5617,6 +5618,22 @@ fn f_memory_info(_i: &mut Interp, _args: crate::lisp::Argv) -> EvalResult {
     Ok(Value::Nil)
 }
 pub(crate) fn f_kill_emacs(i: &mut Interp, args: crate::lisp::Argv) -> EvalResult {
+    kill_emacs(i, args, false)
+}
+
+pub(crate) fn kill_emacs_after_terminal_signal(i: &mut Interp, signal: i32) -> EvalResult {
+    i.local_terminal_shutting_down = true;
+    // GNU saves recoverable edits before shutting down on a terminal
+    // signal, without updating the visited files or asking for input.
+    let _ = crate::lisp::builtins::call_canonical_builtin(i, "do-auto-save", vec![Value::t()]);
+    #[cfg(unix)]
+    let status = if signal == libc::SIGHUP { 1 } else { signal };
+    #[cfg(not(unix))]
+    let status = signal;
+    kill_emacs(i, vec![Value::Int(status.into())].into(), true)
+}
+
+fn kill_emacs(i: &mut Interp, args: crate::lisp::Argv, terminal_signal: bool) -> EvalResult {
     let restart = args.get(1).is_some_and(Value::truthy);
     if restart {
         use crate::lifecycle::RestartError;
@@ -5636,7 +5653,7 @@ pub(crate) fn f_kill_emacs(i: &mut Interp, args: crate::lisp::Argv) -> EvalResul
     // Interactive shutdown uses subr.el's timed confirmation wrapper.
     let hook = i.q("kill-emacs-hook");
     if i.symbol_value(hook).truthy() {
-        if i.noninteractive {
+        if i.noninteractive || terminal_signal {
             safe_call_hook(i, "kill-emacs-hook")?;
         } else {
             let runner = Value::Sym(i.q("run-hook-query-error-with-timeout"));
@@ -5644,7 +5661,7 @@ pub(crate) fn f_kill_emacs(i: &mut Interp, args: crate::lisp::Argv) -> EvalResul
         }
     }
     crate::lisp::process::terminate_child_processes(i);
-    if let Some(path) = i.auto_save_session_list.take() {
+    if !terminal_signal && let Some(path) = i.auto_save_session_list.take() {
         let _ = std::fs::remove_file(path);
     }
     i.quit_editor = true;

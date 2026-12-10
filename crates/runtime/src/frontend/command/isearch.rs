@@ -677,6 +677,8 @@ pub(super) enum IsearchAction {
     RunCommand(i128),
     /// Exit and re-dispatch this key as a command.
     ReDispatch(Vec<i128>),
+    /// Exit and re-dispatch an event that carries parameters.
+    ReDispatchEvent(Value),
 }
 
 impl Isearch {
@@ -1858,7 +1860,7 @@ impl Isearch {
                 self.toggle_regexp(i);
                 IsearchAction::Continue
             }
-            other => self.non_search_key(i, other),
+            other => self.lookup_search_key(i, other),
         }
     }
 
@@ -1903,6 +1905,30 @@ impl Isearch {
     fn lookup_search_key(&mut self, i: &mut Interp, key: i128) -> IsearchAction {
         let mut sequence = std::mem::take(&mut self.keymap_prefix);
         sequence.push(key);
+        match translation_map_binding(i, "input-decode-map", &sequence, false, &Value::Nil) {
+            Ok(Some(KeyTranslation::Prefix(_))) => {
+                self.keymap_prefix = sequence;
+                return IsearchAction::Continue;
+            }
+            Ok(Some(KeyTranslation::Sequence(decoded))) => sequence = decoded,
+            Ok(Some(KeyTranslation::Events(events))) => {
+                if let [event] = events.as_slice()
+                    && let Ok(fields) = event.list_to_vec()
+                    && let [kind, Value::Str(_)] = fields.as_slice()
+                    && i.sym_is(kind, i.q_soft("xterm-paste").unwrap_or(u32::MAX))
+                {
+                    return self.dispatch_paste(i, event.clone());
+                }
+            }
+            Ok(_) => {}
+            Err(flow) => {
+                report_flow(i, flow);
+                return IsearchAction::Continue;
+            }
+        }
+        let Some(&key) = sequence.last() else {
+            return IsearchAction::Continue;
+        };
         let events: Vec<_> = sequence.iter()
             .map(|&code| super::key_event_lisp_value(i, code))
             .collect();
@@ -1964,6 +1990,35 @@ impl Isearch {
             self.append_repeated_query_text(i, &text, count);
         }
         IsearchAction::Continue
+    }
+
+    fn dispatch_paste(&mut self, i: &mut Interp, event: Value) -> IsearchAction {
+        let paste = i.q("xterm-paste");
+        let keys = Value::vector(vec![Value::Sym(paste)]);
+        let map = i.q("isearch-mode-map");
+        let lookup = Value::Sym(i.q("lookup-key"));
+        let command = match i.apply(&lookup, vec![i.symbol_value(map), keys.clone()]) {
+            Ok(command) => command,
+            Err(flow) => {
+                report_flow(i, flow);
+                return IsearchAction::Continue;
+            }
+        };
+        if command.is_nil() || command.fixnump() {
+            return IsearchAction::ReDispatchEvent(event);
+        }
+        let default_command = i.q("isearch-xterm-paste");
+        if i.sym_is(&command, default_command)
+            && let Ok(fields) = event.list_to_vec()
+            && let [_, Value::Str(text)] = fields.as_slice()
+        {
+            let text = text.borrow().to_unicode_lossy();
+            let text = prepare_isearch_yanked_text(i, &text, &self.case_fold, self.regexp);
+            self.append_query_text(i, &text);
+            return IsearchAction::Continue;
+        }
+        let keys = Value::vector(vec![event.clone()]);
+        self.run_printing_key_binding(i, vec![event], &keys, command)
     }
 
     fn run_printing_key_binding(
@@ -2905,6 +2960,8 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 // `kbd-macro-termination-hook' handles the next state.
                 None => break None,
             }
+        } else if let Some(input) = i.pending_frontend_input.pop_front() {
+            Some(input)
         } else {
             match term.borrow_mut().poll_key_or_mouse(Duration::from_millis(50)) {
                 Ok(input) => input,
@@ -2913,8 +2970,9 @@ pub(super) fn isearch_loop<T: KeyIo>(
         };
         apply_frame_selection(term, i);
         super::sync_mouse_absolute_pixel_position(term, i);
-        if let Err(flow) = super::sync_nested_frame_geometry(term, i) {
-            report_flow(i, flow);
+        match super::sync_nested_frame_geometry(term, i) {
+            Ok(changed) => render_needed |= changed,
+            Err(flow) => report_flow(i, flow),
         }
         if i.current_buffer != search_buffer {
             if let Some(input) = input {
@@ -2922,102 +2980,117 @@ pub(super) fn isearch_loop<T: KeyIo>(
             }
             break None;
         }
-        let key = match input {
-            Some(InputEvent::Key(key)) => key,
-            Some(input @ (InputEvent::NativeService { .. } | InputEvent::OpenFiles(_))) => {
-                i.pending_frontend_input.push_front(input);
-                st.update_search_ring(i);
-                break None;
-            }
-            Some(InputEvent::SystemSleep { sleeping }) => {
-                if let Err(flow) = super::dispatch_system_sleep_event(i, sleeping) {
-                    report_flow(i, flow);
-                }
-                continue;
-            }
-            Some(InputEvent::Xwidget(notice)) => {
-                if let Err(flow) = crate::lisp::builtins::xwidget::dispatch(i, notice) {
-                    report_flow(i, flow);
-                }
-                continue;
-            }
-            Some(InputEvent::Text(text) | InputEvent::ReplaceText { text, .. }) => {
-                let mut characters = text.chars();
-                let Some(first) = characters.next() else {
-                    continue;
-                };
-                for character in characters.rev() {
-                    term.borrow_mut().unread(character as i128);
-                }
-                first as i128
-            }
+        let recorded_physical_key = !i.macro_replaying && matches!(input, Some(InputEvent::Key(_)));
+        let action = match input {
             Some(InputEvent::TerminalPaste { frame_id, bytes }) => {
                 if frame_id.is_some_and(|frame_id| !super::select_input_frame(i, frame_id)) {
                     continue;
                 }
-                match super::terminal_paste_text(i, bytes) {
-                    Ok(Value::Str(text)) => {
-                        let text = text.borrow().to_unicode_lossy();
-                        let text = prepare_isearch_yanked_text(i, &text, &st.case_fold, st.regexp);
-                        st.append_query_text(i, &text);
-                        st.refresh_overlays(i);
-                        message_needed = true;
-                        update_hook_needed = true;
-                        render_needed = true;
+                super::record_terminal_paste(i, &bytes);
+                match super::terminal_paste_event(i, &bytes) {
+                    Ok(event) => st.dispatch_paste(i, event),
+                    Err(flow) => {
+                        report_flow(i, flow);
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(flow) => report_flow(i, flow),
                 }
-                continue;
             }
-            Some(InputEvent::MouseDown(mouse)) => {
-                edit_click_pending = mouse.button == MouseButton::Left
-                    && mouse.click_count == 1
-                    && mouse.modifiers == 0
-                    && mouse.start.area.is_none()
-                    && i.selected_frame.as_ref().is_some_and(|frame| {
-                        frame.borrow().minibuffer.as_ref().is_some_and(|window| {
-                            let window = window.borrow();
-                            !window.dead
-                                && mouse
-                                    .start
-                                    .window_id
-                                    .map_or(window.buffer == mouse.start.buffer_id, |id| {
-                                        id == window.id
-                                    })
-                        })
-                    });
-                if !edit_click_pending
-                    && let Err(error) = dispatch_isearch_mouse(term, i, InputEvent::MouseDown(mouse))
-                {
-                    break Some(error);
-                }
-                continue;
-            }
-            Some(InputEvent::Mouse(mouse)) => {
-                // GNU waits for and swallows the release before opening the
-                // edit minibuffer, so it cannot move point in the new prompt.
-                let edit = std::mem::take(&mut edit_click_pending);
-                if edit && mouse.button == MouseButton::Left {
-                    CHAR_META | 'e' as i128
-                } else {
-                    if let Err(error) = dispatch_isearch_mouse(term, i, InputEvent::Mouse(mouse)) {
-                        break Some(error);
+            input => {
+                let key = match input {
+                    Some(InputEvent::Key(key)) => key,
+                    Some(input @ (InputEvent::NativeService { .. } | InputEvent::OpenFiles(_))) => {
+                        i.pending_frontend_input.push_front(input);
+                        st.update_search_ring(i);
+                        break None;
                     }
-                    continue;
+                    Some(InputEvent::SystemSleep { sleeping }) => {
+                        if let Err(flow) = super::dispatch_system_sleep_event(i, sleeping) {
+                            report_flow(i, flow);
+                        }
+                        continue;
+                    }
+                    Some(InputEvent::Xwidget(notice)) => {
+                        if let Err(flow) = crate::lisp::builtins::xwidget::dispatch(i, notice) {
+                            report_flow(i, flow);
+                        }
+                        continue;
+                    }
+                    Some(InputEvent::Text(text) | InputEvent::ReplaceText { text, .. }) => {
+                        let mut characters = text.chars();
+                        let Some(first) = characters.next() else {
+                            continue;
+                        };
+                        for character in characters.rev() {
+                            term.borrow_mut().unread(character as i128);
+                        }
+                        first as i128
+                    }
+                    Some(InputEvent::MouseDown(mouse)) => {
+                        edit_click_pending = mouse.button == MouseButton::Left
+                            && mouse.click_count == 1
+                            && mouse.modifiers == 0
+                            && mouse.start.area.is_none()
+                            && i.selected_frame.as_ref().is_some_and(|frame| {
+                                frame.borrow().minibuffer.as_ref().is_some_and(|window| {
+                                    let window = window.borrow();
+                                    !window.dead
+                                        && mouse
+                                            .start
+                                            .window_id
+                                            .map_or(window.buffer == mouse.start.buffer_id, |id| {
+                                                id == window.id
+                                            })
+                                })
+                            });
+                        if !edit_click_pending
+                            && let Err(error) = dispatch_isearch_mouse(term, i, InputEvent::MouseDown(mouse))
+                        {
+                            break Some(error);
+                        }
+                        continue;
+                    }
+                    Some(InputEvent::Mouse(mouse)) => {
+                        // GNU waits for and swallows the release before opening the
+                        // edit minibuffer, so it cannot move point in the new prompt.
+                        let edit = std::mem::take(&mut edit_click_pending);
+                        if edit && mouse.button == MouseButton::Left {
+                            CHAR_META | 'e' as i128
+                        } else {
+                            if let Err(error) = dispatch_isearch_mouse(term, i, InputEvent::Mouse(mouse)) {
+                                break Some(error);
+                            }
+                            continue;
+                        }
+                    }
+                    Some(input @ InputEvent::TouchEnd { .. }) => {
+                        if let Err(error) = dispatch_isearch_mouse(term, i, input) {
+                            break Some(error);
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if i.macro_replaying || recorded_physical_key {
+                    let event = super::key_event_lisp_value(i, key);
+                    crate::editor::set_keyboard_event_frame(i, i.macro_replaying);
+                    let last_input = i.q("last-input-event");
+                    i.store_internal_value(last_input, event.clone());
+                    crate::editor::record_recent_input_event(i, event);
+                    let defining = i.q("defining-kbd-macro");
+                    if recorded_physical_key && i.symbol_value(defining).truthy()
+                        && !crate::editor::input_recording_inhibited(i)
+                    {
+                        i.kbd_macro_events.push(Value::Int(key));
+                    }
                 }
+                st.step(i, key)
             }
-            Some(input @ InputEvent::TouchEnd { .. }) => {
-                if let Err(error) = dispatch_isearch_mouse(term, i, input) {
-                    break Some(error);
-                }
-                continue;
-            }
-            _ => continue,
         };
-        let action = st.step(i, key);
         if i.current_buffer != search_buffer {
             break None;
+        }
+        if !st.keymap_prefix.is_empty() {
+            continue;
         }
         message_needed = true;
         update_hook_needed = true;
@@ -3069,7 +3142,15 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 }
                 st.refresh_overlays(i);
             }
-            IsearchAction::ReDispatch(sequence) => {
+            action @ (IsearchAction::ReDispatch(_) | IsearchAction::ReDispatchEvent(_)) => {
+                let (sequence, recorded) = match action {
+                    IsearchAction::ReDispatch(keys) => (
+                        keys.into_iter().map(|key| super::key_event_lisp_value(i, key)).collect(),
+                        recorded_physical_key,
+                    ),
+                    IsearchAction::ReDispatchEvent(event) => (vec![event], true),
+                    _ => unreachable!(),
+                };
                 st.update_search_ring(i);
                 st.clear(i);
                 let mode_symbol = i.q("isearch-mode");
@@ -3082,8 +3163,13 @@ pub(super) fn isearch_loop<T: KeyIo>(
                 }
                 let unread = i.q("unread-command-events");
                 let mut events = i.symbol_value(unread);
-                for key in sequence.into_iter().rev() {
-                    events = Value::cons(super::key_event_lisp_value(i, key), events);
+                for event in sequence.into_iter().rev() {
+                    let event = if recorded {
+                        Value::cons(Value::Sym(i.q("no-record")), event)
+                    } else {
+                        event
+                    };
+                    events = Value::cons(event, events);
                 }
                 i.store_internal_value(unread, events);
                 return Ok(());

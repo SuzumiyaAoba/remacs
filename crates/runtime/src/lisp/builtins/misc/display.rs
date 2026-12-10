@@ -929,36 +929,15 @@ pub(super) fn f_window_left_column(i: &mut Interp, a: crate::lisp::Argv) -> Eval
 }
 
 pub(super) fn f_pos_visible(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
-    // GNU Fpos_visible_in_window_group_p: POS is
-    // CHECK_NUMBER_COERCE_MARKER, WINDOW is CHECK_LIVE_WINDOW.
-    // POS omitted/nil → point in WINDOW (the Lisp wrapper defaults it).
-    let w = match arg(&a, 1) {
-        Value::Nil => sel_window(i),
-        Value::Window(w) => Some(w),
-        other => return Err(i.wrong_type_mut("window-live-p", &other)),
+    let handler = i.q_soft("pos-visible-in-window-group-p-function")
+        .filter(|&symbol| i.bound_p(symbol))
+        .map_or(Value::Nil, |symbol| i.symbol_value(symbol));
+    let function = if i.function_p(&handler) {
+        handler
+    } else {
+        Value::Sym(i.q("pos-visible-in-window-p"))
     };
-    // POS omitted/nil → point in WINDOW.
-    let pos = match arg(&a, 0) {
-        Value::Nil => w.as_ref().map(|w| w.borrow().point()).unwrap_or(1),
-        Value::Int(n) => n as usize,
-        Value::Marker(m) => m.borrow().position,
-        ref other => return Err(i.wrong_type_mut("integer-or-marker-p", other)),
-    };
-    let ok = match w {
-        Some(w) => {
-            // GNU computes visibility from the window's glyph
-            // matrix — in batch there is no display, so positions
-            // are never visible.
-            if i.noninteractive {
-                false
-            } else {
-                let w = w.borrow();
-                pos >= w.start()
-            }
-        }
-        None => true,
-    };
-    Ok(Value::from_bool(ok))
+    i.apply(&function, vec![arg(&a, 0), arg(&a, 1), arg(&a, 2)])
 }
 
 /// `window-line' — display-line index of point in WINDOW (0-based
@@ -1028,7 +1007,8 @@ fn reported_line_number_width(i: &Interp, window: &WindowRef) -> (usize, usize) 
     let numbering = crate::frontend::line_number_display_settings(
         i, buffer, crate::editor::win_body_width(i, window),
     );
-    (numbering.digits, numbering.gutter)
+    let gutter = crate::frontend::line_number_gutter_at_position(i, window, buffer, window.borrow().start());
+    (numbering.digits, gutter)
 }
 
 pub(super) fn f_line_number_display_width(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {

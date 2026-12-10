@@ -81,6 +81,8 @@ pub fn normalize_option(raw: &str) -> Option<OptionForm<'_>> {
         "-q" => "-q",
         "--no-init" | "--no-init-file" | "-no-init-file" => "--no-init",
         "--no-site-file" | "-no-site-file" => "--no-site-file",
+        "--no-site-lisp" | "-nsl" => "--no-site-lisp",
+        "--no-build-details" | "-no-build-details" => "--no-build-details",
         "--no-x-resources" | "-no-x-resources" => "--no-x-resources",
         "--debug-init" | "-debug-init" => "--debug-init",
         "-D" | "--basic-display" | "-basic-display" => "--basic-display",
@@ -275,6 +277,9 @@ pub(crate) fn lisp_arguments(args: &[String]) -> Vec<String> {
                 continue;
             };
             match option.name {
+                // Site Lisp directories are absent from the default load path,
+                // and the runtime already omits build time and build system.
+                "--no-site-lisp" | "--no-build-details" => visible[index] = None,
                 "-Q"
                 | "--quick"
                 | "-q"

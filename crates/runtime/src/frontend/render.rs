@@ -3288,25 +3288,10 @@ fn visual_line_rows_for_window_with_width(
 ) -> Option<WindowLineRows> {
     // Motion can lay out the current buffer using a different window's
     // geometry. Keep all buffer settings tied to the supplied buffer.
-    let (total_width, hscroll) = {
-        let window = window.borrow();
-        (window.width, window.hscroll)
-    };
-    let width = width_override
-        .unwrap_or_else(|| window_display_text_columns(i, window, buffer_id))
-        .max(1);
-    let root_width = crate::editor::frame_of_window(i, window)
-        .map(|frame| {
-            let frame = frame.borrow();
-            frame
-                .root
-                .as_ref()
-                .map(|root| root.borrow().width)
-                .unwrap_or(frame.width)
-        })
-        .unwrap_or(total_width);
-    let partial_width = truncate_for_partial_width(i, buffer_id, total_width, root_width);
-    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy() && !partial_width && hscroll == 0;
+    let hscroll = window.borrow().hscroll;
+    let width = width_override.unwrap_or_else(|| window_display_text_columns(i, window, buffer_id));
+    let width = line_display_width(i, window, buffer_id, line_pos, width).max(1);
+    let wrap_lines = !window_truncates_lines(i, window, buffer_id);
     let preceding_reordered_run = matches!(layout, WindowLineLayout::PrecedingReorderedRun);
     if preceding_reordered_run && wrap_lines {
         return None;
@@ -3945,6 +3930,14 @@ pub(crate) struct LineNumberDisplay {
     pub(crate) gutter: usize,
 }
 
+impl LineNumberDisplay {
+    fn gutter_for_absolute_line(&self, line: usize, body_width: usize) -> usize {
+        let label = (line as i128).saturating_add(self.offset).unsigned_abs();
+        self.digits.saturating_add(2).max(label.to_string().len() + 1)
+            .min(body_width.saturating_sub(1))
+    }
+}
+
 pub(crate) fn line_number_display_settings(
     i: &Interp,
     buffer: usize,
@@ -3959,25 +3952,31 @@ pub(crate) fn line_number_display_settings(
     };
     let widen = buffer_setting(i, "display-line-numbers-widen", buffer).truthy()
         || line_number_offset != 0;
-    let default_width = i
+    let (default_width, offset_width) = i
         .buffers
         .get(buffer)
         .map(|buffer| {
             let buffer = buffer.borrow();
+            let accessible_first_line = buffer.text.line_of_pos(buffer.begv);
             let first_line = if widen {
                 0
             } else {
-                buffer.text.line_of_pos(buffer.begv)
+                accessible_first_line
             };
             let last_line = buffer.text.line_of_pos(buffer.zv.min(buffer.text_len()));
-            (last_line.saturating_sub(first_line).saturating_add(1) as i128)
-                .saturating_add(line_number_offset)
-                .to_string()
-                .chars()
-                .count()
-                .max(1)
+            let line_count = last_line.saturating_sub(first_line).saturating_add(1);
+            let offset_width = if line_number_offset == 0 {
+                0
+            } else {
+                let first = accessible_first_line.saturating_sub(first_line).saturating_add(1);
+                let magnitude = |line: usize| {
+                    (line as i128).saturating_add(line_number_offset).unsigned_abs()
+                };
+                magnitude(first).max(magnitude(line_count)).to_string().len()
+            };
+            (line_count.to_string().len(), offset_width)
         })
-        .unwrap_or(1);
+        .unwrap_or((1, 0));
     let digits = match buffer_setting(i, "display-line-numbers-width", buffer) {
         Value::Int(width) if width > 0 => usize::try_from(width).unwrap_or(default_width),
         _ => default_width,
@@ -3985,13 +3984,65 @@ pub(crate) fn line_number_display_settings(
     LineNumberDisplay {
         digits,
         offset: line_number_offset,
-        gutter: digits.saturating_add(2).min(body_width.saturating_sub(1)),
+        // An offset can consume the leading padding cell. The trailing
+        // cell still separates the number from the buffer text.
+        gutter: digits.saturating_add(2).max(offset_width.saturating_add(1))
+            .min(body_width.saturating_sub(1)),
     }
 }
 
 fn window_display_text_columns(i: &Interp, window: &crate::editor::WindowRef, buffer: usize) -> usize {
     let body_width = crate::editor::win_body_width(i, window).max(1);
     body_width - line_number_display_settings(i, buffer, body_width).gutter
+}
+
+pub(crate) fn line_number_gutter_at_position(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer: usize,
+    position: usize,
+) -> usize {
+    let body_width = crate::editor::win_body_width(i, window).max(1);
+    let numbering = line_number_display_settings(i, buffer, body_width);
+    if !variable_terminal_number_gutter(i, window, buffer, &numbering) {
+        return numbering.gutter;
+    }
+    i.buffers.get(buffer).map_or(numbering.gutter, |buffer| {
+        let line = buffer.borrow().text.line_of_pos(position) + 1;
+        numbering.gutter_for_absolute_line(line, body_width)
+    })
+}
+
+fn variable_terminal_number_gutter(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer: usize,
+    numbering: &LineNumberDisplay,
+) -> bool {
+    numbering.offset != 0
+        && !matches!(buffer_setting(i, "display-line-numbers", buffer),
+            Value::Sym(symbol) if matches!(i.symbol_name(symbol).as_str(), "relative" | "visual"))
+        && crate::editor::frame_of_window(i, window)
+            .is_some_and(|frame| !crate::editor::frame_is_graphical(i, &frame))
+}
+
+fn line_display_width(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer: usize,
+    position: usize,
+    width: usize,
+) -> usize {
+    if !matches!(buffer_setting(i, "display-line-numbers-offset", buffer), Value::Int(offset) if offset != 0) {
+        return width;
+    }
+    let body_width = crate::editor::win_body_width(i, window).max(1);
+    let numbering = line_number_display_settings(i, buffer, body_width);
+    if !variable_terminal_number_gutter(i, window, buffer, &numbering) {
+        return width;
+    }
+    let gutter = line_number_gutter_at_position(i, window, buffer, position);
+    width.saturating_add(numbering.gutter.saturating_sub(gutter))
 }
 
 fn wrap_ranges_for_window(
@@ -4005,7 +4056,10 @@ fn wrap_ranges_for_window(
     ctl_arrow: bool,
 ) -> Vec<Range<usize>> {
     visual_line_ranges_for_window_at_width(i, buffer_id, window, line, line_pos, width)
-        .unwrap_or_else(|| wrap_ranges(line, width, tab_width, ctl_arrow))
+        .unwrap_or_else(|| {
+            wrap_ranges(line, line_display_width(i, window, buffer_id, line_pos, width),
+                        tab_width, ctl_arrow)
+        })
 }
 
 pub(crate) fn vertical_scrollbar_metrics(
@@ -4138,7 +4192,7 @@ fn display_row_index_from_window(
     let buffer_id = window.borrow().buffer;
     let from_line = text.line_of_pos(from);
     let to_line = text.line_of_pos(to);
-    if !wrap_lines || width == 0 {
+    if width == 0 {
         return Some(to_line.saturating_sub(from_line).min(max_rows));
     }
 
@@ -4149,6 +4203,22 @@ fn display_row_index_from_window(
             break;
         }
         let line_end = text.line_end(line_start).min(zv);
+        let visible_start = line_start.max(from);
+        if hidden_text_end(i, window, buffer_id, visible_start)
+            .is_some_and(|end| end > line_end)
+        {
+            continue;
+        }
+        if !wrap_lines {
+            if line_number == to_line {
+                return Some(row);
+            }
+            row += 1;
+            if row >= max_rows {
+                return Some(max_rows);
+            }
+            continue;
+        }
         let line = text.substring(line_start, line_end);
         let line_len = line.chars().count();
         let from_offset = if line_number == from_line {
@@ -4236,7 +4306,7 @@ fn position_display_text_cell(
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let wrap_lines = !window_truncates_lines(i, window, buffer_id);
     let text_rows = window_text_rows(i, &window.borrow());
 
     let frame = crate::editor::frame_of_window(i, window);
@@ -4484,7 +4554,7 @@ pub(crate) fn position_display_cell(
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let wrap_lines = !window_truncates_lines(i, window, buffer_id);
     let text_rows = window_text_rows(i, &window.borrow());
     if let Some(buffer) = i.buffers.get(buffer_id) {
         let bb = buffer.borrow();
@@ -4572,12 +4642,13 @@ pub(crate) fn position_display_cell(
 
 /// Return the buffer position at a display cell relative to a window's
 /// text area. Coordinates are zero-based and account for wrapping, tabs,
-/// wide characters, and horizontal scrolling.
+/// wide characters, and horizontal scrolling. With no column, return the
+/// logical start of the display row, including any horizontally hidden text.
 pub(crate) fn position_at_display_cell(
     i: &Interp,
     window: &crate::editor::WindowRef,
     row: usize,
-    column: usize,
+    column: Option<usize>,
     clip_to_text_area: bool,
 ) -> Option<usize> {
     let (buffer_id, start, hscroll) = {
@@ -4587,7 +4658,7 @@ pub(crate) fn position_at_display_cell(
     let width = window_display_text_columns(i, window, buffer_id);
     let tab_width = buffer_tab_width(i, buffer_id);
     let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer_id).truthy();
-    let wrap_lines = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
+    let wrap_lines = !window_truncates_lines(i, window, buffer_id);
     let text_rows = window_text_rows(i, &window.borrow());
     if clip_to_text_area && row >= text_rows {
         return None;
@@ -4597,7 +4668,7 @@ pub(crate) fn position_at_display_cell(
     let start = start.max(bb.begv).min(bb.zv);
     let first_line = bb.text.line_of_pos(start);
     let last_line = bb.text.line_of_pos(bb.zv);
-    let target_column = column.saturating_add(hscroll);
+    let target_column = column.map(|column| column.saturating_add(hscroll));
     let mut display_row = 0usize;
     for line_number in first_line..=last_line {
         let line_start = bb.text.line_start(line_number).max(bb.begv);
@@ -4605,6 +4676,13 @@ pub(crate) fn position_at_display_cell(
             break;
         }
         let line_end = bb.text.line_end(line_start).min(bb.zv);
+        let visible_start = if line_number == first_line { start } else { line_start };
+        if line_end < bb.zv
+            && hidden_text_end(i, window, buffer_id, visible_start)
+                .is_some_and(|end| end > line_end)
+        {
+            continue;
+        }
         let line = bb.text.substring(line_start, line_end);
         let characters = line.chars().collect::<Vec<_>>();
         let line_len = characters.len();
@@ -4623,6 +4701,9 @@ pub(crate) fn position_at_display_cell(
                 continue;
             }
             if display_row == row {
+                let Some(target_column) = target_column else {
+                    return Some(line_start.saturating_add(range.start.max(from_offset)));
+                };
                 let mut display_column = 0usize;
                 for (index, character) in characters
                     .iter()
@@ -4658,31 +4739,49 @@ pub(crate) fn position_at_display_cell(
     None
 }
 
-/// Approximate the text range that a redisplay pass can request fontification
-/// for in WINDOW. The small overestimate covers line breaks and wide cells.
-pub(crate) fn visible_fontification_range(
+/// Approximate the text ranges a redisplay pass can request fontification
+/// for in WINDOW.
+pub(crate) fn visible_fontification_ranges(
     i: &Interp,
     window: &crate::editor::WindowRef,
-) -> Option<(usize, usize)> {
-    let (buffer_id, start) = {
+) -> Vec<std::ops::Range<usize>> {
+    let (buffer_id, start, hscroll) = {
         let window = window.borrow();
-        (window.buffer, window.start())
+        (window.buffer, window.start(), window.hscroll)
     };
-    let buffer = i.buffers.get(buffer_id)?;
-    let (begv, zv) = {
-        let buffer = buffer.borrow();
-        (buffer.begv, buffer.zv)
+    let Some(buffer) = i.buffers.get(buffer_id) else {
+        return Vec::new();
     };
-    let start = start.max(begv).min(zv);
     let rows = window_text_rows(i, &window.borrow());
     let width = crate::editor::win_body_width(i, window).max(1);
-    let wrapped = !active_buffer_setting(i, "truncate-lines", buffer_id).truthy();
-    let cells = if wrapped {
-        rows.saturating_mul(width.saturating_add(1))
-    } else {
-        width.saturating_add(1)
-    };
-    Some((start, start.saturating_add(cells).min(zv)))
+    let wrapped = !window_truncates_lines(i, window, buffer_id);
+    let buffer = buffer.borrow();
+    let zv = buffer.zv;
+    let start = start.clamp(buffer.begv, zv);
+    if wrapped {
+        // Character counts alone miss visible text after zero-width
+        // characters. Stop at the first visual row below the window.
+        let end = position_at_display_cell(i, window, rows, Some(0), false).unwrap_or(zv);
+        return vec![start..end.clamp(start, zv)];
+    }
+    let columns = hscroll.saturating_add(width).saturating_add(1);
+    let mut ranges = Vec::new();
+    let mut line = buffer.text.line_of_pos(start);
+    let mut line_start = start;
+    while ranges.len() < rows && line_start < zv {
+        let next_line = buffer.text.line_start(line + 1).min(zv);
+        if let Some(end) = hidden_text_end(i, window, buffer_id, line_start)
+            && end >= next_line
+        {
+            line = (line + 1).max(buffer.text.line_of_pos(end));
+            line_start = buffer.text.line_start(line).min(zv);
+            continue;
+        }
+        ranges.push(line_start..line_start.saturating_add(columns).min(next_line));
+        line += 1;
+        line_start = next_line;
+    }
+    ranges
 }
 
 fn display_row_distance_from_start(
@@ -4737,16 +4836,25 @@ fn display_row_start_before_point(
     tab_width: usize,
     ctl_arrow: bool,
 ) -> usize {
-    if !wrap_lines || width == 0 {
+    if width == 0 {
         let point_line = text.line_of_pos(point);
         return text.line_start(point_line.saturating_sub(rows_before)).max(begv);
     }
 
-    let mut line_number = text.line_of_pos(point);
     let mut remaining = rows_before;
-    loop {
+    for line_number in (text.line_of_pos(begv)..=text.line_of_pos(point)).rev() {
         let line_start = text.line_start(line_number).max(begv);
         let line_end = text.line_end(line_start).min(zv);
+        if hidden_text_end(i, window, buffer_id, line_start).is_some_and(|end| end > line_end) {
+            continue;
+        }
+        if !wrap_lines {
+            if remaining == 0 {
+                return line_start;
+            }
+            remaining -= 1;
+            continue;
+        }
         let line = text.substring(line_start, line_end);
         let line_len = line.chars().count();
         let point_offset = point.saturating_sub(line_start);
@@ -4775,11 +4883,8 @@ fn display_row_start_before_point(
             }
             remaining -= 1;
         }
-        if line_start <= begv || line_number == 0 {
-            return begv;
-        }
-        line_number -= 1;
     }
+    begv
 }
 
 pub(crate) fn effective_scroll_margin(i: &Interp, buffer: usize, text_rows: usize) -> usize {
@@ -4976,6 +5081,25 @@ fn truncate_for_partial_width(i: &Interp, buffer_id: usize, width: usize, root_w
         Some(threshold) => num_bigint::BigInt::from(width) < threshold,
         None => setting.truthy(),
     }
+}
+
+fn window_truncates_lines(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer_id: usize,
+) -> bool {
+    let (width, hscroll) = {
+        let window = window.borrow();
+        (window.width, window.hscroll)
+    };
+    if hscroll != 0 || active_buffer_setting(i, "truncate-lines", buffer_id).truthy() {
+        return true;
+    }
+    let root_width = crate::editor::frame_of_window(i, window).map_or(width, |frame| {
+        let frame = frame.borrow();
+        frame.root.as_ref().map_or(frame.width, |root| root.borrow().width)
+    });
+    truncate_for_partial_width(i, buffer_id, width, root_width)
 }
 
 fn wrap_prefix_changes(
@@ -11647,7 +11771,15 @@ impl FaceCtx {
             && let Some(symbol) = i.q_soft("tty-defined-color-alist")
             && let Ok(entries) = i.symbol_value(symbol).list_to_vec()
         {
-            if color_cells <= 256 {
+            // A direct-color terminal registers packed RGB values as indices.
+            // When a frame selects an indexed mode, let the terminal writer
+            // quantize those RGB values against its indexed palette.
+            let packed_palette = color_cells <= 256 && entries.iter().any(|entry| {
+                entry.list_to_vec().ok().is_some_and(|parts| {
+                    parts.get(1).and_then(Value::int).is_some_and(|index| index >= 256)
+                })
+            });
+            if color_cells <= 256 && !packed_palette {
                 tty_palette = Some(Vec::with_capacity(entries.len()));
             }
             for entry in entries {
@@ -11660,7 +11792,7 @@ impl FaceCtx {
                 let Ok(index) = u32::try_from(*index) else {
                     continue;
                 };
-                if index as usize >= color_cells {
+                if !packed_palette && index as usize >= color_cells {
                     continue;
                 }
                 let rgb = match components {
@@ -11670,7 +11802,7 @@ impl FaceCtx {
                     }
                     _ => None,
                 };
-                let color = FaceColor { rgb, tty_index: Some(index) };
+                let color = FaceColor { rgb, tty_index: (!packed_palette).then_some(index) };
                 tty_colors
                     .entry(name.borrow().to_lowercase().replace(' ', ""))
                     .or_insert(color);
@@ -15721,6 +15853,46 @@ fn visibility_at_window_position(
     Visibility::Visible
 }
 
+/// The end of a hidden run that can be skipped without dropping display
+/// replacements, ellipses, or overlay strings.
+pub(crate) fn hidden_text_end(
+    i: &Interp,
+    window: &crate::editor::WindowRef,
+    buffer_id: usize,
+    start: usize,
+) -> Option<usize> {
+    if visibility_at_window_position(i, window, buffer_id, start) != Visibility::Hidden {
+        return None;
+    }
+    let buffer = i.buffers.get(buffer_id)?;
+    let buffer = buffer.borrow();
+    let invisible = i.q_soft("invisible");
+    let display = i.q_soft("display");
+    let mut end = buffer.zv;
+    for property in buffer.text.props.borrow().iter().filter(|property| {
+        (Some(property.prop) == invisible || Some(property.prop) == display) && property.end > start
+    }) {
+        if Some(property.prop) == display && property.start <= start {
+            return None;
+        }
+        end = end.min(if property.start > start { property.start } else { property.end });
+    }
+    let window = Value::Window(window.clone());
+    for overlay in buffer.overlays.iter().filter(|overlay| {
+        overlay.buffer == Some(buffer_id) && overlay.end >= start && overlay.matches_window(i, &window)
+    }) {
+        for name in ["display", "before-string", "after-string"] {
+            if let Some(symbol) = i.q_soft(name)
+                && overlay.property(i, &Value::Sym(symbol)).truthy()
+            {
+                return None;
+            }
+        }
+        end = end.min(if overlay.start > start { overlay.start } else { overlay.end });
+    }
+    (end > start).then_some(end)
+}
+
 /// The merged face style for buffer position POS under WF.  GNU
 /// `compute_char_face' order: `default' seeds, the active `region'
 /// face, then text-property faces (insertion order — last write
@@ -17461,12 +17633,40 @@ fn minibuffer_display_height(
     }
 }
 
+fn limit_terminal_minibuffer_growth(
+    i: &Interp,
+    frame: &crate::editor::FrameRef,
+    current_height: usize,
+    requested_height: usize,
+) -> usize {
+    if requested_height <= current_height {
+        return requested_height;
+    }
+    let root = frame.borrow().root.clone();
+    let Some(root) = root else {
+        return requested_height;
+    };
+    let root_height = root.borrow().height;
+    let minimum = crate::editor::window_minimum(i, &root, false, &Value::Nil, false).max(1) as usize;
+    // A terminal resize can already leave the root below its preferred
+    // minimum. In that case the minibuffer cannot take any more rows.
+    requested_height.min(current_height.saturating_add(root_height.saturating_sub(minimum)))
+}
+
 fn echo_area_wraps(i: &Interp) -> bool {
     !i.q_soft("message-truncate-lines")
         .is_some_and(|symbol| i.symbol_value(symbol).truthy())
 }
 
-pub(crate) fn update_tty_echo_area(i: &Interp) {
+pub(crate) fn update_tty_echo_area(i: &mut Interp) {
+    update_tty_echo_area_with(i, false);
+}
+
+pub(crate) fn update_tty_echo_area_after_resize(i: &mut Interp) {
+    update_tty_echo_area_with(i, true);
+}
+
+fn update_tty_echo_area_with(i: &mut Interp, physical_resize: bool) {
     if i.noninteractive
         || i.q_soft("inhibit-redisplay").is_some_and(|symbol| {
             i.bound_p(symbol) && i.symbol_value(symbol).truthy()
@@ -17474,18 +17674,26 @@ pub(crate) fn update_tty_echo_area(i: &Interp) {
     {
         return;
     }
-    let Some(frame) = &i.selected_frame else {
+    let Some(frame) = i.selected_frame.clone() else {
         return;
     };
-    let (minibuffer, width, height, chrome_rows) = {
+    let (minibuffer, width, height, chrome_rows, resize_deferred) = {
         let Ok(state) = frame.try_borrow_mut() else {
             return;
         };
         let (Some(layout), Some(minibuffer)) = (&state.tty_layout, state.separate_minibuffer()) else {
             return;
         };
+        if layout.resizing_minibuffer {
+            return;
+        }
         let (menu, tabs) = layout.visible_rows(state.height);
-        (minibuffer.clone(), state.width, state.height, menu + tabs)
+        let width = if layout.resize_deferred {
+            state.width.min(layout.physical_size.0)
+        } else {
+            state.width
+        };
+        (minibuffer.clone(), width, state.height, menu + tabs, layout.resize_deferred)
     };
     let (buffer, current_height) = {
         let minibuffer = minibuffer.borrow();
@@ -17535,6 +17743,11 @@ pub(crate) fn update_tty_echo_area(i: &Interp) {
         };
         window.set_point(point);
     }
+    if resize_deferred {
+        // The input can scroll inside the physical terminal without
+        // changing the retained window tree or minibuffer height.
+        return;
+    }
     let rows = if contents.is_empty() {
         0
     } else {
@@ -17543,17 +17756,30 @@ pub(crate) fn update_tty_echo_area(i: &Interp) {
         let ctl_arrow = buffer_setting(i, "ctl-arrow", buffer).truthy();
         if active {
             terminal_minibuffer_display_rows(
-                i, frame, &minibuffer, &characters, width.saturating_sub(usize::from(width > 1)),
+                i, &frame, &minibuffer, &characters, width.saturating_sub(usize::from(width > 1)),
                 tab_width, wraps, ctl_arrow,
             ).len()
         } else {
             minibuffer_display_rows(&characters, width, tab_width, wraps, ctl_arrow, None).len()
         }
     };
-    let desired = minibuffer_display_height(i, current_height, rows, height, chrome_rows, true);
+    let fresh_height = if physical_resize
+        && i.q_soft("resize-mini-windows").is_some_and(|symbol| {
+            i.q_soft("grow-only").is_some_and(|mode| i.sym_is(&i.symbol_value(symbol), mode))
+        })
+    {
+        1
+    } else {
+        current_height
+    };
+    let desired = minibuffer_display_height(i, fresh_height, rows, height, chrome_rows, true);
+    let desired = limit_terminal_minibuffer_growth(i, &frame, current_height, desired);
     if current_height != desired {
-        minibuffer.borrow_mut().height = desired;
-        crate::editor::reflow_frame_windows(frame, width, height);
+        let handled = crate::editor::resize_terminal_minibuffer(i, &frame, &minibuffer, desired);
+        if handled.is_ok_and(|resized| !resized) {
+            minibuffer.borrow_mut().height = desired;
+            crate::editor::reflow_frame_windows(&frame, width, height);
+        }
     }
 }
 
@@ -17897,7 +18123,12 @@ fn render_grid_internal(
         0
     } else {
         let rows = if tty && mini_message.is_empty() { 0 } else { mini_rows.len() };
-        minibuffer_display_height(i, current_minibuffer_height, rows, height, chrome_rows, tty)
+        let desired = minibuffer_display_height(i, current_minibuffer_height, rows, height, chrome_rows, tty);
+        if tty {
+            limit_terminal_minibuffer_growth(i, &frame, current_minibuffer_height, desired)
+        } else {
+            desired
+        }
     };
     let minibuffer_scroll_bar = fb.minibuffer.as_ref().and_then(|window| {
         if !graphical || i.minibuf_level == 0 || mini_wrap_lines {
@@ -17974,12 +18205,13 @@ fn render_grid_internal(
             (root.left, root.top, root.width, root.height)
         })
         .unwrap_or((0, 0, width, body_height));
-    let scale_x = if root_width > 0 {
+    let deferred_terminal_resize = fb.tty_layout.as_ref().is_some_and(|layout| layout.resize_deferred);
+    let scale_x = if !deferred_terminal_resize && root_width > 0 {
         width as f64 / root_width as f64
     } else {
         1.0
     };
-    let scale_y = if root_height > 0 {
+    let scale_y = if !deferred_terminal_resize && root_height > 0 {
         body_height as f64 / root_height as f64
     } else {
         1.0
@@ -18166,6 +18398,9 @@ fn render_grid_internal(
         let raw_window_left = scale_edge(raw_left, root_left, scale_x, width);
         let raw_window_top = scale_edge(raw_top, root_top, scale_y, body_height)
             .saturating_add(top_chrome_rows);
+        if deferred_terminal_resize && (raw_window_left >= width || raw_window_top >= body_bottom) {
+            continue;
+        }
         let raw_window_right = scale_edge(
             raw_left.saturating_add(raw_width),
             root_left,
@@ -18410,7 +18645,6 @@ fn render_grid_internal(
         let header_line_enabled = super::mode_line::window_line_format(i, &w.borrow(), "header-line-format").truthy();
         let line_number_mode = buffer_setting(i, "display-line-numbers", buf_id);
         let numbering = line_number_display_settings(i, buf_id, content_width_with_margins);
-        let line_number_width = numbering.digits;
         let line_number_offset = numbering.offset;
         let line_numbers_widen =
             buffer_setting(i, "display-line-numbers-widen", buf_id).truthy()
@@ -18671,7 +18905,7 @@ fn render_grid_internal(
                 let buffer = buffer.borrow();
                 (start.clamp(buffer.begv, buffer.zv), hscroll)
             }
-            Some(b) if text_rows > 0 => {
+            Some(b) if text_rows > 0 && !deferred_terminal_resize => {
                 let (suspend_hs, suspend_vs, old_pt, min_hs, start_pending) = {
                     let wb = w.borrow();
                     (
@@ -18833,6 +19067,11 @@ fn render_grid_internal(
                             break;
                         }
                         let line_end = bb.text.line_end(line_pos).min(bb.zv);
+                        if hidden_text_end(i, w, buf_id, line_pos.max(new_start))
+                            .is_some_and(|end| end > line_end)
+                        {
+                            continue;
+                        }
                         let line = bb.text.substring(line_pos, line_end);
                         let line_len = line.chars().count();
                         for range in wrap_ranges(&line, content_width, tab_width, ctl_arrow) {
@@ -19227,6 +19466,20 @@ fn render_grid_internal(
                 }
                 None => (EmacsText::new(), 0, 0, None, 1, usize::MAX, false),
             };
+            // GNU extends the number field only on the physical lines that
+            // need it. Continuation rows retain that line's text width.
+            let gutter_width = if !graphical && line_number_offset != 0
+                && !line_numbers_relative && !line_numbers_visual
+            {
+                numbering.gutter_for_absolute_line(line_number, content_width_with_margins)
+            } else {
+                gutter_width
+            };
+            let extra_text_columns = numbering.gutter.saturating_sub(gutter_width);
+            let content_left = gutter_left.saturating_add(gutter_width);
+            let content_width = content_width + extra_text_columns;
+            let wrap_width = wrap_width + extra_text_columns;
+            let text_pixel_width = text_pixel_width + extra_text_columns * frame_char_width;
             let mut hidden_selective_suffix = false;
             let hidden_start = if matches!(selective_display, Value::Sym(symbol) if i.symbol_name(symbol).as_str() == "t")
             {
@@ -19252,6 +19505,15 @@ fn render_grid_internal(
                         tab_width,
                     ));
             visible_end = row_end;
+            if line_is_complete && row_end > line_pos + line.chars().count()
+                && let Some(end) = hidden_text_end(i, w, buf_id, line_pos)
+                && end >= row_end
+            {
+                if let Some(buffer) = i.buffers.get(buf_id) {
+                    next_line = next_line.max(buffer.borrow().text.line_of_pos(end));
+                }
+                continue;
+            }
             let line_len = line.chars().count();
             let trailing_whitespace = if line_is_complete
                 && point_index != Some(line_len)
@@ -19918,7 +20180,9 @@ fn render_grid_internal(
                         } else {
                             absolute
                         };
-                        format!(" {value:>line_number_width$} ")
+                        let value = value.unsigned_abs();
+                        let field_width = gutter_width.saturating_sub(1);
+                        format!("{value:>field_width$} ")
                     } else {
                         String::new()
                     };
@@ -20560,7 +20824,14 @@ fn render_grid_internal(
                         place_bitmap("overlay-arrow", FringeIndicatorPosition::Left, false);
                     }
                 }
-                let left_indicator_column = if fringe_left_cells == 0 {
+                // The marker replaces the leading padding cell of the
+                // number gutter rather than adding another cell to it.
+                let marker_before_number = gutter_width > 0
+                    && !graphical && fringe_left_cells == 0
+                    && truncated_on_left && !terminal_rtl && overlay_arrow.is_none();
+                let left_indicator_column = if marker_before_number {
+                    gutter_left
+                } else if fringe_left_cells == 0 {
                     content_left
                 } else {
                     window_left
@@ -21535,7 +21806,7 @@ fn render_grid_internal(
         if let Some(formatted_lines) = formatted_lines {
             w.borrow_mut().formatted_lines = formatted_lines;
         }
-        if !graphical && record_formatted_lines {
+        if !graphical && record_formatted_lines && !deferred_terminal_resize {
             w.borrow_mut().tty_display_rows = (buf_id, tty_display_rows);
         }
         window_row_heights.push(GridWindowRowHeights {
@@ -21577,9 +21848,18 @@ fn render_grid_internal(
                             .is_some_and(|character| character.unicode() == Some('\n'))))
         }))
         .unwrap_or_else(|| mini_rows.len().saturating_sub(1));
-    let mini_first_row = point_row
+    let max_first_row = mini_rows.len().saturating_sub(mini_visible_rows);
+    let first_row_showing_point = point_row
         .saturating_sub(mini_visible_rows.saturating_sub(1))
-        .min(mini_rows.len().saturating_sub(mini_visible_rows));
+        .min(max_first_row);
+    let mini_first_row = tty_minibuffer.map_or(first_row_showing_point, |window| {
+        let start = window.borrow().start();
+        let previous_row = mini_rows.partition_point(|row| row.range.start <= start)
+            .saturating_sub(1);
+        // Leave the active minibuffer's viewport in place whenever it
+        // already contains point. Only scroll far enough to reveal point.
+        previous_row.clamp(first_row_showing_point, point_row.min(max_first_row))
+    });
     let minibuffer_range = mini_rows.get(mini_first_row)
         .zip(mini_visible_rows.checked_sub(1)
             .and_then(|last| mini_rows.get(mini_first_row + last)))

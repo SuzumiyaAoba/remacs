@@ -311,6 +311,7 @@ pub struct Interp {
     pub(crate) window_select_count: u64,
     /// Set by `kill-emacs` to exit the command loop.
     pub quit_editor: bool,
+    pub(crate) local_terminal_shutting_down: bool,
     /// A completed shutdown request is irreversible. Shared by Lisp threads;
     /// Rust stack restoration must never execute more Lisp or replace it.
     pub(crate) exit_status: Option<i128>,
@@ -331,6 +332,8 @@ pub struct Interp {
         Option<Rc<dyn Fn(&mut Interp, std::time::Duration, SitForOptions) -> Result<bool, Flow>>>,
     /// Input read while a Lisp primitive is waiting, but not consumed by it.
     pub(crate) pending_frontend_input: std::collections::VecDeque<crate::frontend::InputEvent>,
+    pub(crate) raw_terminal_input: bool,
+    pub(crate) read_terminal_character: bool,
     /// Nonblocking frontend poll used by `input-pending-p'. Any returned
     /// input is queued in `pending_frontend_input' for the command loop.
     pub(crate) frontend_input_pending_reader: Option<Rc<dyn Fn(&mut Interp) -> Result<bool, Flow>>>,

@@ -207,7 +207,10 @@ pub fn run_interactive(i: &mut Interp, args: &[String]) -> EvalResult {
     if i.quit_editor {
         return Err(Flow::Exit(host::exit_status(i).unwrap_or(0)));
     }
-    init::finish(i)
+    if let Err(flow) = init::finish(i) {
+        diagnostics::report_interactive_flow(i, flow).map_err(Flow::Exit)?;
+    }
+    Ok(Value::Nil)
 }
 
 fn eval_lisp_arguments(i: &mut Interp, arguments: Value) -> EvalResult {

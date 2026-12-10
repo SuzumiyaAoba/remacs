@@ -3561,15 +3561,25 @@ fn motion_character_advance(
     }
 }
 
+pub(crate) enum MotionColumn {
+    Text(f64),
+    Window(f64),
+}
+
 pub(crate) fn visual_vertical_motion(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
     window: &crate::editor::WindowRef,
     point: usize,
     lines: i128,
-    explicit_column: Option<f64>,
+    column: Option<MotionColumn>,
     current_column: Option<i32>,
 ) -> Option<(usize, i128)> {
+    let (explicit_column, window_relative_column) = match column {
+        Some(MotionColumn::Window(column)) => (Some(column), true),
+        Some(MotionColumn::Text(column)) => (Some(column), false),
+        None => (None, false),
+    };
     let point = point.clamp(buffer.begv, buffer.zv);
     if lines == 0 && explicit_column.is_none() && current_column.is_some_and(|column| column < 0) {
         return Some((point, 0));
@@ -3586,6 +3596,10 @@ pub(crate) fn visual_vertical_motion(
             let start = buffer.text.line_start(buffer.text.line_of_pos(position)).max(buffer.begv);
             start..buffer.text.line_end(start).min(buffer.zv)
         }
+    };
+    let hidden_line_end = |bounds: &std::ops::Range<usize>| {
+        crate::frontend::hidden_text_end(i, window, buffer.id, bounds.start)
+            .filter(|&end| end > bounds.end)
     };
     let rows_for_line = |line: &EmacsText, start| {
         if use_tab_rows
@@ -3749,7 +3763,7 @@ pub(crate) fn visual_vertical_motion(
     } else {
         false
     };
-    while remaining > 0 {
+    'motion: while remaining > 0 {
         if direction > 0 {
             if row + 1 < rows.len() {
                 row += 1;
@@ -3760,7 +3774,13 @@ pub(crate) fn visual_vertical_motion(
                     }
                     return Some((buffer.zv, moved));
                 }
-                let bounds = line_bounds(line_end.saturating_add(1));
+                let mut bounds = line_bounds(line_end.saturating_add(1));
+                while let Some(end) = hidden_line_end(&bounds) {
+                    if end >= buffer.zv {
+                        return Some((buffer.zv, moved));
+                    }
+                    bounds = line_bounds(end);
+                }
                 line_start = bounds.start;
                 line_end = bounds.end;
                 line = buffer.text.substring(line_start, line_end);
@@ -3783,8 +3803,13 @@ pub(crate) fn visual_vertical_motion(
                 }
                 break;
             }
-            let previous_position = line_start.saturating_sub(1);
-            let bounds = line_bounds(previous_position);
+            let mut bounds = line_bounds(line_start.saturating_sub(1));
+            while hidden_line_end(&bounds).is_some() {
+                if bounds.start <= buffer.begv {
+                    break 'motion;
+                }
+                bounds = line_bounds(bounds.start.saturating_sub(1));
+            }
             let previous_line = buffer.text.substring(bounds.start, bounds.end);
             let previous_rows = rows_for_line(&previous_line, bounds.start);
             let extra = previous_rows.tab_motion
@@ -3829,6 +3854,20 @@ pub(crate) fn visual_vertical_motion(
             row = 0;
             replayed_visual_row = false;
         }
+    }
+    if terminal && window_relative_column
+        && matches!(crate::frontend::buffer_setting(i, "display-line-numbers-offset", buffer.id),
+                    Value::Int(offset) if offset != 0)
+    {
+        // Lisp measures the goal from the text edge at window-start.
+        // Motion's row layout measures from the target line's text edge.
+        let origin = crate::frontend::line_number_gutter_at_position(
+            i, window, buffer.id, window.borrow().start(),
+        );
+        let target = crate::frontend::line_number_gutter_at_position(
+            i, window, buffer.id, line_start,
+        );
+        goal_column += origin as f64 - target as f64;
     }
     if explicit_column.is_some()
         && let Some(right_edge) = rows.terminal_right_edge
@@ -3997,7 +4036,9 @@ pub(crate) fn f_vertical_motion(i: &mut Interp, a: crate::lisp::Argv) -> EvalRes
         }).transpose()?.flatten();
         window.as_ref().and_then(|window| {
             let buffer = b.borrow();
-            visual_vertical_motion(i, &buffer, window, point, lines, lines_column, current_column)
+            visual_vertical_motion(
+                i, &buffer, window, point, lines, lines_column.map(MotionColumn::Window), current_column,
+            )
         })
     };
     let (p, moved) = if let Some(computed_motion) = computed_motion {

@@ -31877,6 +31877,8 @@ The enable predicate for a menu binding should check this variable.")
 	      (when size
 		(set-process-window-size process (cdr size) (car size))))))))))
 
+(add-hook 'window-configuration-change-hook #'window--adjust-process-windows)
+
 (defun window-point-context-set nil
   "Set context near the window point.\nCall function specified by `window-point-context-set-function' for every\nlive window on the selected frame with that window as sole argument.\nThe function called is supposed to return a context of the window's point\nthat can be later used as argument for `window-point-context-use-function'.\nRemember the returned context in the window parameter `context'."
   (walk-windows

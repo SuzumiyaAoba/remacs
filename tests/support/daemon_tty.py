@@ -255,6 +255,39 @@ def check(binary, emacsclient):
                     expected = f'("{os.ttyname(client.slave)}" "xterm-256color" t t nil {rows} {cols})'
                     assert info == expected, (info, expected)
                 first, second = clients
+                ready = root / "resize-wait-ready"
+                result = root / "resize-wait-result"
+                query(f"""(global-set-key (kbd "C-c w")
+                          (lambda () (interactive)
+                            (write-region "ready" nil {json.dumps(str(ready))} nil 'silent)
+                            (sleep-for 2)
+                            (write-region (format "%S" (list (frame-total-lines) (frame-total-cols)))
+                                          nil {json.dumps(str(result))} nil 'silent)))""")
+                os.write(first.master, b"\x03w")
+                wait_with_pty_output(ready.exists, "client sleep started")
+                first.resize(26, 84)
+                wait_with_pty_output(lambda: result.exists() and result.stat().st_size, "client sleep ended")
+                assert result.read_text() == "(26 84)", result.read_text()
+                first.resize(21, 73)
+                for inherit, text in (("nil", "paste"), ("t", "日")):
+                    paste_ready = root / f"paste-wait-ready-{inherit}"
+                    paste_result = root / f"paste-wait-result-{inherit}"
+                    sequence = "\x1b[200~" + text + "\x1b[201~"
+                    query(f"""(global-set-key (kbd "C-c w")
+                              (lambda () (interactive)
+                                (write-region "ready" nil {json.dumps(str(paste_ready))} nil 'silent)
+                                (let ((waited (sit-for 5)) events)
+                                  (dotimes (_ {len(sequence)})
+                                    (push (read-event nil {inherit} 0.5) events))
+                                  (write-region (prin1-to-string (cons waited (nreverse events)))
+                                                nil {json.dumps(str(paste_result))} nil 'silent))))""")
+                    os.write(first.master, b"\x03w")
+                    wait_with_pty_output(paste_ready.exists, "client waiting for paste")
+                    os.write(first.master, sequence.encode())
+                    wait_with_pty_output(lambda: paste_result.exists() and paste_result.stat().st_size,
+                                         "client read paste delimiters")
+                    expected = "(nil " + " ".join(str(ord(char)) for char in sequence) + ")"
+                    assert paste_result.read_text() == expected, paste_result.read_text()
                 assert query("(set-input-interrupt-mode nil)") == "nil"
                 assert query("(car (current-input-mode))") == "nil"
                 assert query("(set-input-interrupt-mode t)") == "nil"
@@ -287,11 +320,23 @@ def check(binary, emacsclient):
                     assert query(f"(set-input-meta-mode 8 {client.frame})") == "nil"
                 gui = os.environ.get("REMACS_DAEMON_TEST_MIXED") == "1"
                 if gui:
-                    from daemon_gui import native_windows, open_frame
+                    from daemon_gui import native_window_ids, native_windows, open_frame
 
                     assert native_windows(server.pid) == 0
                     while_draining(open_frame, address, "QA mixed")
-                    wait_with_pty_output(lambda: native_windows(server.pid) == 1, "AppKit window")
+                    gui_frame = "(car (filtered-frame-list #'display-graphic-p))"
+                    window_id_form = f"(frame-parameter {gui_frame} 'outer-window-id)"
+                    frame_window_id = None
+
+                    def gui_window_ready():
+                        nonlocal frame_window_id
+                        reported_id = query(window_id_form)
+                        if reported_id == "nil":
+                            return False
+                        frame_window_id = int(reported_id)
+                        return frame_window_id in native_window_ids(server.pid, onscreen=True)
+
+                    wait_with_pty_output(gui_window_ready, "AppKit window")
                 assert query(f'''(let ((one (frame-terminal {first.frame}))
                                                    (two (frame-terminal {second.frame})))
                                              (set-terminal-parameter one 'qa-client 'one)
@@ -319,6 +364,32 @@ def check(binary, emacsclient):
                     (mapcar (lambda (frame)
                         (display-supports-face-attributes-p '(:underline t) frame))
                       (list {first.frame} {second.frame})))""") == "(nil t)"
+                assert query(f"""(progn
+                    (set-frame-parameter {first.frame} 'tty-color-mode 8)
+                    (set-frame-parameter {second.frame} 'tty-color-mode 'never)
+                    (send-string-to-terminal "QA-COLORS-BEGIN" {first.frame})
+                    (send-string-to-terminal "QA-COLORS-BEGIN" {second.frame})
+                    (redisplay t)
+                    (mapcar (lambda (frame)
+                              (list (tty-display-color-cells frame)
+                                    (display-color-cells (frame-terminal frame))))
+                            (list {first.frame} {second.frame})))""") == "((8 8) (0 0))"
+
+                def color_output(client):
+                    return client.capture.partition(b"QA-COLORS-BEGIN")[2]
+
+                wait_with_pty_output(lambda: all(
+                    client.file.name.encode() in color_output(client) for client in clients
+                ), "independent terminal color redisplay")
+                assert re.search(rb"\x1b\[3[0-7]m", color_output(first))
+                assert not re.search(rb"\x1b\[(?:38|48);[25];", color_output(first))
+                assert not re.search(
+                    rb"\x1b\[(?:[34][0-7]m|(?:38|48);[25];)", color_output(second)
+                )
+                assert query(f"""(progn
+                    (set-frame-parameter {first.frame} 'tty-color-mode 0)
+                    (set-frame-parameter {second.frame} 'tty-color-mode 0)
+                    nil)""") == "nil"
                 termscript = root / "client-termscript"
                 assert query(f"""(progn
                     (with-selected-frame {first.frame}
@@ -330,7 +401,7 @@ def check(binary, emacsclient):
                     (with-selected-frame {first.frame} (open-termscript nil))
                     (send-string-to-terminal "closed client" {first.frame}))""") == "nil"
                 recorded = termscript.read_bytes()
-                assert b"bell-start\x07recorded client" in recorded
+                assert b"bell-start\x07recorded client" in recorded, repr(recorded[-300:])
                 assert b"other client" not in recorded and b"closed client" not in recorded
                 first.resize(25, 82)
                 wait_for(lambda: query(f'''(let ((f {first.frame}))
@@ -403,6 +474,37 @@ def check(binary, emacsclient):
                              f"terminal {n} keyboard coding")
                     wait_with_pty_output(lambda: addition.encode(encoding) in client.capture,
                                          f"terminal {n} display coding")
+
+                disconnected = Client(cleanup, [emacsclient, "-s", address], root, env, 3, 24, 80)
+                clients.append(disconnected)
+                wait_with_pty_output(disconnected.ready, "third terminal to display its file", 20)
+                unwound, surviving = root / "disconnected-read", root / "surviving-read"
+                query(f"""(progn
+                          (global-set-key (kbd "C-c w") (lambda () (interactive)
+                            (unwind-protect
+                                (read-string "QA-DISCONNECT>")
+                              (write-region "unwound" nil {json.dumps(str(unwound))} nil 'silent))))
+                          (global-set-key (kbd "C-c z") (lambda () (interactive)
+                            (let ((text (read-string "QA-SURVIVING>")))
+                              (write-region text nil {json.dumps(str(surviving))} nil 'silent)))))""")
+                os.write(disconnected.master, b"\x03w")
+                wait_with_pty_output(lambda: b"QA-DISCONNECT>" in disconnected.capture,
+                                     "minibuffer on the terminal being disconnected")
+                # Replacing the descriptor closes the PTY master while
+                # keeping the cleanup callback's descriptor valid.
+                with open(os.devnull, "rb") as replacement:
+                    os.dup2(replacement.fileno(), disconnected.master)
+                clients.remove(disconnected)
+                wait_with_pty_output(lambda: unwound.exists() and unwound.stat().st_size,
+                                     "disconnected terminal's read to unwind")
+                os.write(second.master, b"\x03z")
+                wait_with_pty_output(lambda: b"QA-SURVIVING>" in second.capture,
+                                     "minibuffer on the remaining terminal")
+                os.write(second.master, b"ok\r")
+                wait_with_pty_output(lambda: surviving.exists() and surviving.stat().st_size,
+                                     "remaining terminal's read to finish")
+                assert surviving.read_text() == "ok", surviving.read_text()
+
                 for n, (client, addition, _, _) in enumerate(additions, 1):
                     os.write(client.master, b"\x18\x13\x18#")
                     wait_with_pty_output(client.finished, f"terminal {n} to save and finish", 10)
@@ -412,9 +514,13 @@ def check(binary, emacsclient):
 
                 if gui:
                     assert query("(mapcar #'window-system (frame-list))") == "(ns nil)"
-                    assert native_windows(server.pid) == 1
-                    query("(delete-frame (car (filtered-frame-list #'display-graphic-p)))")
-                    wait_with_pty_output(lambda: native_windows(server.pid) == 0, "AppKit close")
+                    assert query(window_id_form) == str(frame_window_id)
+                    assert frame_window_id in native_window_ids(server.pid, onscreen=True)
+                    query(f"(delete-frame {gui_frame})")
+                    wait_with_pty_output(
+                        lambda: frame_window_id not in native_window_ids(server.pid),
+                        "AppKit close",
+                    )
                 assert query("(eq terminal-frame (car (frame-list)))") == "t"
                 assert query("(length (frame-list))") == "1"
                 query("(kill-emacs 0)")

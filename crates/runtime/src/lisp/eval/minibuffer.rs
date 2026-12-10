@@ -8,6 +8,21 @@ use crate::lisp::{
 };
 use std::rc::Rc;
 
+struct TtyMinibufferView {
+    width: usize,
+    height: usize,
+    start: usize,
+    hscroll: usize,
+    min_hscroll: usize,
+    suspend_hscroll: bool,
+    point: usize,
+}
+
+fn tty_minibuffer_width(frame: &crate::editor::FrameRef) -> Option<usize> {
+    crate::editor::tty_layout::physical_size(frame)
+        .map(|(width, _)| width.min(frame.borrow().width))
+}
+
 fn specbind_in_scope(
     interp: &mut Interp,
     mark: usize,
@@ -314,10 +329,18 @@ impl Interp {
                 .and_then(|window| crate::editor::frame_of_window(self, window))
                 .or_else(|| self.selected_frame.clone());
             let tty_view = minibuffer_frame.as_ref()
-                .filter(|frame| frame.borrow().tty_layout.is_some())
-                .and_then(|_| minibuffer_window.as_ref().map(|window| {
+                .and_then(tty_minibuffer_width)
+                .and_then(|width| minibuffer_window.as_ref().map(|window| {
                     let window = window.borrow();
-                    (window.height, window.start(), window.hscroll, window.min_hscroll, window.point())
+                    TtyMinibufferView {
+                        width,
+                        height: window.height,
+                        start: window.start(),
+                        hscroll: window.hscroll,
+                        min_hscroll: window.min_hscroll,
+                        suspend_hscroll: window.suspend_hscroll,
+                        point: window.point(),
+                    }
                 }));
             let host_selection = minibuffer_frame.as_ref()
                 .filter(|host| self.selected_frame.as_ref().is_some_and(|frame| !Rc::ptr_eq(host, frame)))
@@ -367,6 +390,7 @@ impl Interp {
                 window.set_start(0);
                 window.hscroll = 0;
                 window.min_hscroll = 0;
+                window.suspend_hscroll = false;
                 window.set_point(0);
                 window.redisplay_end = None;
                 window.last_display_end = None;
@@ -575,29 +599,40 @@ impl Interp {
             let idle_depth = if same_window { self.minibuf_level.max(0) as usize } else { 0 };
             let idle = self.get_minibuffer(idle_depth);
             self.set_minibuf_window_buffer(minibuffer_window.as_ref(), idle);
-            if let (Some((height, start, hscroll, min_hscroll, point)), Some(window), Some(frame)) =
+            let mut resumed_at_new_tty_width = false;
+            if let (Some(view), Some(window), Some(frame)) =
                 (tty_view, &minibuffer_window, &minibuffer_frame)
                 && !frame.borrow().dead && !window.borrow().dead
             {
+                let width = tty_minibuffer_width(frame).unwrap_or(view.width);
+                resumed_at_new_tty_width = same_window && width != view.width;
                 let resized = {
                     let mut window = window.borrow_mut();
-                    let resized = window.height != height;
-                    window.height = height;
-                    window.set_start(start);
-                    window.hscroll = hscroll;
-                    window.min_hscroll = min_hscroll;
-                    window.set_point(point);
+                    let resized = window.height != view.height;
+                    window.set_start(view.start);
+                    window.min_hscroll = view.min_hscroll;
+                    window.suspend_hscroll = view.suspend_hscroll;
+                    window.hscroll = if same_window && width > view.width && !view.suspend_hscroll {
+                        view.min_hscroll
+                    } else {
+                        view.hscroll
+                    };
+                    window.set_point(view.point);
                     window.redisplay_end = None;
                     window.last_display_end = None;
                     window.tty_display_rows = Default::default();
                     resized
                 };
-                if resized {
-                    let (width, height) = {
+                if resized
+                    && crate::editor::resize_terminal_minibuffer(self, frame, window, view.height)
+                        .is_ok_and(|handled| !handled)
+                {
+                    window.borrow_mut().height = view.height;
+                    let (frame_width, frame_height) = {
                         let frame = frame.borrow();
                         (frame.width, frame.height)
                     };
-                    crate::editor::reflow_frame_windows(frame, width, height);
+                    crate::editor::reflow_frame_windows(frame, frame_width, frame_height);
                 }
             }
             if let Some((host, selected)) = host_selection
@@ -615,6 +650,9 @@ impl Interp {
             inactive_mode_r?;
             erase_r?;
             per_level_unbind_r?;
+            if resumed_at_new_tty_width {
+                crate::frontend::update_tty_echo_area_after_resize(self);
+            }
             let minibuffer_exit_r = if self.minibuf_level == 0 {
                 match &minibuffer_frame {
                     Some(frame) if !frame.borrow().dead => {

@@ -690,6 +690,7 @@ pub(crate) fn show_popup_menu(
     i: &mut Interp,
     menu: &Value,
     position: PopupMenuPosition,
+    lisp_position: &Value,
 ) -> EvalResult {
     let Some(frame) = i.frames.iter().find(|frame| {
         let data = frame.borrow();
@@ -704,6 +705,13 @@ pub(crate) fn show_popup_menu(
     let run_hooks = Value::Sym(i.q("run-hooks"));
     let pre_popup_menu_hook = Value::Sym(i.q("x-pre-popup-menu-hook"));
     i.apply(&run_hooks, vec![pre_popup_menu_hook])?;
+    if tty {
+        let popup_function = i.q("x-popup-menu-function");
+        let function = i.symbol_value(popup_function);
+        if function.truthy() {
+            return i.apply(&function, vec![lisp_position.clone(), menu.clone()]);
+        }
+    }
     static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
     let menu = Rc::new(PopupMenu {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),

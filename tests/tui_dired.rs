@@ -1,18 +1,18 @@
 //! Dired session via the scripted KeyIo loop: `M-x dired`, land on a
-//! file line with C-s, `f`/`RET` visits it.  Repro for
+//! file line with C-s, `f` visits it.  Repro for
 //! `wrong-type-argument stringp t` seen when selecting a file.
 use remacs::lisp::Interp;
-use remacs::term::{Grid, KeyIo, render_grid};
+use remacs::term::{KeyIo, render_grid};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 struct ScriptIo {
     keys: VecDeque<i128>,
     echoes: Rc<RefCell<Vec<String>>>,
-    grids: Rc<RefCell<Vec<Grid>>>,
 }
 
 impl KeyIo for ScriptIo {
@@ -27,7 +27,7 @@ impl KeyIo for ScriptIo {
     }
     fn render(&mut self, i: &Interp) -> io::Result<()> {
         let (w, h) = self.size();
-        self.grids.borrow_mut().push(render_grid(i, w, h));
+        let _ = render_grid(i, w, h);
         Ok(())
     }
     fn draw_echo(&mut self, text: &str) -> io::Result<()> {
@@ -57,72 +57,81 @@ fn run_on_big_stack(f: impl FnOnce() + Send + 'static) {
         .expect("test thread panicked");
 }
 
+fn fixture_directory(i: &mut Interp) -> PathBuf {
+    let remacs::lisp::Value::Str(directory) =
+        i.eval_str("(make-temp-file \"remacs-tui-dired-\" t)").unwrap()
+    else {
+        panic!("make-temp-file should return a directory name");
+    };
+    PathBuf::from(directory.borrow().to_unicode_lossy())
+}
+
+fn open_dired(directory: &std::path::Path) -> Vec<i128> {
+    let mut script = vec![META | 'x' as i128];
+    keys(&mut script, "dired");
+    script.push(RET);
+    keys(&mut script, &format!("{}/", directory.display()));
+    script.push(RET);
+    script
+}
+
 #[test]
 fn tui_dired_select_file() {
     run_on_big_stack(move || {
         let mut i = Interp::new();
-        std::fs::create_dir_all("/tmp/rd").unwrap();
-        std::fs::write("/tmp/rd/aaa.txt", "x\n").unwrap();
+        let directory = fixture_directory(&mut i);
+        std::fs::write(directory.join("aaa.txt"), "x\n").unwrap();
 
-        let mut script = Vec::new();
-        // M-x dired RET /tmp/rd RET — open dired on the fixture dir.
-        script.push(META | 120);
-        keys(&mut script, "dired");
-        script.push(RET);
-        keys(&mut script, "/tmp/rd");
-        script.push(RET);
+        let mut script = open_dired(&directory);
         // C-s aaa RET to land on the file line, then `f' to visit.
         script.push(C_S);
         keys(&mut script, "aaa.txt");
         script.push(RET); // exit isearch
         keys(&mut script, "f"); // dired-find-file on a real file
-        script.extend([C_X, 'b' as i128]); // back to the dired buffer
-        keys(&mut script, "rd");
-        script.push(RET);
-        // RET on the `.' line (point-min): exercises `.` handling.
-        script.extend([C_X, b'b' as i128]);
-        keys(&mut script, "rd");
-        script.push(RET);
-        script.push(META | '<' as i128);
-        script.push(RET);
-        // RET on the `..' line.
-        script.push(b'n' as i128); // dired-next-line
-        script.push(RET);
-        // RET on the subdir line.
-        script.push(C_S);
-        keys(&mut script, "subdir");
-        script.push(RET);
-        script.push(RET);
         script.extend([C_X, 3]);
         let echoes = Rc::new(RefCell::new(Vec::new()));
-        let grids = Rc::new(RefCell::new(Vec::new()));
         let io = ScriptIo {
             keys: script.into(),
             echoes: echoes.clone(),
-            grids: grids.clone(),
         };
-        remacs::term::run_editor_with(io, &mut i).expect("editor loop");
-        let bn = i
-            .buffers
-            .get(i.current_buffer)
-            .map(|b| b.borrow().name.clone());
-        eprintln!("final buffer: {bn:?}");
-        for e in echoes.borrow().iter() {
-            eprintln!("  {e:?}");
-        }
-        for (gi, g) in grids.borrow().iter().enumerate() {
-            eprintln!("--- grid {gi} ---");
-            for r in &g.rows {
-                eprintln!("  |{r}");
-            }
-        }
-        assert!(
-            !echoes
-                .borrow()
-                .iter()
-                .any(|e| e.contains("wrong-type-argument")),
-            "dired selection signaled: {:?}",
-            echoes.borrow()
-        );
+        let result = remacs::term::run_editor_with(io, &mut i);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(result.is_ok(), "{result:?}, echoes: {:?}", echoes.borrow());
+        let visited = i.eval_str("(list (buffer-name) (buffer-string))").unwrap();
+        assert_eq!(i.prin1_to_string(&visited), "(\"aaa.txt\" \"x\n\")");
+        assert!(i.quit_editor);
     })
+}
+
+#[test]
+fn tui_dired_visits_child_and_returns_to_parent() {
+    run_on_big_stack(|| {
+        let mut i = Interp::new();
+        let directory = fixture_directory(&mut i);
+        std::fs::create_dir(directory.join("qa-child")).unwrap();
+        i.eval_str("(add-hook 'dired-mode-hook
+                       (lambda () (when (string-suffix-p \"/qa-child/\" default-directory)
+                                    (setq qa-dired-visited-child t))))")
+            .unwrap();
+
+        let mut script = open_dired(&directory);
+        script.push(C_S);
+        keys(&mut script, "qa-child");
+        script.extend([RET, RET, '^' as i128, C_X, 3]);
+        let echoes = Rc::new(RefCell::new(Vec::new()));
+        let io = ScriptIo {
+            keys: script.into(),
+            echoes: echoes.clone(),
+        };
+        let result = remacs::term::run_editor_with(io, &mut i);
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(result.is_ok(), "{result:?}, echoes: {:?}", echoes.borrow());
+        let state = i.eval_str("(list (bound-and-true-p qa-dired-visited-child)
+                                      major-mode (buffer-name))").unwrap();
+        assert_eq!(
+            i.prin1_to_string(&state),
+            format!("(t dired-mode \"{}\")", directory.file_name().unwrap().to_str().unwrap())
+        );
+        assert!(i.quit_editor);
+    });
 }

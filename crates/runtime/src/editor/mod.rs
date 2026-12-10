@@ -26,6 +26,7 @@ pub(crate) mod sync_coding;
 pub(crate) mod tty_layout;
 pub(crate) mod window_collapse;
 mod window_layout;
+pub(crate) use window_layout::resize_terminal_minibuffer;
 mod window_list;
 
 pub(crate) fn window_configuration_object(value: &Value) -> bool {
@@ -615,11 +616,19 @@ impl Frame {
 }
 
 /// Reflow the selected frame's window tree to the front-end's current
-/// cell dimensions. Child ratios are preserved by `relay_children`, so a
-/// native resize changes live window sizes before redisplay notifications.
+/// cell dimensions before redisplay notifications.
 pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
-    let width = width.max(1);
-    let height = height.max(2);
+    reflow_frame_windows_with(frame, width, height, None);
+}
+
+fn reflow_frame_windows_with(
+    frame: &FrameRef,
+    width: usize,
+    height: usize,
+    terminal_resize: Option<&mut Interp>,
+) {
+    let mut width = width.max(1);
+    let mut height = height.max(2);
     let (root, minibuffer, root_top, text_height, tty_margin) = {
         let frame_data = frame.borrow();
         let root = frame_data.root.clone();
@@ -658,7 +667,34 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
             })
     };
     if !geometry_changed {
+        if terminal_resize.is_some()
+            && let Some(layout) = &mut frame.borrow_mut().tty_layout
+        {
+            layout.resize_deferred = false;
+        }
         return;
+    }
+
+    let normal_sizes = terminal_resize.is_some();
+    let mut keep_window_geometry = false;
+    if let Some(i) = terminal_resize
+        && tty_margin.is_some()
+        && let Some(root) = &root
+    {
+        let split = root.borrow().horiz.is_some();
+        if split {
+            let safe = Value::Sym(i.q("safe"));
+            let min_width = window_minimum(i, root, true, &safe, false).max(1) as usize;
+            let min_root_height = window_minimum(i, root, false, &safe, false).max(1) as usize;
+            if width < min_width || root_height < min_root_height {
+                width = width.max(min_width);
+                height = height.max(root_top.saturating_add(min_root_height).saturating_add(minibuffer_height));
+                keep_window_geometry = true;
+            } else if i.q_soft("window--resize-root-window").is_some_and(|symbol| i.fbound_p(symbol)) {
+                keep_window_geometry =
+                    !window_layout::reflow_terminal_root(i, frame, root, root_top, width, root_height);
+            }
+        }
     }
 
     {
@@ -668,6 +704,14 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
         if let Some(margin) = tty_margin {
             frame_data.text_margin = margin;
         }
+        if normal_sizes
+            && let Some(layout) = &mut frame_data.tty_layout
+        {
+            layout.resize_deferred = keep_window_geometry;
+        }
+    }
+    if keep_window_geometry {
+        return;
     }
     if let Some(root) = &root {
         {
@@ -678,7 +722,7 @@ pub fn reflow_frame_windows(frame: &FrameRef, width: usize, height: usize) {
             root_data.height = root_height;
         }
         if root.borrow().horiz.is_some() {
-            relay_children(root);
+            relay_children_with(root, normal_sizes);
         }
     }
     if let Some(minibuffer) = minibuffer {
@@ -5147,29 +5191,36 @@ pub(crate) fn f_split_window(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
 /// Re-lay out the children of internal window P so they tile P's
 /// rect along its split axis (proportional to their current sizes).
 pub(crate) fn relay_children(p: &WindowRef) {
+    relay_children_with(p, false);
+}
+
+fn relay_children_with(p: &WindowRef, normal_sizes: bool) {
     let (horiz, pl, pt, pw, ph) = {
         let pb = p.borrow();
         (pb.horiz == Some(true), pb.left, pb.top, pb.width, pb.height)
     };
     let kids = p.borrow().children.clone();
-    let total: usize = kids
+    let extents: Vec<_> = kids
         .iter()
         .map(|k| {
             let kb = k.borrow();
             if horiz { kb.width } else { kb.height }
         })
-        .sum();
-    let total = total.max(1);
+        .collect();
     let mut pos = if horiz { pl } else { pt };
-    let end = pos + if horiz { pw } else { ph };
+    let extent = if horiz { pw } else { ph };
+    let end = pos + extent;
+    let total = extents.iter().sum::<usize>().max(1);
+    let resized = normal_sizes.then(|| window_layout::resize_terminal_siblings(&kids, extents.clone(), horiz, extent));
     let n = kids.len();
     for (idx, k) in kids.iter().enumerate() {
         let mut kb = k.borrow_mut();
-        let sz = if horiz { kb.width } else { kb.height };
-        let nsz = if idx + 1 == n {
+        let nsz = if let Some(resized) = &resized {
+            resized[idx]
+        } else if idx + 1 == n {
             end.saturating_sub(pos)
         } else {
-            ((if horiz { pw } else { ph }) * sz / total).max(1)
+            (extent * extents[idx] / total).max(1)
         };
         if horiz {
             kb.left = pos;
@@ -5185,7 +5236,7 @@ pub(crate) fn relay_children(p: &WindowRef) {
         pos += nsz;
         if kb.horiz.is_some() {
             drop(kb);
-            relay_children(k);
+            relay_children_with(k, normal_sizes);
         }
     }
 }
@@ -6403,9 +6454,9 @@ fn f_window_at(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
 fn f_recenter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let w = sel_window(i).unwrap();
     let n = arg(&a, 0).int();
-    let (buf_id, height) = {
+    let (buf_id, text_rows) = {
         let ww = w.borrow();
-        (ww.buffer, ww.height)
+        (ww.buffer, crate::frontend::window_text_rows_for_lisp(i, &ww))
     };
     // GNU signals (error "'recenter'ing a window that does not
     // display current-buffer") when the selected window shows a
@@ -6418,21 +6469,29 @@ fn f_recenter(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     }
     if let Some(b) = i.buffers.get(buf_id) {
         let bb = b.borrow();
-        let line = bb.text.line_of_pos(bb.point());
-        let text_rows = height.saturating_sub(1).max(1);
-        let target_line = match n {
-            Some(k) if k < 0 => {
-                let row = (text_rows as i128 + k).max(0) as usize;
-                line.saturating_sub(row)
-            }
-            Some(k) => line.saturating_sub(k as usize),
-            None => line.saturating_sub(text_rows / 2),
+        let rows_before = match n {
+            Some(k) if k < 0 => (text_rows as i128 + k).max(0) as usize,
+            Some(k) => usize::try_from(k).unwrap_or(usize::MAX),
+            None => text_rows / 2,
         };
+        let point = bb.point();
+        let terminal = frame_of_window(i, &w).is_some_and(|frame| !frame_is_graphical(i, &frame));
+        let mut start = bb.text.line_start(bb.text.line_of_pos(point).saturating_sub(rows_before))
+            .max(bb.begv);
+        if !i.noninteractive && terminal
+            && let Some(layout) = visual_row_layout_at(i, &bb, &w, point, false)
+            && let Some(offset) = layout.rows.row_start(layout.row)
+        {
+            start = layout.line_start + offset;
+            for _ in 0..rows_before {
+                let Some(previous) = visual_previous_row_start(i, &bb, &w, start) else {
+                    break;
+                };
+                start = previous;
+            }
+        }
         drop(bb);
-        w.borrow_mut().set_start({
-            let bb = b.borrow();
-            bb.text.line_start(target_line)
-        });
+        w.borrow_mut().set_start(start);
     }
     Ok(Value::Nil)
 }
@@ -6521,17 +6580,33 @@ fn visual_row_layout_at(
     })
 }
 
+fn skip_hidden_scroll_lines(
+    i: &Interp,
+    buffer: &crate::buffer::Buffer,
+    window: &WindowRef,
+    mut position: usize,
+) -> usize {
+    while let Some(end) = crate::frontend::hidden_text_end(i, window, buffer.id, position)
+        && end > buffer.text.line_end(position).min(buffer.zv)
+    {
+        position = buffer.text.line_start(buffer.text.line_of_pos(end));
+    }
+    position
+}
+
 fn visual_next_row_start(
     i: &Interp,
     buffer: &crate::buffer::Buffer,
     window: &WindowRef,
     position: usize,
 ) -> Option<usize> {
+    let position = skip_hidden_scroll_lines(i, buffer, window, position);
     let layout = visual_row_layout_at(i, buffer, window, position, true)?;
     if let Some(next) = layout.rows.row_start(layout.row + 1) {
         Some(layout.line_start.saturating_add(next))
     } else {
-        (layout.line_end < buffer.zv).then(|| layout.line_end.saturating_add(1))
+        let start = layout.line_end.saturating_add(1);
+        (start <= buffer.zv).then(|| skip_hidden_scroll_lines(i, buffer, window, start))
     }
 }
 
@@ -6546,19 +6621,28 @@ fn visual_previous_row_start(
         let previous = layout.rows.row_start(layout.row - 1)?;
         Some(layout.line_start.saturating_add(previous))
     } else if layout.line_start > buffer.begv {
-        let previous_position = layout.line_start.saturating_sub(1);
-        let previous_line_number = buffer.text.line_of_pos(previous_position);
-        let previous_line_start = buffer
-            .text
-            .line_start(previous_line_number)
-            .max(buffer.begv);
-        let previous_line_end = buffer.text.line_end(previous_line_start).min(buffer.zv);
-        let previous_line = buffer
-            .text
-            .substring(previous_line_start, previous_line_end);
-        let previous_rows = scroll_line_rows(i, buffer, window, &previous_line, previous_line_start)?;
-        let previous = previous_rows.row_start(previous_rows.len().checked_sub(1)?)?;
-        Some(previous_line_start.saturating_add(previous))
+        let mut position = layout.line_start;
+        while position > buffer.begv {
+            let line = buffer.text.line_of_pos(position - 1);
+            let start = buffer.text.line_start(line).max(buffer.begv);
+            let end = buffer.text.line_end(start).min(buffer.zv);
+            if crate::frontend::hidden_text_end(i, window, buffer.id, start)
+                .is_some_and(|hidden_end| hidden_end > end)
+            {
+                position = start;
+                continue;
+            }
+            if position != layout.line_start {
+                // Backward window motion can anchor at the start of a
+                // hidden run, whose first displayed row follows the run.
+                return Some(position);
+            }
+            let line = buffer.text.substring(start, end);
+            let rows = scroll_line_rows(i, buffer, window, &line, start)?;
+            let offset = rows.row_start(rows.len().checked_sub(1)?)?;
+            return Some(start.saturating_add(offset));
+        }
+        (position != layout.line_start).then_some(position)
     } else {
         None
     }
@@ -6579,9 +6663,18 @@ fn visual_row_offset(
             0
         });
     }
-    let mut distance = start.rows.len().saturating_sub(start.row).saturating_add(point.row);
+    let start_rows = if skip_hidden_scroll_lines(i, buffer, window, start.line_start) == start.line_start {
+        start.rows.len().saturating_sub(start.row)
+    } else {
+        0
+    };
+    let mut distance = start_rows.saturating_add(point.row);
     let mut position = start.line_end + 1;
     while position < point.line_start && distance < limit {
+        position = skip_hidden_scroll_lines(i, buffer, window, position);
+        if position >= point.line_start {
+            break;
+        }
         let end = buffer.text.line_end(position).min(buffer.zv);
         let line = buffer.text.substring(position, end);
         let rows = scroll_line_rows(i, buffer, window, &line, position)?;
@@ -6787,7 +6880,9 @@ fn window_scroll_visual(
             if terminal && new_layout.rows.terminal_right_edge.is_some() {
                 Some(crate::buffer::extra::visual_vertical_motion(
                     i, buffer, window, point_row_start, 0,
-                    Some(point_pixel as f64 / cell_width as f64), None,
+                    Some(crate::buffer::extra::MotionColumn::Text(
+                        point_pixel as f64 / cell_width as f64,
+                    )), None,
                 )?.0)
             } else {
                 Some(new_layout.rows.source_at_visual_pixel(new_layout.row, point_pixel)
@@ -7310,6 +7405,26 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
     {
         return winxtra::native_pos_visible_in_window(i, frame, &w, position, partially);
     }
+    let body_width = win_body_width(i, &w);
+    let numbering = crate::frontend::line_number_display_settings(i, buffer_id, body_width);
+    let gutter_delta_at_line_start = |position| {
+        if numbering.offset == 0 || frame.as_ref().is_some_and(|frame| frame_is_graphical(i, frame)) {
+            return 0;
+        }
+        let Some(buffer) = i.buffers.get(buffer_id) else {
+            return 0;
+        };
+        let buffer = buffer.borrow();
+        let line = buffer.text.line_of_pos(position);
+        if position != buffer.text.line_start(line).max(buffer.begv) {
+            return 0;
+        }
+        // For an exact line start, GNU's visibility iterator reports X
+        // with the gutter it established at the window start.
+        let start = crate::frontend::line_number_gutter_at_position(i, &w, buffer_id, w.borrow().start());
+        let target = crate::frontend::line_number_gutter_at_position(i, &w, buffer_id, position);
+        start as i128 - target as i128
+    };
     if let Some(position) = position {
         let window = w.borrow();
         let (buffer, rows) = &window.tty_display_rows;
@@ -7318,7 +7433,8 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         {
             return Ok(if partially {
                 Value::list(vec![
-                    Value::Int(x - (window.left + window.margins.0) as i128),
+                    Value::Int(x - (window.left + window.margins.0) as i128
+                        + gutter_delta_at_line_start(position)),
                     Value::Int(y as i128 - window.top as i128),
                 ])
             } else {
@@ -7326,13 +7442,13 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             });
         }
     }
-    let position = position.or_else(|| {
-        let last_row = crate::frontend::window_text_rows_for_lisp(i, &w.borrow()).saturating_sub(1);
-        crate::frontend::position_at_display_cell(i, &w, last_row, 0, false)
-            .or(Some(buffer_end))
-    });
-    let Some((row, column)) = position
-        .and_then(|position| crate::frontend::position_display_cell(i, &w, position, true))
+    let last_row = crate::frontend::window_text_rows_for_lisp(i, &w.borrow()).saturating_sub(1);
+    let last_row_start = position.is_none().then(|| {
+        crate::frontend::position_at_display_cell(i, &w, last_row, None, false)
+    }).flatten();
+    let at_buffer_end = position.is_none() && last_row_start.is_none();
+    let position = position.or(last_row_start).unwrap_or(buffer_end);
+    let Some((mut row, mut column)) = crate::frontend::position_display_cell(i, &w, position, true)
     else {
         return Ok(Value::Nil);
     };
@@ -7341,7 +7457,14 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
         let (char_width, line_height) = graphical_frame.map_or((1, 1), |frame| {
             (frame_char_width(i, frame).max(1), frame_char_height(i, frame).max(1))
         });
-        let numbering = crate::frontend::line_number_display_settings(i, buffer_id, win_body_width(i, &w));
+        let gutter = crate::frontend::line_number_gutter_at_position(i, &w, buffer_id, position);
+        if graphical_frame.is_none() && at_buffer_end && row < last_row
+            && column >= body_width.saturating_sub(gutter) as i128
+        {
+            // A truncated final line is followed by an empty display row.
+            row += 1;
+            column = -(w.borrow().hscroll as i128);
+        }
         let header_rows =
             if crate::frontend::buffer_setting(i, "header-line-format", buffer_id).is_nil() {
                 0
@@ -7371,7 +7494,8 @@ fn f_pos_visible_in_window_p(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult
             default_y
         };
         Ok(Value::list(vec![
-            Value::Int((numbering.gutter as i128 + column) * char_width as i128),
+            Value::Int((gutter as i128 + column + gutter_delta_at_line_start(position))
+                * char_width as i128),
             Value::Int(y as i128),
         ]))
     } else {
@@ -7455,6 +7579,26 @@ fn frame_parameter_value(i: &Interp, frame: &crate::editor::FrameRef, name: &str
 enum FrameSizeParameter {
     TextPixels(usize),
     Ratio(f64),
+}
+
+/// Resolve the terminal frame's color override against the physical default.
+pub fn terminal_frame_color_cells(i: &Interp, frame: &FrameRef, physical: usize) -> usize {
+    let mode = frame_parameter_value(i, frame, "tty-color-mode");
+    let count = mode.int().or_else(|| {
+        let symbol = i.q_soft("tty-color-mode-alist")?;
+        i.symbol_value(symbol).list_to_vec().ok()?.iter().find_map(|entry| {
+            let Value::Cons(pair) = entry else {
+                return None;
+            };
+            let pair = pair.borrow();
+            eq_values(&pair.car, &mode).then(|| pair.cdr.int()).flatten()
+        })
+    });
+    match count {
+        Some(count) if count < 0 => 0,
+        Some(count) if count > 0 => usize::try_from(count).unwrap_or(physical),
+        _ => physical,
+    }
 }
 
 fn frame_size_parameter(i: &Interp, value: &Value) -> Option<FrameSizeParameter> {
@@ -9699,7 +9843,7 @@ fn f_x_popup_menu(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let position = crate::lisp::builtins::misc::decode_popup_position(i, &a[0])?;
     check_popup_menu(i, &a[1], true)?;
     if let Some(position) = position {
-        return crate::frontend::show_popup_menu(i, &a[1], position);
+        return crate::frontend::show_popup_menu(i, &a[1], position, &a[0]);
     }
     Ok(Value::Nil)
 }
@@ -9782,16 +9926,35 @@ fn f_x_popup_dialog(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult {
     let Value::Str(title) = title else {
         unreachable!("title was checked above")
     };
-    let title = title.borrow().to_unicode_lossy();
     let header = a.get(2).is_some_and(Value::truthy);
     let frame = match &window {
         Value::Frame(frame) => Some(frame.clone()),
         Value::Window(window) => frame_of_window(i, window),
         _ => None,
     };
-    let Some(frame) = frame.filter(|frame| frame_is_graphical(i, frame)) else {
+    let Some(frame) = frame else {
         return Ok(Value::Nil);
     };
+    if !frame_is_graphical(i, &frame) {
+        if frame.borrow().tty_layout.is_none() || i.popup_menu_reader.is_none() {
+            return Ok(Value::Nil);
+        }
+        // GNU centers the prompt on a text frame and presents the dialog
+        // alternatives as an old-style popup menu.
+        let (width, height) = {
+            let frame = frame.borrow();
+            (frame.width as i128, frame.height as i128)
+        };
+        let prompt_columns = title.borrow().to_unicode_lossy().chars().count() as i128;
+        let coordinates = Value::list(vec![
+            Value::Int((width - prompt_columns) / 2),
+            Value::Int(height / 2),
+        ]);
+        let position = Value::list(vec![coordinates, Value::Frame(frame)]);
+        let menu = Value::list(vec![Value::Str(title), a[1].clone()]);
+        return f_x_popup_menu(i, vec![position, menu].into());
+    }
+    let title = title.borrow().to_unicode_lossy();
     let Some(backend) = i.dialog_backend.clone() else {
         return Ok(Value::Nil);
     };
@@ -13634,62 +13797,102 @@ pub(crate) fn set_keyboard_event_frame(i: &mut Interp, from_macro: bool) {
     i.store_internal_value(last_frame, frame);
 }
 
-fn record_frontend_keyboard_event(i: &mut Interp, event: Value) -> Value {
+fn record_frontend_keyboard_event(
+    i: &mut Interp,
+    event: Value,
+    previous_message: Option<&mut Value>,
+) -> Value {
     set_keyboard_event_frame(i, false);
+    if let Some(previous_message) = previous_message {
+        *previous_message = i.echo_message_value();
+    }
     i.clear_echo_for_input();
     record_keyboard_event(i, event)
 }
 
 pub(crate) fn pop_unread_input_event(i: &mut Interp) -> Option<(Value, bool)> {
-    if let Some(event) = pop_input_method_event(i, "unread-post-input-method-events") {
+    if let Some(event) = pop_post_input_method_event(i) {
         return Some((event, true));
     }
+    pop_pre_input_method_event(i)
+}
+
+pub(crate) fn pop_post_input_method_event(i: &mut Interp) -> Option<Value> {
+    pop_input_method_event(i, "unread-post-input-method-events")
+}
+
+fn pop_pre_input_method_event(i: &mut Interp) -> Option<(Value, bool)> {
     let device = i.q("last-event-device");
     i.store_internal_value(device, Value::Nil);
     pop_unread_command_event(i)
         .or_else(|| pop_input_method_event(i, "unread-input-method-events").map(|event| (event, true)))
 }
 
-fn pop_keyboard_event(i: &mut Interp) -> Option<(Value, bool)> {
-    if let Some((event, record)) = pop_unread_input_event(i) {
+fn pop_keyboard_event(i: &mut Interp) -> Option<(Value, bool, bool)> {
+    if let Some(event) = pop_post_input_method_event(i) {
+        return Some((record_keyboard_event(i, event), true, false));
+    }
+    if let Some((event, record)) = pop_pre_input_method_event(i) {
         if record {
             record_keyboard_event(i, event.clone());
         } else {
             let last = i.q("last-input-event");
             i.store_internal_value(last, event.clone());
         }
-        return Some((event, record));
+        return Some((event, record, true));
     }
     if i.macro_replaying {
         if let Some((code, payload)) = i.pop_macro_replay_key() {
             set_keyboard_event_frame(i, true);
             let event = payload.unwrap_or_else(|| keyboard_event_value(i, code));
-            return Some((record_keyboard_event(i, event), true));
+            return Some((record_keyboard_event(i, event), true, true));
         }
     }
     if !i.unread_switch_frame.is_nil() {
         let event = std::mem::replace(&mut i.unread_switch_frame, Value::Nil);
-        return Some((record_keyboard_event(i, event), true));
+        return Some((record_keyboard_event(i, event), true, false));
     }
     None
 }
 
-fn pop_frontend_keyboard_event(i: &mut Interp) -> Option<Value> {
+fn pop_frontend_keyboard_event(
+    i: &mut Interp,
+    previous_message: Option<&mut Value>,
+) -> Result<Option<Value>, Flow> {
     use crate::frontend::InputEvent;
-    let index = i
+    let Some(index) = i
         .pending_frontend_input
         .iter()
-        .position(|input| matches!(input, InputEvent::Key(_) | InputEvent::NativeToolBarCommand { .. }))?;
-    let event = match i.pending_frontend_input.remove(index)? {
-        InputEvent::Key(code) => keyboard_event_value(i, code),
-        InputEvent::NativeToolBarCommand { command, modifiers } => {
-            crate::frontend::queue_tool_bar_event(i, &command, modifiers, true)?
+        .position(|input| matches!(input, InputEvent::Key(_) | InputEvent::NativeToolBarCommand { .. }))
+    else {
+        return Ok(None);
+    };
+    let event = match i.pending_frontend_input.remove(index) {
+        Some(InputEvent::Key(code)) => {
+            check_terminal_read_quit(i, code)?;
+            Some(keyboard_event_value(i, code))
         }
-        _ => return None,
+        Some(InputEvent::NativeToolBarCommand { command, modifiers }) => {
+            crate::frontend::queue_tool_bar_event(i, &command, modifiers, true)
+        }
+        _ => None,
     };
     let device = i.q("last-event-device");
     i.store_internal_value(device, Value::Nil);
-    Some(record_frontend_keyboard_event(i, event))
+    Ok(event.map(|event| record_frontend_keyboard_event(i, event, previous_message)))
+}
+
+pub(crate) fn check_terminal_read_quit(i: &mut Interp, code: i128) -> Result<(), Flow> {
+    if code == winxtra::input_quit_char(i)
+        && (winxtra::local_terminal(i, &Value::Nil).is_some()
+            || attached_tty::index(i, &Value::Nil).is_some())
+    {
+        let inhibit = i.q("inhibit-quit");
+        if i.symbol_value(inhibit).is_nil() {
+            return Err(i.signal_data(sym::QUIT, vec![]));
+        }
+    }
+    Ok(())
 }
 
 /// `discard-input': clears pending input — without a front-end that
@@ -13883,10 +14086,13 @@ fn read_filtered_event(
 ) -> EvalResult {
     keyboard_interaction_allowed(i)?;
     let prompt = keyboard_prompt(i, &arg(&a, 0));
+    let raw_terminal = arg(&a, 1).is_nil();
     let deadline = event_deadline(&arg(&a, 2));
     let mut delayed = Value::Nil;
     let result = (|| loop {
-        let (mut event, record) = read_keyboard_event(i, &(prompt).to_unicode_lossy(), deadline)?;
+        let input_method = if raw_terminal { ReadInputMethod::Disabled } else { ReadInputMethod::Event };
+        let (mut event, record) =
+            read_keyboard_event(i, &(prompt).to_unicode_lossy(), deadline, raw_terminal, input_method)?;
         if matches!(event, Value::Buffer(_)) {
             continue;
         }
@@ -13949,7 +14155,128 @@ fn read_filtered_event(
     result
 }
 
-fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) -> Result<(Value, bool), Flow> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadInputMethod {
+    Disabled,
+    Event,
+    KeySequence,
+}
+
+fn read_keyboard_event(
+    i: &mut Interp,
+    prompt: &str,
+    deadline: EventDeadline,
+    raw_terminal: bool,
+    input_method: ReadInputMethod,
+) -> Result<(Value, bool), Flow> {
+    let previous = std::mem::replace(&mut i.raw_terminal_input, raw_terminal);
+    let previous_character = std::mem::replace(
+        &mut i.read_terminal_character, input_method == ReadInputMethod::Event,
+    );
+    let inherit_input_method = input_method != ReadInputMethod::Disabled;
+    let result = i.with_local_terminal_quit_poll(false, |i| {
+        loop {
+            let mut previous_message = if inherit_input_method { i.echo_message_value() } else { Value::Nil };
+            let (event, record, unconverted) = read_keyboard_event_inner(
+                i, prompt, deadline, inherit_input_method.then_some(&mut previous_message),
+            )?;
+            if !(inherit_input_method && unconverted) {
+                return Ok((event, record));
+            }
+            if let Some(event) = convert_read_input_method_event(i, event, previous_message, input_method)? {
+                return Ok((event, record));
+            }
+        }
+    });
+    i.raw_terminal_input = previous;
+    i.read_terminal_character = previous_character;
+    result
+}
+
+fn convert_read_input_method_event(
+    i: &mut Interp,
+    event: Value,
+    previous_message: Value,
+    input_method: ReadInputMethod,
+) -> Result<Option<Value>, Flow> {
+    let method = i.q("input-method-function");
+    let function = i.symbol_value(method);
+    if function.is_nil() || !event.int().is_some_and(input_method_accepts_character) {
+        return Ok(Some(event));
+    }
+    let Value::Cons(events) = call_input_method(
+        i, &function, event, previous_message, input_method == ReadInputMethod::Event,
+    )? else {
+        return Ok(None);
+    };
+    let (first, rest) = {
+        let events = events.borrow();
+        (events.car.clone(), events.cdr.clone())
+    };
+    queue_post_input_method_events(i, rest)?;
+    let last = i.q("last-input-event");
+    i.store_internal_value(last, first.clone());
+    Ok(Some(first))
+}
+
+pub(crate) fn queue_post_input_method_events(i: &mut Interp, events: Value) -> Result<(), Flow> {
+    if !events.is_nil() {
+        let queue = i.q("unread-post-input-method-events");
+        let pending = i.symbol_value(queue);
+        let append = Value::Sym(i.q("append"));
+        let updated = i.apply(&append, vec![events, pending])?;
+        i.store_internal_value(queue, updated);
+    }
+    Ok(())
+}
+
+pub(crate) fn call_input_method(
+    i: &mut Interp,
+    function: &Value,
+    event: Value,
+    previous_message: Value,
+    use_echo_area: bool,
+) -> EvalResult {
+    let depth = i.specbind_depth();
+    let echo_area = i.q("input-method-use-echo-area");
+    let previous = i.q("input-method-previous-message");
+    let keys = std::mem::take(&mut i.command_key_events);
+    let raw_keys = std::mem::take(&mut i.command_raw_key_events);
+    let start = std::mem::take(&mut i.command_key_start);
+    if !i.echo_message.is_empty() {
+        i.clear_echo_for_input();
+    }
+    let converted = (|| {
+        if use_echo_area {
+            i.specbind(echo_area, Value::t())?;
+        }
+        i.specbind(previous, previous_message.clone())?;
+        i.apply(function, vec![event])
+    })();
+    i.command_key_events = keys;
+    i.command_raw_key_events = raw_keys;
+    i.command_key_start = start;
+    let converted = i.unbind_to(depth).and(converted)?;
+    if !matches!(converted, Value::Cons(_))
+        && let Value::Str(message) = previous_message
+    {
+        let properties = i.str_props(&message).to_vec();
+        let text = message.borrow().clone();
+        i.set_echo_message_with_properties(text, properties);
+    }
+    Ok(converted)
+}
+
+pub(crate) fn input_method_accepts_character(code: i128) -> bool {
+    matches!(code, 32..=126 | 128..=255)
+}
+
+fn read_keyboard_event_inner(
+    i: &mut Interp,
+    prompt: &str,
+    deadline: EventDeadline,
+    mut previous_message: Option<&mut Value>,
+) -> Result<(Value, bool, bool), Flow> {
     if let Some(event) = pop_keyboard_event(i) {
         return Ok(event);
     }
@@ -13963,8 +14290,8 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
             if let Some(ev) = pop_keyboard_event(i) {
                 return Ok(ev);
             }
-            if let Some(event) = pop_frontend_keyboard_event(i) {
-                return Ok((event, true));
+            if let Some(event) = pop_frontend_keyboard_event(i, previous_message.as_deref_mut())? {
+                return Ok((event, true, true));
             }
             if let Some(waiter) = i.sit_for_waiter.clone() {
                 let timeout = deadline
@@ -13978,16 +14305,17 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
                     crate::lisp::eval::SitForOptions {
                         process_timers: true,
                         redisplay: true,
+                        read_input: true,
                     },
                 )?;
-                if let Some(event) = pop_frontend_keyboard_event(i) {
-                    return Ok((event, true));
+                if let Some(event) = pop_frontend_keyboard_event(i, previous_message.as_deref_mut())? {
+                    return Ok((event, true, true));
                 }
             } else if deadline
                 .end
                 .is_some_and(|end| std::time::Instant::now() >= end)
             {
-                return Ok((Value::Nil, false));
+                return Ok((Value::Nil, false, false));
             } else {
                 crate::lisp::eval::threads::pause(i, std::time::Duration::from_millis(1))?;
             }
@@ -13995,7 +14323,7 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
                 .end
                 .is_some_and(|end| std::time::Instant::now() >= end)
             {
-                return Ok((Value::Nil, false));
+                return Ok((Value::Nil, false, false));
             }
         }
     }
@@ -14003,10 +14331,10 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
         match i.minibuf_input(prompt, true)? {
             crate::lisp::eval::MinibufInput::Key(k) => {
                 let event = keyboard_event_value(i, k);
-                return Ok((record_frontend_keyboard_event(i, event), true));
+                return Ok((record_frontend_keyboard_event(i, event, previous_message), true, true));
             }
             crate::lisp::eval::MinibufInput::Event(event) => {
-                return Ok((record_frontend_keyboard_event(i, event), true));
+                return Ok((record_frontend_keyboard_event(i, event, previous_message), true, true));
             }
             crate::lisp::eval::MinibufInput::Call(_) => {
                 return Err(i.error("exit function in key read"));
@@ -14014,7 +14342,7 @@ fn read_keyboard_event(i: &mut Interp, prompt: &str, deadline: EventDeadline) ->
             crate::lisp::eval::MinibufInput::Text(t) => {
                 let n = t.chars().next().map(|c| (c).code() as i128).unwrap_or(0);
                 let event = keyboard_event_value(i, n);
-                return Ok((record_frontend_keyboard_event(i, event), true));
+                return Ok((record_frontend_keyboard_event(i, event, previous_message), true, true));
             }
         }
     }
@@ -14047,7 +14375,7 @@ fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) 
         _ => return Err(i.wrong_type_mut("stringp", &prompt)),
     };
     if !i.noninteractive && !prompt.is_nil() {
-        i.message(&prompt_text);
+        i.display_message_value(prompt.clone());
     }
     let deadline = EventDeadline {
         numeric: false,
@@ -14065,7 +14393,12 @@ fn read_key_sequence_events(i: &mut Interp, a: crate::lisp::Argv, vector: bool) 
     let mut events = Vec::new();
     let mut raw_events = Vec::new();
     loop {
-        let (event, _) = read_keyboard_event(i, &prompt_text, deadline)?;
+        let input_method = if events.is_empty() {
+            ReadInputMethod::KeySequence
+        } else {
+            ReadInputMethod::Disabled
+        };
+        let (event, _) = read_keyboard_event(i, &prompt_text, deadline, false, input_method)?;
         raw_events.push(event.clone());
         events.push(event);
         if events.iter().all(|event| matches!(event, Value::Int(_) | Value::Sym(_))) {
@@ -20930,7 +21263,7 @@ fn f_set_window_cursor_type(i: &mut Interp, a: crate::lisp::Argv) -> EvalResult 
 /// GNU window--min-size-1 in the grid frame's 1x1 character metrics.
 /// State headers and the public minimum-size query share this calculation.
 pub(crate) fn window_minimum(
-    i: &mut Interp,
+    i: &Interp,
     w: &WindowRef,
     horizontal: bool,
     ignore: &Value,
@@ -20974,15 +21307,16 @@ pub(crate) fn window_minimum(
     } else {
         1
     };
-    let variable = |i: &mut Interp, name: &str| {
-        let symbol = i.q(name);
+    let variable = |name: &str| {
+        let Some(symbol) = i.q_soft(name) else {
+            return Value::Nil;
+        };
         i.buffers
             .get(buffer)
             .and_then(|b| b.borrow().locals.get(&symbol).cloned())
             .unwrap_or_else(|| i.obarray.symbol(symbol).value.clone())
     };
     let safe = variable(
-        i,
         if horizontal {
             "window-safe-min-width"
         } else {
@@ -20999,7 +21333,7 @@ pub(crate) fn window_minimum(
         _ => true,
     };
     if !ignore_restrictions {
-        let fixed = variable(i, "window-size-fixed");
+        let fixed = variable("window-size-fixed");
         let fixed_axis = if let Value::Sym(symbol) = fixed {
             match i.symbol_name(symbol).as_str() {
                 "height" => !horizontal,
@@ -21023,8 +21357,8 @@ pub(crate) fn window_minimum(
         return safe * pixel_unit;
     }
     let decoration = if horizontal {
-        let min_margins = i.q("min-margins");
-        let min_margins = crate::lisp::eval::plist_get(&params, min_margins);
+        let min_margins = i.q_soft("min-margins")
+            .map_or(Value::Nil, |symbol| crate::lisp::eval::plist_get(&params, symbol));
         let (left, right) = match min_margins {
             Value::Cons(c) => {
                 let c = c.borrow();
@@ -21043,7 +21377,7 @@ pub(crate) fn window_minimum(
     } else {
         ["mode-line-format", "header-line-format", "tab-line-format"]
             .iter()
-            .filter(|name| variable(i, name).truthy())
+            .filter(|name| variable(name).truthy())
             .count() as i128
     };
     let preferred = if ignore_restrictions {
@@ -21052,7 +21386,6 @@ pub(crate) fn window_minimum(
         1
     } else {
         variable(
-            i,
             if horizontal {
                 "window-min-width"
             } else {
@@ -23587,7 +23920,9 @@ pub(crate) fn macro_event_codes(i: &mut Interp, value: &Value) -> Result<Vec<(i1
     let mut codes = Vec::new();
     for event in macro_events(i, value) {
         if let Some(code) = key_seq_elt(i, &event)? {
-            let payload = crate::frontend::mouse_event_position(&event).map(|_| event);
+            let payload = (crate::frontend::mouse_event_position(&event).is_some()
+                || (code == event_code_for("xterm-paste") && matches!(event, Value::Cons(_))))
+            .then_some(event);
             codes.push((code, payload));
         }
     }

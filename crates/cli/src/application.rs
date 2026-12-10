@@ -27,6 +27,8 @@ Startup options:
   -t, --terminal DEVICE         Use DEVICE for terminal input and output
   -Q, --quick                   Skip init files and X resources
   -q, --no-init-file            Skip user init files
+      --no-site-lisp           Exclude site Lisp directories
+      --no-build-details       Omit build time and build host
       --init-directory DIR      Set the user initialization directory
   --debug-init                 Enter the debugger for initialization errors
   -D, --basic-display          Use a simplified display

@@ -2441,6 +2441,12 @@ pub(super) struct ChanIo {
     /// A resize is not represented by an input event, but still requires
     /// a fresh grid on the next command-loop iteration.
     pub(super) render_requested: bool,
+    #[cfg(target_os = "macos")]
+    raw_terminal_input: bool,
+    #[cfg(target_os = "macos")]
+    terminal_character_input: bool,
+    #[cfg(target_os = "macos")]
+    attached_input_probe: Option<bool>,
     pub(super) geometry: Option<GuiGeometry>,
     frame_sizes: HashMap<usize, (usize, usize)>,
     frame_runtime_sizes: HashMap<usize, (usize, usize)>,
@@ -3138,6 +3144,12 @@ impl ChanIo {
             rows: 24,
             last: None,
             render_requested: false,
+            #[cfg(target_os = "macos")]
+            raw_terminal_input: false,
+            #[cfg(target_os = "macos")]
+            terminal_character_input: false,
+            #[cfg(target_os = "macos")]
+            attached_input_probe: None,
             geometry: None,
             frame_sizes: HashMap::new(),
             frame_runtime_sizes: HashMap::new(),
@@ -3215,7 +3227,17 @@ impl ChanIo {
                 if let Some(event) = self
                     .attached_terminals
                     .as_ref()
-                    .and_then(|devices| devices.poll())
+                    .and_then(|devices| {
+                        if self.attached_input_probe.is_some() {
+                            devices.poll_ready()
+                        } else if self.raw_terminal_input {
+                            devices.poll_raw()
+                        } else if self.terminal_character_input {
+                            devices.poll_character()
+                        } else {
+                            devices.poll()
+                        }
+                    })
                 {
                     use remacs_cli::terminal::attached::DeviceEvent;
                     match event {
@@ -3225,6 +3247,10 @@ impl ChanIo {
                         }
                         DeviceEvent::Redraw => {
                             self.render_requested = true;
+                            return Ok(None);
+                        }
+                        DeviceEvent::InputReady => {
+                            self.attached_input_probe = Some(true);
                             return Ok(None);
                         }
                         DeviceEvent::Closed { frame } => {
@@ -3627,6 +3653,30 @@ impl KeyIo for ChanIo {
         }
         self.pending_events = retained;
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_raw_terminal_input(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
+        let previous = std::mem::replace(&mut self.raw_terminal_input, true);
+        let result = self.poll_input(dur);
+        self.raw_terminal_input = previous;
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_terminal_character(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
+        let previous = std::mem::replace(&mut self.terminal_character_input, true);
+        let result = self.poll_input(dur);
+        self.terminal_character_input = previous;
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_wait_input(&mut self, dur: Duration) -> io::Result<(bool, Option<InputEvent>)> {
+        self.attached_input_probe = Some(false);
+        let result = self.poll_input(dur);
+        let ready = self.attached_input_probe.take() == Some(true);
+        result.map(|event| (ready, event))
     }
 
     fn poll_input(&mut self, dur: Duration) -> io::Result<Option<InputEvent>> {
@@ -5530,6 +5580,12 @@ fn start_logic_inner(
                 rows: 24,
                 last: None,
                 render_requested: false,
+                #[cfg(target_os = "macos")]
+                raw_terminal_input: false,
+                #[cfg(target_os = "macos")]
+                terminal_character_input: false,
+                #[cfg(target_os = "macos")]
+                attached_input_probe: None,
                 geometry: None,
                 frame_sizes,
                 frame_runtime_sizes: HashMap::new(),

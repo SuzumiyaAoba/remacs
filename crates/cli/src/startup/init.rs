@@ -133,15 +133,18 @@ pub(super) fn setup_terminal(i: &mut Interp) -> EvalResult {
     Ok(Value::Nil)
 }
 
-fn process_ns_arguments(i: &mut Interp) -> EvalResult {
-    let handler = host::symbol(i, "x-handle-args");
+fn process_frame_arguments(i: &mut Interp, name: &str) -> EvalResult {
+    let handler = host::symbol(i, name);
     if !i.fbound_p(handler) {
         return Ok(Value::Nil);
     }
-    let args = i.apply(&Value::Sym(handler), vec![get(i, "command-line-args")])?;
+    let original = get(i, "command-line-args");
+    let args = i.apply(&Value::Sym(handler), vec![original.clone()])?;
+    let unchanged = call(i, "equal", vec![original, args.clone()])?;
     let left = call(i, "cdr", vec![args.clone()])?;
     set(i, "command-line-args", args)?;
-    set(i, "command-line-args-left", left)
+    set(i, "command-line-args-left", left)?;
+    Ok(Value::from_bool(unchanged.is_nil()))
 }
 
 fn apply_ns_frame_parameters(i: &mut Interp) -> EvalResult {
@@ -269,7 +272,14 @@ pub fn prepare(i: &mut Interp, args: &[String]) -> EvalResult {
         .intern_soft("ns")
         .is_some_and(|symbol| i.sym_is(&get(i, "initial-window-system"), symbol));
     if ns {
-        process_ns_arguments(i)?;
+        process_frame_arguments(i, "x-handle-args")?;
+    } else if call(i, "tty-type", vec![])?.truthy()
+        && !call(i, "daemonp", vec![])?.truthy()
+        && process_frame_arguments(i, "tty-handle-args")?.truthy()
+    {
+        // GNU applies initial/default frame parameters and reverse video
+        // to the existing terminal frame in frame-notice-user-settings.
+        set(i, "frame-initial-frame", Value::Nil)?;
     }
     let before_hook = Value::Sym(host::symbol(i, "before-init-hook"));
     call(i, "run-hooks", vec![before_hook])?;

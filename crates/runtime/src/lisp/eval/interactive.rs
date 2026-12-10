@@ -1078,7 +1078,7 @@ mod borrowed_interactive_input_tests {
                         &[],
                     );
                     assert!(
-                        matches!(&result, Ok(values) if values.len() == 1),
+                        matches!(&result, Ok((values, _)) if values.len() == 1),
                         "unexpected interactive argument result for {name}: {result:?}"
                     );
                 }

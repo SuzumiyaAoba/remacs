@@ -328,6 +328,17 @@ impl Interp {
         }
     }
 
+    pub(crate) fn echo_message_value(&mut self) -> Value {
+        if self.echo_message.is_empty() {
+            return Value::Nil;
+        }
+        let message = Value::string(self.echo_message.clone());
+        if let Value::Str(string) = &message {
+            self.set_str_props(string, self.echo_message_props.clone());
+        }
+        message
+    }
+
     fn call_echo_area_function(&mut self, name: &str, args: Vec<Value>) -> Value {
         let variable = self.q(name);
         let function = self.symbol_value(variable);

@@ -297,18 +297,32 @@ fn run_with_terminal<T: KeyIo + 'static>(
 ) -> io::Result<()> {
     use remacs_runtime::lisp::Flow;
 
+    #[cfg(target_os = "macos")]
+    remacs_runtime::lifecycle::daemon::install_shutdown_signals()?;
     frontend::install_minibuf_reader(&terminal, i);
     let (width, height) = terminal.borrow().size();
     remacs_runtime::editor::initialize_local_terminal_frame(i, width, height);
     let startup = arguments.map(|args| crate::startup::run_interactive(i, args));
-    match startup {
+    let result = match startup {
         Some(Err(Flow::Exit(_))) => Ok(()),
         Some(Err(Flow::Signal(signal))) => Err(io::Error::other(
             remacs_runtime::lisp::builtins::error_message(i, &signal.condition).to_unicode_lossy(),
         )),
         Some(Err(flow)) => Err(io::Error::other(format!("Terminal startup: {flow:?}"))),
         _ => frontend::run_editor_with_shared(terminal, i),
+    };
+    // A hangup can make a read or write fail before the next Lisp safe point.
+    if let Err(Flow::Exit(_)) = frontend::check_shutdown_signal(i) {
+        return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if result.as_ref().is_err_and(|error| {
+        matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe)
+            || matches!(error.raw_os_error(), Some(libc::EIO | libc::ENXIO))
+    }) && let Err(Flow::Exit(_)) = frontend::shutdown_disconnected_terminal(i) {
+        return Ok(());
+    }
+    result
 }
 
 #[cfg(test)]

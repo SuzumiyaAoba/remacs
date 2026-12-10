@@ -69,6 +69,54 @@ struct ChildExtent {
     fixed_pixels: Option<i128>,
 }
 
+pub(super) fn resize_terminal_siblings(
+    windows: &[WindowRef],
+    mut sizes: Vec<usize>,
+    horizontal: bool,
+    extent: usize,
+) -> Vec<usize> {
+    let mut total: usize = sizes.iter().sum();
+    let normals: Vec<_> = windows.iter().zip(&sizes).map(|(window, size)| {
+        let window = window.borrow();
+        let normal = if horizontal { window.normal_size.1 } else { window.normal_size.0 };
+        if normal.is_finite() && normal > 0.0 {
+            normal
+        } else {
+            *size as f64 / total.max(1) as f64
+        }
+    }).collect();
+    let minimum = usize::from(extent >= sizes.len());
+    // A user can set a logical frame size larger than a terminal can
+    // report. Start the cell-by-cell allocation near the new extent.
+    if total.saturating_sub(extent) > u16::MAX as usize {
+        for size in &mut sizes {
+            *size = ((*size as u128 * extent as u128 / total as u128) as usize).max(minimum);
+        }
+        total = sizes.iter().sum();
+    }
+    let grow = total < extent;
+    // GNU compares each proposed size with its saved normal fraction,
+    // scanning from the last sibling so ties go to the later window.
+    for _ in 0..total.abs_diff(extent) {
+        let best = (0..sizes.len()).rev()
+            .filter(|&index| grow || sizes[index] > minimum)
+            .min_by(|&left, &right| {
+                let distance = |index: usize| {
+                    let excess = sizes[index] as f64 / extent.max(1) as f64 - normals[index];
+                    if grow { excess } else { -excess }
+                };
+                distance(left).total_cmp(&distance(right))
+            });
+        let Some(best) = best else { break; };
+        if grow {
+            sizes[best] += 1;
+        } else {
+            sizes[best] -= 1;
+        }
+    }
+    sizes
+}
+
 pub(super) fn record_split_normals(
     root: &WindowRef,
     old: &WindowRef,
@@ -148,6 +196,66 @@ pub(super) fn apply_pending_pixels(
     Ok(Value::t())
 }
 
+fn plan_root_axis(
+    i: &mut Interp,
+    root: &WindowRef,
+    axis: Axis,
+    start: usize,
+    size: usize,
+    ignore: Value,
+) -> Result<Option<Vec<WindowSize>>, Flow> {
+    let resize = Value::Sym(i.q("window--resize-root-window"));
+    if !i.function_p(&resize) {
+        return Ok(None);
+    }
+    let old_size = axis.cells(root).1 as i128;
+    // A refused resize may leave the pending size untouched. Clear a
+    // previous axis's plan before checking the result of this request.
+    root.borrow_mut().new_pixel = old_size;
+    i.apply(&resize, vec![
+        Value::Window(root.clone()),
+        Value::Int(size as i128 - old_size),
+        Value::from_bool(axis.horizontal),
+        ignore,
+        Value::Nil,
+    ])?;
+    let mut plan = Vec::new();
+    Ok((root.borrow().new_pixel == size as i128
+        && plan_pending_pixels(axis, root, start as i128, &mut plan))
+        .then_some(plan))
+}
+
+pub(super) fn reflow_terminal_root(
+    i: &mut Interp,
+    frame: &FrameRef,
+    root: &WindowRef,
+    top: usize,
+    width: usize,
+    height: usize,
+) -> bool {
+    let preserved = Value::Sym(i.q("preserved"));
+    let safe = Value::Sym(i.q("safe"));
+    let mut plans = Vec::new();
+    for (horizontal, start, size) in [(true, 0, width), (false, top, height)] {
+        let axis = Axis::for_frame(i, frame, horizontal);
+        if axis.cells(root).1 == size {
+            continue;
+        }
+        // Prefer a layout that respects fixed and preserved window sizes.
+        // If there is no such layout, the physical terminal still changed.
+        let Some(plan) = [Value::Nil, preserved.clone(), Value::t(), safe.clone()]
+            .into_iter()
+            .find_map(|ignore| plan_root_axis(i, root, axis, start, size, ignore).ok().flatten())
+        else {
+            return false;
+        };
+        plans.push((axis, plan));
+    }
+    // Either both axes fit, or the previous tree remains available for
+    // the next resize. Do not commit a successful width before height.
+    plans.into_iter().all(|(axis, plan)| apply_axis(i, axis, &plan).is_ok())
+}
+
 pub(super) fn reflow_batch_frame(
     i: &mut Interp,
     frame: &FrameRef,
@@ -156,7 +264,6 @@ pub(super) fn reflow_batch_frame(
     width: usize,
     height: usize,
 ) -> Result<(), Flow> {
-    let resize = Value::Sym(i.q("window--resize-root-window"));
     let minibuffer = frame.borrow().separate_minibuffer().cloned();
     for (horizontal, start, size) in [(true, 0, width), (false, top, height)] {
         let axis = Axis::for_frame(i, frame, horizontal);
@@ -164,21 +271,7 @@ pub(super) fn reflow_batch_frame(
         if old_start == start && old_size == size {
             continue;
         }
-        let mut plan = Vec::new();
-        let planned = if i.function_p(&resize) {
-            i.apply(&resize, vec![
-                Value::Window(root.clone()),
-                Value::Int(size as i128 - old_size as i128),
-                Value::from_bool(horizontal),
-                Value::Nil,
-                Value::Nil,
-            ])?;
-            root.borrow().new_pixel == size as i128
-                && plan_pending_pixels(axis, root, start as i128, &mut plan)
-        } else {
-            false
-        };
-        if planned {
+        if let Some(plan) = plan_root_axis(i, root, axis, start, size, Value::Nil)? {
             apply_axis(i, axis, &plan)?;
         } else {
             {
@@ -254,6 +347,58 @@ pub(super) fn apply_pending_minibuffer(
     }
     apply_axis(i, axis, &plan)?;
     Ok(Value::t())
+}
+
+pub(crate) fn resize_terminal_minibuffer(
+    i: &mut Interp,
+    frame: &FrameRef,
+    minibuffer: &WindowRef,
+    desired_height: usize,
+) -> Result<bool, Flow> {
+    {
+        let mut frame = frame.borrow_mut();
+        let Some(layout) = &mut frame.tty_layout else {
+            return Ok(false);
+        };
+        if layout.resize_deferred || layout.resizing_minibuffer {
+            return Ok(true);
+        }
+        layout.resizing_minibuffer = true;
+    }
+    let result = resize_terminal_minibuffer_planned(i, frame, minibuffer, desired_height);
+    if let Some(layout) = &mut frame.borrow_mut().tty_layout {
+        layout.resizing_minibuffer = false;
+    }
+    result
+}
+
+fn resize_terminal_minibuffer_planned(
+    i: &mut Interp,
+    frame: &FrameRef,
+    minibuffer: &WindowRef,
+    desired_height: usize,
+) -> Result<bool, Flow> {
+    let Some(root) = frame.borrow().root.clone() else {
+        return Ok(false);
+    };
+    if Rc::ptr_eq(&root, minibuffer) {
+        return Ok(false);
+    }
+    let function = Value::Sym(i.q("window--resize-root-window-vertically"));
+    if !i.function_p(&function) {
+        return Ok(false);
+    }
+    let height = minibuffer.borrow().height as i128;
+    let delta = height - desired_height as i128;
+    let result = i.apply(&function, vec![Value::Window(root), Value::Int(delta), Value::t()])?;
+    let Some(applied_delta) = result.int() else {
+        return Ok(false);
+    };
+    if applied_delta != 0 {
+        minibuffer.borrow_mut().new_pixel = height - applied_delta;
+        apply_pending_minibuffer(i, frame, minibuffer)?;
+    }
+    Ok(true)
 }
 
 fn plan_pending_pixels(

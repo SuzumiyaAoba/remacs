@@ -1,6 +1,6 @@
 //! Foreground macOS tty using the same byte stream as attached terminals.
 use super::{
-    Device, TERMINAL_WRITE_WAIT, TerminalInterest, input::Input, render, screen_size,
+    Device, InputPoll, TERMINAL_WRITE_WAIT, TerminalInterest, input::Input, render, screen_size,
 };
 use remacs_runtime::frontend::{InputEvent, KeyIo, LocalTerminal, render_grid, render_terminal_frame};
 use remacs_runtime::lisp::Interp;
@@ -28,6 +28,34 @@ impl LocalDevice {
         device.resume()?;
         stop.map(|()| Some(device.original.c_cc[libc::VERASE]))
     }
+
+    fn poll_with_mode(&mut self, wait: Duration, mode: InputPoll) -> io::Result<Option<InputEvent>> {
+        let mut device = self.device.borrow_mut();
+        if !device.active {
+            std::thread::sleep(wait);
+            return Ok(None);
+        }
+        device.flush()?;
+        if let Some(key) = self.unread.pop_front() {
+            return Ok(Some(InputEvent::Key(key)));
+        }
+        let mut input = device.read_input(mode)?;
+        if input.is_none()
+            && !wait.is_zero()
+            && device.wait_ready(Instant::now() + wait, TerminalInterest::Read)?
+        {
+            input = device.read_input(mode)?;
+        }
+        device.size = screen_size(&device.file, device.size);
+        Ok(input.map(|input| match input {
+            Input::Key { code, .. } => InputEvent::Key(code),
+            Input::Paste { bytes, .. } => InputEvent::TerminalPaste {
+                frame_id: None,
+                bytes,
+            },
+        }))
+    }
+
 }
 
 impl KeyIo for LocalDevice {
@@ -39,30 +67,33 @@ impl KeyIo for LocalDevice {
     }
 
     fn poll_input(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
+        self.poll_with_mode(wait, InputPoll::Decoded)
+    }
+
+    fn poll_raw_terminal_input(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
+        self.poll_with_mode(wait, InputPoll::Raw)
+    }
+
+    fn poll_terminal_character(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
+        self.poll_with_mode(wait, InputPoll::Character)
+    }
+
+    fn poll_wait_input(&mut self, wait: Duration) -> io::Result<(bool, Option<InputEvent>)> {
         let mut device = self.device.borrow_mut();
         if !device.active {
             std::thread::sleep(wait);
-            return Ok(None);
+            return Ok((false, None));
         }
         device.flush()?;
-        if let Some(key) = self.unread.pop_front() {
-            return Ok(Some(InputEvent::Key(key)));
-        }
-        let mut input = device.read_input()?;
-        if input.is_none()
-            && !wait.is_zero()
-            && device.wait_ready(Instant::now() + wait, TerminalInterest::Read)?
+        if !self.unread.is_empty()
+            || device.input_ready()?
         {
-            input = device.read_input()?;
+            return Ok((true, None));
         }
-        device.size = screen_size(&device.file, device.size);
-        Ok(input.map(|input| match input {
-            Input::Key { code, .. } => InputEvent::Key(code),
-            Input::Paste(bytes) => InputEvent::TerminalPaste {
-                frame_id: None,
-                bytes,
-            },
-        }))
+        let ready = !wait.is_zero()
+            && device.wait_ready(Instant::now() + wait, TerminalInterest::Read)?
+            && device.input_ready()?;
+        Ok((ready, None))
     }
 
     fn poll_key_or_mouse(&mut self, wait: Duration) -> io::Result<Option<InputEvent>> {
@@ -95,11 +126,15 @@ impl KeyIo for LocalDevice {
         );
         let mut bytes = Vec::new();
         let mut device = self.device.borrow_mut();
+        let physical_colors = device.capabilities.color_cells;
+        let colors = i.selected_frame.as_ref().map_or(physical_colors, |frame| {
+            remacs_runtime::editor::terminal_frame_color_cells(i, frame, physical_colors)
+        });
         render::draw_grid(
             &mut bytes,
             &grid,
             (width, height),
-            device.capabilities.color_cells,
+            colors,
             device.capabilities.decorations(),
         )?;
         device.next_screen = Some(device.display_bytes(bytes));
@@ -125,7 +160,8 @@ impl KeyIo for LocalDevice {
     }
 
     fn size(&self) -> (usize, usize) {
-        self.device.borrow().size
+        let device = self.device.borrow();
+        screen_size(&device.file, device.size)
     }
 
     fn render_on_idle(&self) -> bool {

@@ -93,6 +93,20 @@ def check(binary, emacsclient):
                     f"(tty--output-buffer-size tty) (tty--set-output-buffer-size 0 tty) "
                     f"(tty--output-buffer-size {frame})))"
                 ) == "(0 nil 2048 nil 0)"
+                raw = root / "raw-read"
+                query("""(global-set-key (kbd "C-c r")
+                          (lambda () (interactive)
+                            (let ((lead (read-event "RAW>")))
+                              (write-region (number-to-string lead) nil "raw-read" nil 'silent)
+                              (let ((tail (read-char nil nil 3)))
+                                (write-region (format " %d" tail) nil "raw-read" t 'silent)))))""")
+                client.capture.clear()
+                os.write(client.master, b"\x03r")
+                wait_with_output(lambda: b"RAW>" in client.capture, "raw daemon input prompt")
+                os.write(client.master, b"\xc3")
+                wait_with_output(lambda: raw.exists() and raw.read_text() == "195", "raw lead byte")
+                os.write(client.master, b"\xa9")
+                wait_with_output(lambda: raw.read_text() == "195 169", "raw trailing byte")
                 suspend()
                 settings = termios.tcgetattr(client.slave)
                 erase = settings[6][termios.VERASE]

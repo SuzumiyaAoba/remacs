@@ -382,7 +382,9 @@ pub(crate) fn set_suspended(i: &mut Interp, terminal: &Value, suspend: bool) -> 
         if !suspend {
             sync_sizes(i);
         }
-        foreground_frame(i, &i.attached_terminals[index]).cloned()
+        self::index(i, &token)
+            .and_then(|index| foreground_frame(i, &i.attached_terminals[index]))
+            .cloned()
     } else if super::winxtra::local_terminal(i, &token).is_some() {
         let Some(output) = i
             .local_terminal
@@ -399,12 +401,12 @@ pub(crate) fn set_suspended(i: &mut Interp, terminal: &Value, suspend: bool) -> 
             let size = (terminal.size)();
             // Match the attached-terminal path: Lisp resume hooks see the
             // new geometry even before the command loop redraws the frame.
-            for frame in &i.frames {
-                if frame.borrow().tty_layout.is_some()
-                    && super::winxtra::local_terminal(i, &Value::Frame(frame.clone())).is_some()
-                {
-                    tty_layout::sync_physical_size(frame, size);
-                }
+            let frames: Vec<_> = i.frames.iter().filter(|frame| {
+                frame.borrow().tty_layout.is_some()
+                    && super::winxtra::local_terminal(i, &Value::Frame((*frame).clone())).is_some()
+            }).cloned().collect();
+            for frame in frames {
+                tty_layout::sync_physical_size(i, &frame, size);
             }
         }
         i.selected_frame
@@ -512,10 +514,11 @@ pub(crate) fn foreground_frame<'a>(i: &'a Interp, tty: &Terminal) -> Option<&'a 
     i.frames.iter().find(|frame| frame.borrow().id == id)
 }
 
-pub(crate) fn sync_sizes(i: &Interp) {
+pub(crate) fn sync_sizes(i: &mut Interp) -> bool {
     let Some(host) = &i.attached_terminal_backend else {
-        return;
+        return false;
     };
+    let mut resizes = Vec::new();
     for tty in &i.attached_terminals {
         let Some((width, height)) = host.size(&tty.name) else {
             continue;
@@ -525,9 +528,17 @@ pub(crate) fn sync_sizes(i: &Interp) {
             .iter()
             .filter(|frame| tty.frames.contains(&frame.borrow().id))
         {
-            tty_layout::sync_physical_size(frame, (width, height));
+            resizes.push((frame.clone(), (width, height)));
         }
     }
+    let mut changed = false;
+    for (frame, size) in resizes {
+        let live = !frame.borrow().dead;
+        if live {
+            changed |= tty_layout::sync_physical_size(i, &frame, size);
+        }
+    }
+    changed
 }
 
 pub fn has_frame(i: &Interp, frame: &FrameRef) -> bool {

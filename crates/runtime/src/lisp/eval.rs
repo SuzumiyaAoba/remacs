@@ -53,6 +53,7 @@ use state::{SpecialMacroIdentity, SpecialMacroSnapshot};
 pub(crate) struct SitForOptions {
     pub process_timers: bool,
     pub redisplay: bool,
+    pub read_input: bool,
 }
 
 #[derive(Clone, Copy)]
